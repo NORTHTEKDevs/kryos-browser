@@ -1,0 +1,347 @@
+// Locked processes. Every site runs in one: Windows refuses it files, the
+// network, other programs, the screen and new machine code. It can only
+// compute and talk through the pipes it was born with.
+use std::ffi::{open, sym, call1, call2, call3, call4, call5, call6, read_i32, read_i64, write_i32, write_i64}
+use raw
+
+// One end of a connection between two of our processes.
+// ring: rung after each message so the other side can wait without spinning.
+struct Line { read: i64, write: i64, ring: i64, bell: i64, late: [[i64]] }
+// slot: which container it lives in; no two living processes share one
+struct Box { slot: i64, process: i64, pid: i64, job: i64, line: [Line], map: i64, view: i64, room: i64 }
+
+@capabilities(all)
+fn bx_k(name: str) -> i64 { return sym(open("kernel32.dll"), name) }
+
+// Text as Windows wants it, 16 bits a letter. Freed by the caller (raw_free).
+@capabilities(all)
+fn raw_wide(s: str) -> i64 {
+    let b = raw_codes(s)
+    let n = len(b)
+    let p = alloc(n * 2 + 8)
+    let mut o = 0
+    let mut i = 0
+    while i < n {
+        let c = b[i]
+        let more = if c < 192 { 0 } elif c < 224 { 1 } elif c < 240 { 2 } else { 3 }
+        let mut v = if more == 0 { c } else { c & (63 >> more) }
+        let mut k = 1
+        while k <= more and i + k < n { v = (v << 6) | (b[i + k] & 63)  k = k + 1 }
+        i = i + more + 1
+        if v > 65535 {
+            v = v - 65536
+            raw_put16(p + o, 55296 | (v >> 10))
+            raw_put16(p + o + 2, 56320 | (v & 1023))
+            o = o + 4
+        } else { raw_put16(p + o, v)  o = o + 2 }
+    }
+    raw_put16(p + o, 0)
+    return p
+}
+@capabilities(all)
+fn raw_put16(p: i64, v: i64) { ptr_set_byte(p, 0, v & 255)  ptr_set_byte(p, 1, (v >> 8) & 255) }
+
+@capabilities(all)
+fn bx_zero(n: i64) -> i64 {
+    let p = alloc(n)
+    let mut i = 0
+    while i + 8 <= n { write_i64(p + i, 0)  i = i + 8 }
+    while i < n { ptr_set_byte(p, i, 0)  i = i + 1 }
+    return p
+}
+
+// [read end, write end] of a pipe a child can be given.
+@capabilities(all)
+fn bx_pipe(sa: i64) -> [i64] {
+    let h = bx_zero(16)
+    let ok = call4(bx_k("CreatePipe"), h, h + 8, sa, 1048576) & 4294967295
+    let out = if ok == 0 { [0, 0] } else { [read_i64(h), read_i64(h + 8)] }
+    free_bytes(h, 16)
+    return out
+}
+
+@capabilities(all)
+fn bx_job() -> i64 {
+    let j = call2(bx_k("CreateJobObjectW"), 0, 0)
+    let p = bx_zero(144)
+    // dies with us, one process only, at most 3 GB, no error windows
+    write_i32(p + 16, 8192 | 8 | 256 | 1024)
+    write_i32(p + 40, 1)
+    write_i64(p + 112, 3221225472)
+    call4(bx_k("SetInformationJobObject"), j, 9, p, 144)
+    write_i32(p, 255)
+    call4(bx_k("SetInformationJobObject"), j, 4, p, 4)
+    free_bytes(p, 144)
+    return j
+}
+
+// Starts ourselves again as a locked process. room: bytes of picture memory
+// both sides see.
+@capabilities(all)
+fn box_open(role: str, slot: i64, room: i64) -> Box {
+    let mut out = Box { slot: slot, process: 0, pid: 0, job: 0, line: [Line { read: 0, write: 0, ring: 0, bell: 0, late: [] }], map: 0, view: 0, room: room }
+    let sa = bx_zero(24)
+    write_i32(sa, 24)
+    write_i32(sa + 16, 1)
+    let a = bx_pipe(sa)
+    let b = bx_pipe(sa)
+    let ring = call4(bx_k("CreateEventW"), sa, 0, 0, 0)
+    let bell = call4(bx_k("CreateEventW"), sa, 0, 0, 0)
+    let map = call6(bx_k("CreateFileMappingW"), 0 - 1, sa, 4, room >> 32, room & 4294967295, 0)
+    if a[0] == 0 or b[0] == 0 or map == 0 { return out }
+    // our own ends are not for the child
+    call3(bx_k("SetHandleInformation"), a[1], 1, 0)
+    call3(bx_k("SetHandleInformation"), b[0], 1, 0)
+
+    // a fresh container: what an earlier site left in it is thrown away
+    let wname = raw_wide("Kryos.Page." + to_string(slot))
+    let sidp = bx_zero(8)
+    call1(sym(open("userenv.dll"), "DeleteAppContainerProfile"), wname)
+    raw_calln(sym(open("userenv.dll"), "CreateAppContainerProfile"), [wname, wname, wname, 0, 0, sidp])
+    let sid = read_i64(sidp)
+    if sid == 0 { return out }
+
+    let sc = bx_zero(24)
+    write_i64(sc, sid)
+    // the one thing it may ask Windows for: random numbers
+    let caps = bx_zero(32)
+    let cap = raw_wide("lpacCryptoServices")
+    let got = bx_zero(32)
+    call5(sym(open("kernelbase.dll"), "DeriveCapabilitySidsFromName"), cap, got, got + 8, got + 16, got + 24)
+    if read_i32(got + 24) > 0 {
+        write_i64(caps, read_i64(read_i64(got + 16)))
+        write_i32(caps + 8, 4)
+        write_i64(sc + 8, caps)
+        write_i32(sc + 16, 1)
+    }
+    let hs = bx_zero(40)
+    write_i64(hs, a[0])
+    write_i64(hs + 8, b[1])
+    write_i64(hs + 16, ring)
+    write_i64(hs + 24, bell)
+    write_i64(hs + 32, map)
+    let one = bx_zero(16)
+    write_i32(one, 1)
+    let job = bx_job()
+    let jobs = bx_zero(8)
+    write_i64(jobs, job)
+    // no user32, no new machine code, no foreign libraries, no fonts from files
+    let guard = bx_zero(16)
+    let bits = 1 | (1 << 8) | (1 << 12) | (1 << 16) | (1 << 20) | (1 << 24) | (1 << 28) | (1 << 32) | (1 << 36) | (1 << 44) | (1 << 48) | (1 << 52) | (1 << 56)
+    write_i64(guard, bits | (1 << 60))
+    let need = bx_zero(8)
+    call4(bx_k("InitializeProcThreadAttributeList"), 0, 6, 0, need)
+    let size = read_i64(need)
+    let list = bx_zero(size + 16)
+    call4(bx_k("InitializeProcThreadAttributeList"), list, 6, 0, need)
+    let put = bx_k("UpdateProcThreadAttribute")
+    raw_calln(put, [list, 0, 131081, sc, 24, 0, 0])
+    raw_calln(put, [list, 0, 131074, hs, 40, 0, 0])
+    raw_calln(put, [list, 0, 131079, guard, 16, 0, 0])
+    raw_calln(put, [list, 0, 131086, one, 4, 0, 0])
+    raw_calln(put, [list, 0, 131087, one, 4, 0, 0])
+    raw_calln(put, [list, 0, 131085, jobs, 8, 0, 0])
+
+    let si = bx_zero(112)
+    write_i32(si, 112)
+    write_i64(si + 104, list)
+    let pi = bx_zero(24)
+    let path = bx_zero(2048)
+    call3(bx_k("GetModuleFileNameW"), 0, path, 1000)
+    let line = raw_wide("KryosBrowser " + role + " " + to_string(a[0]) + " " + to_string(b[1]) + " " + to_string(ring) + " " + to_string(bell) + " " + to_string(map) + " " + to_string(room))
+    // It learns nothing about this computer: only the two names Windows needs.
+    let env = raw_wide("LOCALAPPDATA=C:\\|SystemRoot=C:\\Windows||")
+    let mut i = 0
+    while i < 200 {
+        let c = read_i32(env + i) & 65535
+        if c == 0 { break }
+        if c == 124 { raw_put16(env + i, 0) }
+        i = i + 2
+    }
+    // EXTENDED_STARTUPINFO_PRESENT, DETACHED_PROCESS, CREATE_UNICODE_ENVIRONMENT
+    let ok = raw_calln(bx_k("CreateProcessW"), [path, line, 0, 0, 1, 524288 | 8 | 1024, env, 0, si, pi]) & 4294967295
+    if ok != 0 {
+        out.process = read_i64(pi)
+        out.pid = read_i32(pi + 16)
+        call1(bx_k("CloseHandle"), read_i64(pi + 8))
+        out.view = call5(bx_k("MapViewOfFile"), map, 2, 0, 0, room)
+    } else { println("a locked process did not start: {call1(bx_k("GetLastError"), 0)}") }
+    out.job = job
+    out.map = map
+    out.line = [Line { read: b[0], write: a[1], ring: ring, bell: bell, late: [] }]
+    call1(bx_k("CloseHandle"), a[0])
+    call1(bx_k("CloseHandle"), b[1])
+    call1(bx_k("DeleteProcThreadAttributeList"), list)
+    call1(sym(open("advapi32.dll"), "FreeSid"), sid)
+    return out
+}
+
+@capabilities(all)
+fn box_alive(b: Box) -> bool {
+    if b.process == 0 { return false }
+    return (call2(bx_k("WaitForSingleObject"), b.process, 0) & 4294967295) == 258
+}
+
+@capabilities(all)
+fn box_close(b: Box) {
+    if b.process != 0 {
+        call2(bx_k("TerminateJobObject"), b.job, 0)
+        call1(bx_k("CloseHandle"), b.process)
+    }
+    let wname = raw_wide("Kryos.Page." + to_string(b.slot))
+    call1(sym(open("userenv.dll"), "DeleteAppContainerProfile"), wname)
+    if b.view != 0 { call1(bx_k("UnmapViewOfFile"), b.view) }
+    let l = b.line[0]
+    call1(bx_k("CloseHandle"), b.map)
+    call1(bx_k("CloseHandle"), b.job)
+    call1(bx_k("CloseHandle"), l.read)
+    call1(bx_k("CloseHandle"), l.write)
+    call1(bx_k("CloseHandle"), l.ring)
+    call1(bx_k("CloseHandle"), l.bell)
+}
+
+// The child's side: the numbers come from its command line.
+@capabilities(all)
+fn box_born(a: [str]) -> Box {
+    let line = [Line { read: parse_int(a[2]), write: parse_int(a[3]), ring: parse_int(a[5]), bell: parse_int(a[4]), late: [] }]
+    let room = parse_int(a[7])
+    let map = parse_int(a[6])
+    let view = call5(bx_k("MapViewOfFile"), map, 2, 0, 0, room)
+    return Box { slot: 0, process: 0, pid: 0, job: 0, line: line, map: map, view: view, room: room }
+}
+
+// --- messages: a kind, a count and that many whole numbers -------------------
+
+@capabilities(all)
+fn bx_data(l: [i64]) -> i64 { return read_i64(arr_to_ptr(l) + 32) }
+
+@capabilities(all)
+fn line_put(v: [Line], kind: i64, d: [i64]) -> bool {
+    let head = [kind, len(d)]
+    if not bx_write(v[0].write, bx_data(head), 16) { return false }
+    let mut ok = true
+    if len(d) > 0 { ok = bx_write(v[0].write, bx_data(d), len(d) * 8) }
+    call1(bx_k("SetEvent"), v[0].ring)
+    return ok
+}
+@capabilities(all)
+fn bx_write(h: i64, p: i64, n: i64) -> bool {
+    let got = bx_zero(8)
+    let mut at = 0
+    let f = bx_k("WriteFile")
+    while at < n {
+        let ok = call5(f, h, p + at, min(n - at, 1048576), got, 0) & 4294967295
+        let k = read_i32(got)
+        if ok == 0 or k <= 0 { break }
+        at = at + k
+    }
+    free_bytes(got, 8)
+    return at == n
+}
+@capabilities(all)
+fn bx_read(h: i64, p: i64, n: i64) -> bool {
+    let got = bx_zero(8)
+    let mut at = 0
+    let f = bx_k("ReadFile")
+    while at < n {
+        let ok = call5(f, h, p + at, min(n - at, 1048576), got, 0) & 4294967295
+        let k = read_i32(got)
+        if ok == 0 or k <= 0 { break }
+        at = at + k
+    }
+    free_bytes(got, 8)
+    return at == n
+}
+
+// Is a message waiting? 1 yes, 0 no, -1 the other side is gone.
+@capabilities(all)
+fn line_has(v: [Line]) -> i64 {
+    let p = bx_zero(8)
+    let ok = call6(bx_k("PeekNamedPipe"), v[0].read, 0, 0, 0, p, 0) & 4294967295
+    let n = read_i32(p)
+    free_bytes(p, 8)
+    if ok == 0 { return -1 }
+    if n >= 16 { return 1 }
+    return 0
+}
+
+// The next message: [kind, numbers...]. Waits for it. [] when the line is dead
+// or the other side breaks the rules.
+@capabilities(all)
+fn line_get(v: [Line], most: i64) -> [i64] {
+    let head = [0, 0]
+    if not bx_read(v[0].read, bx_data(head), 16) { return [] }
+    let n = head[1]
+    if n < 0 or n > most { return [] }
+    let out: [i64] = [head[0]]
+    let mut i = 0
+    while i < n { push(out, 0)  i = i + 1 }
+    if n > 0 { if not bx_read(v[0].read, bx_data(out) + 8, n * 8) { return [] } }
+    return out
+}
+
+// Sleeps until the other side rings or ms have passed.
+@capabilities(all)
+fn line_wait(v: [Line], ms: i64) { call2(bx_k("WaitForSingleObject"), v[0].bell, ms) }
+
+// Windows starts a locked process only from a file such processes may read.
+// Adds that right to our own program file, nothing else.
+@capabilities(all)
+fn box_allow() -> bool {
+    let adv = open("advapi32.dll")
+    let path = bx_zero(2048)
+    call3(bx_k("GetModuleFileNameW"), 0, path, 1000)
+    let out = bx_zero(32)
+    if (raw_calln(sym(adv, "GetNamedSecurityInfoW"), [path, 1, 4, 0, 0, out, 0, out + 8]) & 4294967295) != 0 { return false }
+    let who = ["S-1-15-2-1", "S-1-15-2-2"]
+    let ex = bx_zero(96)
+    let mut i = 0
+    while i < 2 {
+        let w = raw_wide(who[i])
+        call2(sym(adv, "ConvertStringSidToSidW"), w, out + 24)
+        write_i32(ex + i * 48, 1179817)
+        write_i32(ex + i * 48 + 4, 1)
+        write_i32(ex + i * 48 + 32, 5)
+        write_i64(ex + i * 48 + 40, read_i64(out + 24))
+        i = i + 1
+    }
+    call4(sym(adv, "SetEntriesInAclW"), 2, ex, read_i64(out), out + 16)
+    let r = raw_calln(sym(adv, "SetNamedSecurityInfoW"), [path, 1, 4, 0, 0, read_i64(out + 16), 0]) & 4294967295
+    call1(bx_k("LocalFree"), read_i64(out + 8))
+    call1(bx_k("LocalFree"), read_i64(out + 16))
+    return r == 0
+}
+
+// What a locked process can still do. Every line should say "refused".
+@capabilities(all)
+fn box_probe(file: str) -> [str] {
+    let out: [str] = []
+    let w = raw_wide(file)
+    let mut h = raw_calln(bx_k("CreateFileW"), [w, 2147483648, 1, 0, 3, 0, 0])
+    push(out, if h == 0 - 1 { "refused read your files" } else { "ALLOWED read your files" })
+    let dir = raw_wide("C:\\Users\\Public\\kryos-probe.txt")
+    h = raw_calln(bx_k("CreateFileW"), [dir, 1073741824, 0, 0, 2, 0, 0])
+    push(out, if h == 0 - 1 { "refused write a file" } else { "ALLOWED write a file" })
+    // here even the network library of Windows does not start
+    let ws = bx_zero(512)
+    let up = (call2(sym(open("ws2_32.dll"), "WSAStartup"), 514, ws) & 4294967295) == 0
+    let fd = if up { net_open("1.1.1.1", 443) } else { -1 }
+    push(out, if fd < 0 { "refused open a connection" } else { "ALLOWED open a connection" })
+    let here = if up { net_open("127.0.0.1", 135) } else { -1 }
+    push(out, if here < 0 { "refused reach this computer over the network" } else { "ALLOWED reach this computer over the network" })
+    let si = bx_zero(104)
+    write_i32(si, 104)
+    let pi = bx_zero(24)
+    let cmd = raw_wide("C:\\Windows\\System32\\cmd.exe /c exit")
+    let ok = raw_calln(bx_k("CreateProcessW"), [0, cmd, 0, 0, 0, 8, 0, 0, si, pi]) & 4294967295
+    push(out, if ok == 0 { "refused start a program" } else { "ALLOWED start a program" })
+    let mem = call4(bx_k("VirtualAlloc"), 0, 4096, 12288, 64)
+    push(out, if mem == 0 { "refused make new machine code" } else { "ALLOWED make new machine code" })
+    let key = bx_zero(8)
+    let name = raw_wide("Software")
+    let r = call5(sym(open("advapi32.dll"), "RegOpenKeyExW"), 2147483649, name, 0, 131097, key) & 4294967295
+    push(out, if r != 0 { "refused read the settings of Windows" } else { "ALLOWED read the settings of Windows" })
+    let parent = call3(bx_k("OpenProcess"), 1040, 0, 4)
+    push(out, if parent == 0 { "refused look into another program" } else { "ALLOWED look into another program" })
+    return out
+}

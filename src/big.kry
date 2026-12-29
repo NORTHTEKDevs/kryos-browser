@@ -1,0 +1,341 @@
+// Large numbers, and the signature checks built on them: RSA and ECDSA.
+// Only public values go through here, so the time it takes gives nothing away.
+// A number is a list of 24-bit parts, lowest first.
+use consts
+use hash
+
+struct Mod { m: [i64], n: i64, inv: i64, rr: [i64] }
+struct Curve { p: Mod, q: Mod, b: [i64], gx: [i64], gy: [i64], size: i64 }
+// x / z^2, y / z^3; z = 0 is the point at infinity. All in Montgomery form.
+struct Spot { x: [i64], y: [i64], z: [i64] }
+
+fn n_read(b: [i64], parts: i64) -> [i64] {
+    let out = b_zero(parts)
+    let n = len(b)
+    let mut i = 0
+    while i < n {
+        let at = i / 3
+        if at < parts { out[at] = out[at] | (b[n - 1 - i] << ((i % 3) * 8)) }
+        i = i + 1
+    }
+    return out
+}
+fn n_bytes(a: [i64], size: i64) -> [i64] {
+    let mut out: [i64] = []
+    let mut i = size - 1
+    while i >= 0 {
+        let v = if i / 3 < len(a) { (a[i / 3] >> ((i % 3) * 8)) & 255 } else { 0 }
+        out = push(out, v)
+        i = i - 1
+    }
+    return out
+}
+fn n_less(a: [i64], b: [i64]) -> bool {
+    let mut i = len(a) - 1
+    while i >= 0 {
+        if a[i] != b[i] { return a[i] < b[i] }
+        i = i - 1
+    }
+    return false
+}
+fn n_zero(a: [i64]) -> bool {
+    let mut i = 0
+    while i < len(a) { if a[i] != 0 { return false }  i = i + 1 }
+    return true
+}
+fn n_same(a: [i64], b: [i64]) -> bool { return not n_less(a, b) and not n_less(b, a) }
+
+// a - m in place; the parts beyond m count as well.
+fn n_take(a: [i64], m: [i64]) {
+    let mut c = 0
+    let mut i = 0
+    while i < len(m) {
+        let v = a[i] - m[i] + c
+        a[i] = v & 16777215
+        c = v >> 24
+        i = i + 1
+    }
+}
+
+fn m_add(a: [i64], b: [i64], k: Mod) -> [i64] {
+    let mut o: [i64] = []
+    let mut c = 0
+    let mut i = 0
+    while i < k.n {
+        let v = a[i] + b[i] + c
+        o = push(o, v & 16777215)
+        c = v >> 24
+        i = i + 1
+    }
+    if c > 0 or not n_less(o, k.m) { n_take(o, k.m) }
+    return o
+}
+fn m_sub(a: [i64], b: [i64], k: Mod) -> [i64] {
+    let mut o: [i64] = []
+    let mut c = 0
+    let mut i = 0
+    while i < k.n {
+        let v = a[i] - b[i] + c
+        o = push(o, v & 16777215)
+        c = v >> 24
+        i = i + 1
+    }
+    if c < 0 {
+        c = 0
+        i = 0
+        while i < k.n {
+            let v = o[i] + k.m[i] + c
+            o[i] = v & 16777215
+            c = v >> 24
+            i = i + 1
+        }
+    }
+    return o
+}
+
+// a * b / 2^(24 n) mod m
+fn m_mul(a: [i64], b: [i64], k: Mod) -> [i64] { return m_mul_in(a, b, k.m, k.n, k.inv) }
+fn m_mul_in(a: [i64], b: [i64], m: [i64], n: i64, inv: i64) -> [i64] {
+    let t = b_zero(n + 1)
+    let mut i = 0
+    while i < n {
+        let v = b[i]
+        let first = t[0] + a[0] * v
+        let q = ((first & 16777215) * inv) & 16777215
+        let mut j = 1
+        let c = (first + q * m[0]) >> 24
+        while j < n {
+            t[j - 1] = t[j] + a[j] * v + q * m[j]
+            j = j + 1
+        }
+        t[n - 1] = 0
+        t[0] = t[0] + c
+        i = i + 1
+    }
+    let mut c = 0
+    let mut o: [i64] = []
+    i = 0
+    while i < n {
+        let v = t[i] + c
+        o = push(o, v & 16777215)
+        c = v >> 24
+        i = i + 1
+    }
+    if c > 0 or not n_less(o, m) { n_take(o, m) }
+    return o
+}
+
+// For an odd m with its highest part in use.
+fn mod_new(m: [i64]) -> Mod {
+    let n = len(m)
+    // 1 / m[0] mod 2^24, doubling the correct bits each turn
+    let mut v = 1
+    let mut i = 0
+    while i < 6 { v = (v * ((2 - m[0] * v) & 16777215)) & 16777215  i = i + 1 }
+    let k = Mod { m: m, n: n, inv: (0 - v) & 16777215, rr: [] }
+    let mut r = b_zero(n)
+    r[0] = 1
+    i = 0
+    while i < 48 * n { r = m_add(r, r, k)  i = i + 1 }
+    return Mod { m: m, n: n, inv: k.inv, rr: r }
+}
+fn m_in(a: [i64], k: Mod) -> [i64] { return m_mul(a, k.rr, k) }
+fn m_out(a: [i64], k: Mod) -> [i64] {
+    let one = b_zero(k.n)
+    one[0] = 1
+    return m_mul(a, one, k)
+}
+fn m_pow(a: [i64], e: [i64], k: Mod) -> [i64] {
+    let one = b_zero(k.n)
+    one[0] = 1
+    let mut r = m_in(one, k)
+    let mut i = len(e) * 24 - 1
+    let mut begun = false
+    while i >= 0 {
+        if begun { r = m_mul(r, r, k) }
+        if ((e[i / 24] >> (i % 24)) & 1) == 1 { r = m_mul(r, a, k)  begun = true }
+        i = i - 1
+    }
+    return r
+}
+// 1 / a for a prime m
+fn m_flip(a: [i64], k: Mod) -> [i64] {
+    let e = b_cut(k.m, 0, k.n)
+    e[0] = e[0] - 2
+    return m_pow(a, e, k)
+}
+
+// --- RSA ---------------------------------------------------------------------
+
+fn b_lean(b: [i64]) -> [i64] {
+    let mut i = 0
+    while i < len(b) - 1 and b[i] == 0 { i = i + 1 }
+    return b_cut(b, i, len(b))
+}
+
+// sig ^ e mod n as bytes; empty when the numbers make no sense.
+fn rsa_open(modulus: [i64], exponent: [i64], sig: [i64]) -> [i64] {
+    let m = b_lean(modulus)
+    let e = b_lean(exponent)
+    let size = len(m)
+    if size < 256 or size > 1024 or (m[size - 1] & 1) == 0 or m[0] < 128 { return [] }
+    if len(e) > 4 or len(e) == 0 or (e[len(e) - 1] & 1) == 0 or (len(e) == 1 and e[0] < 3) or len(sig) != size { return [] }
+    let parts = (size + 2) / 3
+    let mm = n_read(m, parts)
+    let s = n_read(sig, parts)
+    if not n_less(s, mm) { return [] }
+    let k = mod_new(mm)
+    return n_bytes(m_out(m_pow(m_in(s, k), n_read(e, 2), k), k), size)
+}
+
+fn hash_of(bits: i64, d: [i64]) -> [i64] {
+    if bits == 256 { return sha256(d) }
+    if bits == 384 { return sha384(d) }
+    return sha512(d)
+}
+
+// The whole expected block is built and compared, so no padding trick fits in.
+fn rsa_check(modulus: [i64], exponent: [i64], bits: i64, d: [i64], sig: [i64]) -> bool {
+    let got = rsa_open(modulus, exponent, sig)
+    let size = len(got)
+    if size == 0 { return false }
+    let h = hash_of(bits, d)
+    let mut kind = 1
+    if bits == 384 { kind = 2 }
+    if bits == 512 { kind = 3 }
+    let n = len(h)
+    let tail = b_join([48, n + 17, 48, 13, 6, 9, 96, 134, 72, 1, 101, 3, 4, 2, kind, 5, 0, 4, n], h)
+    let mut want: [i64] = [0, 1]
+    while len(want) < size - len(tail) - 1 { want = push(want, 255) }
+    want = push(want, 0)
+    return b_same(got, b_join(want, tail))
+}
+
+// RSA-PSS with a salt as long as the hash, as TLS 1.3 demands.
+fn rsa_check_pss(modulus: [i64], exponent: [i64], bits: i64, d: [i64], sig: [i64]) -> bool {
+    let em = rsa_open(modulus, exponent, sig)
+    let size = len(em)
+    let hl = bits / 8
+    if size == 0 or size < hl * 2 + 2 { return false }
+    // moduli here fill whole bytes, so exactly one top bit is unused
+    if em[size - 1] != 188 or em[0] > 127 { return false }
+    let dl = size - hl - 1
+    let h = b_cut(em, dl, dl + hl)
+    let mut mask: [i64] = []
+    let mut c = 0
+    while len(mask) < dl {
+        mask = b_join(mask, hash_of(bits, b_join(h, [0, 0, (c >> 8) & 255, c & 255])))
+        c = c + 1
+    }
+    let db: [i64] = []
+    let mut i = 0
+    while i < dl { push(db, em[i] ^ mask[i])  i = i + 1 }
+    db[0] = db[0] & 127
+    i = 0
+    while i < dl - hl - 1 { if db[i] != 0 { return false }  i = i + 1 }
+    if db[dl - hl - 1] != 1 { return false }
+    let m = b_join(b_join(b_zero(8), hash_of(bits, d)), b_cut(db, dl - hl, dl))
+    return b_same(hash_of(bits, m), h)
+}
+
+// --- elliptic curves P-256 and P-384 -----------------------------------------
+
+fn curve_new(bits: i64) -> Curve {
+    if bits == 256 {
+        let p = mod_new(n_read(P256_P, 11))
+        return Curve { p: p, q: mod_new(n_read(P256_N, 11)), b: m_in(n_read(P256_B, 11), p), gx: m_in(n_read(P256_X, 11), p), gy: m_in(n_read(P256_Y, 11), p), size: 32 }
+    }
+    let p = mod_new(n_read(P384_P, 16))
+    return Curve { p: p, q: mod_new(n_read(P384_N, 16)), b: m_in(n_read(P384_B, 16), p), gx: m_in(n_read(P384_X, 16), p), gy: m_in(n_read(P384_Y, 16), p), size: 48 }
+}
+
+fn e_twice(a: Spot, k: Mod) -> Spot {
+    if n_zero(a.z) or n_zero(a.y) { return Spot { x: a.x, y: a.y, z: b_zero(k.n) } }
+    let d = m_mul(a.z, a.z, k)
+    let g = m_mul(a.y, a.y, k)
+    let b = m_mul(a.x, g, k)
+    let t = m_mul(m_sub(a.x, d, k), m_add(a.x, d, k), k)
+    let al = m_add(m_add(t, t, k), t, k)
+    let b2 = m_add(b, b, k)
+    let b4 = m_add(b2, b2, k)
+    let x = m_sub(m_mul(al, al, k), m_add(b4, b4, k), k)
+    let yz = m_add(a.y, a.z, k)
+    let z = m_sub(m_sub(m_mul(yz, yz, k), g, k), d, k)
+    let gg = m_mul(g, g, k)
+    let g2 = m_add(gg, gg, k)
+    let g4 = m_add(g2, g2, k)
+    let y = m_sub(m_mul(al, m_sub(b4, x, k), k), m_add(g4, g4, k), k)
+    return Spot { x: x, y: y, z: z }
+}
+
+fn e_add(a: Spot, b: Spot, k: Mod) -> Spot {
+    if n_zero(a.z) { return b }
+    if n_zero(b.z) { return a }
+    let za = m_mul(a.z, a.z, k)
+    let zb = m_mul(b.z, b.z, k)
+    let u1 = m_mul(a.x, zb, k)
+    let u2 = m_mul(b.x, za, k)
+    let s1 = m_mul(m_mul(a.y, b.z, k), zb, k)
+    let s2 = m_mul(m_mul(b.y, a.z, k), za, k)
+    let h = m_sub(u2, u1, k)
+    let r = m_sub(s2, s1, k)
+    if n_zero(h) {
+        if n_zero(r) { return e_twice(a, k) }
+        return Spot { x: a.x, y: a.y, z: b_zero(k.n) }
+    }
+    let hh = m_mul(h, h, k)
+    let hhh = m_mul(h, hh, k)
+    let v = m_mul(u1, hh, k)
+    let x = m_sub(m_sub(m_mul(r, r, k), hhh, k), m_add(v, v, k), k)
+    let y = m_sub(m_mul(r, m_sub(v, x, k), k), m_mul(s1, hhh, k), k)
+    return Spot { x: x, y: y, z: m_mul(m_mul(a.z, b.z, k), h, k) }
+}
+
+// key: 4, x, y. r and s: plain bytes.
+fn ecdsa_check(bits: i64, key: [i64], hash: [i64], rb: [i64], sb: [i64]) -> bool {
+    let c = curve_new(bits)
+    let k = c.p
+    let q = c.q
+    let r0 = b_lean(rb)
+    let s0 = b_lean(sb)
+    if len(key) != c.size * 2 + 1 or key[0] != 4 or len(r0) > c.size or len(s0) > c.size or len(r0) == 0 or len(s0) == 0 { return false }
+    let r = n_read(r0, q.n)
+    let s = n_read(s0, q.n)
+    if n_zero(r) or n_zero(s) or not n_less(r, q.m) or not n_less(s, q.m) { return false }
+    let px = n_read(b_cut(key, 1, 1 + c.size), k.n)
+    let py = n_read(b_cut(key, 1 + c.size, 1 + c.size * 2), k.n)
+    if not n_less(px, k.m) or not n_less(py, k.m) { return false }
+    let x = m_in(px, k)
+    let y = m_in(py, k)
+    // the point has to be on the curve: y^2 = x^3 - 3x + b
+    let x3 = m_mul(m_mul(x, x, k), x, k)
+    let right = m_add(m_sub(x3, m_add(m_add(x, x, k), x, k), k), c.b, k)
+    if not n_same(m_mul(y, y, k), right) { return false }
+    let e = n_read(b_cut(hash, 0, c.size), q.n)
+    if not n_less(e, q.m) { n_take(e, q.m) }
+    let w = m_flip(m_in(s, q), q)
+    let u1 = m_mul(e, w, q)
+    let u2 = m_mul(r, w, q)
+    let one = b_zero(k.n)
+    one[0] = 1
+    let z1 = m_in(one, k)
+    let g = Spot { x: c.gx, y: c.gy, z: z1 }
+    let p = Spot { x: x, y: y, z: z1 }
+    let both = e_add(g, p, k)
+    let mut a = Spot { x: x, y: y, z: b_zero(k.n) }
+    let mut i = c.size * 8 - 1
+    while i >= 0 {
+        a = e_twice(a, k)
+        let b1 = (u1[i / 24] >> (i % 24)) & 1
+        let b2 = (u2[i / 24] >> (i % 24)) & 1
+        if b1 == 1 and b2 == 1 { a = e_add(a, both, k) }
+        elif b1 == 1 { a = e_add(a, g, k) }
+        elif b2 == 1 { a = e_add(a, p, k) }
+        i = i - 1
+    }
+    if n_zero(a.z) { return false }
+    let zi = m_flip(a.z, k)
+    let ax = m_out(m_mul(a.x, m_mul(zi, zi, k), k), k)
+    if not n_less(ax, q.m) { n_take(ax, q.m) }
+    return n_same(ax, r)
+}

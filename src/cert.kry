@@ -1,0 +1,262 @@
+// Certificates: reading them and deciding whether to believe a server.
+// Works on public bytes only. Anything unclear is a no.
+use hash
+use big
+
+struct Cert {
+    good: bool, all: [i64], tbs: [i64], issuer: [i64], subject: [i64], from: i64, to: i64,
+    kind: str, k1: [i64], k2: [i64], names: [str], ca: bool, below: i64, signs: bool, serves: bool, strange: bool,
+    how: str, sig: [i64]
+}
+
+// The element at `at`: [tag, first byte inside, end]; tag -1 when it is broken.
+fn d_at(b: [i64], at: i64, end: i64) -> [i64] {
+    if at < 0 or at + 2 > end { return [-1, 0, 0] }
+    let mut n = b[at + 1]
+    let mut p = at + 2
+    if n > 128 {
+        let k = n - 128
+        if k > 3 or p + k > end { return [-1, 0, 0] }
+        n = 0
+        let mut i = 0
+        while i < k { n = (n << 8) | b[p + i]  i = i + 1 }
+        if n < 128 { return [-1, 0, 0] }
+        p = p + k
+    } elif n == 128 { return [-1, 0, 0] }
+    if p + n > end { return [-1, 0, 0] }
+    return [b[at], p, p + n]
+}
+fn d_name(b: [i64], e: [i64]) -> str {
+    let mut s = ""
+    let mut i = e[1]
+    while i < e[2] and i < e[1] + 24 { s = s + to_string(b[i]) + "."  i = i + 1 }
+    return s
+}
+
+fn d_two(b: [i64], i: i64) -> i64 { return (b[i] - 48) * 10 + b[i + 1] - 48 }
+// Seconds since 1970; -1 when it is not a time we accept.
+fn d_time(b: [i64], e: [i64]) -> i64 {
+    let mut p = e[1]
+    let n = e[2] - p
+    let mut i = p
+    while i < e[2] - 1 { if b[i] < 48 or b[i] > 57 { return -1 }  i = i + 1 }
+    let mut y = 0
+    if e[0] == 23 and n == 13 { y = d_two(b, p)  if y < 50 { y = y + 2000 } else { y = y + 1900 }  p = p + 2 }
+    elif e[0] == 24 and n == 15 { y = d_two(b, p) * 100 + d_two(b, p + 2)  p = p + 4 }
+    else { return -1 }
+    if b[e[2] - 1] != 90 { return -1 }
+    let m = d_two(b, p)
+    let d = d_two(b, p + 2)
+    if m < 1 or m > 12 or d < 1 or d > 31 or y < 1950 { return -1 }
+    let yy = if m <= 2 { y - 1 } else { y }
+    let era = yy / 400
+    let yoe = yy - era * 400
+    let mm = if m > 2 { m - 3 } else { m + 9 }
+    let doy = (153 * mm + 2) / 5 + d - 1
+    let days = era * 146097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719468
+    return days * 86400 + d_two(b, p + 4) * 3600 + d_two(b, p + 6) * 60 + d_two(b, p + 8)
+}
+
+fn cert_none() -> Cert {
+    return Cert { good: false, all: [], tbs: [], issuer: [], subject: [], from: 0, to: 0, kind: "", k1: [], k2: [], names: [], ca: false, below: 1000, signs: true, serves: true, strange: false, how: "", sig: [] }
+}
+
+fn cert_read(b: [i64]) -> Cert {
+    let mut c = cert_none()
+    c.all = b
+    let top = d_at(b, 0, len(b))
+    if top[0] != 48 or top[2] != len(b) { return c }
+    let tbs = d_at(b, top[1], top[2])
+    let alg = d_at(b, tbs[2], top[2])
+    let sig = d_at(b, alg[2], top[2])
+    if tbs[0] != 48 or alg[0] != 48 or sig[0] != 3 or sig[2] != top[2] or sig[2] - sig[1] < 2 or b[sig[1]] != 0 { return c }
+    c.tbs = b_cut(b, top[1], tbs[2])
+    c.sig = b_cut(b, sig[1] + 1, sig[2])
+    c.how = d_name(b, d_at(b, alg[1], alg[2]))
+    let ver = d_at(b, tbs[1], tbs[2])
+    if ver[0] != 160 { return c }
+    let serial = d_at(b, ver[2], tbs[2])
+    let inner = d_at(b, serial[2], tbs[2])
+    let issuer = d_at(b, inner[2], tbs[2])
+    let times = d_at(b, issuer[2], tbs[2])
+    let subject = d_at(b, times[2], tbs[2])
+    let key = d_at(b, subject[2], tbs[2])
+    if serial[0] != 2 or inner[0] != 48 or issuer[0] != 48 or times[0] != 48 or subject[0] != 48 or key[0] != 48 { return c }
+    // both places that name the signature method must agree
+    if not b_same(b_cut(b, inner[1], inner[2]), b_cut(b, alg[1], alg[2])) { return c }
+    c.issuer = b_cut(b, issuer[1], issuer[2])
+    c.subject = b_cut(b, subject[1], subject[2])
+    let t0 = d_at(b, times[1], times[2])
+    let t1 = d_at(b, t0[2], times[2])
+    if t0[0] < 0 or t1[0] < 0 { return c }
+    c.from = d_time(b, t0)
+    c.to = d_time(b, t1)
+    if c.from < 0 or c.to < 0 { return c }
+    let ka = d_at(b, key[1], key[2])
+    let kb = d_at(b, ka[2], key[2])
+    if ka[0] != 48 or kb[0] != 3 or kb[2] - kb[1] < 2 { return c }
+    let o1 = d_at(b, ka[1], ka[2])
+    let kind = d_name(b, o1)
+    if kind == "42.134.72.134.247.13.1.1.1." {
+        let s = d_at(b, kb[1] + 1, kb[2])
+        let n = d_at(b, s[1], s[2])
+        let e = d_at(b, n[2], s[2])
+        if s[0] != 48 or n[0] != 2 or e[0] != 2 { return c }
+        c.kind = "rsa"
+        c.k1 = b_cut(b, n[1], n[2])
+        c.k2 = b_cut(b, e[1], e[2])
+    } elif kind == "42.134.72.206.61.2.1." {
+        let o = d_name(b, d_at(b, o1[2], ka[2]))
+        if o == "42.134.72.206.61.3.1.7." { c.kind = "p256" }
+        if o == "43.129.4.0.34." { c.kind = "p384" }
+        c.k1 = b_cut(b, kb[1] + 1, kb[2])
+    }
+    let mut p = key[2]
+    while p < tbs[2] {
+        let x = d_at(b, p, tbs[2])
+        if x[0] < 0 { return c }
+        p = x[2]
+        if x[0] != 163 { continue }
+        let list = d_at(b, x[1], x[2])
+        if list[0] != 48 { return c }
+        let mut q = list[1]
+        while q < list[2] {
+            let e = d_at(b, q, list[2])
+            if e[0] != 48 { return c }
+            q = e[2]
+            let id = d_at(b, e[1], e[2])
+            let mut v = d_at(b, id[2], e[2])
+            let mut must = false
+            if v[0] == 1 { must = v[2] > v[1] and b[v[1]] != 0  v = d_at(b, v[2], e[2]) }
+            if id[0] != 6 or v[0] != 4 { return c }
+            let name = d_name(b, id)
+            let w = d_at(b, v[1], v[2])
+            if name == "85.29.17." {
+                let mut r = w[1]
+                while r < w[2] {
+                    let g = d_at(b, r, w[2])
+                    if g[0] < 0 { return c }
+                    if g[0] == 130 {
+                        let mut s = ""
+                        let mut i = g[1]
+                        while i < g[2] {
+                            if b[i] < 33 or b[i] > 126 { s = ""  break }
+                            s = s + char_from(b[i])
+                            i = i + 1
+                        }
+                        if len(s) > 0 { c.names = push(c.names, to_lower(s)) }
+                    }
+                    r = g[2]
+                }
+            } elif name == "85.29.19." {
+                if w[0] != 48 { return c }
+                let a = d_at(b, w[1], w[2])
+                if a[0] == 1 and a[2] == a[1] + 1 {
+                    c.ca = b[a[1]] != 0
+                    let l = d_at(b, a[2], w[2])
+                    if l[0] == 2 { c.below = if l[2] - l[1] == 1 { b[l[1]] } else { 0 } }
+                }
+            } elif name == "85.29.15." {
+                c.signs = w[0] == 3 and w[2] - w[1] >= 2 and (b[w[1] + 1] & 4) != 0
+            } elif name == "85.29.37." {
+                c.serves = false
+                let mut r = w[1]
+                while r < w[2] {
+                    let g = d_at(b, r, w[2])
+                    if g[0] < 0 { return c }
+                    let u = d_name(b, g)
+                    if u == "43.6.1.5.5.7.3.1." or u == "85.29.37.0." { c.serves = true }
+                    r = g[2]
+                }
+            } elif must and name != "85.29.32." { c.strange = true }
+        }
+    }
+    c.good = true
+    return c
+}
+
+fn ec_parts(sig: [i64]) -> [[i64]] {
+    let s = d_at(sig, 0, len(sig))
+    let r = d_at(sig, s[1], s[2])
+    let t = d_at(sig, r[2], s[2])
+    if s[0] != 48 or r[0] != 2 or t[0] != 2 or t[2] != len(sig) { return [] }
+    return [b_cut(sig, r[1], r[2]), b_cut(sig, t[1], t[2])]
+}
+
+fn key_check(c: Cert, how: str, bits: i64, d: [i64], sig: [i64]) -> bool {
+    if how == "rsa" { return c.kind == "rsa" and rsa_check(c.k1, c.k2, bits, d, sig) }
+    if how == "pss" { return c.kind == "rsa" and rsa_check_pss(c.k1, c.k2, bits, d, sig) }
+    let p = ec_parts(sig)
+    if len(p) != 2 { return false }
+    if c.kind == "p256" { return ecdsa_check(256, c.k1, hash_of(bits, d), p[0], p[1]) }
+    if c.kind == "p384" { return ecdsa_check(384, c.k1, hash_of(bits, d), p[0], p[1]) }
+    return false
+}
+
+fn cert_signed(c: Cert, by: Cert) -> bool {
+    if c.how == "42.134.72.134.247.13.1.1.11." { return key_check(by, "rsa", 256, c.tbs, c.sig) }
+    if c.how == "42.134.72.134.247.13.1.1.12." { return key_check(by, "rsa", 384, c.tbs, c.sig) }
+    if c.how == "42.134.72.134.247.13.1.1.13." { return key_check(by, "rsa", 512, c.tbs, c.sig) }
+    if c.how == "42.134.72.206.61.4.3.2." { return key_check(by, "ec", 256, c.tbs, c.sig) }
+    if c.how == "42.134.72.206.61.4.3.3." { return key_check(by, "ec", 384, c.tbs, c.sig) }
+    return false
+}
+
+fn name_fits(host: str, name: str) -> bool {
+    if host == name { return true }
+    if not starts_with(name, "*.") { return false }
+    // one label only: *.a.com is for x.a.com, not for a.com or x.y.a.com
+    let rest = substr(name, 1, len(name))
+    if not ends_with(host, rest) or not contains(substr(rest, 1, len(rest)), ".") { return false }
+    let label = substr(host, 0, len(host) - len(rest))
+    return len(label) > 0 and not contains(label, ".")
+}
+
+fn cert_climb(at: Cert, given: [Cert], roots: [Cert], now: i64, depth: i64, tries: [i64]) -> bool {
+    let mut i = 0
+    while i < len(roots) {
+        if b_same(roots[i].subject, at.issuer) and now >= roots[i].from and now <= roots[i].to and depth <= roots[i].below {
+            tries[0] = tries[0] + 1
+            if tries[0] < 24 and cert_signed(at, roots[i]) { return true }
+        }
+        i = i + 1
+    }
+    if depth >= 6 { return false }
+    i = 0
+    while i < len(given) {
+        let g = given[i]
+        if g.good and g.ca and g.signs and g.serves and not g.strange and depth <= g.below and now >= g.from and now <= g.to and b_same(g.subject, at.issuer) {
+            tries[0] = tries[0] + 1
+            if tries[0] < 24 and cert_signed(at, g) and cert_climb(g, given, roots, now, depth + 1, tries) { return true }
+        }
+        i = i + 1
+    }
+    return false
+}
+
+// "" when this server may call itself `host`; otherwise a plain reason.
+@capabilities(compute)
+fn cert_judge(host: str, chain: [Cert], roots: [Cert], banned: [Cert], now: i64) -> str {
+    if len(chain) == 0 or not chain[0].good { return "The site's certificate cannot be read." }
+    let c = chain[0]
+    let mut named = false
+    let mut i = 0
+    while i < len(c.names) { if name_fits(host, c.names[i]) { named = true }  i = i + 1 }
+    if not named { return "The certificate belongs to a different site." }
+    if now < c.from { return "The certificate is not valid yet." }
+    if now > c.to { return "The certificate has run out." }
+    if c.strange or not c.serves { return "The certificate is not meant for websites." }
+    let mut ok: [Cert] = []
+    i = 0
+    while i < len(chain) {
+        let mut k = 0
+        let mut bad = false
+        while k < len(banned) { if b_same(chain[i].all, banned[k].all) { bad = true }  k = k + 1 }
+        if bad and i == 0 { return "Windows lists this certificate as banned." }
+        if i > 0 and not bad { ok = push(ok, chain[i]) }
+        i = i + 1
+    }
+    let tries: [i64] = [0]
+    if not cert_climb(c, ok, roots, now, 0, tries) { return "Nobody we trust vouches for this certificate." }
+    return ""
+}

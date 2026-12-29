@@ -1,0 +1,14 @@
+#!/bin/sh
+# kb.sh                    build browser.exe, optimised
+# kb.sh debug              build it quickly, slow code
+# kb.sh <folder> <out.exe> build another program
+export LLVM_PATH="$(cygpath -m "$HOME/kryos-tools/llvm-dl/clang+llvm-19.1.7-x86_64-pc-windows-msvc/bin")"
+K="$HOME/kryos-tools/kr/bin/kryos.exe"
+[ -x "$K" ] || K="$HOME/knet/kryos/bin/kryos.exe"
+if [ "$1" = debug ]; then set -- build . -o browser.exe
+elif [ -n "$2" ]; then set -- build "$1" --release -o "$2"
+else cd "$(dirname "$0")" && set -- build . --release -o browser.exe; fi
+"$K" "$@" >"${TMPDIR:-/tmp}/kb.$$" 2>&1; code=$?
+sed 's/\x1b\[[0-9;]*m//g' "${TMPDIR:-/tmp}/kb.$$" | head -60
+rm -f "${TMPDIR:-/tmp}/kb.$$"
+exit $code

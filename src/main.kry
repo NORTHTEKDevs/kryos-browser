@@ -1,0 +1,500 @@
+use raw
+use font
+use draw
+use html
+use css
+use layout
+use page
+use tls
+use web
+use cert
+use pict
+
+@capabilities(all)
+fn load_fonts() -> Fonts {
+    return fonts_new([font_read(raw_load("fonts/text.ttf")), font_read(raw_load("fonts/title.ttf")), font_read(raw_load("C:/Windows/Fonts/segoeui.ttf"))])
+}
+
+// What the window shows right now. Slot 0 of a list, so functions can change it.
+struct View { path: str, doc: Doc, page: Page, scroll: f64, note: str, texts: [str], codes: [[i64]], asked: [str], typing: bool, fresh: bool, typed: [i64] }
+
+// Older pages use one byte per letter; everything after this expects UTF-8.
+@capabilities(compute)
+fn to_utf8(b: [i64], kind: str) -> [i64] {
+    let head = to_lower(w_ascii(b, 0, min(len(b), 1024)))
+    let old = contains(kind, "8859-1") or contains(kind, "1252") or (not contains(kind, "charset") and (contains(head, "charset=iso-8859-1") or contains(head, "charset=windows-1252") or contains(head, "charset=\"iso-8859-1")))
+    if not old { return b }
+    let mut out: [i64] = []
+    let mut i = 0
+    while i < len(b) {
+        if b[i] < 128 { out = push(out, b[i]) } else { out = push(out, 192 | (b[i] >> 6))  out = push(out, 128 | (b[i] & 63)) }
+        i = i + 1
+    }
+    return out
+}
+
+fn safe(s: str) -> str { return replace(replace(replace(s, "&", "&amp;"), "<", "&lt;"), "\"", "&quot;") }
+
+fn add_sheet(v: [View], b: [i64], text: str) {
+    v[0].texts = push(v[0].texts, text)
+    v[0].codes = push(v[0].codes, b)
+}
+
+@capabilities(all)
+fn load_view(v: [View], path: str, trust: Trust) {
+    let mut b: [i64] = []
+    let mut at = path
+    v[0].asked = []
+    if starts_with(path, "https://") {
+        let r = web_get(path, "text/html,text/plain;q=0.9,*/*;q=0.1", trust)
+        at = r.url
+        if len(u_mark(path)) > 0 and len(u_mark(at)) == 0 { at = at + "#" + u_mark(path) }
+        v[0].asked = push(v[0].asked, u_host(at))
+        b = to_utf8(r.body, r.kind)
+        let mut why = r.why
+        if len(why) == 0 and len(b) == 0 { why = "The page is empty ({r.status})." }
+        if len(why) == 0 and starts_with(r.kind, "text/plain") {
+            b = b_join(b_text("<pre>"), raw_codes(safe(raw_text(b))))
+        } elif len(why) == 0 and len(r.kind) > 0 and not contains(r.kind, "html") and not contains(r.kind, "xml") {
+            why = "This is not a page but a file (" + r.kind + "). Downloads come later."
+        }
+        if len(why) > 0 {
+            b = raw_codes("<title>Could not open the page</title><style>body\{max-width:640px;margin:90px auto\}</style><h1>Could not open the page</h1><p>" + safe(why) + "<p>" + safe(at))
+        }
+    } else { b = raw_load(path) }
+    let s = raw_text(b)
+    v[0].doc = page_read(s, b)
+    v[0].path = at
+    v[0].texts = []
+    v[0].codes = []
+    let base = css_bare(raw_load("res/base.css"))
+    add_sheet(v, base, raw_text(base))
+    let mut i = 0
+    if starts_with(at, "https://") {
+        while i < len(v[0].doc.sheets) and i < 16 {
+            let u = u_join(at, v[0].doc.sheets[i])
+            if len(u) > 0 {
+                let r = web_get(u, "text/css", trust)
+                v[0].asked = push(v[0].asked, u_host(u))
+                if r.status == 200 { let c = css_bare(r.body)  add_sheet(v, c, raw_text(c)) }
+            }
+            i = i + 1
+        }
+    } else {
+        let c = css_bare(raw_load(replace(path, ".html", ".css")))
+        add_sheet(v, c, raw_text(c))
+    }
+    i = 0
+    while i < len(v[0].doc.css) {
+        let c = css_bare(raw_codes(v[0].doc.css[i]))
+        add_sheet(v, c, raw_text(c))
+        i = i + 1
+    }
+}
+
+@capabilities(all)
+fn view_new(path: str, fs: Fonts, trust: Trust, wide: f64) -> [View] {
+    let v = [View { path: path, doc: Doc { ns: [], css: [], sheets: [], title: "" }, page: Page { items: [], links: [], ids: [], idy: [], height: 0.0, title: "", back: 16777215, pics: [] }, scroll: 0.0, note: "", texts: [], codes: [], asked: [], typing: false, fresh: false, typed: [] }]
+    open_page(v, path, fs, trust, wide)
+    return v
+}
+
+@capabilities(all)
+fn open_page(v: [View], path: str, fs: Fonts, trust: Trust, wide: f64) {
+    load_view(v, path, trust)
+    v[0].scroll = 0.0
+    v[0].note = ""
+    v[0].typing = false
+    v[0].page.pics = []
+    fit(v, fs, wide)
+    let m = u_mark(v[0].path)
+    if len(m) > 0 { jump(v, m) }
+}
+
+fn fit(v: [View], fs: Fonts, wide: f64) { v[0].page = page_build(v[0].doc, v[0].texts, v[0].codes, fs, wide, v[0].page.pics) }
+
+// The first picture still missing between two heights, or -1.
+fn missing(p: Page, from: f64, to: f64) -> i64 {
+    let mut i = 0
+    let n = len(p.items)
+    while i < n {
+        if p.items[i].kind == 2 {
+            if p.pics[p.items[i].face].state == 0 and p.items[i].y < to and p.items[i].y + p.items[i].h > from { return p.items[i].face }
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+@capabilities(all)
+fn load_pict(v: [View], pics: [Slot], i: i64, trust: Trust) {
+    let src = pics[i].src
+    let web = starts_with(v[0].path, "https://")
+    let mut b: [i64] = []
+    if starts_with(to_lower(substr(src, 0, min(5, len(src)))), "data:") { b = pict_data(raw_codes(src)) }
+    elif ends_with(to_lower(split(src, "?")[0]), ".svg") { b = [] }
+    elif web {
+        let u = u_join(v[0].path, src)
+        if len(u) > 0 {
+            v[0].asked = push(v[0].asked, u_host(u))
+            let r = web_get(u, "image/png,image/jpeg,image/gif;q=0.9", trust)
+            if r.status == 200 and len(r.why) == 0 { b = r.body }
+        }
+    } elif not contains(src, ":") { if file_exists(beside(v[0].path, src)) == 1 { b = raw_load(beside(v[0].path, src)) } }
+    pict_keep(pics, i, b)
+}
+
+fn scaled(v: f64, k: f64) -> i64 { return (v * k + 0.5) as i64 }
+
+fn paint(c: Canvas, p: Page, pics: [Slot], fs: Fonts, scroll: f64, k: f64, bar: f64) {
+    c.top = scaled(bar, k)
+    canvas_rect(c, 0, 0, c.w, c.h, p.back)
+    let low = scroll + (c.h as f64) / k
+    let n = len(p.items)
+    let mut i = 0
+    while i < n {
+        let y = p.items[i].y
+        let kind = p.items[i].kind
+        if y - 80.0 < low and y + p.items[i].h + 80.0 > scroll {
+            let x = p.items[i].x
+            let sy = y - scroll + bar
+            if kind == 1 {
+                canvas_text(c, fs, p.items[i].t, x * k, scaled(sy + 1000.0, k) - scaled(1000.0, k), p.items[i].size * k, p.items[i].face, p.items[i].color)
+            } elif kind == 2 and pics[p.items[i].face].state > 0 {
+                let q = p.items[i].face
+                let w = max(1, scaled(p.items[i].w, k))
+                let h = max(1, scaled(p.items[i].h, k))
+                if pics[q].state == 1 {
+                    if pics[q].fit.w != w or pics[q].fit.h != h { pics[q].fit = pict_size(pics[q].pic, w, h) }
+                    if pics[q].fit.w == w and pics[q].fit.h == h { canvas_pict(c, pics[q].fit, scaled(x, k), scaled(sy + 100000.0, k) - scaled(100000.0, k)) }
+                }
+            } elif p.items[i].color >= 0 and p.items[i].h > 0.0 and p.items[i].w > 0.0 {
+                let y0 = scaled(sy + 100000.0, k) - scaled(100000.0, k)
+                let h = max(1, scaled(p.items[i].h, k))
+                canvas_rect(c, scaled(x, k), y0, max(1, scaled(p.items[i].w, k)), h, p.items[i].color)
+            }
+        }
+        i = i + 1
+    }
+    c.top = 0
+}
+
+@capabilities(all)
+fn shot(path: str, out: str, w: i64, h: i64, scroll: f64) {
+    let t0 = raw_ms()
+    let fs = load_fonts()
+    let t1 = raw_ms()
+    let tr = load_trust()
+    let t2 = raw_ms()
+    let v = view_new(path, fs, tr, w as f64)
+    let t3 = raw_ms()
+    let mut got = 0
+    while got < 300 {
+        let i = missing(v[0].page, scroll, scroll + (h as f64))
+        if i < 0 { break }
+        load_pict(v, v[0].page.pics, i, tr)
+        if v[0].page.pics[i].loose { fit(v, fs, w as f64) }
+        got = got + 1
+    }
+    let p = v[0].page
+    let t5 = raw_ms()
+    let c = canvas_new(w, h, 16777215)
+    paint(c, p, p.pics, fs, scroll, 1.0, 0.0)
+    let t4 = raw_ms()
+    raw_save(out, c.px, w, h)
+    println("title {p.title}")
+    println("nodes {len(v[0].doc.ns)} items {len(p.items)} links {len(p.links)} height {p.height}")
+    let mut hosts = ""
+    let mut i = 0
+    while i < len(v[0].asked) { hosts = hosts + v[0].asked[i] + " "  i = i + 1 }
+    println("asked " + hosts)
+    println("ms: fonts {t1 - t0} trust {t2 - t1} load and build {t3 - t2} pictures {t5 - t3} paint {t4 - t5}")
+    i = 0
+    let mut seen = 0
+    while i < len(p.pics) { if p.pics[i].state == 1 { seen = seen + 1 }  i = i + 1 }
+    println("pictures {len(p.pics)} asked for {got} drawn {seen}")
+}
+
+fn codes_of(s: str) -> [i64] {
+    let mut out: [i64] = []
+    let mut i = 0
+    while i < min(len(s), 200) { out = push(out, max(32, byte_at(s, i)))  i = i + 1 }
+    return out
+}
+
+fn slashes(s: str) -> str { return replace(s, "\\", "/") }
+
+// "wiki.html" next to the page that links to it.
+fn beside(path: str, name: str) -> str {
+    let p = split(slashes(path), "/")
+    let mut out = ""
+    let mut i = 0
+    while i < len(p) - 1 { out = out + p[i] + "/"  i = i + 1 }
+    return out + name
+}
+
+fn jump(v: [View], id: str) {
+    let mut i = 0
+    while i < len(v[0].page.ids) {
+        if v[0].page.ids[i] == id { v[0].scroll = v[0].page.idy[i]  return }
+        i = i + 1
+    }
+}
+
+fn link_at(p: Page, x: f64, y: f64) -> i64 {
+    let mut i = 0
+    while i < len(p.items) {
+        if p.items[i].link >= 0 {
+            let up = if p.items[i].kind == 1 { p.items[i].h } else { 0.0 }
+            let top = p.items[i].y - up
+            if x >= p.items[i].x - 2.0 and x <= p.items[i].x + p.items[i].w + 2.0 and y >= top and y <= p.items[i].y + max(4.0, p.items[i].h - up + 4.0) { return p.items[i].link }
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+fn paint_bar(c: Canvas, v: [View], fs: Fonts, k: f64, bar: f64, can_back: bool) {
+    let h = scaled(bar, k)
+    canvas_rect(c, 0, 0, c.w, h, 16250614)
+    canvas_rect(c, 0, h - 1, c.w, 1, 14409190)
+    let ink = if can_back { 2105893 } else { 12106172 }
+    canvas_text(c, fs, [8592], 16.0 * k, scaled(28.0, k), 18.0 * k, 0, ink)
+    canvas_rect(c, scaled(52.0, k), scaled(8.0, k), c.w - scaled(68.0, k), h - scaled(17.0, k), 16777215)
+    let size = 14.0 * k
+    let y = scaled(27.0, k)
+    if v[0].typing {
+        if v[0].fresh { canvas_rect(c, scaled(62.0, k), scaled(11.0, k), (text_width(fs, v[0].typed, size) + 4.0 * k) as i64, scaled(22.0, k), 12571135) }
+        canvas_text(c, fs, v[0].typed, 64.0 * k, y, size, 0, 2105893)
+        if not v[0].fresh { canvas_rect(c, (64.0 * k + text_width(fs, v[0].typed, size)) as i64 + 1, scaled(12.0, k), max(1, scaled(1.5, k)), scaled(20.0, k), 1726148) }
+        return
+    }
+    let mut t = v[0].path
+    let mut ink2 = 2105893
+    if len(v[0].note) > 0 { t = v[0].note }
+    elif starts_with(t, "https://") { t = substr(t, 8, len(t)) }
+    elif t == "res/start.html" { t = "Type an address or search"  ink2 = 7763574 }
+    canvas_text(c, fs, codes_of(t), 64.0 * k, y, size, 0, ink2)
+    if len(v[0].asked) > 0 and len(v[0].note) == 0 {
+        let told = codes_of(asked_text(v[0].asked))
+        let w = text_width(fs, told, 12.0 * k)
+        let x = (c.w as f64) - w - 28.0 * k
+        canvas_rect(c, (x - 10.0 * k) as i64, scaled(9.0, k), (w + 16.0 * k) as i64, scaled(25.0, k), 16777215)
+        canvas_text(c, fs, told, x, y, 12.0 * k, 0, 7763574)
+    }
+}
+
+fn text_width(fs: Fonts, t: [i64], size: f64) -> f64 {
+    let mut w = 0.0
+    let mut i = 0
+    while i < len(t) { w = w + fonts_width(fs, 0, t[i], size)  i = i + 1 }
+    return w
+}
+
+// Who was contacted for this page, in plain words.
+fn asked_text(a: [str]) -> str {
+    let mut seen: [str] = []
+    let mut i = 0
+    while i < len(a) {
+        let mut have = false
+        let mut k = 0
+        while k < len(seen) { if seen[k] == a[i] { have = true }  k = k + 1 }
+        if not have { seen = push(seen, a[i]) }
+        i = i + 1
+    }
+    if len(seen) == 1 { return "Encrypted, contacted only this site" }
+    return "Encrypted, contacted " + to_string(len(seen)) + " servers"
+}
+
+// What was typed: an address, or words to look for.
+fn meant(t: [i64]) -> str {
+    let mut s = ""
+    let mut i = 0
+    while i < len(t) { s = s + char_from(t[i])  i = i + 1 }
+    s = trim(s)
+    if len(s) == 0 { return "" }
+    if starts_with(s, "https://") or starts_with(s, "http://") { return u_join("https://x.y/", s) }
+    if contains(s, ".") and not contains(s, " ") { return "https://" + s }
+    let mut q = ""
+    let d = "0123456789ABCDEF"
+    let b = b_text(s)
+    i = 0
+    while i < len(b) {
+        if c_name(b[i]) and b[i] < 128 { q = q + char_from(b[i]) } elif b[i] == 32 { q = q + "+" }
+        else { q = q + "%" + substr(d, b[i] >> 4, (b[i] >> 4) + 1) + substr(d, b[i] & 15, (b[i] & 15) + 1) }
+        i = i + 1
+    }
+    return "https://lite.duckduckgo.com/lite/?q=" + q
+}
+
+@capabilities(all)
+fn window(path: str, front: bool, file: str) {
+    let fs = load_fonts()
+    let trust = load_trust()
+    let hwnd = raw_window("Kryos Browser", 1240, 880)
+    if hwnd == 0 { println("Windows did not give us a window.")  return }
+    let k = raw_scale(hwnd)
+    let bar = 44.0
+    let mut size = raw_size(hwnd)
+    let v = view_new(path, fs, trust, (size[0] as f64) / k)
+    let mut paths: [str] = []
+    let mut spots: [f64] = []
+    // with a file the window stays invisible and draws there instead: for tests
+    if len(file) == 0 { raw_show(hwnd, front) }
+    let mut c = canvas_new(size[0], size[1], 16777215)
+    let mut dirty = true
+    let mut stale = false
+    let mut took = 0
+    while raw_alive(hwnd) {
+        let now = raw_size(hwnd)
+        if (now[0] != size[0] or now[1] != size[1]) and now[0] > 80 and now[1] > 80 {
+            if now[0] != size[0] { fit(v, fs, (now[0] as f64) / k) }
+            size = now
+            c = canvas_new(size[0], size[1], 16777215)
+            dirty = true
+        }
+        let seen = (size[1] as f64) / k - bar
+        if dirty {
+            v[0].scroll = max(0.0, min(v[0].scroll, v[0].page.height - seen))
+            paint(c, v[0].page, v[0].page.pics, fs, v[0].scroll, k, bar)
+            paint_bar(c, v, fs, k, bar, len(paths) > 0)
+            if len(file) > 0 { raw_save(file, c.px, c.w, c.h) } else { raw_put(hwnd, c.px, c.w, c.h) }
+            dirty = false
+        }
+        // take everything that is waiting, then draw once
+        let need = missing(v[0].page, v[0].scroll, v[0].scroll + 2.0 * seen)
+        let mut wait = if need >= 0 or stale { 0 } else { 100 }
+        let mut turns = 0
+        while turns < 200 {
+            let m = raw_next(wait)
+            if m[0] == 0 { break }
+            wait = 0
+            turns = turns + 1
+            let mut back = false
+            let mut go = ""
+            if m[0] == 15 { dirty = true }
+            elif m[0] == 522 {
+                let mut step = (m[1] >> 16) & 65535
+                if step >= 32768 { step = step - 65536 }
+                v[0].scroll = v[0].scroll - (step as f64)
+                dirty = true
+            } elif m[0] == 256 and not v[0].typing {
+                let key = m[1]
+                if key == 34 or key == 32 { v[0].scroll = v[0].scroll + seen - 60.0 }
+                elif key == 33 { v[0].scroll = v[0].scroll - seen + 60.0 }
+                elif key == 40 { v[0].scroll = v[0].scroll + 60.0 }
+                elif key == 38 { v[0].scroll = v[0].scroll - 60.0 }
+                elif key == 36 { v[0].scroll = 0.0 }
+                elif key == 35 { v[0].scroll = v[0].page.height }
+                elif key == 8 { back = true }
+                dirty = true
+            } elif m[0] == 258 and v[0].typing {
+                let ch = m[1] & 255
+                if ch == 13 { go = meant(v[0].typed)  v[0].typing = false }
+                elif ch == 27 { v[0].typing = false }
+                else {
+                    if v[0].fresh and ch != 1 { v[0].typed = []  if ch == 8 { v[0].fresh = false } }
+                    if ch == 1 { v[0].fresh = true }
+                    elif ch == 22 { v[0].typed = b_join(v[0].typed, raw_paste())  v[0].fresh = false }
+                    elif ch == 8 { v[0].typed = b_cut(v[0].typed, 0, len(v[0].typed) - 1) }
+                    elif ch >= 32 and ch < 127 { v[0].typed = push(v[0].typed, ch)  v[0].fresh = false }
+                }
+                dirty = true
+            } elif m[0] == 513 {
+                let x = ((m[2] & 65535) as f64) / k
+                let y = (((m[2] >> 16) & 65535) as f64) / k
+                dirty = true
+                if y < bar {
+                    if x < 48.0 { back = true }
+                    else {
+                        v[0].typing = true
+                        v[0].fresh = true
+                        v[0].typed = if v[0].path == "res/start.html" { [] } else { codes_of(v[0].path) }
+                    }
+                } else {
+                    v[0].typing = false
+                    let hit = link_at(v[0].page, x, y - bar + v[0].scroll)
+                    if hit >= 0 {
+                        let to = v[0].page.links[hit]
+                        let web = starts_with(v[0].path, "https://")
+                        if starts_with(to, "#") {
+                            paths = push(paths, v[0].path)
+                            spots = push(spots, v[0].scroll)
+                            jump(v, substr(to, 1, len(to)))
+                        } elif web or starts_with(to, "http") or starts_with(to, "//") {
+                            go = u_join(if web { v[0].path } else { "https://x.y/" }, to)
+                            if len(go) == 0 { v[0].note = "This link does not lead to a web page: " + to }
+                        } elif not contains(to, ":") and file_exists(beside(v[0].path, to)) == 1 { go = beside(v[0].path, to) }
+                        else { v[0].note = "There is nothing at " + to }
+                    }
+                }
+            }
+            if len(go) > 0 {
+                paths = push(paths, v[0].path)
+                spots = push(spots, v[0].scroll)
+                v[0].note = "Opening " + go
+                paint_bar(c, v, fs, k, bar, true)
+                raw_put(hwnd, c.px, c.w, c.h)
+                open_page(v, go, fs, trust, (size[0] as f64) / k)
+                dirty = true
+            }
+            if back and len(paths) > 0 {
+                let p = paths[len(paths) - 1]
+                let s = spots[len(spots) - 1]
+                pop(paths)
+                pop(spots)
+                if p != v[0].path { open_page(v, p, fs, trust, (size[0] as f64) / k) }
+                v[0].scroll = s
+                dirty = true
+            }
+        }
+        // nothing to answer: fetch one more picture, then look again
+        if turns == 0 and need >= 0 {
+            load_pict(v, v[0].page.pics, need, trust)
+            if v[0].page.pics[need].loose { stale = true }
+            dirty = true
+        }
+        // arranging a long page again takes time: then only once, at the end
+        if stale and turns == 0 and (took < 150 or need < 0) {
+            let t = raw_ms()
+            fit(v, fs, (size[0] as f64) / k)
+            took = raw_ms() - t
+            stale = false
+            dirty = true
+        }
+    }
+}
+
+@capabilities(all)
+fn load_trust() -> Trust {
+    let mut good: [Cert] = []
+    let mut bad: [Cert] = []
+    let r = raw_certs("ROOT")
+    let mut i = 0
+    while i < len(r) { let c = cert_read(r[i])  if c.good { good = push(good, c) }  i = i + 1 }
+    let d = raw_certs("Disallowed")
+    i = 0
+    while i < len(d) { bad = push(bad, cert_read(d[i]))  i = i + 1 }
+    return Trust { roots: good, banned: bad }
+}
+
+@capabilities(all)
+fn main() {
+    let a = args()
+    if len(a) == 3 and a[1] == "--get" {
+        let t0 = raw_ms()
+        let tr = load_trust()
+        let t1 = raw_ms()
+        let r = web_get(a[2], "text/html", tr)
+        println("roots {len(tr.roots)} in {t1 - t0} ms; status {r.status} bytes {len(r.body)} in {raw_ms() - t1} ms; {r.kind} {r.url} {r.why}")
+        return
+    }
+    if len(a) >= 6 and a[1] == "--shot" {
+        shot(a[2], a[3], parse_int(a[4]), parse_int(a[5]), if len(a) > 6 { parse_float(a[6]) } else { 0.0 })
+        return
+    }
+    let quiet = len(a) > 2 and a[2] == "--behind"
+    let path = if len(a) > 1 { a[1] } else { "res/start.html" }
+    if not starts_with(path, "https://") and file_exists(path) != 1 { println("There is no page at " + path)  return }
+    window(path, not quiet, if len(a) > 3 and a[2] == "--hidden" { a[3] } else { "" })
+}

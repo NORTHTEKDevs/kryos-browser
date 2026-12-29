@@ -1,0 +1,1073 @@
+// Pictures: PNG, JPEG and GIF (first image) into pixels, and resizing.
+// Files come from strangers, so nothing here may do more than compute, sizes
+// are limited, and a broken file gives what could be read or nothing.
+
+// px: 0xAARRGGBB, colours already multiplied by their opacity.
+struct Pict { w: i64, h: i64, px: [i64], clear: bool }
+// One picture of a page. state 0: not asked for, 1: here, 2: failed.
+// w, h: its own size. pic: what is kept of it. fit: ready for the screen.
+// loose: the page does not say how large it is, so it moves when it arrives.
+struct Slot { src: str, state: i64, loose: bool, w: i64, h: i64, pic: Pict, fit: Pict }
+
+fn pc_zeros(n: i64) -> [i64] {
+    let mut o: [i64] = []
+    let mut i = 0
+    while i < n { push(o, 0)  i = i + 1 }
+    return o
+}
+fn pc_none() -> Pict { return Pict { w: 0, h: 0, px: [], clear: false } }
+fn pc_slot(src: str) -> Slot { return Slot { src: src, state: 0, loose: false, w: 0, h: 0, pic: pc_none(), fit: pc_none() } }
+fn pc_fits(w: i64, h: i64) -> bool { return w > 0 and h > 0 and w <= 65535 and h <= 65535 and w * h <= 16777216 }
+fn pc_be(b: [i64], i: i64) -> i64 { return (b[i] << 24) | (b[i + 1] << 16) | (b[i + 2] << 8) | b[i + 3] }
+fn pc_ink(a: i64, r: i64, g: i64, b: i64) -> i64 {
+    if a == 255 { return 4278190080 | (r << 16) | (g << 8) | b }
+    return (a << 24) | (((r * a + 127) / 255) << 16) | (((g * a + 127) / 255) << 8) | ((b * a + 127) / 255)
+}
+
+@capabilities(compute)
+fn pict_read(b: [i64]) -> Pict {
+    if len(b) < 16 { return pc_none() }
+    if b[0] == 137 and b[1] == 80 and b[2] == 78 and b[3] == 71 { return pn_read(b) }
+    if b[0] == 255 and b[1] == 216 { return jp_read(b) }
+    if b[0] == 71 and b[1] == 73 and b[2] == 70 { return gf_read(b) }
+    return pc_none()
+}
+
+// --- inflate -----------------------------------------------------------------
+// s: [position, bits held, how many, bytes written, 1 when broken]
+
+fn in_bits(b: [i64], s: [i64], n: i64) -> i64 {
+    while s[2] < n {
+        if s[0] >= len(b) { s[4] = 1  return 0 }
+        s[1] = s[1] | (b[s[0]] << s[2])
+        s[0] = s[0] + 1
+        s[2] = s[2] + 8
+    }
+    let v = s[1] & ((1 << n) - 1)
+    s[1] = s[1] >> n
+    s[2] = s[2] - n
+    return v
+}
+
+// A code table: 1024 quick answers (sign * 16 + length), 16 counts, the signs
+// in order. Codes longer than ten bits take the slow way through the counts.
+fn in_table(l: [i64], from: i64, n: i64, s: [i64]) -> [i64] {
+    let t = pc_zeros(1040 + n)
+    let mut i = 0
+    while i < n { t[1024 + l[from + i]] = t[1024 + l[from + i]] + 1  i = i + 1 }
+    t[1024] = 0
+    let at = pc_zeros(17)
+    let code = pc_zeros(17)
+    let mut left = 1
+    let mut c = 0
+    i = 1
+    while i < 16 {
+        left = left * 2 - t[1024 + i]
+        if left < 0 { s[4] = 1  return t }
+        code[i] = c
+        c = (c + t[1024 + i]) * 2
+        at[i + 1] = at[i] + t[1024 + i]
+        i = i + 1
+    }
+    i = 0
+    while i < n {
+        let k = l[from + i]
+        if k > 0 {
+            t[1040 + at[k]] = i
+            at[k] = at[k] + 1
+            if k <= 10 {
+                let mut r = 0
+                let mut q = code[k]
+                let mut j = 0
+                while j < k { r = (r << 1) | (q & 1)  q = q >> 1  j = j + 1 }
+                while r < 1024 { t[r] = i * 16 + k  r = r + (1 << k) }
+            }
+            code[k] = code[k] + 1
+        }
+        i = i + 1
+    }
+    return t
+}
+
+fn in_sign(b: [i64], s: [i64], t: [i64]) -> i64 {
+    while s[2] < 15 and s[0] < len(b) {
+        s[1] = s[1] | (b[s[0]] << s[2])
+        s[0] = s[0] + 1
+        s[2] = s[2] + 8
+    }
+    let e = t[s[1] & 1023]
+    if e > 0 {
+        let k = e & 15
+        if k > s[2] { s[4] = 1  return 256 }
+        s[1] = s[1] >> k
+        s[2] = s[2] - k
+        return e >> 4
+    }
+    let mut code = 0
+    let mut first = 0
+    let mut index = 0
+    let mut k = 1
+    while k < 16 and k <= s[2] {
+        code = code | ((s[1] >> (k - 1)) & 1)
+        let c = t[1024 + k]
+        if code - c < first { s[1] = s[1] >> k  s[2] = s[2] - k  return t[1040 + index + code - first] }
+        index = index + c
+        first = (first + c) * 2
+        code = code * 2
+        k = k + 1
+    }
+    s[4] = 1
+    return 256
+}
+
+// Unpacks b from `start` into out until out is full. Returns the bytes written.
+@capabilities(compute)
+fn inflate(b: [i64], start: i64, out: [i64]) -> i64 {
+    let base = [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258]
+    let more = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0]
+    let dbase = [1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577]
+    let order = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15]
+    let full = len(out)
+    let s = [start, 0, 0, 0, 0]
+    let mut last = 0
+    while last == 0 and s[4] == 0 and s[3] < full {
+        last = in_bits(b, s, 1)
+        let kind = in_bits(b, s, 2)
+        if kind == 3 { return s[3] }
+        if kind == 0 {
+            in_bits(b, s, s[2] & 7)
+            let n = in_bits(b, s, 16)
+            in_bits(b, s, 16)
+            let mut i = 0
+            while i < n and s[3] < full and s[4] == 0 {
+                let v = in_bits(b, s, 8)
+                if s[4] == 0 { out[s[3]] = v  s[3] = s[3] + 1 }
+                i = i + 1
+            }
+            continue
+        }
+        let l = pc_zeros(320)
+        let mut nl = 288
+        let mut nd = 30
+        if kind == 1 {
+            let mut i = 0
+            while i < 288 { l[i] = if i < 144 { 8 } elif i < 256 { 9 } elif i < 280 { 7 } else { 8 }  i = i + 1 }
+            while i < 318 { l[i] = 5  i = i + 1 }
+        } else {
+            nl = in_bits(b, s, 5) + 257
+            nd = in_bits(b, s, 5) + 1
+            let nc = in_bits(b, s, 4) + 4
+            let cl = pc_zeros(19)
+            let mut i = 0
+            while i < nc { cl[order[i]] = in_bits(b, s, 3)  i = i + 1 }
+            let ct = in_table(cl, 0, 19, s)
+            i = 0
+            while i < nl + nd {
+                if s[4] != 0 { return s[3] }
+                let v = in_sign(b, s, ct)
+                if v < 16 { l[i] = v  i = i + 1 }
+                elif v > 18 { return s[3] }
+                else {
+                    let mut fill = 0
+                    if v == 16 { if i == 0 { return s[3] }  fill = l[i - 1] }
+                    let mut n = if v == 16 { 3 + in_bits(b, s, 2) } elif v == 17 { 3 + in_bits(b, s, 3) } else { 11 + in_bits(b, s, 7) }
+                    if i + n > nl + nd { return s[3] }
+                    while n > 0 { l[i] = fill  i = i + 1  n = n - 1 }
+                }
+            }
+        }
+        let lt = in_table(l, 0, nl, s)
+        let dt = in_table(l, nl, nd, s)
+        let mut o = s[3]
+        while s[4] == 0 and o < full {
+            let v = in_sign(b, s, lt)
+            if v < 256 { out[o] = v  o = o + 1 }
+            elif v == 256 { break }
+            else {
+                if v > 285 { s[4] = 1  break }
+                let mut n = base[v - 257] + in_bits(b, s, more[v - 257])
+                let d = in_sign(b, s, dt)
+                if d > 29 { s[4] = 1  break }
+                let far = dbase[d] + in_bits(b, s, if d < 4 { 0 } else { d / 2 - 1 })
+                if far > o or s[4] != 0 { s[4] = 1  break }
+                n = min(n, full - o)
+                while n > 0 { out[o] = out[o - far]  o = o + 1  n = n - 1 }
+            }
+        }
+        s[3] = o
+    }
+    return s[3]
+}
+
+// --- PNG ---------------------------------------------------------------------
+
+fn pn_read(b: [i64]) -> Pict {
+    if len(b) < 45 { return pc_none() }
+    let w = pc_be(b, 16)
+    let h = pc_be(b, 20)
+    let bits = b[24]
+    let kind = b[25]
+    let laced = b[28] == 1
+    if not pc_fits(w, h) or b[26] != 0 or b[27] != 0 or b[28] > 1 { return pc_none() }
+    let mut ch = 0
+    if kind == 0 and (bits == 1 or bits == 2 or bits == 4 or bits == 8 or bits == 16) { ch = 1 }
+    if kind == 3 and (bits == 1 or bits == 2 or bits == 4 or bits == 8) { ch = 1 }
+    if bits == 8 or bits == 16 { if kind == 2 { ch = 3 } elif kind == 4 { ch = 2 } elif kind == 6 { ch = 4 } }
+    if ch == 0 { return pc_none() }
+    let pal = pc_zeros(256)
+    let mut i = 0
+    while i < 256 { pal[i] = 4278190080  i = i + 1 }
+    let hole = [-1, -1, -1]
+    let z: [i64] = []
+    let mut clear = kind >= 4
+    let mut at = 33
+    while at + 8 <= len(b) {
+        let n = pc_be(b, at)
+        let t = pc_be(b, at + 4)
+        let d = at + 8
+        let end = min(len(b), d + n)
+        if t == 1229209940 { i = d  while i < end { push(z, b[i])  i = i + 1 } }
+        elif t == 1347179589 {
+            i = 0
+            while i < 256 and d + i * 3 + 2 < end { pal[i] = pc_ink(255, b[d + i * 3], b[d + i * 3 + 1], b[d + i * 3 + 2])  i = i + 1 }
+        } elif t == 1951551059 {
+            if kind == 3 {
+                i = 0
+                while i < 256 and d + i < end {
+                    let p = pal[i]
+                    pal[i] = pc_ink(b[d + i], (p >> 16) & 255, (p >> 8) & 255, p & 255)
+                    i = i + 1
+                }
+                clear = true
+            } else {
+                i = 0
+                while i < 3 and d + i * 2 + 1 < end { hole[i] = b[d + i * 2] * 256 + b[d + i * 2 + 1]  i = i + 1 }
+                clear = clear or (kind == 0 or kind == 2)
+            }
+        } elif t == 1229278788 { break }
+        at = d + n + 4
+    }
+    let x0 = if laced { [0, 4, 0, 2, 0, 1, 0] } else { [0] }
+    let y0 = if laced { [0, 0, 4, 0, 2, 0, 1] } else { [0] }
+    let dx = if laced { [8, 8, 4, 4, 2, 2, 1] } else { [1] }
+    let dy = if laced { [8, 8, 8, 4, 4, 2, 2] } else { [1] }
+    let mut size = 0
+    let mut p = 0
+    while p < len(x0) {
+        let pw = (w - x0[p] + dx[p] - 1) / dx[p]
+        let ph = (h - y0[p] + dy[p] - 1) / dy[p]
+        if pw > 0 and ph > 0 { size = size + ((pw * bits * ch + 7) / 8 + 1) * ph }
+        p = p + 1
+    }
+    let raw = pc_zeros(size)
+    let got = inflate(z, 2, raw)
+    if got == 0 { return pc_none() }
+    let px = pc_zeros(w * h)
+    let step = max(1, bits * ch / 8)
+    let mut o = 0
+    p = 0
+    while p < len(x0) {
+        let pw = (w - x0[p] + dx[p] - 1) / dx[p]
+        let ph = (h - y0[p] + dy[p] - 1) / dy[p]
+        if pw > 0 and ph > 0 {
+            let row = (pw * bits * ch + 7) / 8
+            let mut y = 0
+            while y < ph and o < got {
+                pn_line(raw, o, row, step, y > 0)
+                pn_row(raw, o + 1, px, (y0[p] + y * dy[p]) * w + x0[p], dx[p], pw, kind, bits, pal, hole)
+                o = o + row + 1
+                y = y + 1
+            }
+        }
+        p = p + 1
+    }
+    return Pict { w: w, h: h, px: px, clear: clear or got < size }
+}
+
+// Undoes the filter of one line; the line above is already plain.
+fn pn_line(r: [i64], o: i64, row: i64, step: i64, above: bool) {
+    let f = r[o]
+    let a = o + 1
+    let end = a + row
+    let up = row + 1
+    let mut i = a
+    if f == 1 {
+        i = a + step
+        while i < end { r[i] = (r[i] + r[i - step]) & 255  i = i + 1 }
+    } elif f == 2 {
+        if above { while i < end { r[i] = (r[i] + r[i - up]) & 255  i = i + 1 } }
+    } elif f == 3 {
+        while i < end {
+            let l = if i - a >= step { r[i - step] } else { 0 }
+            let u = if above { r[i - up] } else { 0 }
+            r[i] = (r[i] + (l + u) / 2) & 255
+            i = i + 1
+        }
+    } elif f == 4 {
+        while i < end {
+            let side = i - a >= step
+            let l = if side { r[i - step] } else { 0 }
+            let u = if above { r[i - up] } else { 0 }
+            let c = if side and above { r[i - up - step] } else { 0 }
+            let pa = abs(u - c)
+            let pb = abs(l - c)
+            let pc = abs(l + u - c - c)
+            let best = if pa <= pb and pa <= pc { l } elif pb <= pc { u } else { c }
+            r[i] = (r[i] + best) & 255
+            i = i + 1
+        }
+    }
+}
+
+fn pn_row(r: [i64], a: i64, px: [i64], to: i64, dx: i64, n: i64, kind: i64, bits: i64, pal: [i64], hole: [i64]) {
+    let wide = if bits == 16 { 2 } else { 1 }
+    let mut o = to
+    let mut i = 0
+    if kind == 3 or kind == 0 {
+        let top = (1 << min(bits, 8)) - 1
+        while i < n {
+            let mut v = 0
+            let mut all = 0
+            if bits >= 8 { v = r[a + i * wide]  all = if bits == 16 { v * 256 + r[a + i * 2 + 1] } else { v } }
+            else { v = (r[a + i * bits / 8] >> (8 - bits - (i * bits) % 8)) & top  all = v }
+            if kind == 3 { px[o] = pal[v] }
+            elif all != hole[0] { let g = v * 255 / top  px[o] = 4278190080 | (g << 16) | (g << 8) | g }
+            o = o + dx
+            i = i + 1
+        }
+        return
+    }
+    let mut p = a
+    if kind == 2 {
+        let test = hole[0] >= 0
+        while i < n {
+            let mut show = true
+            if test {
+                if wide == 1 { show = r[p] != hole[0] or r[p + 1] != hole[1] or r[p + 2] != hole[2] }
+                else { show = r[p] * 256 + r[p + 1] != hole[0] or r[p + 2] * 256 + r[p + 3] != hole[1] or r[p + 4] * 256 + r[p + 5] != hole[2] }
+            }
+            if show { px[o] = 4278190080 | (r[p] << 16) | (r[p + wide] << 8) | r[p + 2 * wide] }
+            p = p + 3 * wide
+            o = o + dx
+            i = i + 1
+        }
+    } elif kind == 6 {
+        while i < n {
+            px[o] = pc_ink(r[p + 3 * wide], r[p], r[p + wide], r[p + 2 * wide])
+            p = p + 4 * wide
+            o = o + dx
+            i = i + 1
+        }
+    } else {
+        while i < n {
+            px[o] = pc_ink(r[p + wide], r[p], r[p], r[p])
+            p = p + 2 * wide
+            o = o + dx
+            i = i + 1
+        }
+    }
+}
+
+// --- GIF ---------------------------------------------------------------------
+
+fn gf_pal(b: [i64], at: i64, n: i64) -> [i64] {
+    let p = pc_zeros(256)
+    let mut i = 0
+    while i < 256 {
+        p[i] = 4278190080
+        if i < n and at + i * 3 + 2 < len(b) { p[i] = pc_ink(255, b[at + i * 3], b[at + i * 3 + 1], b[at + i * 3 + 2]) }
+        i = i + 1
+    }
+    return p
+}
+
+fn gf_read(b: [i64]) -> Pict {
+    let w = b[6] + b[7] * 256
+    let h = b[8] + b[9] * 256
+    if not pc_fits(w, h) { return pc_none() }
+    let mut at = 13
+    let mut pal = gf_pal(b, 13, 0)
+    if b[10] >= 128 { let n = 2 << (b[10] & 7)  pal = gf_pal(b, 13, n)  at = at + n * 3 }
+    let mut hole = -1
+    while at + 10 < len(b) {
+        if b[at] == 33 {
+            if b[at + 1] == 249 { if (b[at + 3] & 1) == 1 { hole = b[at + 6] } }
+            at = at + 2
+            while at < len(b) { if b[at] == 0 { break }  at = at + b[at] + 1 }
+            at = at + 1
+        } elif b[at] == 44 {
+            let x = b[at + 1] + b[at + 2] * 256
+            let y = b[at + 3] + b[at + 4] * 256
+            let iw = b[at + 5] + b[at + 6] * 256
+            let ih = b[at + 7] + b[at + 8] * 256
+            let f = b[at + 9]
+            at = at + 10
+            if f >= 128 { let n = 2 << (f & 7)  pal = gf_pal(b, at, n)  at = at + n * 3 }
+            if not pc_fits(iw, ih) or at >= len(b) { return pc_none() }
+            let ix = pc_zeros(iw * ih)
+            let got = gf_unpack(b, at, ix)
+            let px = pc_zeros(w * h)
+            let laced = (f & 64) != 0
+            let from = if laced { [0, 4, 2, 1] } else { [0] }
+            let hop = if laced { [8, 8, 4, 2] } else { [1] }
+            let mut k = 0
+            let mut p = 0
+            while p < len(from) {
+                let mut r = from[p]
+                while r < ih {
+                    let mut c = 0
+                    while c < iw and k < got {
+                        if ix[k] != hole and x + c < w and y + r < h { px[(y + r) * w + x + c] = pal[ix[k]] }
+                        k = k + 1
+                        c = c + 1
+                    }
+                    r = r + hop[p]
+                }
+                p = p + 1
+            }
+            return Pict { w: w, h: h, px: px, clear: true }
+        } else { return pc_none() }
+    }
+    return pc_none()
+}
+
+fn gf_unpack(b: [i64], start: i64, out: [i64]) -> i64 {
+    let least = b[start]
+    if least < 1 or least > 8 { return 0 }
+    let d: [i64] = []
+    let mut at = start + 1
+    while at < len(b) {
+        let n = b[at]
+        if n == 0 { break }
+        let mut i = 1
+        while i <= n and at + i < len(b) { push(d, b[at + i])  i = i + 1 }
+        at = at + n + 1
+    }
+    let before = pc_zeros(4096)
+    let sign = pc_zeros(4096)
+    let size = pc_zeros(4096)
+    let stop = 1 << least
+    let mut i = 0
+    while i < stop { sign[i] = i  size[i] = 1  i = i + 1 }
+    let mut next = stop + 2
+    let mut bits = least + 1
+    let mut old = -1
+    let mut hold = 0
+    let mut have = 0
+    let mut p = 0
+    let mut o = 0
+    let full = len(out)
+    while o < full {
+        while have < bits and p < len(d) { hold = hold | (d[p] << have)  have = have + 8  p = p + 1 }
+        if have < bits { return o }
+        let c = hold & ((1 << bits) - 1)
+        hold = hold >> bits
+        have = have - bits
+        if c == stop { next = stop + 2  bits = least + 1  old = -1  continue }
+        if c == stop + 1 { return o }
+        if c > next or (c == next and old < 0) or (c > stop and c >= next and next >= 4096) { return o }
+        if old < 0 and c > stop { return o }
+        // write the string from its end; a code not made yet is old + its first
+        let mut q = if c < next { c } else { old }
+        let n = if c < next { size[c] } else { size[old] + 1 }
+        let mut k = o + size[q] - 1
+        let mut first = 0
+        while true {
+            first = sign[q]
+            if k < full { out[k] = first }
+            if size[q] <= 1 { break }
+            q = before[q]
+            k = k - 1
+        }
+        if c >= next and o + n - 1 < full { out[o + n - 1] = first }
+        o = o + n
+        if old >= 0 and next < 4096 {
+            before[next] = old
+            sign[next] = first
+            size[next] = size[old] + 1
+            next = next + 1
+            if next == (1 << bits) and bits < 12 { bits = bits + 1 }
+        }
+        old = c
+    }
+    return min(o, full)
+}
+
+// --- JPEG --------------------------------------------------------------------
+// s: [position, bits held, how many, blocks to skip, bytes made up at the end]
+
+fn jp_fill(b: [i64], s: [i64]) {
+    while s[2] <= 32 {
+        let mut v = 0
+        if s[0] < len(b) {
+            v = b[s[0]]
+            if v == 255 {
+                let after = if s[0] + 1 < len(b) { b[s[0] + 1] } else { 217 }
+                if after == 0 { s[0] = s[0] + 2 } else { v = 0  s[4] = s[4] + 1 }
+            } else { s[0] = s[0] + 1 }
+        } else { s[4] = s[4] + 1 }
+        s[1] = ((s[1] & 4294967295) << 8) | v
+        s[2] = s[2] + 8
+    }
+}
+fn jp_bits(b: [i64], s: [i64], n: i64) -> i64 {
+    if s[2] < n { jp_fill(b, s) }
+    s[2] = s[2] - n
+    return (s[1] >> s[2]) & ((1 << n) - 1)
+}
+// A number of n bits whose first bit tells the sign.
+fn jp_number(b: [i64], s: [i64], n: i64) -> i64 {
+    if n == 0 { return 0 }
+    let v = jp_bits(b, s, n)
+    if v < (1 << (n - 1)) { return v - (1 << n) + 1 }
+    return v
+}
+fn jp_table(b: [i64], at: i64) -> [i64] {
+    let t = pc_zeros(1040 + 1 + 256)
+    let mut code = 0
+    let mut k = 0
+    let mut n = 1
+    while n <= 16 {
+        let c = b[at + n - 1]
+        t[1023 + n] = c
+        let mut i = 0
+        while i < c and k < 256 {
+            let v = if at + 16 + k < len(b) { b[at + 16 + k] } else { 0 }
+            t[1041 + k] = v
+            if n <= 10 {
+                let mut q = code << (10 - n)
+                let end = min(1024, q + (1 << (10 - n)))
+                while q < end { t[q] = v * 16 + n  q = q + 1 }
+            }
+            code = code + 1
+            k = k + 1
+            i = i + 1
+        }
+        code = code * 2
+        n = n + 1
+    }
+    return t
+}
+fn jp_sign(b: [i64], s: [i64], t: [i64]) -> i64 {
+    if s[2] < 16 { jp_fill(b, s) }
+    let e = t[(s[1] >> (s[2] - 10)) & 1023]
+    if e > 0 { s[2] = s[2] - (e & 15)  return e >> 4 }
+    let mut code = 0
+    let mut first = 0
+    let mut index = 0
+    let mut n = 1
+    while n <= 16 {
+        code = code | ((s[1] >> (s[2] - n)) & 1)
+        let c = t[1023 + n]
+        if code - c < first { s[2] = s[2] - n  return t[1041 + min(255, index + code - first)] }
+        index = index + c
+        first = (first + c) * 2
+        code = code * 2
+        n = n + 1
+    }
+    s[2] = s[2] - 16
+    s[4] = s[4] + 1
+    return 0
+}
+
+fn jp_zig() -> [i64] {
+    return [0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5, 12, 19, 26, 33, 40, 48, 41, 34, 27, 20, 13, 6, 7, 14, 21, 28, 35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51, 58, 59, 52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63]
+}
+
+// One block of 8 x 8 for this pass. m: [first, last, high, low, all at once]
+fn jp_block(b: [i64], s: [i64], c: [i64], o: i64, dc: [i64], ac: [i64], pred: [i64], w: i64, m: [i64], zig: [i64]) {
+    let low = m[3]
+    if m[4] == 1 or m[0] == 0 {
+        if m[2] > 0 { if jp_bits(b, s, 1) == 1 { c[o] = c[o] | (1 << low) }  return }
+        pred[w] = pred[w] + jp_number(b, s, jp_sign(b, s, dc) & 15)
+        c[o] = pred[w] * (1 << low)
+        if m[4] == 0 { return }
+    }
+    let last = m[1]
+    let mut k = max(1, m[0])
+    if m[2] == 0 {
+        if s[3] > 0 { s[3] = s[3] - 1  return }
+        while k <= last {
+            let v = jp_sign(b, s, ac)
+            let r = v >> 4
+            let n = v & 15
+            if n == 0 {
+                if r < 15 {
+                    if m[4] == 0 { s[3] = (1 << r) - 1 + jp_bits(b, s, r) }
+                    return
+                }
+                k = k + 16
+            } else {
+                k = k + r
+                if k > 63 { return }
+                c[o + zig[k]] = jp_number(b, s, n) * (1 << low)
+                k = k + 1
+            }
+        }
+        return
+    }
+    let bit = 1 << low
+    if s[3] > 0 {
+        s[3] = s[3] - 1
+        while k <= last { jp_sharpen(b, s, c, o + zig[k], bit)  k = k + 1 }
+        return
+    }
+    while k <= last {
+        let v = jp_sign(b, s, ac)
+        let mut r = v >> 4
+        let mut put = 0
+        if (v & 15) == 0 {
+            if r < 15 { s[3] = (1 << r) - 1 + jp_bits(b, s, r)  r = 64 }
+        } elif jp_bits(b, s, 1) == 1 { put = bit } else { put = 0 - bit }
+        while k <= last {
+            let p = o + zig[k]
+            k = k + 1
+            if c[p] != 0 { jp_sharpen(b, s, c, p, bit) }
+            else {
+                if r == 0 { c[p] = put  break }
+                r = r - 1
+            }
+        }
+    }
+}
+fn jp_sharpen(b: [i64], s: [i64], c: [i64], p: i64, bit: i64) {
+    let v = c[p]
+    if v == 0 { return }
+    if jp_bits(b, s, 1) == 1 and (abs(v) & bit) == 0 { c[p] = if v > 0 { v + bit } else { v - bit } }
+}
+
+// Eight numbers, `step` apart, from waves to values.
+fn jp_wave(c: [i64], o: i64, step: i64, shift: i64) {
+    let i0 = c[o]
+    let i1 = c[o + step]
+    let i2 = c[o + 2 * step]
+    let i3 = c[o + 3 * step]
+    let i4 = c[o + 4 * step]
+    let i5 = c[o + 5 * step]
+    let i6 = c[o + 6 * step]
+    let i7 = c[o + 7 * step]
+    let half = 1 << (shift - 1)
+    if i1 == 0 and i2 == 0 and i3 == 0 and i4 == 0 and i5 == 0 and i6 == 0 and i7 == 0 {
+        let v = (i0 * 8192 + half) >> shift
+        let mut k = 0
+        while k < 8 { c[o + k * step] = v  k = k + 1 }
+        return
+    }
+    let e1 = (i2 + i6) * 4433
+    let e2 = e1 - i6 * 15137
+    let e3 = e1 + i2 * 6270
+    let a0 = (i0 + i4) * 8192 + half
+    let a1 = (i0 - i4) * 8192 + half
+    let t0 = a0 + e3
+    let t3 = a0 - e3
+    let t1 = a1 + e2
+    let t2 = a1 - e2
+    let z5 = (i7 + i3 + i5 + i1) * 9633
+    let z1 = (i7 + i1) * 7373
+    let z2 = (i5 + i3) * 20995
+    let z3 = z5 - (i7 + i3) * 16069
+    let z4 = z5 - (i5 + i1) * 3196
+    let o0 = i7 * 2446 - z1 + z3
+    let o1 = i5 * 16819 - z2 + z4
+    let o2 = i3 * 25172 - z2 + z3
+    let o3 = i1 * 12299 - z1 + z4
+    c[o] = (t0 + o3) >> shift
+    c[o + 7 * step] = (t0 - o3) >> shift
+    c[o + step] = (t1 + o2) >> shift
+    c[o + 6 * step] = (t1 - o2) >> shift
+    c[o + 2 * step] = (t2 + o1) >> shift
+    c[o + 5 * step] = (t2 - o1) >> shift
+    c[o + 3 * step] = (t3 + o0) >> shift
+    c[o + 4 * step] = (t3 - o0) >> shift
+}
+
+// Turns every block of one colour into its samples, in place.
+fn jp_finish(c: [i64], q: [i64]) {
+    let mut o = 0
+    let n = len(c)
+    while o < n {
+        let mut i = 0
+        while i < 64 {
+            let v = c[o + i]
+            if v != 0 { c[o + i] = max(-1048576, min(1048576, max(-1048576, min(1048576, v)) * q[i])) }
+            i = i + 1
+        }
+        i = 0
+        while i < 8 { jp_wave(c, o + i, 8, 11)  i = i + 1 }
+        i = 0
+        while i < 8 { jp_wave(c, o + i * 8, 1, 18)  i = i + 1 }
+        i = 0
+        while i < 64 {
+            let v = c[o + i] + 128
+            c[o + i] = if v < 0 { 0 } elif v > 255 { 255 } else { v }
+            i = i + 1
+        }
+        o = o + 64
+    }
+}
+
+// One line of one colour, stretched to the full width. g: [across, down,
+// blocks per line, own width, own height, most across, most down]
+fn jp_line(c: [i64], g: [i64], y: i64, w: i64, tmp: [i64], row: [i64]) {
+    let mut near = y * g[1] / g[6]
+    let mut far = near
+    if g[6] == 2 * g[1] { far = if (y & 1) == 1 { near + 1 } else { near - 1 } }
+    near = min(near, g[4] - 1)
+    far = max(0, min(far, g[4] - 1))
+    let a = (near >> 3) * g[2] * 64 + (near & 7) * 8
+    let z = (far >> 3) * g[2] * 64 + (far & 7) * 8
+    let n = g[3]
+    let mut i = 0
+    if near == far {
+        while i < n { tmp[i] = c[a + (i >> 3) * 64 + (i & 7)] * 4  i = i + 1 }
+    } else {
+        while i < n { let k = (i >> 3) * 64 + (i & 7)  tmp[i] = c[a + k] * 3 + c[z + k]  i = i + 1 }
+    }
+    i = 0
+    if g[0] == g[5] { while i < w { row[i] = (tmp[i] + 2) >> 2  i = i + 1 } }
+    elif g[5] == 2 * g[0] {
+        while i < w {
+            let k = i >> 1
+            let f = if (i & 1) == 1 { min(k + 1, n - 1) } else { max(k - 1, 0) }
+            row[i] = (tmp[k] * 3 + tmp[f] + 8) >> 4
+            i = i + 1
+        }
+    } else { while i < w { row[i] = (tmp[min(n - 1, i * g[0] / g[5])] + 2) >> 2  i = i + 1 } }
+}
+
+fn jp_byte(v: i64) -> i64 { if v < 0 { return 0 }  if v > 255 { return 255 }  return v }
+
+fn jp_read(b: [i64]) -> Pict {
+    let zig = jp_zig()
+    let mut quant = [pc_zeros(64), pc_zeros(64), pc_zeros(64), pc_zeros(64)]
+    let blank = pc_zeros(1297)
+    let mut huff = [blank, blank, blank, blank, blank, blank, blank, blank]
+    let mut w = 0
+    let mut h = 0
+    let mut steps = false
+    let mut every = 0
+    let mut adobe = -1
+    let mut ids: [i64] = []
+    let mut qs: [i64] = []
+    let mut gs: [[i64]] = []
+    let mut cs: [[i64]] = []
+    let mut mx = 0
+    let mut my = 0
+    let mut scans = 0
+    let mut at = 2
+    let total = len(b)
+    while at + 4 <= total {
+        if b[at] != 255 or b[at + 1] == 255 or b[at + 1] == 0 { at = at + 1  continue }
+        let m = b[at + 1]
+        if m == 217 { break }
+        if m == 1 or (m >= 208 and m <= 216) { at = at + 2  continue }
+        let n = b[at + 2] * 256 + b[at + 3]
+        let end = at + 2 + n
+        if n < 2 or end > total { break }
+        let mut p = at + 4
+        if m == 219 {
+            while p < end {
+                let t = b[p] & 3
+                let two = b[p] >= 16
+                p = p + 1
+                if p + (if two { 128 } else { 64 }) > end { break }
+                let q = pc_zeros(64)
+                let mut i = 0
+                while i < 64 {
+                    if two { q[zig[i]] = b[p] * 256 + b[p + 1]  p = p + 2 } else { q[zig[i]] = b[p]  p = p + 1 }
+                    i = i + 1
+                }
+                quant[t] = q
+            }
+        } elif m == 196 {
+            while p + 17 <= end {
+                let t = (b[p] >> 4 & 1) * 4 + (b[p] & 3)
+                let mut c = 0
+                let mut i = 1
+                while i <= 16 { c = c + b[p + i]  i = i + 1 }
+                huff[t] = jp_table(b, p + 1)
+                p = p + 17 + c
+            }
+        } elif m == 221 and n >= 4 { every = b[p] * 256 + b[p + 1] }
+        elif m == 238 and n >= 14 { if b[p] == 65 and b[p + 1] == 100 { adobe = b[p + 11] } }
+        elif m == 192 or m == 193 or m == 194 {
+            if w > 0 or n < 11 { return pc_none() }
+            steps = m == 194
+            h = b[p + 1] * 256 + b[p + 2]
+            w = b[p + 3] * 256 + b[p + 4]
+            let nc = b[p + 5]
+            if b[p] != 8 or not pc_fits(w, h) or (nc != 1 and nc != 3 and nc != 4) or n < 8 + nc * 3 { return pc_none() }
+            let mut hm = 1
+            let mut vm = 1
+            let mut i = 0
+            while i < nc {
+                let f = b[p + 7 + i * 3]
+                if (f >> 4) < 1 or (f >> 4) > 4 or (f & 15) < 1 or (f & 15) > 4 { return pc_none() }
+                hm = max(hm, f >> 4)
+                vm = max(vm, f & 15)
+                i = i + 1
+            }
+            mx = (w + 8 * hm - 1) / (8 * hm)
+            my = (h + 8 * vm - 1) / (8 * vm)
+            i = 0
+            while i < nc {
+                let f = b[p + 7 + i * 3]
+                let a = f >> 4
+                let d = f & 15
+                ids = push(ids, b[p + 6 + i * 3])
+                qs = push(qs, b[p + 8 + i * 3] & 3)
+                gs = push(gs, [a, d, mx * a, (w * a + hm - 1) / hm, (h * d + vm - 1) / vm, hm, vm])
+                cs = push(cs, pc_zeros(mx * a * my * d * 64))
+                i = i + 1
+            }
+        } elif m > 194 and m < 208 and m != 200 and m != 204 { return pc_none() }
+        elif m == 218 {
+            scans = scans + 1
+            if w == 0 or scans > 200 { break }
+            let nc = b[p]
+            if nc < 1 or nc > len(ids) or n < 6 + nc * 2 { break }
+            let mut who: [i64] = []
+            let mut dc: [i64] = []
+            let mut ac: [i64] = []
+            let mut i = 0
+            while i < nc {
+                let mut k = 0
+                while k < len(ids) {
+                    if ids[k] == b[p + 1 + i * 2] and len(who) == i { who = push(who, k)  dc = push(dc, b[p + 2 + i * 2] >> 4 & 3)  ac = push(ac, 4 + (b[p + 2 + i * 2] & 3)) }
+                    k = k + 1
+                }
+                i = i + 1
+            }
+            if len(who) != nc { break }
+            p = p + 1 + nc * 2
+            let way = if steps { [b[p], min(63, b[p + 1]), b[p + 2] >> 4, b[p + 2] & 15, 0] } else { [0, 63, 0, 0, 1] }
+            if way[0] > 63 or way[3] > 13 or (steps and way[0] > 0 and nc > 1) { break }
+            at = jp_scan(b, end, cs, gs, who, dc, ac, huff, way, every, mx, my, zig)
+            continue
+        }
+        at = end
+    }
+    if w == 0 or scans == 0 { return pc_none() }
+    let nc = len(cs)
+    let mut i = 0
+    while i < nc { jp_finish(cs[i], quant[qs[i]])  i = i + 1 }
+    let px = pc_zeros(w * h)
+    let tmp = pc_zeros(w + 16)
+    let r0 = pc_zeros(w)
+    let r1 = pc_zeros(w)
+    let r2 = pc_zeros(w)
+    let r3 = pc_zeros(w)
+    let plain = adobe == 0 or (nc == 3 and ids[0] == 82 and ids[1] == 71 and ids[2] == 66)
+    let mut y = 0
+    while y < h {
+        jp_line(cs[0], gs[0], y, w, tmp, r0)
+        if nc >= 3 { jp_line(cs[1], gs[1], y, w, tmp, r1)  jp_line(cs[2], gs[2], y, w, tmp, r2) }
+        if nc == 4 { jp_line(cs[3], gs[3], y, w, tmp, r3) }
+        jp_colour(px, y * w, w, nc, plain, adobe >= 0, r0, r1, r2, r3)
+        y = y + 1
+    }
+    return Pict { w: w, h: h, px: px, clear: false }
+}
+
+fn jp_colour(px: [i64], o: i64, w: i64, nc: i64, plain: bool, turned: bool, r0: [i64], r1: [i64], r2: [i64], r3: [i64]) {
+    let mut x = 0
+    while x < w {
+        let a = r0[x]
+        if nc == 1 { px[o + x] = 4278190080 | (a << 16) | (a << 8) | a }
+        else {
+            let mut r = a
+            let mut g = r1[x]
+            let mut u = r2[x]
+            if not plain {
+                let cb = g - 128
+                let cr = u - 128
+                r = jp_byte(a + ((91881 * cr + 32768) >> 16))
+                g = jp_byte(a - ((22554 * cb + 46802 * cr + 32767) >> 16))
+                u = jp_byte(a + ((116130 * cb + 32768) >> 16))
+            }
+            if nc == 4 {
+                // printing colours; Adobe stores them turned round
+                let k = if turned { r3[x] } else { 255 - r3[x] }
+                if not turned { r = 255 - r  g = 255 - g  u = 255 - u }
+                r = r * k / 255
+                g = g * k / 255
+                u = u * k / 255
+            }
+            px[o + x] = 4278190080 | (r << 16) | (g << 8) | u
+        }
+        x = x + 1
+    }
+}
+
+// Reads one pass over the picture. Returns where the next marker is.
+fn jp_scan(b: [i64], start: i64, cs: [[i64]], gs: [[i64]], who: [i64], dc: [i64], ac: [i64], huff: [[i64]], way: [i64], every: i64, mx: i64, my: i64, zig: [i64]) -> i64 {
+    let s = [start, 0, 0, 0, 0]
+    let pred = [0, 0, 0, 0]
+    let one = len(who) == 1
+    let g = gs[who[0]]
+    let across = if one { (g[3] + 7) / 8 } else { mx }
+    let down = if one { (g[4] + 7) / 8 } else { my }
+    let count = across * down
+    let mut k = 0
+    while k < count {
+        if every > 0 and k > 0 and k % every == 0 {
+            s[1] = 0
+            s[2] = 0
+            s[3] = 0
+            s[4] = 0
+            let mut i = 0
+            while i < 4 { pred[i] = 0  i = i + 1 }
+            s[0] = jp_marker(b, s[0])
+            if s[0] + 1 >= len(b) { break }
+            if b[s[0] + 1] < 208 or b[s[0] + 1] > 215 { break }
+            s[0] = s[0] + 2
+        }
+        // past the end: nothing more will come
+        if s[4] > 16 and every == 0 and s[3] == 0 { break }
+        if one {
+            let c = who[0]
+            jp_block(b, s, cs[c], ((k / across) * g[2] + k % across) * 64, huff[dc[0]], huff[ac[0]], pred, 0, way, zig)
+        } else {
+            let mut i = 0
+            while i < len(who) {
+                let q = gs[who[i]]
+                let mut v = 0
+                while v < q[1] {
+                    let mut u = 0
+                    while u < q[0] {
+                        let o = (((k / mx) * q[1] + v) * q[2] + (k % mx) * q[0] + u) * 64
+                        jp_block(b, s, cs[who[i]], o, huff[dc[i]], huff[ac[i]], pred, i, way, zig)
+                        u = u + 1
+                    }
+                    v = v + 1
+                }
+                i = i + 1
+            }
+        }
+        k = k + 1
+    }
+    let mut at = jp_marker(b, s[0])
+    while at + 1 < len(b) {
+        if b[at + 1] < 208 or b[at + 1] > 215 { return at }
+        at = jp_marker(b, at + 2)
+    }
+    return at
+}
+fn jp_marker(b: [i64], from: i64) -> i64 {
+    let mut i = from
+    while i + 1 < len(b) { if b[i] == 255 and b[i + 1] != 0 and b[i + 1] != 255 { return i }  i = i + 1 }
+    return len(b)
+}
+
+// --- resizing ----------------------------------------------------------------
+
+// For each target pixel: first source pixel, how many, their shares of 4096.
+fn pc_shares(from: i64, to: i64) -> [[i64]] {
+    let scale = (from as f64) / (to as f64)
+    let reach = max(1.0, scale)
+    let first: [i64] = []
+    let count: [i64] = []
+    let at: [i64] = []
+    let part: [i64] = []
+    let mut i = 0
+    while i < to {
+        let mid = ((i as f64) + 0.5) * scale
+        let a = max(0, (mid - reach + 0.5) as i64)
+        let z = max(a + 1, min(from, (mid + reach + 0.5) as i64))
+        let mut sum = 0.0
+        let mut k = a
+        while k < z { sum = sum + max(0.0, 1.0 - abs((k as f64) + 0.5 - mid) / reach)  k = k + 1 }
+        push(first, a)
+        push(count, z - a)
+        push(at, len(part))
+        let mut left = 4096
+        let mut big = len(part)
+        k = a
+        while k < z {
+            let v = (4096.0 * max(0.0, 1.0 - abs((k as f64) + 0.5 - mid) / reach) / max(sum, 0.000001) + 0.5) as i64
+            left = left - v
+            push(part, v)
+            if v > part[big] { big = len(part) - 1 }
+            k = k + 1
+        }
+        part[big] = part[big] + left
+        i = i + 1
+    }
+    return [first, count, at, part]
+}
+
+fn pc_blend(src: [i64], out: [i64], s: [[i64]], n: i64, lines: i64, step: i64, next: i64, ostep: i64, onext: i64) {
+    let first = s[0]
+    let count = s[1]
+    let at = s[2]
+    let part = s[3]
+    let mut y = 0
+    while y < lines {
+        let mut i = 0
+        while i < n {
+            let mut two = 2048 * 4294967297
+            let mut low = 2048 * 4294967297
+            let mut p = y * next + first[i] * step
+            let mut k = at[i]
+            let end = k + count[i]
+            // two colours at a time, 32 bits apart
+            while k < end {
+                let v = src[p]
+                let f = part[k]
+                two = two + (((v >> 24) << 32) | ((v >> 8) & 255)) * f
+                low = low + (((v & 16711680) << 16) | (v & 255)) * f
+                p = p + step
+                k = k + 1
+            }
+            out[y * onext + i * ostep] = (((two >> 44) & 255) << 24) | (((low >> 44) & 255) << 16) | (((two >> 12) & 255) << 8) | ((low >> 12) & 255)
+            i = i + 1
+        }
+        y = y + 1
+    }
+}
+
+@capabilities(compute)
+fn pict_size(p: Pict, w: i64, h: i64) -> Pict {
+    if p.w == w and p.h == h or p.w == 0 or not pc_fits(w, h) { return p }
+    let mid = pc_zeros(w * p.h)
+    pc_blend(p.px, mid, pc_shares(p.w, w), w, p.h, 1, p.w, 1, w)
+    let out = pc_zeros(w * h)
+    pc_blend(mid, out, pc_shares(p.h, h), h, w, w, 1, w, 1)
+    return Pict { w: w, h: h, px: out, clear: p.clear }
+}
+
+// Puts a file into its place. Very large pictures are kept smaller.
+@capabilities(compute)
+fn pict_keep(s: [Slot], i: i64, b: [i64]) {
+    let p = pict_read(b)
+    s[i].state = 2
+    if p.w == 0 { return }
+    s[i].w = p.w
+    s[i].h = p.h
+    let mut d = 1
+    while (p.w / d) * (p.h / d) > 2500000 { d = d + 1 }
+    s[i].pic = pict_size(p, max(1, p.w / d), max(1, p.h / d))
+    s[i].state = 1
+}
+
+// data:image/png;base64,... Pictures written into the page itself.
+@capabilities(compute)
+fn pict_data(b: [i64]) -> [i64] {
+    let out: [i64] = []
+    let mut i = 0
+    while i < len(b) and b[i] != 44 { i = i + 1 }
+    let mut hold = 0
+    let mut have = 0
+    while i < len(b) {
+        let c = b[i]
+        let mut v = -1
+        if c >= 65 and c <= 90 { v = c - 65 } elif c >= 97 and c <= 122 { v = c - 71 } elif c >= 48 and c <= 57 { v = c + 4 } elif c == 43 or c == 45 { v = 62 } elif c == 47 or c == 95 { v = 63 }
+        if v >= 0 {
+            hold = ((hold & 65535) << 6) | v
+            have = have + 6
+            if have >= 8 { have = have - 8  push(out, (hold >> have) & 255) }
+        }
+        i = i + 1
+    }
+    return out
+}

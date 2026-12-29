@@ -1,0 +1,287 @@
+// TLS 1.3 (RFC 8446), client side: X25519 and ChaCha20-Poly1305 only.
+use raw
+use hash
+use cipher
+use cert
+
+struct Line { fd: i64, open: bool, rk: [i64], ri: [i64], rn: i64, wk: [i64], wi: [i64], wn: i64, hold: [i64], rs: [i64], ws: [i64], why: str, ended: bool }
+struct Trust { roots: [Cert], banned: [Cert] }
+
+fn t_two(v: i64) -> [i64] { return [(v >> 8) & 255, v & 255] }
+fn t_block(b: [i64]) -> [i64] { return b_join(t_two(len(b)), b) }
+fn t_extra(kind: i64, b: [i64]) -> [i64] { return b_join(t_two(kind), t_block(b)) }
+
+fn t_derive(key: [i64], label: str, data: [i64], size: i64) -> [i64] {
+    let l = b_text("tls13 " + label)
+    let info = b_join(b_join(push(t_two(size), len(l)), l), b_join([len(data)], data))
+    return hkdf_expand(key, info, size)
+}
+
+fn t_hello(host: str, random: [i64], id: [i64], public: [i64]) -> [i64] {
+    let h = b_text(host)
+    let mut e = t_extra(0, t_block(b_join([0], t_block(h))))
+    e = b_join(e, t_extra(10, [0, 2, 0, 29]))
+    // ECDSA P-256, P-384, RSA-PSS 256, 384, 512, and the older RSA for certificates only
+    e = b_join(e, t_extra(13, t_block([4, 3, 5, 3, 8, 4, 8, 5, 8, 6, 4, 1, 5, 1, 6, 1])))
+    e = b_join(e, t_extra(43, [2, 3, 4]))
+    e = b_join(e, t_extra(51, t_block(b_join([0, 29], t_block(public)))))
+    e = b_join(e, t_extra(16, t_block(b_join([8], b_text("http/1.1")))))
+    let mut b = b_join([3, 3], random)
+    b = b_join(b, b_join([32], id))
+    b = b_join(b, [0, 2, 19, 3, 1, 0])
+    b = b_join(b, t_block(e))
+    return b_join([1, 0], b_join(t_two(len(b)), b))
+}
+
+fn t_nonce(iv: [i64], n: i64) -> [i64] {
+    let o = b_cut(iv, 0, 12)
+    let mut i = 0
+    while i < 8 { o[11 - i] = o[11 - i] ^ ((n >> (i * 8)) & 255)  i = i + 1 }
+    return o
+}
+
+fn t_fail(l: [Line], why: str) -> [i64] {
+    if len(l[0].why) == 0 { l[0].why = why }
+    return [-1]
+}
+
+// One record: [kind, bytes...]; [-1] when it is over, with the reason in `why`.
+@capabilities(all)
+fn t_record(l: [Line]) -> [i64] {
+    let head = net_read(l[0].fd, 5, 20000)
+    if len(head) != 5 { return t_fail(l, "The connection was cut.") }
+    let n = (head[3] << 8) | head[4]
+    if n > 16640 or head[1] != 3 { return t_fail(l, "The site does not speak modern encryption.") }
+    let body = net_read(l[0].fd, n, 20000)
+    if len(body) != n { return t_fail(l, "The connection was cut.") }
+    if head[0] == 20 { return [20] }
+    if len(l[0].rk) == 0 { return b_join([head[0]], body) }
+    if head[0] != 23 { return t_fail(l, "The site sent something unencrypted.") }
+    let mut d = unseal(l[0].rk, t_nonce(l[0].ri, l[0].rn), head, body)
+    if len(d) == 0 { return t_fail(l, "The data was changed on its way.") }
+    l[0].rn = l[0].rn + 1
+    let mut z = len(d) - 2
+    while z >= 0 { if d[z] != 0 { break }  z = z - 1 }
+    if z < 0 { return t_fail(l, "The site sent an empty message.") }
+    return b_join([d[z]], b_cut(d, 0, z))
+}
+
+@capabilities(all)
+fn t_send(l: [Line], kind: i64, d: [i64]) -> bool {
+    if len(l[0].wk) == 0 { return net_write(l[0].fd, b_join(b_join([kind, 3, 1], t_two(len(d))), d)) }
+    let inner = push(b_cut(d, 0, len(d)), kind)
+    let head = b_join([23, 3, 3], t_two(len(inner) + 16))
+    let s = seal(l[0].wk, t_nonce(l[0].wi, l[0].wn), head, inner)
+    l[0].wn = l[0].wn + 1
+    return net_write(l[0].fd, b_join(head, s))
+}
+
+// The next handshake message with its 4-byte head, or [-1].
+@capabilities(all)
+fn t_message(l: [Line]) -> [i64] {
+    let mut turns = 0
+    while turns < 200 {
+        let h = len(l[0].hold)
+        if h >= 4 {
+            let n = 4 + ((l[0].hold[1] << 16) | (l[0].hold[2] << 8) | l[0].hold[3])
+            if n > 200000 { return t_fail(l, "The site sent too much at once.") }
+            if h >= n {
+                let m = b_cut(l[0].hold, 0, n)
+                l[0].hold = b_cut(l[0].hold, n, h)
+                return m
+            }
+        }
+        let r = t_record(l)
+        if r[0] == -1 { return r }
+        if r[0] == 21 { return t_fail(l, t_alert(r)) }
+        if r[0] == 22 { l[0].hold = b_join(l[0].hold, b_cut(r, 1, len(r))) }
+        elif r[0] != 20 { return t_fail(l, "The site broke the rules of the connection.") }
+        turns = turns + 1
+    }
+    return t_fail(l, "The site keeps talking without saying anything.")
+}
+
+fn t_alert(r: [i64]) -> str {
+    if len(r) > 2 {
+        if r[2] == 40 or r[2] == 70 or r[2] == 71 { return "The site does not offer an encryption we speak yet." }
+        if r[2] == 112 { return "The server does not know this site." }
+        return "The site refused the connection ({r[2]})."
+    }
+    return "The site refused the connection."
+}
+
+fn t_keys(l: [Line], read: bool, secret: [i64]) {
+    if read {
+        l[0].rk = t_derive(secret, "key", [], 32)
+        l[0].ri = t_derive(secret, "iv", [], 12)
+        l[0].rn = 0
+        l[0].rs = secret
+    } else {
+        l[0].wk = t_derive(secret, "key", [], 32)
+        l[0].wi = t_derive(secret, "iv", [], 12)
+        l[0].wn = 0
+        l[0].ws = secret
+    }
+}
+
+// The server's key share, or empty when its answer is not exactly what we asked for.
+fn t_answer(m: [i64], id: [i64]) -> [i64] {
+    let n = len(m)
+    if n < 76 or m[0] != 2 or m[38] != 32 or not b_same(b_cut(m, 39, 71), id) { return [] }
+    if m[71] != 19 or m[72] != 3 or m[73] != 0 { return [] }
+    let mut p = 76
+    let mut share: [i64] = []
+    let mut new = false
+    while p + 4 <= n {
+        let kind = (m[p] << 8) | m[p + 1]
+        let size = (m[p + 2] << 8) | m[p + 3]
+        if p + 4 + size > n { return [] }
+        if kind == 43 and size == 2 { new = m[p + 4] == 3 and m[p + 5] == 4 }
+        if kind == 51 and size == 36 { if m[p + 4] == 0 and m[p + 5] == 29 { share = b_cut(m, p + 8, p + 40) } }
+        p = p + 4 + size
+    }
+    if not new { return [] }
+    return share
+}
+
+fn t_chain(m: [i64]) -> [Cert] {
+    let mut out: [Cert] = []
+    let n = len(m)
+    if n < 8 { return out }
+    let mut p = 5 + m[4] + 3
+    while p + 3 <= n and len(out) < 10 {
+        let size = (m[p] << 16) | (m[p + 1] << 8) | m[p + 2]
+        p = p + 3
+        if p + size + 2 > n { return [] }
+        out = push(out, cert_read(b_cut(m, p, p + size)))
+        p = p + size
+        p = p + 2 + ((m[p] << 8) | m[p + 1])
+    }
+    return out
+}
+
+@capabilities(all)
+fn tls_open(host: str, port: i64, trust: Trust) -> [Line] {
+    let l = [Line { fd: -1, open: false, rk: [], ri: [], rn: 0, wk: [], wi: [], wn: 0, hold: [], rs: [], ws: [], why: "", ended: false }]
+    l[0].fd = net_open(host, port)
+    if l[0].fd < 0 { t_fail(l, "The site cannot be reached.")  return l }
+    let why = t_shake(l, host, trust)
+    if len(why) > 0 {
+        t_fail(l, why)
+        net_close(l[0].fd)
+        return l
+    }
+    l[0].open = true
+    return l
+}
+
+@capabilities(all)
+fn t_shake(l: [Line], host: str, trust: Trust) -> str {
+    let r = net_random(96)
+    if len(r) != 96 { return "Windows gave us no random numbers." }
+    let secret = b_cut(r, 0, 32)
+    let id = b_cut(r, 64, 96)
+    let hello = t_hello(host, b_cut(r, 32, 64), id, x25519_public(secret))
+    if not t_send(l, 22, hello) { return "The connection was cut." }
+    let answer = t_message(l)
+    if answer[0] == -1 { return l[0].why }
+    let share = t_answer(answer, id)
+    if len(share) != 32 or len(l[0].hold) != 0 { return "The site does not offer an encryption we speak yet." }
+    let both = x25519(secret, share)
+    if b_same(both, b_zero(32)) { return "The site sent a broken key." }
+    let mut said = b_join(hello, answer)
+    let nothing = sha256([])
+    let early = hkdf_extract(b_zero(32), b_zero(32))
+    let hs = hkdf_extract(t_derive(early, "derived", nothing, 32), both)
+    let at = sha256(said)
+    let cs = t_derive(hs, "c hs traffic", at, 32)
+    let ss = t_derive(hs, "s hs traffic", at, 32)
+    t_keys(l, true, ss)
+    let m1 = t_message(l)
+    if m1[0] != 8 { return "The site broke the rules of the connection." }
+    said = b_join(said, m1)
+    let m2 = t_message(l)
+    if m2[0] == 13 { return "The site wants a personal certificate." }
+    if m2[0] != 11 { return "The site broke the rules of the connection." }
+    said = b_join(said, m2)
+    let chain = t_chain(m2)
+    let m3 = t_message(l)
+    if m3[0] != 15 or len(m3) < 8 { return "The site did not prove who it is." }
+    let judged = cert_judge(host, chain, trust.roots, trust.banned, net_time())
+    if len(judged) > 0 { return judged }
+    // the server signs everything said so far with the key from its certificate
+    let mut pad: [i64] = []
+    while len(pad) < 64 { pad = push(pad, 32) }
+    let signed = b_join(b_join(pad, push(b_text("TLS 1.3, server CertificateVerify"), 0)), sha256(said))
+    let how = (m3[4] << 8) | m3[5]
+    let size = (m3[6] << 8) | m3[7]
+    if 8 + size != len(m3) { return "The site did not prove who it is." }
+    let sig = b_cut(m3, 8, 8 + size)
+    let k = chain[0]
+    let mut fine = false
+    if how == 1027 and k.kind == "p256" { fine = key_check(k, "ec", 256, signed, sig) }
+    elif how == 1283 and k.kind == "p384" { fine = key_check(k, "ec", 384, signed, sig) }
+    elif how == 2052 { fine = key_check(k, "pss", 256, signed, sig) }
+    elif how == 2053 { fine = key_check(k, "pss", 384, signed, sig) }
+    elif how == 2054 { fine = key_check(k, "pss", 512, signed, sig) }
+    if not fine { return "The site did not prove who it is." }
+    said = b_join(said, m3)
+    let m4 = t_message(l)
+    if m4[0] != 20 or not b_same(b_cut(m4, 4, len(m4)), hmac256(t_derive(ss, "finished", [], 32), sha256(said))) { return "The connection was tampered with." }
+    if len(l[0].hold) != 0 { return "The site broke the rules of the connection." }
+    said = b_join(said, m4)
+    let done = sha256(said)
+    let main_key = hkdf_extract(t_derive(hs, "derived", nothing, 32), b_zero(32))
+    t_keys(l, false, cs)
+    let fin = hmac256(t_derive(cs, "finished", [], 32), done)
+    if not t_send(l, 22, b_join([20, 0, 0, 32], fin)) { return "The connection was cut." }
+    t_keys(l, false, t_derive(main_key, "c ap traffic", done, 32))
+    t_keys(l, true, t_derive(main_key, "s ap traffic", done, 32))
+    return ""
+}
+
+@capabilities(all)
+fn tls_write(l: [Line], d: [i64]) -> bool {
+    let mut at = 0
+    while at < len(d) {
+        if not t_send(l, 23, b_cut(d, at, at + 16000)) { return false }
+        at = at + 16000
+    }
+    return true
+}
+
+// The next piece of data. Empty at the end; `ended` says it was a proper goodbye.
+@capabilities(all)
+fn tls_read(l: [Line]) -> [i64] {
+    let mut turns = 0
+    while turns < 100 {
+        turns = turns + 1
+        let r = t_record(l)
+        if r[0] == -1 { return [] }
+        if r[0] == 23 { if len(r) > 1 { return b_cut(r, 1, len(r)) }  continue }
+        if r[0] == 21 {
+            l[0].ended = len(r) > 2 and r[2] == 0
+            return []
+        }
+        if r[0] == 22 {
+            l[0].hold = b_join(l[0].hold, b_cut(r, 1, len(r)))
+            while len(l[0].hold) >= 4 {
+                let m = t_message(l)
+                if m[0] == -1 { return [] }
+                if m[0] == 24 and len(m) == 5 {
+                    t_keys(l, true, t_derive(l[0].rs, "traffic upd", [], 32))
+                    if m[4] == 1 {
+                        t_send(l, 22, [24, 0, 0, 1, 0])
+                        t_keys(l, false, t_derive(l[0].ws, "traffic upd", [], 32))
+                    }
+                } elif m[0] != 4 { t_fail(l, "The site broke the rules of the connection.")  return [] }
+            }
+        } else { t_fail(l, "The site broke the rules of the connection.")  return [] }
+    }
+    return []
+}
+
+@capabilities(all)
+fn tls_close(l: [Line]) {
+    if l[0].open { t_send(l, 21, [1, 0])  net_close(l[0].fd)  l[0].open = false }
+}

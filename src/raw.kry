@@ -1,0 +1,329 @@
+// The only file that touches Windows, files and raw memory. Page code never
+// imports it: it gets plain numbers and text, and gives back plain numbers.
+use std::ffi::{open, sym, call1, call2, call3, call4, read_i16, read_i32, read_i64, write_i32, write_i64}
+
+extern {
+    fn kryos_ffi_calln(f: i64, argv: i64, argc: i64) -> i64
+    fn kryos_file_open(path_ptr: i64, path_len: i64, mode: i32) -> i64
+    fn kryos_file_read(fd: i64, buf: i64, buf_len: i64) -> i64
+    fn kryos_file_write(fd: i64, data: i64, data_len: i64) -> i64
+    fn kryos_file_close(fd: i64) -> i32
+    fn kryos_time_steady_millis() -> i64
+}
+
+@capabilities(all)
+fn raw_ms() -> i64 { return kryos_time_steady_millis() }
+
+// The bytes of a file; empty when it is missing or larger than 32 MB.
+@capabilities(all)
+fn raw_load(path: str) -> [i64] {
+    let mut out: [i64] = []
+    let fd = kryos_file_open(str_to_ptr(path), len(path), 0)
+    if fd < 0 { return out }
+    let room = 65536
+    let buf = alloc(room)
+    let mut total = 0
+    while total < 33554432 {
+        let got = kryos_file_read(fd, buf, room)
+        if got <= 0 { break }
+        let mut i = 0
+        while i < got { out = push(out, ptr_byte_at(buf, i) & 255)  i = i + 1 }
+        total = total + got
+    }
+    kryos_file_close(fd)
+    free_bytes(buf, room)
+    return out
+}
+
+// Bytes to text. Anything that is not valid UTF-8 becomes "?", so every later
+// step can rely on whole characters.
+@capabilities(all)
+fn raw_text(b: [i64]) -> str {
+    let n = len(b)
+    let buf = alloc(n + 1)
+    let mut i = 0
+    while i < n {
+        let c = b[i]
+        let mut more = 0
+        let mut low = 0
+        if c < 128 { more = 0 }
+        elif c >= 194 and c < 224 { more = 1  low = 128 }
+        elif c >= 224 and c < 240 { more = 2  low = 2048 }
+        elif c >= 240 and c < 245 { more = 3  low = 65536 }
+        else { more = -1 }
+        let mut ok = more >= 0 and i + more < n and c != 0
+        if ok and more > 0 {
+            let mut v = c & (127 >> (more + 1))
+            let mut k = 1
+            while k <= more {
+                if (b[i + k] & 192) != 128 { ok = false }
+                v = (v << 6) | (b[i + k] & 63)
+                k = k + 1
+            }
+            if v < low or v > 1114111 or (v >= 55296 and v < 57344) { ok = false }
+        }
+        if ok {
+            let mut k = 0
+            while k <= more { ptr_set_byte(buf, i + k, b[i + k])  k = k + 1 }
+            i = i + more + 1
+        } else {
+            ptr_set_byte(buf, i, 63)
+            b[i] = 63
+            i = i + 1
+        }
+    }
+    let s = buf_to_str(buf, n)
+    free_bytes(buf, n + 1)
+    return s
+}
+
+@capabilities(all)
+fn raw_user(name: str) -> i64 { return sym(open("user32.dll"), name) }
+@capabilities(all)
+fn raw_gdi(name: str) -> i64 { return sym(open("gdi32.dll"), name) }
+
+@capabilities(all)
+fn raw_calln(f: i64, a: [i64]) -> i64 {
+    let v = alloc(128)
+    let mut i = 0
+    while i < len(a) { write_i64(v + i * 8, a[i])  i = i + 1 }
+    let r = kryos_ffi_calln(f, v, len(a))
+    free_bytes(v, 128)
+    return r
+}
+
+// A picture as 32-bit pixels with its header in front (40 bytes, top row first).
+@capabilities(all)
+fn raw_dib(px: [i64], w: i64, h: i64) -> i64 {
+    let p = alloc(40 + w * h * 4 + 8)
+    write_i32(p, 40)
+    write_i32(p + 4, w)
+    write_i32(p + 8, 0 - h)
+    write_i32(p + 12, 1 | (32 << 16))
+    write_i64(p + 16, 0)
+    write_i64(p + 24, 0)
+    write_i64(p + 32, 0)
+    let n = w * h
+    let o = p + 40
+    let mut i = 0
+    while i + 1 < n {
+        write_i64(o + i * 4, px[i] | (px[i + 1] << 32))
+        i = i + 2
+    }
+    if i < n { write_i32(o + i * 4, px[i]) }
+    return p
+}
+
+@capabilities(all)
+fn raw_save(path: str, px: [i64], w: i64, h: i64) -> bool {
+    let fd = kryos_file_open(str_to_ptr(path), len(path), 1)
+    if fd < 0 { return false }
+    let d = raw_dib(px, w, h)
+    let head = alloc(16)
+    let size = 40 + w * h * 4
+    ptr_set_byte(head, 0, 66)
+    ptr_set_byte(head, 1, 77)
+    write_i32(head + 2, size + 14)
+    write_i32(head + 6, 0)
+    write_i32(head + 10, 54)
+    kryos_file_write(fd, head, 14)
+    kryos_file_write(fd, d, size)
+    kryos_file_close(fd)
+    free_bytes(head, 16)
+    free_bytes(d, size + 8)
+    return true
+}
+
+// A window made from a class Windows already has, so no callback is needed:
+// posted messages are read before the class sees them.
+@capabilities(all)
+fn raw_window(title: str, w: i64, h: i64) -> i64 {
+    call1(raw_user("SetProcessDpiAwarenessContext"), 0 - 4)
+    let kind = "Static"
+    let style = 13565952 | 256 | 13
+    let at = 2147483648
+    return raw_calln(raw_user("CreateWindowExA"), [0, str_to_ptr(kind), str_to_ptr(title), style, at, at, w, h, 0, 0, 0, 0])
+}
+
+@capabilities(all)
+fn raw_show(hwnd: i64, front: bool) {
+    let how = if front { 5 } else { 4 }
+    call2(raw_user("ShowWindow"), hwnd, how)
+}
+@capabilities(all)
+fn raw_alive(hwnd: i64) -> bool { return (call1(raw_user("IsWindow"), hwnd) & 4294967295) != 0 }
+
+// Width and height of the inside of the window.
+@capabilities(all)
+fn raw_size(hwnd: i64) -> [i64] {
+    let r = alloc(16)
+    write_i64(r, 0)
+    write_i64(r + 8, 0)
+    call2(raw_user("GetClientRect"), hwnd, r)
+    let out = [read_i32(r + 8), read_i32(r + 12)]
+    free_bytes(r, 16)
+    return out
+}
+
+@capabilities(all)
+fn raw_scale(hwnd: i64) -> f64 {
+    let d = call1(raw_user("GetDpiForWindow"), hwnd) & 65535
+    if d < 48 { return 1.0 }
+    return (d as f64) / 96.0
+}
+
+@capabilities(all)
+fn raw_put(hwnd: i64, px: [i64], w: i64, h: i64) {
+    let d = raw_dib(px, w, h)
+    let dc = call1(raw_user("GetDC"), hwnd)
+    raw_calln(raw_gdi("SetDIBitsToDevice"), [dc, 0, 0, w, h, 0, 0, 0, h, d + 40, d, 0])
+    call2(raw_user("ReleaseDC"), hwnd, dc)
+    call2(raw_user("ValidateRect"), hwnd, 0)
+    free_bytes(d, 40 + w * h * 4 + 8)
+}
+
+// Waits up to ms for one message: [kind, w, l], or [0, 0, 0].
+@capabilities(all)
+fn raw_next(ms: i64) -> [i64] {
+    let m = alloc(64)
+    let mut out = [0, 0, 0]
+    let mut got = raw_calln(raw_user("PeekMessageA"), [m, 0, 0, 0, 1]) & 4294967295
+    if got == 0 {
+        raw_calln(raw_user("MsgWaitForMultipleObjects"), [0, 0, 0, ms, 7423])
+        got = raw_calln(raw_user("PeekMessageA"), [m, 0, 0, 0, 1]) & 4294967295
+    }
+    if got != 0 {
+        let kind = read_i32(m + 8)
+        out = [kind, read_i64(m + 16), read_i64(m + 24)]
+        if kind == 15 { call2(raw_user("ValidateRect"), read_i64(m), 0) } else {
+            call1(raw_user("TranslateMessage"), m)
+            call1(raw_user("DispatchMessageA"), m)
+        }
+    }
+    free_bytes(m, 64)
+    return out
+}
+
+@capabilities(all)
+fn raw_codes(s: str) -> [i64] {
+    let p = str_to_ptr(s)
+    let n = len(s)
+    let mut out: [i64] = []
+    let mut i = 0
+    while i < n { out = push(out, ptr_byte_at(p, i) & 255)  i = i + 1 }
+    return out
+}
+
+// --- network -----------------------------------------------------------------
+
+extern {
+    fn kryos_net_resolve(host: i64, host_len: i64, out: i64, max: i64) -> i64
+    fn kryos_tcp_connect_addr(addr: i64, port: i64, src: i64, limit_ms: i64) -> i64
+    fn kryos_tcp_recv_within(fd: i64, buf: i64, len: i64, ms: i64) -> i64
+    fn kryos_tcp_send(fd: i64, data: i64, len: i64) -> i64
+    fn kryos_socket_close(fd: i64) -> i32
+    fn kryos_random_bytes(p: i64, n: i64) -> i32
+}
+
+@capabilities(all)
+fn net_open(host: str, port: i64) -> i64 {
+    let a = alloc(256)
+    let n = kryos_net_resolve(str_to_ptr(host), len(host), a, 8)
+    let mut fd = -1
+    let mut i = 0
+    while i < n and i < 4 and fd < 0 {
+        fd = kryos_tcp_connect_addr(a + i * 16, port, 0, 5000)
+        i = i + 1
+    }
+    free_bytes(a, 256)
+    return fd
+}
+@capabilities(all)
+fn net_close(fd: i64) { kryos_socket_close(fd) }
+
+// Exactly n bytes, or fewer when the line ends or takes too long.
+@capabilities(all)
+fn net_read(fd: i64, n: i64, ms: i64) -> [i64] {
+    let buf = alloc(n + 8)
+    let mut have = 0
+    while have < n {
+        let got = kryos_tcp_recv_within(fd, buf + have, n - have, ms)
+        if got <= 0 { break }
+        have = have + got
+    }
+    let mut out: [i64] = []
+    let mut i = 0
+    while i < have { out = push(out, ptr_byte_at(buf, i) & 255)  i = i + 1 }
+    free_bytes(buf, n + 8)
+    return out
+}
+@capabilities(all)
+fn net_write(fd: i64, d: [i64]) -> bool {
+    let n = len(d)
+    let buf = alloc(n + 8)
+    let mut i = 0
+    while i < n { ptr_set_byte(buf, i, d[i])  i = i + 1 }
+    let mut at = 0
+    while at < n {
+        let k = kryos_tcp_send(fd, buf + at, n - at)
+        if k <= 0 { break }
+        at = at + k
+    }
+    free_bytes(buf, n + 8)
+    return at == n
+}
+@capabilities(all)
+fn net_random(n: i64) -> [i64] {
+    let buf = alloc(n)
+    let mut out: [i64] = []
+    if kryos_random_bytes(buf, n) == 0 {
+        let mut i = 0
+        while i < n { out = push(out, ptr_byte_at(buf, i) & 255)  i = i + 1 }
+    }
+    free_bytes(buf, n)
+    return out
+}
+@capabilities(all)
+fn net_time() -> i64 { return time_now() }
+
+// Every certificate in one of Windows' lists: "ROOT" or "Disallowed".
+@capabilities(all)
+fn raw_certs(list: str) -> [[i64]] {
+    let mut out: [[i64]] = []
+    let store = call2(sym(open("crypt32.dll"), "CertOpenSystemStoreA"), 0, str_to_ptr(list))
+    if store == 0 { return out }
+    let next = sym(open("crypt32.dll"), "CertEnumCertificatesInStore")
+    let mut c = call2(next, store, 0)
+    while c != 0 and len(out) < 2000 {
+        let p = read_i64(c + 8)
+        let n = read_i32(c + 16)
+        let mut b: [i64] = []
+        let mut i = 0
+        while i < n { b = push(b, ptr_byte_at(p, i) & 255)  i = i + 1 }
+        out = push(out, b)
+        c = call2(next, store, c)
+    }
+    call2(sym(open("crypt32.dll"), "CertCloseStore"), store, 0)
+    return out
+}
+
+// Text from the clipboard, plain characters only.
+@capabilities(all)
+fn raw_paste() -> [i64] {
+    let mut out: [i64] = []
+    if (call1(raw_user("OpenClipboard"), 0) & 4294967295) == 0 { return out }
+    let h = call1(raw_user("GetClipboardData"), 1)
+    if h != 0 {
+        let p = call1(sym(open("kernel32.dll"), "GlobalLock"), h)
+        let mut i = 0
+        while p != 0 and i < 2000 {
+            let c = ptr_byte_at(p, i) & 255
+            if c == 0 { break }
+            if c >= 32 and c < 127 { out = push(out, c) }
+            i = i + 1
+        }
+        call1(sym(open("kernel32.dll"), "GlobalUnlock"), h)
+    }
+    raw_calln(raw_user("CloseClipboard"), [])
+    return out
+}

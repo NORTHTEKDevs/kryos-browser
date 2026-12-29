@@ -1,0 +1,773 @@
+// The script engine's memory: values, strings, property tables, objects.
+//
+// Everything lives in ONE list of numbers, h. Every access is checked, so a
+// mistake here stops the page instead of handing a stranger our memory.
+//
+// A value is one number:
+//   decimal number  its 64 bits + 2^49
+//   whole number    top 15 bits set, low 32 bits the number
+//   anything else   address * 8 + kind: 0 special, 1 object, 2 text, 3 symbol,
+//                   4 big whole number, 5 internal block
+// A block is [size * 256 + mark * 16 + type, words...]. In every type but RAW
+// each word is a value, so the cleaner needs no knowledge of what it walks.
+// Plain counts inside such blocks are kept as n * 8.
+use std::bits::{f64_to_bits, f64_from_bits}
+
+let UNDEF = 8
+let NULL = 16
+let TRUE = 24
+let FALSE = 32
+let HOLE = 40
+let JINT = -562949953421312
+let JOFF = 562949953421312
+let JZERO = -562949953421312
+// 64 bits of "not a number" + 2^49
+let JNAN = 9221683186994511872
+
+let T_FREE = 0
+let T_RAW = 1
+let T_VALS = 2
+let T_OBJ = 3
+
+// --- fixed places in h -------------------------------------------------------
+let H_CUR = 1        // next free word of the run we allocate from
+let H_END = 2        // end of that run
+let H_RUNS = 3       // first of the other free runs, linked by their second word
+let H_USED = 4       // words given out since the last cleaning
+let H_LIMIT = 5      // clean when more than this were given out
+let H_STACK = 6      // first word of the register stack
+let H_STACKEND = 7
+let H_SP = 8         // first free word of the register stack
+let H_EXC = 9        // the thrown value
+let H_DEPTH = 10     // how many interpreters are running inside each other
+let H_NOGC = 11      // > 0: something holds values the cleaner cannot see
+let H_INTERN = 12    // table of unique texts
+let H_INTERNN = 13
+let H_EPOCH = 14     // grows when any prototype changes its form
+let H_GLOBALGEN = 15 // grows when a global is removed or changed in kind
+let H_ROOT = 16      // form of an object without prototype
+let H_SYMS = 17      // count of symbols made
+let H_MOST = 18      // words we may use at most
+let H_TICKS = 19     // counts down; at 0 the host may stop the script
+let H_JOBS = 20      // list of promise jobs (internal block)
+let H_JOBN = 21
+let H_JOBAT = 22
+let H_LIVE = 23
+let H_HEAP = 24      // where blocks start
+let H_SEED = 25
+let H_REGSYM = 26    // Symbol.for table (object)
+let H_TMP = 27
+let H_ARRSHAPE = 28    // form of a plain list
+let H_BASE = 64      // built-in objects and names follow
+
+// object: [head, class + flags, form, slots, elements, length, own fields..., slots...]
+let O_CLASS = 1
+let O_SHAPE = 2
+let O_SLOTS = 3
+let O_ELEMS = 4
+let O_LEN = 5
+let O_X = 6
+
+let C_OBJECT = 1
+let C_ARRAY = 2
+let C_FUNCTION = 3
+let C_NATIVE = 4
+let C_BOUND = 5
+let C_ERROR = 6
+let C_BOOLEAN = 7
+let C_NUMBER = 8
+let C_STRING = 9
+let C_SYMBOL = 10
+let C_BIGINT = 11
+let C_DATE = 12
+let C_REGEXP = 13
+let C_MAP = 14
+let C_SET = 15
+let C_WEAKMAP = 16
+let C_WEAKSET = 17
+let C_PROMISE = 18
+let C_PROXY = 19
+let C_GENERATOR = 20
+let C_BUFFER = 21
+let C_TYPED = 22
+let C_VIEW = 23
+let C_ARGS = 24
+let C_ITER = 25
+let C_WEAKREF = 26
+let C_REVOKER = 27
+let C_ASYNCGEN = 28
+let C_HOST = 32      // and up: owned by the page (nodes, events, ...)
+
+let F_FIXED = 256        // no new properties
+let F_CALL = 512
+let F_NEW = 1024
+let F_ODD = 2048         // reads and writes need the slow way
+let F_PROTO = 4096       // some object has it as prototype
+let F_SPARSE = 8192      // elements live among the properties
+let F_LENFIXED = 16384   // array length cannot change
+let F_HIDDEN = 32768     // document.all
+
+// property attributes
+let A_W = 1
+let A_E = 2
+let A_C = 4
+let A_ACC = 8
+let A_ALL = 7
+
+// form (shape): [head, table block, count, prototype, children, child count, flags]
+let S_DESC = 1
+let S_COUNT = 2
+let S_PROTO = 3
+let S_KIDS = 4
+let S_KIDN = 5
+let S_FLAGS = 6
+// table block: [head, used, pairs, hash]
+let D_USED = 1
+let D_PAIRS = 2
+let D_HASH = 3
+
+// --- small helpers -----------------------------------------------------------
+
+fn j_isint(v: i64) -> bool { return (v >> 49) == -1 }
+fn j_isnum(v: i64) -> bool { return (v >> 49) != 0 }
+fn j_isobj(v: i64) -> bool { return (v & -562949953421305) == 1 }
+fn j_isstr(v: i64) -> bool { return (v & -562949953421305) == 2 }
+fn j_issym(v: i64) -> bool { return (v & -562949953421305) == 3 }
+fn j_isbig(v: i64) -> bool { return (v & -562949953421305) == 4 }
+fn j_int(n: i64) -> i64 { return -562949953421312 | (n & 4294967295) }
+fn j_toint(v: i64) -> i64 { return (v << 32) >> 32 }
+fn j_bool(b: bool) -> i64 { if b { return 24 }  return 32 }
+fn j_at(v: i64) -> i64 { return v >> 3 }
+fn j_dbl(f: f64) -> i64 {
+    if f != f { return JNAN }
+    return f64_to_bits(f) + 562949953421312
+}
+fn j_f64(v: i64) -> f64 {
+    if (v >> 49) == -1 { return ((v << 32) >> 32) as f64 }
+    return f64_from_bits(v - 562949953421312)
+}
+// A number in its shortest form: whole numbers of 32 bits are kept as such.
+fn j_num(f: f64) -> i64 {
+    if f >= -2147483648.0 and f <= 2147483647.0 {
+        let i = f as i64
+        if (i as f64) == f and (i != 0 or f64_to_bits(f) == 0) { return -562949953421312 | (i & 4294967295) }
+    }
+    if f != f { return JNAN }
+    return f64_to_bits(f) + 562949953421312
+}
+fn j_numi(n: i64) -> i64 {
+    if n >= -2147483648 and n <= 2147483647 { return -562949953421312 | (n & 4294967295) }
+    return f64_to_bits(n as f64) + 562949953421312
+}
+
+// --- memory ------------------------------------------------------------------
+
+fn j_new_heap(most: i64) -> [i64] {
+    let h: [i64] = []
+    let mut i = 0
+    let stack = 524288
+    while i < 2048 + stack + 1048576 { push(h, 0)  i = i + 1 }
+    h[H_STACK] = 2048
+    h[H_SP] = 2048
+    h[H_STACKEND] = 2048 + stack
+    h[H_HEAP] = 2048 + stack
+    h[H_CUR] = 2048 + stack
+    h[H_END] = len(h)
+    h[H_LIMIT] = 4194304
+    h[H_MOST] = most
+    h[H_SEED] = 88172645463325252
+    return h
+}
+
+// n words including the head. They are zero.
+fn j_alloc(h: [i64], n: i64, type: i64) -> i64 {
+    let at = h[1]
+    if at + n > h[2] { return j_alloc_slow(h, n, type) }
+    h[1] = at + n
+    h[4] = h[4] + n
+    h[at] = n * 256 + type
+    return at
+}
+
+// The run is used up: close it, take the next one that is large enough, or grow.
+fn j_alloc_slow(h: [i64], n: i64, type: i64) -> i64 {
+    let left = h[H_END] - h[H_CUR]
+    if left > 0 { h[h[H_CUR]] = left * 256 }
+    let mut before = 0
+    let mut run = h[H_RUNS]
+    let mut tries = 0
+    while run != 0 and tries < 64 {
+        let size = h[run] >> 8
+        if size >= n {
+            let next = h[run + 1]
+            if before == 0 { h[H_RUNS] = next } else { h[before + 1] = next }
+            let mut i = run
+            while i < run + size { h[i] = 0  i = i + 1 }
+            h[H_CUR] = run
+            h[H_END] = run + size
+            return j_alloc(h, n, type)
+        }
+        before = run
+        run = h[run + 1]
+        tries = tries + 1
+    }
+    let start = len(h)
+    let grow = max(n, max(262144, min(4194304, start / 4)))
+    if start + grow > h[H_MOST] { throw "memory" }
+    let mut i = 0
+    while i < grow { push(h, 0)  i = i + 1 }
+    h[H_CUR] = start
+    h[H_END] = start + grow
+    return j_alloc(h, n, type)
+}
+
+fn j_ref(a: i64) -> i64 { return a * 8 + 5 }
+
+// A list that can grow: an internal block [head, used * 8, values...].
+fn jl_new(h: [i64], room: i64) -> i64 { return j_alloc(h, room + 2, T_VALS) }
+fn jl_len(h: [i64], l: i64) -> i64 { return h[l + 1] >> 3 }
+fn jl_at(h: [i64], l: i64, i: i64) -> i64 { return h[l + 2 + i] }
+// Returns where the list is now: it moves when it grows.
+fn jl_push(h: [i64], l: i64, v: i64) -> i64 {
+    let n = h[l + 1] >> 3
+    let room = (h[l] >> 8) - 2
+    if n < room { h[l + 2 + n] = v  h[l + 1] = (n + 1) * 8  return l }
+    let m = j_alloc(h, room * 2 + 6, T_VALS)
+    let mut i = 0
+    while i < n { h[m + 2 + i] = h[l + 2 + i]  i = i + 1 }
+    h[m + 2 + n] = v
+    h[m + 1] = (n + 1) * 8
+    return m
+}
+
+// --- text --------------------------------------------------------------------
+// flat:  [head RAW, length * 256 + flags, hash, four letters of 16 bits a word...]
+// joined:[head VALS, length * 256 + flags, left, right] until somebody looks inside,
+//        then left is the flat text and right is 0
+// Flags sit above bit 3 so that the word never looks like a value.
+let SF_ROPE = 8
+let SF_ATOM = 16      // unique: equal texts with this flag are the same block
+let SF_INDEX = 32     // looked at and not a list position
+let SF_DONE = 64      // joined text that has been written out
+
+fn js_len(h: [i64], v: i64) -> i64 { return h[(v >> 3) + 1] >> 8 }
+
+// Where the flat letters of a text are.
+fn js_flat(h: [i64], v: i64) -> i64 {
+    let a = v >> 3
+    let f = h[a + 1]
+    if (f & 8) == 0 { return a }
+    if (f & 64) != 0 { return h[a + 2] >> 3 }
+    return js_flatten(h, a)
+}
+fn js_flatten(h: [i64], a: i64) -> i64 {
+    let n = h[a + 1] >> 8
+    let o = js_blank(h, n)
+    // an own stack: joined texts can be very lopsided
+    let todo: [i64] = [a * 8 + 2]
+    let mut at = 0
+    while len(todo) > 0 {
+        let v = pop(todo)
+        let p = v >> 3
+        let f = h[p + 1]
+        if (f & 8) != 0 and (f & 64) == 0 { push(todo, h[p + 3])  push(todo, h[p + 2])  continue }
+        let q = if (f & 8) != 0 { h[p + 2] >> 3 } else { p }
+        let k = f >> 8
+        js_copy(h, q, 0, o, at, k)
+        at = at + k
+    }
+    h[a + 2] = o * 8 + 2
+    h[a + 3] = 0
+    h[a + 1] = h[a + 1] | 64
+    return o
+}
+
+fn js_blank(h: [i64], n: i64) -> i64 {
+    if n > 268435456 { throw "memory" }
+    let a = j_alloc(h, 3 + (n + 3) / 4, T_RAW)
+    h[a + 1] = n * 256
+    return a
+}
+fn js_get(h: [i64], flat: i64, i: i64) -> i64 { return (h[flat + 3 + (i >> 2)] >> ((i & 3) * 16)) & 65535 }
+fn js_put(h: [i64], flat: i64, i: i64, c: i64) {
+    let w = flat + 3 + (i >> 2)
+    let s = (i & 3) * 16
+    h[w] = (h[w] & ~(65535 << s)) | ((c & 65535) << s)
+}
+// n letters from one flat text to another, whose place is still blank.
+fn js_copy(h: [i64], from: i64, a: i64, to: i64, b: i64, n: i64) {
+    if (a & 3) == 0 and (b & 3) == 0 {
+        let p = from + 3 + (a >> 2)
+        let q = to + 3 + (b >> 2)
+        let words = n >> 2
+        let mut i = 0
+        while i < words { h[q + i] = h[p + i]  i = i + 1 }
+        i = words * 4
+        while i < n { js_put(h, to, b + i, js_get(h, from, a + i))  i = i + 1 }
+        return
+    }
+    let mut i = 0
+    while i < n {
+        let s = a + i
+        let c = (h[from + 3 + (s >> 2)] >> ((s & 3) * 16)) & 65535
+        let d = b + i
+        let w = to + 3 + (d >> 2)
+        h[w] = h[w] | (c << ((d & 3) * 16))
+        i = i + 1
+    }
+}
+
+// From a list of 16-bit letters.
+fn js_from(h: [i64], u: [i64], a: i64, z: i64) -> i64 {
+    let n = max(0, z - a)
+    let o = js_blank(h, n)
+    let mut i = 0
+    while i < n {
+        let w = o + 3 + (i >> 2)
+        h[w] = h[w] | ((u[a + i] & 65535) << ((i & 3) * 16))
+        i = i + 1
+    }
+    return o * 8 + 2
+}
+fn js_part(h: [i64], v: i64, a: i64, z: i64) -> i64 {
+    let n = js_len(h, v)
+    if a == 0 and z >= n { return v }
+    if z <= a { return h[H_BASE] }
+    let f = js_flat(h, v)
+    if z == a + 1 { return js_letter(h, js_get(h, f, a)) }
+    let o = js_blank(h, z - a)
+    js_copy(h, f, a, o, 0, z - a)
+    return o * 8 + 2
+}
+// Texts of one letter are kept: they are asked for all the time.
+fn js_letter(h: [i64], c: i64) -> i64 {
+    if c < 256 {
+        let v = h[H_BASE + 1 + c]
+        if v != 0 { return v }
+    }
+    let o = js_blank(h, 1)
+    h[o + 3] = c
+    let v = js_atom(h, o * 8 + 2)
+    if c < 256 { h[H_BASE + 1 + c] = v }
+    return v
+}
+fn js_join(h: [i64], a: i64, b: i64) -> i64 {
+    let n = js_len(h, a)
+    let m = js_len(h, b)
+    if n == 0 { return b }
+    if m == 0 { return a }
+    if n + m > 268435456 { throw "memory" }
+    if n + m < 24 {
+        let fa = js_flat(h, a)
+        let fb = js_flat(h, b)
+        let o = js_blank(h, n + m)
+        js_copy(h, fa, 0, o, 0, n)
+        js_copy(h, fb, 0, o, n, m)
+        return o * 8 + 2
+    }
+    let r = j_alloc(h, 4, T_VALS)
+    h[r + 1] = (n + m) * 256 + 8
+    h[r + 2] = a
+    h[r + 3] = b
+    return r * 8 + 2
+}
+fn js_hash(h: [i64], f: i64) -> i64 {
+    let k = h[f + 2]
+    if k != 0 { return k }
+    let words = ((h[f + 1] >> 8) + 3) >> 2
+    let mut x = 1469598103 + words
+    let mut i = 0
+    while i < words {
+        let w = h[f + 3 + i]
+        x = ((x ^ (w & 4294967295)) * 16777619) & 1152921504606846975
+        x = ((x ^ ((w >> 32) & 4294967295) ^ (x >> 29)) * 16777619) & 1152921504606846975
+        i = i + 1
+    }
+    x = (x ^ (x >> 31)) | 1
+    h[f + 2] = x
+    return x
+}
+fn js_same(h: [i64], a: i64, b: i64) -> bool {
+    if a == b { return true }
+    let n = js_len(h, a)
+    if n != js_len(h, b) { return false }
+    if (h[(a >> 3) + 1] & h[(b >> 3) + 1] & 16) != 0 { return false }
+    let p = js_flat(h, a) + 3
+    let q = js_flat(h, b) + 3
+    let words = (n + 3) >> 2
+    let mut i = 0
+    while i < words { if h[p + i] != h[q + i] { return false }  i = i + 1 }
+    return true
+}
+// -1, 0, 1 by 16-bit letters.
+fn js_order(h: [i64], a: i64, b: i64) -> i64 {
+    let n = js_len(h, a)
+    let m = js_len(h, b)
+    let p = js_flat(h, a)
+    let q = js_flat(h, b)
+    let k = min(n, m)
+    let mut i = 0
+    while i < k {
+        if (i & 3) == 0 and i + 4 <= k and h[p + 3 + (i >> 2)] == h[q + 3 + (i >> 2)] { i = i + 4  continue }
+        let c = js_get(h, p, i)
+        let d = js_get(h, q, i)
+        if c != d { if c < d { return -1 }  return 1 }
+        i = i + 1
+    }
+    if n == m { return 0 }
+    if n < m { return -1 }
+    return 1
+}
+
+// The unique block for a text.
+fn js_atom(h: [i64], v: i64) -> i64 {
+    let f = js_flat(h, v)
+    if (h[f + 1] & 16) != 0 { return f * 8 + 2 }
+    if h[H_INTERN] == 0 { h[H_INTERN] = j_ref(j_alloc(h, 4097, T_RAW)) }
+    let mut t = h[H_INTERN] >> 3
+    let mut room = (h[t] >> 8) - 1
+    let k = js_hash(h, f)
+    let mut i = k & (room - 1)
+    while h[t + 1 + i] != 0 {
+        let w = h[t + 1 + i]
+        if h[w + 2] == k { if js_same(h, w * 8 + 2, f * 8 + 2) { return w * 8 + 2 } }
+        i = (i + 1) & (room - 1)
+    }
+    h[f + 1] = h[f + 1] | 16
+    h[t + 1 + i] = f
+    h[H_INTERNN] = h[H_INTERNN] + 1
+    if h[H_INTERNN] * 2 > room {
+        let u = j_alloc(h, room * 2 + 1, T_RAW)
+        let wide = room * 2
+        i = 0
+        while i < room {
+            let w = h[t + 1 + i]
+            if w != 0 {
+                let mut q = h[w + 2] & (wide - 1)
+                while h[u + 1 + q] != 0 { q = (q + 1) & (wide - 1) }
+                h[u + 1 + q] = w
+            }
+            i = i + 1
+        }
+        h[H_INTERN] = j_ref(u)
+    }
+    return f * 8 + 2
+}
+
+// From and to ordinary text (UTF-8). Lone halves of pairs become U+FFFD.
+fn js_text(h: [i64], s: str) -> i64 {
+    let u: [i64] = []
+    js_units(s, u)
+    return js_from(h, u, 0, len(u))
+}
+fn js_units(s: str, u: [i64]) {
+    let parts = split(s, "")
+    let n = len(parts)
+    let mut i = 0
+    while i < n {
+        if len(parts[i]) > 0 {
+            let c = char_code(parts[i])
+            if c > 65535 { push(u, 55296 + ((c - 65536) >> 10))  push(u, 56320 + ((c - 65536) & 1023)) } else { push(u, c) }
+        }
+        i = i + 1
+    }
+}
+fn js_str(h: [i64], v: i64) -> str {
+    let n = js_len(h, v)
+    let f = js_flat(h, v)
+    let parts: [str] = []
+    let mut i = 0
+    while i < n {
+        let mut c = js_get(h, f, i)
+        i = i + 1
+        if c >= 55296 and c < 56320 and i < n {
+            let d = js_get(h, f, i)
+            if d >= 56320 and d < 57344 { c = 65536 + ((c - 55296) << 10) + d - 56320  i = i + 1 }
+        }
+        if c >= 55296 and c < 57344 { c = 65533 }
+        push(parts, char_from(c))
+    }
+    return join(parts, "")
+}
+fn js_atomof(h: [i64], s: str) -> i64 { return js_atom(h, js_text(h, s)) }
+
+// --- property keys -----------------------------------------------------------
+// A key is a whole number (list position), a unique text or a symbol.
+
+fn jk_str(h: [i64], v: i64) -> i64 {
+    let f = js_flat(h, v)
+    let w = h[f + 1]
+    if (w & 32) != 0 { return js_atom(h, v) }
+    let n = w >> 8
+    if n > 0 and n < 11 {
+        let mut c = js_get(h, f, 0)
+        if c >= 48 and c <= 57 and (c != 48 or n == 1) {
+            let mut k = c - 48
+            let mut i = 1
+            while i < n {
+                c = js_get(h, f, i)
+                if c < 48 or c > 57 { k = -1  break }
+                k = k * 10 + c - 48
+                i = i + 1
+            }
+            if k >= 0 and k < 2147483647 { return j_int(k) }
+        }
+    }
+    h[f + 1] = w | 32
+    return js_atom(h, v)
+}
+// A key as the script sees it: a text or a symbol.
+fn jk_value(h: [i64], k: i64) -> i64 {
+    if (k >> 49) == -1 { return js_ofint(h, j_toint(k)) }
+    return k
+}
+fn js_ofint(h: [i64], n: i64) -> i64 {
+    if n >= 0 and n < 10 { return js_letter(h, 48 + n) }
+    let mut m = n
+    if m < 0 { m = 0 - m }
+    let d: [i64] = []
+    while m > 0 { push(d, 48 + m % 10)  m = m / 10 }
+    if n < 0 { push(d, 45) }
+    reverse(d)
+    return js_from(h, d, 0, len(d))
+}
+
+// --- forms: which properties an object has and where -------------------------
+
+fn sh_new(h: [i64], desc: i64, count: i64, proto: i64, flags: i64) -> i64 {
+    let s = j_alloc(h, 7, T_VALS)
+    h[s + S_DESC] = j_ref(desc)
+    h[s + S_COUNT] = count * 8
+    h[s + S_PROTO] = proto
+    h[s + S_FLAGS] = flags * 8
+    return s
+}
+fn sh_desc(h: [i64], room: i64) -> i64 {
+    let d = j_alloc(h, 4, T_VALS)
+    h[d + D_PAIRS] = j_ref(j_alloc(h, room * 2 + 1, T_VALS))
+    return d
+}
+// The empty form for objects with this prototype.
+fn sh_root(h: [i64], proto: i64) -> i64 {
+    if not j_isobj(proto) {
+        if h[H_ROOT] == 0 { h[H_ROOT] = j_ref(sh_new(h, sh_desc(h, 4), 0, NULL, 0)) }
+        return h[H_ROOT] >> 3
+    }
+    let p = proto >> 3
+    // kept in a hidden property of the prototype, under the number -1
+    let at = sh_find(h, h[p + O_SHAPE] >> 3, j_int(-1))
+    if at >= 0 { return h[(h[p + O_SLOTS] >> 3) + 1 + (at >> 4)] >> 3 }
+    let s = sh_new(h, sh_desc(h, 4), 0, proto, 0)
+    jo_add(h, p, j_int(-1), j_ref(s), 0)
+    jo_setflag(h, p, F_PROTO)
+    return s
+}
+
+// Place * 16 + attributes, or -1.
+fn sh_find(h: [i64], s: i64, key: i64) -> i64 {
+    let count = h[s + S_COUNT] >> 3
+    let d = h[s + S_DESC] >> 3
+    if count > 8 { return sh_find_hash(h, d, count, key) }
+    let p = (h[d + D_PAIRS] >> 3) + 1
+    let end = p + count * 2
+    let mut i = p
+    while i < end {
+        if h[i] == key { return ((i - p) >> 1) * 16 + (h[i + 1] >> 3) }
+        i = i + 2
+    }
+    return -1
+}
+fn sh_mix(k: i64) -> i64 { return ((k ^ (k >> 17)) * 40503) & 4611686018427387903 }
+fn sh_find_hash(h: [i64], d: i64, count: i64, key: i64) -> i64 {
+    let mut t = h[d + D_HASH] >> 3
+    if t == 0 { t = sh_hash_all(h, d) }
+    let mask = (h[t] >> 8) - 2
+    let p = (h[d + D_PAIRS] >> 3) + 1
+    let x = (key & 1152921504606846975)
+    let mut i = (((x ^ (x >> 23)) & 68719476735) * 40503 >> 8) & mask
+    while true {
+        let e = h[t + 1 + i]
+        if e == 0 { return -1 }
+        let q = e - 1
+        if q < count { if h[p + q * 2] == key { return q * 16 + (h[p + q * 2 + 1] >> 3) } }
+        i = (i + 1) & mask
+    }
+    return -1
+}
+fn sh_hash_all(h: [i64], d: i64) -> i64 {
+    let used = h[d + D_USED] >> 3
+    let mut size = 32
+    while size < used * 3 { size = size * 2 }
+    let t = j_alloc(h, size + 1, T_RAW)
+    h[d + D_HASH] = j_ref(t)
+    let p = (h[d + D_PAIRS] >> 3) + 1
+    let mut i = 0
+    while i < used { if h[p + i * 2] != 0 { sh_hash_put(h, t, h[p + i * 2], i) }  i = i + 1 }
+    return t
+}
+fn sh_hash_put(h: [i64], t: i64, key: i64, q: i64) {
+    let mask = (h[t] >> 8) - 2
+    let x = (key & 1152921504606846975)
+    let mut i = (((x ^ (x >> 23)) & 68719476735) * 40503 >> 8) & mask
+    while h[t + 1 + i] != 0 { i = (i + 1) & mask }
+    h[t + 1 + i] = q + 1
+}
+fn sh_desc_add(h: [i64], d: i64, key: i64, attrs: i64) {
+    let used = h[d + D_USED] >> 3
+    let mut p = h[d + D_PAIRS] >> 3
+    if used * 2 + 1 >= (h[p] >> 8) {
+        let q = j_alloc(h, used * 4 + 9, T_VALS)
+        let mut i = 1
+        while i <= used * 2 { h[q + i] = h[p + i]  i = i + 1 }
+        h[d + D_PAIRS] = j_ref(q)
+        p = q
+    }
+    h[p + 1 + used * 2] = key
+    h[p + 2 + used * 2] = attrs * 8
+    h[d + D_USED] = (used + 1) * 8
+    let t = h[d + D_HASH] >> 3
+    if t != 0 {
+        if (used + 1) * 2 > (h[t] >> 8) { sh_hash_all(h, d) } else { sh_hash_put(h, t, key, used) }
+    }
+}
+fn sh_desc_copy(h: [i64], d: i64, count: i64) -> i64 {
+    let e = sh_desc(h, count + 4)
+    let p = h[d + D_PAIRS] >> 3
+    let q = h[e + D_PAIRS] >> 3
+    let mut i = 1
+    while i <= count * 2 { h[q + i] = h[p + i]  i = i + 1 }
+    h[e + D_USED] = count * 8
+    return e
+}
+// A form of its own, which may be changed in place. Never remembered by code.
+fn sh_own(h: [i64], o: i64) -> i64 {
+    let s = h[o + O_SHAPE] >> 3
+    if (h[s + S_FLAGS] & 8) != 0 { return s }
+    let count = h[s + S_COUNT] >> 3
+    let n = sh_new(h, sh_desc_copy(h, h[s + S_DESC] >> 3, count), count, h[s + S_PROTO], 1)
+    h[o + O_SHAPE] = j_ref(n)
+    return n
+}
+// The form after adding a property.
+fn sh_add(h: [i64], o: i64, key: i64, attrs: i64) {
+    let s = h[o + O_SHAPE] >> 3
+    let count = h[s + S_COUNT] >> 3
+    if (h[s + S_FLAGS] & 8) != 0 {
+        sh_desc_add(h, h[s + S_DESC] >> 3, key, attrs)
+        h[s + S_COUNT] = (count + 1) * 8
+        return
+    }
+    let mut kids = h[s + S_KIDS] >> 3
+    let n = h[s + S_KIDN] >> 3
+    let mut i = 0
+    while i < n {
+        if h[kids + 1 + i * 3] == key and h[kids + 2 + i * 3] == attrs * 8 { h[o + O_SHAPE] = h[kids + 3 + i * 3]  return }
+        i = i + 1
+    }
+    if n >= 48 or count >= 512 {
+        let u = sh_own(h, o)
+        sh_desc_add(h, h[u + S_DESC] >> 3, key, attrs)
+        h[u + S_COUNT] = (count + 1) * 8
+        return
+    }
+    let mut d = h[s + S_DESC] >> 3
+    if (h[d + D_USED] >> 3) != count { d = sh_desc_copy(h, d, count) }
+    sh_desc_add(h, d, key, attrs)
+    let c = sh_new(h, d, count + 1, h[s + S_PROTO], 0)
+    if kids == 0 or n * 3 + 4 > (h[kids] >> 8) {
+        let m = j_alloc(h, n * 6 + 4, T_VALS)
+        let mut k = 1
+        while k <= n * 3 { h[m + k] = h[kids + k]  k = k + 1 }
+        h[s + S_KIDS] = j_ref(m)
+        kids = m
+    }
+    h[kids + 1 + n * 3] = key
+    h[kids + 2 + n * 3] = attrs * 8
+    h[kids + 3 + n * 3] = j_ref(c)
+    h[s + S_KIDN] = (n + 1) * 8
+    h[o + O_SHAPE] = j_ref(c)
+}
+
+// --- objects -----------------------------------------------------------------
+// The slots word names the word BEFORE slot 0: the head of a separate block, or
+// a place inside the object itself (then it is a plain count, not a block).
+
+// extra: own fields after the fixed six. room: slots inside the block.
+fn jo_make(h: [i64], class: i64, shape: i64, extra: i64, room: i64) -> i64 {
+    let o = j_alloc(h, 6 + extra + room, T_OBJ)
+    h[o + 1] = class * 8
+    h[o + 2] = shape * 8 + 5
+    h[o + 3] = (o + 5 + extra) * 8
+    return o
+}
+fn jo_new(h: [i64], proto: i64) -> i64 { return jo_make(h, C_OBJECT, sh_root(h, proto), 0, 4) }
+
+fn jo_class(h: [i64], o: i64) -> i64 { return (h[o + 1] >> 3) & 255 }
+fn jo_flag(h: [i64], o: i64, f: i64) -> bool { return ((h[o + 1] >> 3) & f) != 0 }
+fn jo_setflag(h: [i64], o: i64, f: i64) { h[o + 1] = h[o + 1] | (f * 8) }
+fn jo_proto(h: [i64], o: i64) -> i64 { return h[(h[o + 2] >> 3) + S_PROTO] }
+fn jo_count(h: [i64], o: i64) -> i64 { return h[(h[o + 2] >> 3) + S_COUNT] >> 3 }
+fn jo_slot(h: [i64], o: i64, i: i64) -> i64 { return h[(h[o + 3] >> 3) + 1 + i] }
+
+// Adds a property that is known not to exist. With A_ACC v is a pair block.
+fn jo_add(h: [i64], o: i64, key: i64, v: i64, attrs: i64) {
+    let count = h[(h[o + 2] >> 3) + S_COUNT] >> 3
+    let s = h[o + 3]
+    let from = s >> 3
+    let room = if (s & 7) == 5 { (h[from] >> 8) - 1 } else { o + (h[o] >> 8) - from - 1 }
+    if count >= room {
+        let m = j_alloc(h, max(8, count * 2 + 1), T_VALS)
+        let mut i = 1
+        while i <= count { h[m + i] = h[from + i]  i = i + 1 }
+        h[o + 3] = m * 8 + 5
+    }
+    sh_add(h, o, key, attrs)
+    h[(h[o + 3] >> 3) + 1 + count] = v
+    if (h[o + 1] & 32768) != 0 { h[H_EPOCH] = h[H_EPOCH] + 1 }
+}
+fn jo_pair(h: [i64], get: i64, set: i64) -> i64 {
+    let p = j_alloc(h, 3, T_VALS)
+    h[p + 1] = get
+    h[p + 2] = set
+    return p * 8 + 5
+}
+
+// Elements: [head, values...]; HOLE where there is nothing.
+fn je_room(h: [i64], o: i64) -> i64 {
+    let e = h[o + 4]
+    if e == 0 { return 0 }
+    return (h[e >> 3] >> 8) - 1
+}
+fn je_get(h: [i64], o: i64, i: i64) -> i64 {
+    let e = h[o + 4] >> 3
+    if e == 0 or i < 0 or i >= (h[e] >> 8) - 1 { return HOLE }
+    let v = h[e + 1 + i]
+    if v == 0 { return HOLE }
+    return v
+}
+// Makes room for `want` elements. false: too sparse, keep it among the properties.
+fn je_grow(h: [i64], o: i64, want: i64) -> bool {
+    let e = h[o + 4] >> 3
+    let room = if e == 0 { 0 } else { (h[e] >> 8) - 1 }
+    if want <= room { return true }
+    if want > 5000 and want > room * 4 + 5000 { return false }
+    if want > 67108864 { return false }
+    let m = j_alloc(h, max(want + 1, min(room * 2, room + 1048576) + 5), T_VALS)
+    let mut i = 1
+    while i <= room { h[m + i] = h[e + i]  i = i + 1 }
+    h[o + 4] = m * 8 + 5
+    return true
+}
+
+fn ja_new(h: [i64], room: i64) -> i64 {
+    let o = jo_make(h, C_ARRAY, h[H_ARRSHAPE] >> 3, 0, 0)
+    if room > 0 { h[o + 4] = j_alloc(h, room + 1, T_VALS) * 8 + 5 }
+    return o
+}
+fn ja_push(h: [i64], o: i64, v: i64) {
+    let n = h[o + 5] >> 3
+    let e = h[o + 4] >> 3
+    if e == 0 or n + 1 >= (h[e] >> 8) { je_grow(h, o, n + 1) }
+    h[(h[o + 4] >> 3) + 1 + n] = v
+    h[o + 5] = (n + 1) * 8
+}

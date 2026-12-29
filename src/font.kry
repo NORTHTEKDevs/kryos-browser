@@ -1,0 +1,437 @@
+// Reads TrueType fonts and turns letters into smooth shapes. No capabilities.
+
+struct Font { b: [i64], upem: i64, long: bool, cmap: i64, kind: i64, glyf: i64, loca: i64, hmtx: i64, wide: i64, count: i64, asc: f64, desc: f64 }
+struct Glyph { w: i64, h: i64, left: i64, top: i64, cov: [i64] }
+struct Fonts { list: [Font], glyphs: [Glyph], seen: map<i64, i64>, wides: map<i64, i64> }
+struct Shape { seg: [f64], steps: i64 }
+
+fn f_u8(b: [i64], i: i64) -> i64 {
+    if i < 0 or i >= len(b) { return 0 }
+    return b[i]
+}
+fn f_u16(b: [i64], i: i64) -> i64 {
+    if i < 0 or i + 1 >= len(b) { return 0 }
+    return (b[i] << 8) | b[i + 1]
+}
+fn f_i16(b: [i64], i: i64) -> i64 {
+    let v = f_u16(b, i)
+    if v >= 32768 { return v - 65536 }
+    return v
+}
+fn f_u32(b: [i64], i: i64) -> i64 { return (f_u16(b, i) << 16) | f_u16(b, i + 2) }
+
+fn f_table(b: [i64], tag: i64) -> i64 {
+    let n = f_u16(b, 4)
+    let mut i = 0
+    while i < n {
+        if f_u32(b, 12 + i * 16) == tag { return f_u32(b, 12 + i * 16 + 8) }
+        i = i + 1
+    }
+    return 0
+}
+
+fn font_read(b: [i64]) -> Font {
+    let head = f_table(b, 1751474532)
+    let hhea = f_table(b, 1751672161)
+    let maxp = f_table(b, 1835104368)
+    let cm = f_table(b, 1668112752)
+    let mut at = 0
+    let mut kind = 0
+    let n = f_u16(b, cm + 2)
+    let mut i = 0
+    while i < n {
+        let o = cm + f_u32(b, cm + 4 + i * 8 + 4)
+        let k = f_u16(b, o)
+        if (k == 4 or k == 12) and k > kind { kind = k  at = o }
+        i = i + 1
+    }
+    let mut upem = f_u16(b, head + 18)
+    if upem == 0 { upem = 1000 }
+    let u = upem as f64
+    return Font {
+        b: b, upem: upem, long: f_u16(b, head + 50) != 0, cmap: at, kind: kind,
+        glyf: f_table(b, 1735162214), loca: f_table(b, 1819239265), hmtx: f_table(b, 1752003704),
+        wide: f_u16(b, hhea + 34), count: f_u16(b, maxp + 4),
+        asc: (f_i16(b, hhea + 4) as f64) / u, desc: ((0 - f_i16(b, hhea + 6)) as f64) / u
+    }
+}
+
+fn font_glyph(f: Font, c: i64) -> i64 {
+    let b = f.b
+    let o = f.cmap
+    if f.kind == 12 {
+        let mut lo = 0
+        let mut hi = f_u32(b, o + 12) - 1
+        while lo <= hi {
+            let m = (lo + hi) / 2
+            let g = o + 16 + m * 12
+            if c < f_u32(b, g) { hi = m - 1 }
+            elif c > f_u32(b, g + 4) { lo = m + 1 }
+            else { return f_u32(b, g + 8) + c - f_u32(b, g) }
+        }
+        return 0
+    }
+    if f.kind != 4 or c > 65535 { return 0 }
+    let n2 = f_u16(b, o + 6)
+    let mut i = 0
+    while i < n2 {
+        let end = f_u16(b, o + 14 + i)
+        if c <= end {
+            let start = f_u16(b, o + 16 + n2 + i)
+            if c < start { return 0 }
+            let delta = f_u16(b, o + 16 + n2 * 2 + i)
+            let ra = o + 16 + n2 * 3 + i
+            let r = f_u16(b, ra)
+            if r == 0 { return (c + delta) & 65535 }
+            let g = f_u16(b, ra + r + (c - start) * 2)
+            if g == 0 { return 0 }
+            return (g + delta) & 65535
+        }
+        i = i + 2
+    }
+    return 0
+}
+
+fn font_advance(f: Font, g: i64) -> f64 {
+    if f.wide == 0 { return 0.5 }
+    let i = min(g, f.wide - 1)
+    return (f_u16(f.b, f.hmtx + i * 4) as f64) / (f.upem as f64)
+}
+
+fn f_line(s: Shape, x0: f64, y0: f64, x1: f64, y1: f64) {
+    s.seg = push(s.seg, x0)
+    s.seg = push(s.seg, y0)
+    s.seg = push(s.seg, x1)
+    s.seg = push(s.seg, y1)
+}
+
+fn f_curve(s: Shape, x0: f64, y0: f64, cx: f64, cy: f64, x1: f64, y1: f64) {
+    let mut px = x0
+    let mut py = y0
+    let mut i = 1
+    while i <= s.steps {
+        let t = (i as f64) / (s.steps as f64)
+        let q = 1.0 - t
+        let x = q * q * x0 + 2.0 * q * t * cx + t * t * x1
+        let y = q * q * y0 + 2.0 * q * t * cy + t * t * y1
+        f_line(s, px, py, x, y)
+        px = x
+        py = y
+        i = i + 1
+    }
+}
+
+// m: a, b, c, d, dx, dy. Parts of parts are followed five levels deep.
+fn f_outline(f: Font, g: i64, m: [f64], s: Shape, depth: i64) {
+    if g < 0 or g >= f.count or depth > 5 { return }
+    let b = f.b
+    let mut a = 0
+    let mut z = 0
+    if f.long {
+        a = f_u32(b, f.loca + g * 4)
+        z = f_u32(b, f.loca + g * 4 + 4)
+    } else {
+        a = f_u16(b, f.loca + g * 2) * 2
+        z = f_u16(b, f.loca + g * 2 + 2) * 2
+    }
+    if z <= a { return }
+    let o = f.glyf + a
+    let nc = f_i16(b, o)
+    let mut p = o + 10
+    if nc < 0 {
+        let mut more = true
+        let mut parts = 0
+        while more and parts < 32 {
+            let fl = f_u16(b, p)
+            let child = f_u16(b, p + 2)
+            p = p + 4
+            let mut dx = 0.0
+            let mut dy = 0.0
+            if (fl & 1) != 0 {
+                dx = f_i16(b, p) as f64
+                dy = f_i16(b, p + 2) as f64
+                p = p + 4
+            } else {
+                let mut q = f_u8(b, p)
+                let mut r = f_u8(b, p + 1)
+                if q > 127 { q = q - 256 }
+                if r > 127 { r = r - 256 }
+                dx = q as f64
+                dy = r as f64
+                p = p + 2
+            }
+            let mut xa = 1.0
+            let mut xb = 0.0
+            let mut xc = 0.0
+            let mut xd = 1.0
+            if (fl & 8) != 0 {
+                xa = (f_i16(b, p) as f64) / 16384.0
+                xd = xa
+                p = p + 2
+            } elif (fl & 64) != 0 {
+                xa = (f_i16(b, p) as f64) / 16384.0
+                xd = (f_i16(b, p + 2) as f64) / 16384.0
+                p = p + 4
+            } elif (fl & 128) != 0 {
+                xa = (f_i16(b, p) as f64) / 16384.0
+                xb = (f_i16(b, p + 2) as f64) / 16384.0
+                xc = (f_i16(b, p + 4) as f64) / 16384.0
+                xd = (f_i16(b, p + 6) as f64) / 16384.0
+                p = p + 8
+            }
+            let t: [f64] = [
+                m[0] * xa + m[2] * xb, m[1] * xa + m[3] * xb,
+                m[0] * xc + m[2] * xd, m[1] * xc + m[3] * xd,
+                m[0] * dx + m[2] * dy + m[4], m[1] * dx + m[3] * dy + m[5]
+            ]
+            f_outline(f, child, t, s, depth + 1)
+            more = (fl & 32) != 0
+            parts = parts + 1
+        }
+        return
+    }
+    if nc == 0 or nc > 400 { return }
+    let points = f_u16(b, p + nc * 2 - 2) + 1
+    if points > 8000 { return }
+    let ends = p
+    p = p + nc * 2
+    p = p + 2 + f_u16(b, p)
+    let mut fl: [i64] = []
+    while len(fl) < points {
+        let v = f_u8(b, p)
+        p = p + 1
+        fl = push(fl, v)
+        if (v & 8) != 0 {
+            let mut r = f_u8(b, p)
+            p = p + 1
+            while r > 0 and len(fl) < points { fl = push(fl, v)  r = r - 1 }
+        }
+    }
+    let mut xs: [i64] = []
+    let mut v = 0
+    let mut i = 0
+    while i < points {
+        if (fl[i] & 2) != 0 {
+            let d = f_u8(b, p)
+            p = p + 1
+            if (fl[i] & 16) != 0 { v = v + d } else { v = v - d }
+        } elif (fl[i] & 16) == 0 {
+            v = v + f_i16(b, p)
+            p = p + 2
+        }
+        xs = push(xs, v)
+        i = i + 1
+    }
+    let mut px: [f64] = []
+    let mut py: [f64] = []
+    v = 0
+    i = 0
+    while i < points {
+        if (fl[i] & 4) != 0 {
+            let d = f_u8(b, p)
+            p = p + 1
+            if (fl[i] & 32) != 0 { v = v + d } else { v = v - d }
+        } elif (fl[i] & 32) == 0 {
+            v = v + f_i16(b, p)
+            p = p + 2
+        }
+        let x = xs[i] as f64
+        let y = v as f64
+        px = push(px, m[0] * x + m[2] * y + m[4])
+        py = push(py, m[1] * x + m[3] * y + m[5])
+        i = i + 1
+    }
+    let mut c = 0
+    let mut first = 0
+    while c < nc {
+        let last = f_u16(b, ends + c * 2)
+        if last >= points { return }
+        let n = last - first + 1
+        if n >= 2 {
+            // start on the curve: at a real point, or halfway between two handles
+            let mut sx = px[first]
+            let mut sy = py[first]
+            if (fl[first] & 1) == 0 {
+                if (fl[last] & 1) != 0 { sx = px[last]  sy = py[last] }
+                else { sx = (px[first] + px[last]) / 2.0  sy = (py[first] + py[last]) / 2.0 }
+            }
+            let mut x = sx
+            let mut y = sy
+            let mut hx = 0.0
+            let mut hy = 0.0
+            let mut held = false
+            let mut k = 0
+            while k < n {
+                let j = first + k
+                if (fl[j] & 1) != 0 {
+                    if held { f_curve(s, x, y, hx, hy, px[j], py[j]) } else { f_line(s, x, y, px[j], py[j]) }
+                    x = px[j]
+                    y = py[j]
+                    held = false
+                } else {
+                    if held {
+                        let mx = (hx + px[j]) / 2.0
+                        let my = (hy + py[j]) / 2.0
+                        f_curve(s, x, y, hx, hy, mx, my)
+                        x = mx
+                        y = my
+                    }
+                    hx = px[j]
+                    hy = py[j]
+                    held = true
+                }
+                k = k + 1
+            }
+            if held { f_curve(s, x, y, hx, hy, sx, sy) } else { f_line(s, x, y, sx, sy) }
+        }
+        first = last + 1
+        c = c + 1
+    }
+}
+
+// Adds one edge to the running-sum picture: exact area per pixel.
+fn f_edge(a: [f64], w: i64, h: i64, ax: f64, ay: f64, bx: f64, by: f64) {
+    if ay == by { return }
+    let mut dir = 1.0
+    let mut x0 = ax
+    let mut y0 = ay
+    let mut x1 = bx
+    let mut y1 = by
+    if ay > by { dir = -1.0  x0 = bx  y0 = by  x1 = ax  y1 = ay }
+    let slope = (x1 - x0) / (y1 - y0)
+    let mut x = x0
+    let mut y = y0 as i64
+    while y < h and (y as f64) < y1 {
+        let top = y as f64
+        let dy = min(top + 1.0, y1) - max(top, y0)
+        let xn = x + slope * dy
+        let d = dy * dir
+        let l = min(x, xn)
+        let r = max(x, xn)
+        let li = l as i64
+        let lf = li as f64
+        let mut ri = r as i64
+        if (ri as f64) < r { ri = ri + 1 }
+        let o = y * w + li
+        if ri <= li + 1 {
+            let m = 0.5 * (x + xn) - lf
+            a[o] = a[o] + d - d * m
+            a[o + 1] = a[o + 1] + d * m
+        } else {
+            let s = 1.0 / (r - l)
+            let f0 = l - lf
+            let a0 = 0.5 * s * (1.0 - f0) * (1.0 - f0)
+            let f1 = r - (ri as f64) + 1.0
+            let am = 0.5 * s * f1 * f1
+            let n = ri - li
+            a[o] = a[o] + d * a0
+            if n == 2 {
+                a[o + 1] = a[o + 1] + d * (1.0 - a0 - am)
+            } else {
+                let a1 = s * (1.5 - f0)
+                a[o + 1] = a[o + 1] + d * (a1 - a0)
+                let mut k = 2
+                while k < n - 1 { a[o + k] = a[o + k] + d * s  k = k + 1 }
+                let a2 = a1 + ((n - 3) as f64) * s
+                a[o + n - 1] = a[o + n - 1] + d * (1.0 - a2 - am)
+            }
+            a[o + n] = a[o + n] + d * am
+        }
+        x = xn
+        y = y + 1
+    }
+}
+
+fn font_draw(f: Font, g: i64, size: f64, tilt: bool) -> Glyph {
+    let k = size / (f.upem as f64)
+    let mut steps = 4
+    if size > 30.0 { steps = 8 }
+    let s = Shape { seg: [], steps: steps }
+    let mut lean = 0.0
+    if tilt { lean = k * 0.2 }
+    let m: [f64] = [k, 0.0, lean, 0.0 - k, 0.0, 0.0]
+    f_outline(f, g, m, s, 0)
+    let q = s.seg
+    let n = len(q)
+    if n == 0 { return Glyph { w: 0, h: 0, left: 0, top: 0, cov: [] } }
+    let mut x0 = q[0]
+    let mut x1 = q[0]
+    let mut y0 = q[1]
+    let mut y1 = q[1]
+    let mut i = 0
+    while i < n {
+        x0 = min(x0, q[i])
+        x1 = max(x1, q[i])
+        y0 = min(y0, q[i + 1])
+        y1 = max(y1, q[i + 1])
+        i = i + 2
+    }
+    let left = ((x0 + 10000.0) as i64) - 10000
+    let top = ((y0 + 10000.0) as i64) - 10000
+    let w = ((x1 + 10000.0) as i64) - 10000 - left + 3
+    let h = ((y1 + 10000.0) as i64) - 10000 - top + 1
+    if w > 600 or h > 600 { return Glyph { w: 0, h: 0, left: 0, top: 0, cov: [] } }
+    let mut a: [f64] = []
+    i = 0
+    while i < w * h + 2 { a = push(a, 0.0)  i = i + 1 }
+    let lx = left as f64
+    let ty = top as f64
+    i = 0
+    while i < n {
+        f_edge(a, w, h, q[i] - lx, q[i + 1] - ty, q[i + 2] - lx, q[i + 3] - ty)
+        i = i + 4
+    }
+    let mut cov: [i64] = []
+    let mut run = 0.0
+    i = 0
+    while i < w * h {
+        if i % w == 0 { run = 0.0 }
+        run = run + a[i]
+        let v = abs(run)
+        cov = push(cov, min(255, (v * 255.0 + 0.5) as i64))
+        i = i + 1
+    }
+    return Glyph { w: w, h: h, left: left, top: top, cov: cov }
+}
+
+// --- the set of fonts: 0 text, 1 bold, 2 fallback for other scripts ---------
+
+fn fonts_new(list: [Font]) -> Fonts {
+    let a: map<i64, i64> = {}
+    let b: map<i64, i64> = {}
+    return Fonts { list: list, glyphs: [], seen: a, wides: b }
+}
+
+// face: 1 bold, 2 slanted, 3 both
+// font * 65536 + glyph
+fn fonts_find(fs: Fonts, face: i64, c: i64) -> i64 {
+    let bold = (face & 1) != 0
+    let mut key = c * 2
+    if bold { key = key + 1 }
+    if contains(fs.wides, key) { return fs.wides[key] }
+    let mut use_font = 0
+    if bold { use_font = 1 }
+    let mut g = font_glyph(fs.list[use_font], c)
+    if g == 0 and len(fs.list) > 2 {
+        g = font_glyph(fs.list[2], c)
+        if g != 0 { use_font = 2 }
+    }
+    let r = use_font * 65536 + g
+    fs.wides[key] = r
+    return r
+}
+
+fn fonts_width(fs: Fonts, face: i64, c: i64, size: f64) -> f64 {
+    let r = fonts_find(fs, face, c)
+    return font_advance(fs.list[r / 65536], r & 65535) * size
+}
+
+fn fonts_glyph(fs: Fonts, face: i64, c: i64, size: f64) -> i64 {
+    let r = fonts_find(fs, face, c)
+    let key = (r * 65536 + ((size * 16.0) as i64)) * 2 + ((face >> 1) & 1)
+    if contains(fs.seen, key) { return fs.seen[key] }
+    let i = len(fs.glyphs)
+    fs.glyphs = push(fs.glyphs, font_draw(fs.list[r / 65536], r & 65535, size, (face & 2) != 0))
+    fs.seen[key] = i
+    return i
+}
