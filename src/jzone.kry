@@ -1,0 +1,149 @@
+// The computer's time zone as a table for jdate, 1970 to 2500. The only file of
+// the script engine that asks Windows anything; the host calls it once and hands
+// the result over.
+use std::ffi::{open, sym, call1, call3, read_i16, read_i32}
+use jdate
+
+extern {
+    fn kryos_ffi_calln(f: i64, argv: i64, argc: i64) -> i64
+}
+
+// SYSTEMTIME rule at p (year 0: "the n-th weekday of the month") in year y:
+// local milliseconds, or -1 without a rule.
+@capabilities(ffi, compute)
+fn jz_rule(p: i64, y: i64) -> i64 {
+    let fixed = read_i16(p) & 65535
+    let month = read_i16(p + 2) & 65535
+    let wday = read_i16(p + 4) & 65535
+    let week = read_i16(p + 6) & 65535
+    let hour = read_i16(p + 8) & 65535
+    let minute = read_i16(p + 10) & 65535
+    let second = read_i16(p + 12) & 65535
+    let ms = read_i16(p + 14) & 65535
+    if month < 1 or month > 12 { return -1 }
+    let first = jd_year_start(y) + jd_month_start(month - 1, jd_leap(y))
+    let mut day = week
+    if fixed == 0 {
+        day = jz_nth(y, month, wday, week) - first + 1
+    }
+    return (first + day - 1) * 86400000 + hour * 3600000 + minute * 60000 + second * 1000 + ms
+}
+// Days since 1970 of the n-th (5: last) weekday of a month.
+fn jz_nth(y: i64, month: i64, wday: i64, n: i64) -> i64 {
+    let leap = jd_leap(y)
+    let first = jd_year_start(y) + jd_month_start(month - 1, leap)
+    let after = if month == 12 { jd_year_start(y + 1) } else { jd_year_start(y) + jd_month_start(month, leap) }
+    let mut d = first + (wday - (first + 4) % 7 + 7) % 7 + (n - 1) * 7
+    while d >= after { d = d - 7 }
+    return d
+}
+
+// Long and short names as other browsers show them, by the Windows key.
+fn jz_names(key: str) -> [str] {
+    if key == "Alaskan Standard Time" { return ["Alaska Standard Time", "Alaska Daylight Time", "AKST", "AKDT"] }
+    if key == "Pacific Standard Time" { return ["Pacific Standard Time", "Pacific Daylight Time", "PST", "PDT"] }
+    if key == "Mountain Standard Time" or key == "US Mountain Standard Time" { return ["Mountain Standard Time", "Mountain Daylight Time", "MST", "MDT"] }
+    if key == "Central Standard Time" { return ["Central Standard Time", "Central Daylight Time", "CST", "CDT"] }
+    if key == "Eastern Standard Time" or key == "US Eastern Standard Time" { return ["Eastern Standard Time", "Eastern Daylight Time", "EST", "EDT"] }
+    if key == "Atlantic Standard Time" { return ["Atlantic Standard Time", "Atlantic Daylight Time", "AST", "ADT"] }
+    if key == "Hawaiian Standard Time" { return ["Hawaii-Aleutian Standard Time", "Hawaii-Aleutian Daylight Time", "HST", "HDT"] }
+    if key == "UTC" { return ["Coordinated Universal Time", "Coordinated Universal Time", "UTC", "UTC"] }
+    if key == "GMT Standard Time" { return ["Greenwich Mean Time", "British Summer Time", "", ""] }
+    if key == "W. Europe Standard Time" or key == "Romance Standard Time" or key == "Central Europe Standard Time" or key == "Central European Standard Time" { return ["Central European Standard Time", "Central European Summer Time", "", ""] }
+    if key == "GTB Standard Time" or key == "FLE Standard Time" or key == "E. Europe Standard Time" { return ["Eastern European Standard Time", "Eastern European Summer Time", "", ""] }
+    if key == "India Standard Time" { return ["India Standard Time", "India Standard Time", "", ""] }
+    if key == "China Standard Time" { return ["China Standard Time", "China Daylight Time", "", ""] }
+    if key == "Tokyo Standard Time" { return ["Japan Standard Time", "Japan Daylight Time", "", ""] }
+    if key == "Korea Standard Time" { return ["Korean Standard Time", "Korean Daylight Time", "", ""] }
+    if key == "AUS Eastern Standard Time" { return ["Australian Eastern Standard Time", "Australian Eastern Daylight Time", "", ""] }
+    return []
+}
+@capabilities(ffi, compute)
+fn jz_wide(p: i64, most: i64) -> str {
+    let mut s = ""
+    let mut i = 0
+    while i < most {
+        let c = read_i16(p + i * 2) & 65535
+        if c == 0 { break }
+        if c < 55296 or c >= 57344 { s = s + char_from(c) }
+        i = i + 1
+    }
+    return s
+}
+fn jz_us(key: str) -> bool {
+    return key == "Alaskan Standard Time" or key == "Pacific Standard Time" or key == "Mountain Standard Time" or key == "Central Standard Time" or key == "Eastern Standard Time"
+}
+
+@capabilities(all)
+fn jz_local() -> JZone {
+    let kernel = open("kernel32.dll")
+    let info = alloc(440)
+    let year = alloc(180)
+    let got = call1(sym(kernel, "GetDynamicTimeZoneInformation"), info) & 4294967295
+    if got == 4294967295 {
+        free_bytes(info, 440)
+        free_bytes(year, 180)
+        return jd_utc_zone()
+    }
+    let key = jz_wide(info + 172, 128)
+    let mut names = jz_names(key)
+    if len(names) == 0 { names = [jz_wide(info + 4, 32), jz_wide(info + 88, 32), "", ""] }
+    let at: [i64] = []
+    let off: [i64] = []
+    let dst: [i64] = []
+    let mut off0 = 0 - read_i32(info)
+    let ask = sym(kernel, "GetTimeZoneInformationForYear")
+    let mut y = 1970
+    while y < 2500 {
+        if (call3(ask, y, info, year) & 4294967295) == 0 { y = y + 1  continue }
+        let bias = read_i32(year)
+        let std_bias = read_i32(year + 84)
+        let day_bias = read_i32(year + 168)
+        let mut std = 0 - (bias + std_bias)
+        let mut summer = 0 - (bias + day_bias)
+        let mut start = jz_rule(year + 152, y)
+        let mut end = jz_rule(year + 68, y)
+        // the registry has no rules before 2006: the United States had these
+        if y < 2007 and jz_us(key) {
+            start = (if y >= 1987 { jz_nth(y, 4, 0, 1) } else { jz_nth(y, 4, 0, 5) }) * 86400000 + 7200000
+            end = jz_nth(y, 10, 0, 5) * 86400000 + 7200000
+        }
+        // the United States saved energy in 1974 and 1975
+        if jz_us(key) and y == 1974 { start = jz_nth(y, 1, 0, 1) * 86400000 + 7200000 }
+        if jz_us(key) and y == 1975 { start = jz_nth(y, 2, 0, 5) * 86400000 + 7200000 }
+        // Anchorage was an hour further west until the autumn of 1983
+        let mut old = 0
+        if key == "Alaskan Standard Time" and y <= 1983 {
+            old = 2
+            summer = summer - 60
+            if y < 1983 { std = std - 60 }
+        }
+        if y == 1970 {
+            off0 = std
+            if old != 0 { push(at, 0 - 8000000000000000)  push(off, std)  push(dst, old) }
+            // south of the equator the year starts in summer
+            if start >= 0 and end >= 0 and end < start { off0 = summer }
+        }
+        if start >= 0 and end >= 0 {
+            let a = start - std * 60000
+            let b = end - summer * 60000
+            if a < b {
+                push(at, a)  push(off, summer)  push(dst, 1 + old)
+                push(at, b)  push(off, std)  push(dst, old)
+                // from the end of November 1983 the new offset has its own name
+                if y == 1983 { push(at, 439030800000)  push(off, std)  push(dst, 0) }
+            } else {
+                push(at, b)  push(off, std)  push(dst, old)
+                push(at, a)  push(off, summer)  push(dst, 1 + old)
+            }
+        } else {
+            // a year without summer time, maybe with a new offset
+            let t = jd_year_start(y) * 86400000 - std * 60000
+            push(at, t)  push(off, std)  push(dst, old)
+        }
+        y = y + 1
+    }
+    free_bytes(info, 440)
+    free_bytes(year, 180)
+    return JZone { at: at, off: off, dst: dst, off0: off0, std: names[0], day: names[1], std_short: names[2], day_short: names[3] }
+}

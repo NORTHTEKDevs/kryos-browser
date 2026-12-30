@@ -1,6 +1,6 @@
 #!/bin/sh
 # look.sh [main file] [files...]: copies the engine into a work folder and lists errors with their lines
-r="$(cd "$(dirname "$0")/../.." && pwd)"; m="${1:-run_main}"; d="$HOME/kryos-tools/work/js/look"
+r="$(cd "$(dirname "$0")/../.." && pwd)"; m="${1:-run_main}"; d="$r/out/js/look"
 mkdir -p "$d/src" && rm -f "$d"/src/*.kry && cp "$r"/src/j*.kry "$r/src/raw.kry" "$r/test/js/jtest.kry" "$d/src/" && cp "$r/test/js/$m.kry" "$d/src/main.kry" && python "$r/tools/names.py" "$d" || exit 1
 [ -n "$1" ] && shift; [ -n "$1" ] || set -- jcode jrun jbase main
 cd "$d/src"

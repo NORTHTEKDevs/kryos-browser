@@ -1,0 +1,716 @@
+// Dates as ECMAScript counts them: milliseconds since 1970 in a double.
+// The time zone is handed in as a table (jzone.kry makes it from Windows).
+use js
+use juni
+use jnum
+
+// at[i]: from this moment (UTC ms) on, the offset is off[i] minutes east of
+// Greenwich, and dst[i] says whether it is summer time. off0 holds before at[0].
+struct JZone {
+    at: [i64],
+    off: [i64],
+    dst: [i64],
+    off0: i64,
+    std: str,         // "Alaska Standard Time"
+    day: str,         // "Alaska Daylight Time"
+    std_short: str,   // "AKST", or "" for GMT-9
+    day_short: str,
+}
+
+fn jd_utc_zone() -> JZone {
+    return JZone { at: [], off: [], dst: [], off0: 0, std: "Coordinated Universal Time", day: "Coordinated Universal Time", std_short: "UTC", day_short: "UTC" }
+}
+
+// --- days and times -----------------------------------------------------------
+
+fn jd_nan() -> f64 { return jn_nan() }
+// whole days since 1970 before the moment
+fn jd_days(t: f64) -> i64 { return jn_floor(t / 86400000.0) as i64 }
+fn jd_msday(t: f64) -> i64 { let r = (t - jn_floor(t / 86400000.0) * 86400000.0) as i64  return r }
+// days since 1970 of the first of January of year y
+fn jd_year_start(y: i64) -> i64 {
+    return 365 * (y - 1970) + jd_fdiv(y - 1969, 4) - jd_fdiv(y - 1901, 100) + jd_fdiv(y - 1601, 400)
+}
+fn jd_fdiv(a: i64, b: i64) -> i64 {
+    let q = a / b
+    if a % b != 0 and (a < 0) != (b < 0) { return q - 1 }
+    return q
+}
+fn jd_leap(y: i64) -> bool { return y % 4 == 0 and (y % 100 != 0 or y % 400 == 0) }
+fn jd_month_start(m: i64, leap: bool) -> i64 {
+    let v = match m { 0 => 0  1 => 31  2 => 59  3 => 90  4 => 120  5 => 151  6 => 181  7 => 212  8 => 243  9 => 273  10 => 304  _ => 334 }
+    if leap and m >= 2 { return v + 1 }
+    return v
+}
+// [year, month 0..11, day 1..31, weekday 0 = Sunday, hour, minute, second, ms]
+fn jd_parts(t: f64) -> [i64] {
+    let d = jd_days(t)
+    let ms = jd_msday(t)
+    let mut y = 1970 + jd_fdiv(d * 400, 146097)
+    while jd_year_start(y) > d { y = y - 1 }
+    while jd_year_start(y + 1) <= d { y = y + 1 }
+    let in_year = d - jd_year_start(y)
+    let leap = jd_leap(y)
+    let mut m = 11
+    while jd_month_start(m, leap) > in_year { m = m - 1 }
+    let mut wd = (d + 4) % 7
+    if wd < 0 { wd = wd + 7 }
+    return [y, m, in_year - jd_month_start(m, leap) + 1, wd, ms / 3600000, (ms / 60000) % 60, (ms / 1000) % 60, ms % 1000]
+}
+// which: 0 year, 1 month, 2 date, 3 weekday, 4 hours, 5 minutes, 6 seconds, 7 ms
+fn jd_get(t: f64, which: i64) -> f64 {
+    if t != t { return t }
+    let p = jd_parts(t)
+    return p[which] as f64
+}
+
+fn jd_int(x: f64) -> f64 {
+    let v = jn_trunc(x)
+    if v == 0.0 { return 0.0 }
+    return v
+}
+fn jd_make_time(h: f64, m: f64, s: f64, ms: f64) -> f64 {
+    if not jn_finite(h) or not jn_finite(m) or not jn_finite(s) or not jn_finite(ms) { return jd_nan() }
+    return ((jd_int(h) * 3600000.0 + jd_int(m) * 60000.0) + jd_int(s) * 1000.0) + jd_int(ms)
+}
+fn jd_make_day(year: f64, month: f64, date: f64) -> f64 {
+    if not jn_finite(year) or not jn_finite(month) or not jn_finite(date) { return jd_nan() }
+    let y = jd_int(year)
+    let m = jd_int(month)
+    let dt = jd_int(date)
+    let ym = y + jn_floor(m / 12.0)
+    if jn_abs(ym) > 1000000.0 { return jd_nan() }
+    let mut mn = m % 12.0
+    if mn < 0.0 { mn = mn + 12.0 }
+    let yi = ym as i64
+    let day = jd_year_start(yi) + jd_month_start(mn as i64, jd_leap(yi))
+    return (day as f64) + dt - 1.0
+}
+fn jd_make_date(day: f64, time: f64) -> f64 {
+    if not jn_finite(day) or not jn_finite(time) { return jd_nan() }
+    let v = day * 86400000.0 + time
+    if not jn_finite(v) { return jd_nan() }
+    return v
+}
+fn jd_clip(t: f64) -> f64 {
+    if not jn_finite(t) or jn_abs(t) > 8640000000000000.0 { return jd_nan() }
+    return jd_int(t)
+}
+
+// --- local time ---------------------------------------------------------------
+
+// The entry of the table in force at t (a UTC moment); -1 before the first.
+fn jd_entry(z: JZone, moment: f64) -> i64 {
+    // the table ends in 2500, and the calendar repeats every 400 years
+    let mut t = moment
+    if t >= 16725225600000.0 { t = t - jn_floor((t - 4102444800000.0) / 12622780800000.0) * 12622780800000.0 }
+    let at = z.at
+    let n = len(at)
+    let mut a = 0
+    let mut b = n - 1
+    let mut best = -1
+    while a <= b {
+        let m = (a + b) >> 1
+        if (at[m] as f64) <= t { best = m  a = m + 1 } else { b = m - 1 }
+    }
+    return best
+}
+// minutes east of Greenwich
+fn jd_offset_at(z: JZone, t: f64) -> i64 {
+    let i = jd_entry(z, t)
+    if i < 0 { return z.off0 }
+    let off = z.off
+    return off[i]
+}
+fn jd_summer(z: JZone, t: f64) -> bool {
+    let i = jd_entry(z, t)
+    if i < 0 { return false }
+    let d = z.dst
+    return (d[i] & 1) != 0
+}
+fn jd_local(z: JZone, t: f64) -> f64 { return t + (jd_offset_at(z, t) as f64) * 60000.0 }
+// From local time back to UTC: the earlier of two, and the old offset in a gap.
+fn jd_utc(z: JZone, local: f64) -> f64 {
+    if not jn_finite(local) { return jd_nan() }
+    let before = (jd_offset_at(z, local - 86400000.0) as f64) * 60000.0
+    let after = (jd_offset_at(z, local + 86400000.0) as f64) * 60000.0
+    if before == after { return local - before }
+    let a = local - before
+    let b = local - after
+    let good_a = (jd_offset_at(z, a) as f64) * 60000.0 == before
+    let good_b = (jd_offset_at(z, b) as f64) * 60000.0 == after
+    if good_a and good_b { return min_f(a, b) }
+    if good_b { return b }
+    return a
+}
+fn min_f(a: f64, b: f64) -> f64 { return if a < b { a } else { b } }
+// getTimezoneOffset
+fn jd_timezone_offset(z: JZone, t: f64) -> f64 {
+    if t != t { return t }
+    return (t - jd_local(z, t)) / 60000.0
+}
+
+// --- writing --------------------------------------------------------------------
+
+fn jd_weekday_name(d: i64, width: i64) -> str {
+    let full = match d { 0 => "Sunday"  1 => "Monday"  2 => "Tuesday"  3 => "Wednesday"  4 => "Thursday"  5 => "Friday"  _ => "Saturday" }
+    if width == 3 { return full }
+    if width == 2 { return substr(full, 0, 3) }
+    return substr(full, 0, 1)
+}
+fn jd_month_name(m: i64, width: i64) -> str {
+    let full = match m { 0 => "January"  1 => "February"  2 => "March"  3 => "April"  4 => "May"  5 => "June"  6 => "July"  7 => "August"  8 => "September"  9 => "October"  10 => "November"  _ => "December" }
+    if width == 3 { return full }
+    if width == 2 { return substr(full, 0, 3) }
+    return substr(full, 0, 1)
+}
+fn jd_pad(n: i64, width: i64) -> str {
+    let neg = n < 0
+    let mut s = "{if neg { 0 - n } else { n }}"
+    while len(s) < width { s = "0" + s }
+    if neg { return "-" + s }
+    return s
+}
+
+// "Tue Dec 29 2026"
+fn jd_date_part(p: [i64]) -> str {
+    return substr(jd_weekday_name(p[3], 3), 0, 3) + " " + substr(jd_month_name(p[1], 3), 0, 3) + " " + jd_pad(p[2], 2) + " " + jd_pad(p[0], 4)
+}
+// "15:00:00 GMT-0900 (Alaska Standard Time)"
+fn jd_time_part(z: JZone, t: f64, p: [i64]) -> str {
+    let off = jd_offset_at(z, t)
+    let a = if off < 0 { 0 - off } else { off }
+    let name = if jd_summer(z, t) { z.day } else { z.std }
+    return jd_pad(p[4], 2) + ":" + jd_pad(p[5], 2) + ":" + jd_pad(p[6], 2) + " GMT" + (if off < 0 { "-" } else { "+" }) + jd_pad(a / 60, 2) + jd_pad(a % 60, 2) + " (" + name + ")"
+}
+fn jd_to_string(z: JZone, t: f64) -> str {
+    if t != t { return "Invalid Date" }
+    let p = jd_parts(jd_local(z, t))
+    return jd_date_part(p) + " " + jd_time_part(z, t, p)
+}
+fn jd_to_date_string(z: JZone, t: f64) -> str {
+    if t != t { return "Invalid Date" }
+    let p = jd_parts(jd_local(z, t))
+    return jd_date_part(p)
+}
+fn jd_to_time_string(z: JZone, t: f64) -> str {
+    if t != t { return "Invalid Date" }
+    let p = jd_parts(jd_local(z, t))
+    return jd_time_part(z, t, p)
+}
+// "Tue, 29 Dec 2026 00:00:00 GMT"
+fn jd_to_utc_string(t: f64) -> str {
+    if t != t { return "Invalid Date" }
+    let p = jd_parts(t)
+    return substr(jd_weekday_name(p[3], 3), 0, 3) + ", " + jd_pad(p[2], 2) + " " + substr(jd_month_name(p[1], 3), 0, 3) + " " + jd_pad(p[0], 4) + " " + jd_pad(p[4], 2) + ":" + jd_pad(p[5], 2) + ":" + jd_pad(p[6], 2) + " GMT"
+}
+// "" for an invalid date: the caller throws RangeError.
+fn jd_to_iso_string(t: f64) -> str {
+    if t != t { return "" }
+    let p = jd_parts(t)
+    let y = p[0]
+    let year = if y >= 0 and y <= 9999 { jd_pad(y, 4) } elif y < 0 { jd_pad(y, 6) } else { "+" + jd_pad(y, 6) }
+    return year + "-" + jd_pad(p[1] + 1, 2) + "-" + jd_pad(p[2], 2) + "T" + jd_pad(p[4], 2) + ":" + jd_pad(p[5], 2) + ":" + jd_pad(p[6], 2) + "." + jd_pad(p[7], 3) + "Z"
+}
+
+// --- toLocale...String, en-US -----------------------------------------------------
+
+// Widths: 0 not asked for. weekday and month: 1 narrow, 2 short, 3 long; month
+// also 4 numeric, 5 2-digit. Others: 1 numeric, 2 2-digit. hour12: -1 not said,
+// 0 false, 1 true. zone_name: 1 short, 2 long. Styles: 1 full, 2 long, 3 medium,
+// 4 short. utc: show UTC instead of local time.
+struct JDateOpts {
+    weekday: i64,
+    year: i64,
+    month: i64,
+    day: i64,
+    hour: i64,
+    minute: i64,
+    second: i64,
+    hour12: i64,
+    zone_name: i64,
+    date_style: i64,
+    time_style: i64,
+    utc: i64,
+}
+fn jd_opts() -> JDateOpts {
+    return JDateOpts { weekday: 0, year: 0, month: 0, day: 0, hour: 0, minute: 0, second: 0, hour12: -1, zone_name: 0, date_style: 0, time_style: 0, utc: 0 }
+}
+// what: 0 toLocaleString, 1 toLocaleDateString, 2 toLocaleTimeString. Fills in
+// what the method shows when the options ask for nothing of it.
+fn jd_defaults(o: JDateOpts, what: i64) -> JDateOpts {
+    if o.date_style != 0 or o.time_style != 0 { return o }
+    let has_date = o.weekday != 0 or o.year != 0 or o.month != 0 or o.day != 0
+    let has_time = o.hour != 0 or o.minute != 0 or o.second != 0
+    let need = if what == 1 { not (o.weekday != 0 or o.year != 0 or o.month != 0 or o.day != 0) } elif what == 2 { not has_time } else { not has_date and not has_time }
+    if not need { return o }
+    let date = what != 2
+    let time = what != 1
+    return JDateOpts { weekday: o.weekday, year: if date { 1 } else { o.year }, month: if date { 4 } else { o.month }, day: if date { 1 } else { o.day }, hour: if time { 1 } else { o.hour }, minute: if time { 2 } else { o.minute }, second: if time { 2 } else { o.second }, hour12: o.hour12, zone_name: o.zone_name, date_style: 0, time_style: 0, utc: o.utc }
+}
+
+fn jd_gmt_name(off: i64) -> str {
+    if off == 0 { return "GMT" }
+    let a = if off < 0 { 0 - off } else { off }
+    let mut s = "GMT" + (if off < 0 { "-" } else { "+" }) + "{a / 60}"
+    if a % 60 != 0 { s = s + ":" + jd_pad(a % 60, 2) }
+    return s
+}
+fn jd_zone_text(z: JZone, t: f64, utc: bool, long: bool) -> str {
+    if utc { return if long { "Coordinated Universal Time" } else { "UTC" } }
+    let summer = jd_summer(z, t)
+    // a time before the zone got today's offset goes by numbers
+    let i = jd_entry(z, t)
+    let d = z.dst
+    let old = i >= 0 and (d[i] & 2) != 0
+    let off = jd_offset_at(z, t)
+    if long {
+        if not old { return if summer { z.day } else { z.std } }
+        let a = if off < 0 { 0 - off } else { off }
+        return "GMT" + (if off < 0 { "-" } else { "+" }) + jd_pad(a / 60, 2) + ":" + jd_pad(a % 60, 2)
+    }
+    let s = if summer { z.day_short } else { z.std_short }
+    if len(s) > 0 and not old { return s }
+    return jd_gmt_name(off)
+}
+
+fn jd_num(v: i64, width: i64) -> str { return if width == 2 { jd_pad(v, 2) } else { "{v}" } }
+
+fn jd_locale_date(p: [i64], weekday: i64, year: i64, month: i64, day: i64) -> str {
+    let y = if p[0] > 0 { p[0] } else { 1 - p[0] }
+    let ys = if year == 2 { jd_pad(y % 100, 2) } else { "{y}" }
+    let ds = jd_num(p[2], day)
+    let w = if weekday != 0 { jd_weekday_name(p[3], weekday) } else { "" }
+    if month >= 4 {
+        let ms = jd_num(p[1] + 1, if month == 5 { 2 } else { 1 })
+        let mut s = ms
+        if day != 0 { s = s + "/" + ds }
+        if year != 0 { s = s + "/" + ys }
+        if weekday == 0 { return s }
+        if day != 0 { return w + ", " + s }
+        if year != 0 or month == 4 or weekday != 2 { return s + " " + w }
+        return w + " (month: " + ms + ")"
+    }
+    if month != 0 {
+        let m = jd_month_name(p[1], month)
+        let mut s = m
+        if day != 0 { s = s + " " + ds }
+        if year != 0 { s = s + (if day != 0 { ", " } else { " " }) + ys }
+        if weekday == 0 { return s }
+        if day != 0 { return w + ", " + s }
+        let odd = year == 0 and month != 2 and (weekday == 2 or (weekday == 3 and month == 1))
+        if not odd { return s + " " + w }
+        return w + " (month: " + m + ")"
+    }
+    // no month
+    if day != 0 {
+        if weekday == 0 {
+            if year == 0 { return ds }
+            if year == 2 and day == 1 { return ds + " " + ys }
+            return ys + " (day: " + ds + ")"
+        }
+        return ds + " " + w + (if year != 0 { " " + ys } else { "" })
+    }
+    if year != 0 {
+        if weekday == 0 { return ys }
+        if year == 2 and weekday == 2 { return w + " " + ys }
+        return ys + " " + w
+    }
+    return w
+}
+
+fn jd_locale_time(p: [i64], hour: i64, minute: i64, second: i64, hour12: i64) -> str {
+    if hour == 0 {
+        if minute != 0 and second != 0 { return jd_pad(p[5], 2) + ":" + jd_pad(p[6], 2) }
+        if minute != 0 { return "{p[5]}" }
+        return "{p[6]}"
+    }
+    let half = hour12 != 0
+    let mut hh = p[4]
+    if half { hh = hh % 12  if hh == 0 { hh = 12 } }
+    let hs = if hour == 2 or not half { jd_pad(hh, 2) } else { "{hh}" }
+    let ap = if half { " " + (if p[4] < 12 { "AM" } else { "PM" }) } else { "" }
+    if minute != 0 {
+        if second != 0 { return hs + ":" + jd_pad(p[5], 2) + ":" + jd_pad(p[6], 2) + ap }
+        return hs + ":" + jd_pad(p[5], 2) + ap
+    }
+    if second == 0 { return hs + ap }
+    if hour == 2 and not half and second == 1 { return "{p[6]} (hour: " + hs + ")" }
+    return hs + ap + " (second: {p[6]})"
+}
+
+fn jd_locale(z: JZone, t: f64, o: JDateOpts) -> str {
+    if t != t { return "Invalid Date" }
+    let utc = o.utc != 0
+    let p = jd_parts(if utc { t } else { jd_local(z, t) })
+    let mut date = ""
+    let mut time = ""
+    let mut at = false
+    if o.date_style != 0 or o.time_style != 0 {
+        if o.date_style == 1 { date = jd_locale_date(p, 3, 1, 3, 1) }
+        elif o.date_style == 2 { date = jd_locale_date(p, 0, 1, 3, 1) }
+        elif o.date_style == 3 { date = jd_locale_date(p, 0, 1, 2, 1) }
+        elif o.date_style == 4 { date = jd_locale_date(p, 0, 2, 4, 1) }
+        at = o.date_style == 1 or o.date_style == 2
+        if o.time_style != 0 {
+            time = jd_locale_time(p, 1, 2, if o.time_style == 4 { 0 } else { 2 }, o.hour12)
+            if o.time_style <= 2 { time = time + " " + jd_zone_text(z, t, utc, o.time_style == 1) }
+        }
+    } else {
+        if o.weekday != 0 or o.year != 0 or o.month != 0 or o.day != 0 { date = jd_locale_date(p, o.weekday, o.year, o.month, o.day) }
+        at = o.month == 3
+        if o.hour != 0 or o.minute != 0 or o.second != 0 { time = jd_locale_time(p, o.hour, o.minute, o.second, o.hour12) }
+        let seconds_alone = o.hour != 0 and o.minute == 0 and o.second != 0
+        if o.zone_name != 0 and not seconds_alone {
+            let name = jd_zone_text(z, t, utc, o.zone_name == 2)
+            if len(time) > 0 { time = time + " " + name } else { time = name }
+        }
+    }
+    if len(date) == 0 { return time }
+    if len(time) == 0 { return date }
+    let weekday_only = o.weekday != 0 and o.year == 0 and o.month == 0 and o.day == 0 and o.date_style == 0
+    if weekday_only and o.hour != 0 and o.minute != 0 and o.zone_name == 0 { return date + " " + time }
+    return date + (if at { " at " } else { ", " }) + time
+}
+
+// --- reading: Date.parse as V8 does it --------------------------------------------
+
+// Token kinds
+let DK_END = 0
+let DK_NUM = 1      // value, length
+let DK_SYM = 2      // the letter
+let DK_WORD = 3     // kind * 100 + value
+let DK_SPACE = 4
+let DK_OTHER = 5
+
+// Words matter by their first three letters: kind 1 month, 2 am or pm, 3 zone, 4 "T".
+fn jd_word(a: i64, b: i64, c: i64, n: i64) -> i64 {
+    let key = a * 65536 + b * 256 + c
+    let months = "janfebmaraprmayjunjulaugsepoctnovdec"
+    let mut i = 0
+    while i < 12 {
+        if key == byte_at(months, i * 3) * 65536 + byte_at(months, i * 3 + 1) * 256 + byte_at(months, i * 3 + 2) { return 101 + i }
+        i = i + 1
+    }
+    if n <= 3 {
+        if key == 97 * 65536 + 109 * 256 { return 200 }        // am
+        if key == 112 * 65536 + 109 * 256 { return 212 }       // pm
+        // zones: 324 + hours
+        if key == 117 * 65536 + 116 * 256 { return 324 }       // ut
+        if key == 117 * 65536 + 116 * 256 + 99 { return 324 }  // utc
+        if key == 103 * 65536 + 109 * 256 + 116 { return 324 } // gmt
+        if key == 122 * 65536 { return 324 }                   // z
+        if a != 0 and (b == 115 or b == 100) and c == 116 {
+            // the four zones of the United States, est to pdt
+            let west = if a == 101 { 5 } elif a == 99 { 6 } elif a == 109 { 7 } elif a == 112 { 8 } else { 0 }
+            if west != 0 { return 324 - west + (if b == 100 { 1 } else { 0 }) }
+        }
+        if key == 116 * 65536 { return 400 }                   // t
+    }
+    return 0
+}
+// Appends kind, value, length for every token.
+fn jd_scan(h: [i64], v: i64, out: [i64]) {
+    let n = js_len(h, v)
+    let f = js_flat(h, v)
+    let mut i = 0
+    while i < n {
+        let c = js_get(h, f, i)
+        if c >= 48 and c <= 57 {
+            let from = i
+            let mut x = 0
+            let mut taken = 0
+            while i < n {
+                let d = js_get(h, f, i) - 48
+                if d < 0 or d > 9 { break }
+                if taken < 9 { x = x * 10 + d  if x > 0 { taken = taken + 1 } }
+                i = i + 1
+            }
+            push(out, DK_NUM)  push(out, x)  push(out, i - from)
+        } elif c == 58 or c == 45 or c == 43 or c == 46 or c == 41 {
+            push(out, DK_SYM)  push(out, c)  push(out, 1)
+            i = i + 1
+        } elif c >= 65 and not uni_white(c) {
+            let p: [i64] = [0, 0, 0]
+            let from = i
+            while i < n {
+                let d = js_get(h, f, i)
+                if d < 65 or uni_white(d) { break }
+                if i - from < 3 { p[i - from] = if d >= 65 and d <= 90 { d + 32 } elif d < 128 { d } else { 1 } }
+                i = i + 1
+            }
+            push(out, DK_WORD)  push(out, jd_word(p[0], p[1], p[2], i - from))  push(out, i - from)
+        } elif uni_white(c) {
+            while i < n and uni_white(js_get(h, f, i)) { i = i + 1 }
+            push(out, DK_SPACE)  push(out, 0)  push(out, 1)
+        } elif c == 40 {
+            let mut deep = 0
+            while i < n {
+                let d = js_get(h, f, i)
+                if d == 40 { deep = deep + 1 } elif d == 41 { deep = deep - 1 }
+                i = i + 1
+                if deep == 0 { break }
+            }
+            push(out, DK_OTHER)  push(out, 0)  push(out, 1)
+        } else {
+            push(out, DK_OTHER)  push(out, 0)  push(out, 1)
+            i = i + 1
+        }
+    }
+    let mut k = 0
+    while k < 3 { push(out, DK_END)  push(out, 0)  push(out, 0)  k = k + 1 }
+}
+fn jd_is_sym(t: [i64], i: i64, c: i64) -> bool { return t[i] == DK_SYM and t[i + 1] == c }
+fn jd_is_fixed(t: [i64], i: i64, n: i64) -> bool { return t[i] == DK_NUM and t[i + 2] == n }
+fn jd_ms_of(value: i64, length: i64) -> i64 {
+    if length == 1 { return value * 100 }
+    if length == 2 { return value * 10 }
+    if length == 3 { return value }
+    let mut l = min(length, 9)
+    let mut factor = 1
+    while l > 3 { factor = factor * 10  l = l - 1 }
+    return value / factor
+}
+
+struct JDP {
+    day: [i64],
+    time: [i64],
+    named: i64,     // month from a word, or -1
+    half: i64,      // 0 or 12 from am or pm, or -1
+    sign: i64,      // 0 none
+    hour: i64,      // zone, or -1
+    minute: i64,
+    iso: i64,
+}
+
+// The ISO form. Returns where the old form goes on, -1 when done, -2 when wrong.
+fn jd_parse_iso(t: [i64], s: [JDP]) -> i64 {
+    let mut i = 0
+    if jd_is_sym(t, i, 43) or jd_is_sym(t, i, 45) {
+        let sign = if t[i + 1] == 45 { -1 } else { 1 }
+        if not jd_is_fixed(t, i + 3, 6) or (sign < 0 and t[i + 4] == 0) {
+            if jd_is_fixed(t, i + 3, 6) { return i + 6 }
+            return i
+        }
+        push(s[0].day, sign * t[i + 4])
+        i = i + 6
+    } elif jd_is_fixed(t, i, 4) {
+        push(s[0].day, t[i + 1])
+        i = i + 3
+    } else { return i }
+    if jd_is_sym(t, i, 45) {
+        i = i + 3
+        if not jd_is_fixed(t, i, 2) or t[i + 1] < 1 or t[i + 1] > 12 { return i }
+        push(s[0].day, t[i + 1])
+        i = i + 3
+        if jd_is_sym(t, i, 45) {
+            i = i + 3
+            if not jd_is_fixed(t, i, 2) or t[i + 1] < 1 or t[i + 1] > 31 { return i }
+            push(s[0].day, t[i + 1])
+            i = i + 3
+        }
+    }
+    if not (t[i] == DK_WORD and t[i + 1] == 400) {
+        if t[i] != DK_END { return i }
+    } else {
+        i = i + 3
+        if not jd_is_fixed(t, i, 2) or t[i + 1] > 24 { return -2 }
+        let full = t[i + 1] == 24
+        push(s[0].time, t[i + 1])
+        i = i + 3
+        if not jd_is_sym(t, i, 58) { return -2 }
+        i = i + 3
+        if not jd_is_fixed(t, i, 2) or t[i + 1] > 59 or (full and t[i + 1] > 0) { return -2 }
+        push(s[0].time, t[i + 1])
+        i = i + 3
+        if jd_is_sym(t, i, 58) {
+            i = i + 3
+            if not jd_is_fixed(t, i, 2) or t[i + 1] > 59 or (full and t[i + 1] > 0) { return -2 }
+            push(s[0].time, t[i + 1])
+            i = i + 3
+            if jd_is_sym(t, i, 46) {
+                i = i + 3
+                if t[i] != DK_NUM or (full and t[i + 1] > 0) { return -2 }
+                push(s[0].time, jd_ms_of(t[i + 1], t[i + 2]))
+                i = i + 3
+            }
+        }
+        if t[i] == DK_WORD and t[i + 1] == 324 and t[i + 2] == 1 {
+            i = i + 3
+            s[0].sign = 1
+            s[0].hour = 0
+            s[0].minute = 0
+        } elif jd_is_sym(t, i, 43) or jd_is_sym(t, i, 45) {
+            s[0].sign = if t[i + 1] == 45 { -1 } else { 1 }
+            i = i + 3
+            if jd_is_fixed(t, i, 4) {
+                let h = t[i + 1] / 100
+                let m = t[i + 1] % 100
+                if h > 24 or m > 59 { return -2 }
+                s[0].hour = h
+                s[0].minute = m
+                i = i + 3
+            } else {
+                if not jd_is_fixed(t, i, 2) or t[i + 1] > 23 { return -2 }
+                s[0].hour = t[i + 1]
+                i = i + 3
+                if not jd_is_sym(t, i, 58) { return -2 }
+                i = i + 3
+                if not jd_is_fixed(t, i, 2) or t[i + 1] > 59 { return -2 }
+                s[0].minute = t[i + 1]
+                i = i + 3
+            }
+        }
+        if t[i] != DK_END { return -2 }
+    }
+    // a date alone is UTC, a date with a time and no zone is local
+    if s[0].sign == 0 and len(s[0].time) == 0 {
+        s[0].sign = 1
+        s[0].hour = 0
+        s[0].minute = 0
+    }
+    s[0].iso = 1
+    return -1
+}
+
+fn jd_time_expects(time: [i64], n: i64) -> bool {
+    let k = len(time)
+    return (k == 1 and n <= 59) or (k == 2 and n <= 59) or (k == 3 and n <= 999)
+}
+
+// NaN when the text is not a date.
+fn jd_parse(h: [i64], z: JZone, v: i64) -> f64 {
+    if js_len(h, v) > 500 { return jd_nan() }
+    let t: [i64] = []
+    jd_scan(h, v, t)
+    let day: [i64] = []
+    let time: [i64] = []
+    let s: [JDP] = [JDP { day: day, time: time, named: -1, half: -1, sign: 0, hour: -1, minute: -1, iso: 0 }]
+    let mut i = jd_parse_iso(t, s)
+    if i == -2 { return jd_nan() }
+    let mut number = len(s[0].day) > 0
+    while i >= 0 and t[i] != DK_END {
+        let kind = t[i]
+        let val = t[i + 1]
+        i = i + 3
+        if kind == DK_NUM {
+            number = true
+            if jd_is_sym(t, i, 58) {
+                i = i + 3
+                if jd_is_sym(t, i, 58) {
+                    i = i + 3
+                    if len(s[0].time) > 0 { return jd_nan() }
+                    push(s[0].time, val)
+                    push(s[0].time, 0)
+                } else {
+                    if len(s[0].time) >= 4 { return jd_nan() }
+                    push(s[0].time, val)
+                    if jd_is_sym(t, i, 46) { i = i + 3 }
+                }
+            } elif jd_is_sym(t, i, 46) and jd_time_expects(s[0].time, val) {
+                i = i + 3
+                push(s[0].time, val)
+                if t[i] != DK_NUM { return jd_nan() }
+                push(s[0].time, jd_ms_of(t[i + 1], t[i + 2]))
+                i = i + 3
+                while len(s[0].time) < 4 { push(s[0].time, 0) }
+            } elif s[0].hour >= 0 and s[0].minute < 0 and val <= 59 {
+                s[0].minute = val
+            } elif jd_time_expects(s[0].time, val) {
+                push(s[0].time, val)
+                while len(s[0].time) < 4 { push(s[0].time, 0) }
+                // only the end, a space, Z or a sign may follow
+                let ok = t[i] == DK_END or t[i] == DK_SPACE or (t[i] == DK_WORD and t[i + 1] == 324 and t[i + 2] == 1) or jd_is_sym(t, i, 43) or jd_is_sym(t, i, 45)
+                if not ok { return jd_nan() }
+            } else {
+                if len(s[0].day) >= 3 { return jd_nan() }
+                push(s[0].day, val)
+                if jd_is_sym(t, i, 45) { i = i + 3 }
+            }
+        } elif kind == DK_WORD {
+            let k = val / 100
+            if k == 2 and len(s[0].time) > 0 { s[0].half = val % 100 }
+            elif k == 1 {
+                s[0].named = val % 100
+                if jd_is_sym(t, i, 45) { i = i + 3 }
+            } elif k == 3 and number {
+                let east = val % 100 - 24
+                s[0].sign = if east < 0 { -1 } else { 1 }
+                s[0].hour = if east < 0 { 0 - east } else { east }
+                s[0].minute = 0
+            } elif number or t[i] == DK_NUM { return jd_nan() }
+        } elif kind == DK_SYM and (val == 43 or val == 45) and ((s[0].sign != 0 and s[0].hour == 0 and s[0].minute <= 0) or len(s[0].time) > 0) {
+            s[0].sign = if val == 45 { -1 } else { 1 }
+            let mut n = 0
+            let mut length = 0
+            if t[i] == DK_NUM {
+                n = t[i + 1]
+                length = t[i + 2]
+                i = i + 3
+            }
+            number = true
+            if jd_is_sym(t, i, 58) {
+                s[0].hour = n
+                s[0].minute = -1
+            } elif length == 1 or length == 2 {
+                s[0].hour = n
+                s[0].minute = 0
+            } elif length == 3 or length == 4 {
+                s[0].hour = n / 100
+                s[0].minute = n % 100
+            } else { return jd_nan() }
+        } elif kind == DK_SYM and (val == 43 or val == 45 or val == 41) and number {
+            return jd_nan()
+        }
+    }
+    // the day
+    let d = s[0].day
+    if len(d) < 1 { return jd_nan() }
+    while len(d) < 3 { push(d, 1) }
+    // missing places count as 1
+    let mut year = 0
+    let mut month = 0
+    let mut date = 0
+    let named = s[0].named
+    if named < 0 {
+        if s[0].iso != 0 or d[0] < 1 or d[0] > 31 {
+            year = d[0]
+            month = d[1]
+            date = d[2]
+        } else {
+            month = d[0]
+            date = d[1]
+            year = d[2]
+        }
+    } else {
+        month = named
+        if d[0] < 1 or d[0] > 31 { year = d[0]  date = d[1] }
+        else { date = d[0]  year = d[1] }
+    }
+    if s[0].iso == 0 {
+        if year >= 0 and year <= 49 { year = year + 2000 } elif year >= 50 and year <= 99 { year = year + 1900 }
+    }
+    if month < 1 or month > 12 or date < 1 or date > 31 { return jd_nan() }
+    // the time
+    let tm = s[0].time
+    while len(tm) < 4 { push(tm, 0) }
+    let mut hour = tm[0]
+    if s[0].half >= 0 {
+        if hour > 12 { return jd_nan() }
+        hour = hour % 12 + s[0].half
+    }
+    if hour > 23 or tm[1] > 59 or tm[2] > 59 or tm[3] > 999 {
+        if hour != 24 or tm[1] != 0 or tm[2] != 0 or tm[3] != 0 { return jd_nan() }
+    }
+    let dayno = jd_make_day(year as f64, (month - 1) as f64, date as f64)
+    let ms = jd_make_time(hour as f64, tm[1] as f64, tm[2] as f64, tm[3] as f64)
+    let mut r = jd_make_date(dayno, ms)
+    if s[0].sign == 0 {
+        r = jd_utc(z, r)
+    } else {
+        let zh = if s[0].hour < 0 { 0 } else { s[0].hour }
+        let zm = if s[0].minute < 0 { 0 } else { s[0].minute }
+        r = r - ((s[0].sign * (zh * 60 + zm)) as f64) * 60000.0
+    }
+    return jd_clip(r)
+}

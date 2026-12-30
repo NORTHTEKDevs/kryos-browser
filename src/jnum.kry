@@ -1,0 +1,1877 @@
+// Numbers: text and number as ECMAScript says, the integer conversions, and the
+// Math functions. The transcendental ones follow fdlibm, which V8 also uses:
+//   Copyright (C) 1993-2004 by Sun Microsystems, Inc. All rights reserved.
+//   Permission to use, copy, modify, and distribute this software is freely
+//   granted, provided that this notice is preserved.
+use js
+use juni
+use std::bits::{f64_to_bits, f64_from_bits}
+
+fn jn_inf() -> f64 { return f64_from_bits(9218868437227405312) }
+fn jn_nan() -> f64 { return f64_from_bits(9221120237041090560) }
+fn jn_isnan(x: f64) -> bool { return x != x }
+fn jn_finite(x: f64) -> bool { return (f64_to_bits(x) & 9218868437227405312) != 9218868437227405312 }
+fn jn_abs(x: f64) -> f64 { return f64_from_bits(f64_to_bits(x) & 9223372036854775807) }
+// The sign bit, also of -0.
+fn jn_neg(x: f64) -> bool { return f64_to_bits(x) < 0 }
+fn jn_copysign(x: f64, y: f64) -> f64 { return if f64_to_bits(y) < 0 { -jn_abs(x) } else { jn_abs(x) } }
+
+fn jn_trunc(x: f64) -> f64 {
+    let b = f64_to_bits(x)
+    let e = ((b >> 52) & 2047) - 1023
+    if e >= 52 { return x }
+    if e < 0 { return f64_from_bits(b & (0 - 9223372036854775807 - 1)) }
+    return f64_from_bits(b & ~((1 << (52 - e)) - 1))
+}
+fn jn_floor(x: f64) -> f64 {
+    let t = jn_trunc(x)
+    if t != x and x < 0.0 { return t - 1.0 }
+    return t
+}
+fn jn_ceil(x: f64) -> f64 {
+    let t = jn_trunc(x)
+    if t != x and x > 0.0 { return t + 1.0 }
+    return t
+}
+// Math.round: halves go up.
+fn jn_round(x: f64) -> f64 {
+    let c = jn_ceil(x)
+    if c - 0.5 > x { return c - 1.0 }
+    return c
+}
+
+// The low 32 bits of the whole part; 0 for NaN and the infinities.
+fn jn_touint32(x: f64) -> i64 {
+    let b = f64_to_bits(x)
+    let e = ((b >> 52) & 2047) - 1075
+    if e >= 32 or e <= -53 { return 0 }
+    let m = (b & 4503599627370495) | 4503599627370496
+    let mut v = if e >= 0 { (m << e) & 4294967295 } else { (m >> (0 - e)) & 4294967295 }
+    if ((b >> 52) & 2047) == 0 { v = 0 }
+    if b < 0 { v = (4294967296 - v) & 4294967295 }
+    return v
+}
+fn jn_toint32(x: f64) -> i64 {
+    let v = jn_touint32(x)
+    if v >= 2147483648 { return v - 4294967296 }
+    return v
+}
+// The % of the language (the sign of the left side).
+fn jn_mod(a: f64, b: f64) -> f64 { return a % b }
+
+// Correctly rounded square root.
+fn jn_sqrt(x: f64) -> f64 {
+    if x != x or x == 0.0 { return x }
+    if x < 0.0 { return jn_nan() }
+    let b = f64_to_bits(x)
+    if b == 9218868437227405312 { return x }
+    let mut e = (b >> 52) - 1075
+    let mut m = b & 4503599627370495
+    if (b >> 52) == 0 { e = -1074  while m < 4503599627370496 { m = m << 1  e = e - 1 } } else { m = m | 4503599627370496 }
+    if (e & 1) != 0 { m = m << 1  e = e - 1 }
+    // r = the whole root of m * 2^52, from a float guess put right exactly
+    let v = (m as f64) * 4503599627370496.0
+    let mut y = f64_from_bits((f64_to_bits(v) >> 1) + (1023 << 51))
+    let mut i = 0
+    while i < 5 { y = 0.5 * (y + v / y)  i = i + 1 }
+    let mut r = y as i64
+    let mut rem = wrapping_sub(wrapping_mul(m, 4503599627370496), wrapping_mul(r, r))
+    while rem < 0 { r = r - 1  rem = rem + 2 * r + 1 }
+    while rem > 2 * r { rem = rem - 2 * r - 1  r = r + 1 }
+    if rem > r { r = r + 1 }
+    let half = (e - 52) / 2
+    let mut q = r as f64
+    return q * jn_pow2(half)
+}
+// 2^k for k in -1022..1023.
+fn jn_pow2(k: i64) -> f64 { return f64_from_bits((k + 1023) << 52) }
+fn jn_scalbn(x: f64, n: i64) -> f64 {
+    let mut v = x
+    let mut k = n
+    while k > 1023 { v = v * jn_pow2(1023)  k = k - 1023  if not jn_finite(v) { return v } }
+    while k < -1022 { v = v * jn_pow2(-969)  k = k + 969  if v == 0.0 { return v } }
+    return v * jn_pow2(k)
+}
+
+fn jn_hi(x: f64) -> i64 { return f64_to_bits(x) >> 32 }
+fn jn_lo(x: f64) -> i64 { return f64_to_bits(x) & 4294967295 }
+fn jn_mk(hi: i64, lo: i64) -> f64 { return f64_from_bits((hi << 32) | (lo & 4294967295)) }
+fn jn_clearlo(x: f64) -> f64 { return f64_from_bits(f64_to_bits(x) & -4294967296) }
+
+// --- number to text -----------------------------------------------------------
+
+// Shortest digits of x (finite, > 0) that read back as x: appends digit values
+// to d and returns n, where x = 0.d * 10^n.
+fn jn_shortest(x: f64, d: [i64]) -> i64 {
+    // most numbers have few decimals: m / 10^k gives them exactly
+    let mut p = 1.0
+    let mut k = 0
+    while k <= 22 {
+        let t = x * p
+        if t >= 1000000000000000.0 { break }
+        let m = (t + 0.5) as i64
+        if m > 0 and (m as f64) / p == x {
+            let n = jn_putint(d, m)
+            while d[len(d) - 1] == 0 { pop(d) }
+            return n - k
+        }
+        p = p * 10.0
+        k = k + 1
+    }
+    // the rest from the host's shortest printing (no exponent)
+    let s = "{x}"
+    let w = len(s)
+    let mut i = 0
+    let mut point = -1
+    let mut seen = 0
+    let mut lead = 0
+    while i < w {
+        let c = byte_at(s, i)
+        if c == 46 { point = seen } elif c >= 48 and c <= 57 {
+            if len(d) == 0 and c == 48 { lead = lead + 1 } else { push(d, c - 48) }
+            seen = seen + 1
+        }
+        i = i + 1
+    }
+    if point < 0 { point = seen }
+    while len(d) > 1 and d[len(d) - 1] == 0 { pop(d) }
+    jn_tie(x, d, point - lead)
+    return point - lead
+}
+// Exactly halfway between two shortest answers: the even one is wanted.
+fn jn_tie(x: f64, d: [i64], n: i64) {
+    let k = len(d)
+    if x >= 1.0e22 or jn_trunc(x * 131072.0) != x * 131072.0 or (d[k - 1] & 1) == 0 { return }
+    let e: [i64] = []
+    let m = jn_exact(x, e)
+    while len(e) > 0 and e[len(e) - 1] == 0 { pop(e) }
+    if m != n or len(e) != k + 1 or e[k] != 5 { return }
+    // d is one of e's first k digits or the next number up: take the other
+    let mut down = true
+    let mut i = 0
+    while i < k { if d[i] != e[i] { down = false }  i = i + 1 }
+    i = k - 1
+    if down {
+        if d[i] < 9 { d[i] = d[i] + 1 }
+    } else {
+        while i >= 0 { d[i] = e[i]  i = i - 1 }
+    }
+}
+
+// The digits of m > 0, returns how many.
+fn jn_putint(d: [i64], m: i64) -> i64 {
+    let mut p = 1
+    let mut n = 1
+    while n < 19 and m / p >= 10 { p = p * 10  n = n + 1 }
+    let mut v = m
+    while p > 0 {
+        push(d, v / p)
+        v = v % p
+        p = p / 10
+    }
+    return n
+}
+
+fn jn_units(u: [i64], s: str) {
+    let mut i = 0
+    while i < len(s) { push(u, byte_at(s, i))  i = i + 1 }
+}
+fn jn_word(h: [i64], s: str) -> i64 {
+    let u: [i64] = []
+    jn_units(u, s)
+    return js_from(h, u, 0, len(u))
+}
+
+// Number::toString(x) in radix 10, as 16-bit letters.
+fn jn_dec(x: f64, out: [i64]) {
+    if x != x { jn_units(out, "NaN")  return }
+    if x == 0.0 { push(out, 48)  return }
+    let mut v = x
+    if x < 0.0 { push(out, 45)  v = 0.0 - x }
+    if not jn_finite(v) { jn_units(out, "Infinity")  return }
+    let d: [i64] = []
+    if v < 9007199254740992.0 {
+        let m = v as i64
+        if (m as f64) == v {
+            let n = jn_putint(d, m)
+            let mut i = 0
+            while i < n { push(out, 48 + d[i])  i = i + 1 }
+            return
+        }
+    }
+    let n = jn_shortest(v, d)
+    let k = len(d)
+    let mut i = 0
+    if k <= n and n <= 21 {
+        while i < k { push(out, 48 + d[i])  i = i + 1 }
+        while i < n { push(out, 48)  i = i + 1 }
+    } elif n > 0 and n <= 21 {
+        while i < k { if i == n { push(out, 46) }  push(out, 48 + d[i])  i = i + 1 }
+    } elif n > -6 and n <= 0 {
+        push(out, 48)
+        push(out, 46)
+        while i < 0 - n { push(out, 48)  i = i + 1 }
+        i = 0
+        while i < k { push(out, 48 + d[i])  i = i + 1 }
+    } else {
+        push(out, 48 + d[0])
+        if k > 1 {
+            push(out, 46)
+            i = 1
+            while i < k { push(out, 48 + d[i])  i = i + 1 }
+        }
+        jn_exponent(out, n - 1)
+    }
+}
+fn jn_exponent(out: [i64], e: i64) {
+    push(out, 101)
+    push(out, if e < 0 { 45 } else { 43 })
+    let d: [i64] = []
+    let a = if e < 0 { 0 - e } else { e }
+    if a == 0 { push(out, 48)  return }
+    let n = jn_putint(d, a)
+    let mut i = 0
+    while i < n { push(out, 48 + d[i])  i = i + 1 }
+}
+
+// The text of a number value.
+fn js_ofnum(h: [i64], v: i64) -> i64 {
+    if j_isint(v) {
+        // whole numbers are common: written straight into the new text
+        let n = j_toint(v)
+        if n >= 0 and n < 10 { return js_ofint(h, n) }
+        let mut m = if n < 0 { 0 - n } else { n }
+        let mut k = if n < 0 { 2 } else { 1 }
+        let mut q = m
+        while q >= 10 { q = q / 10  k = k + 1 }
+        let o = js_blank(h, k)
+        let mut i = k - 1
+        while m > 0 {
+            let w = o + 3 + (i >> 2)
+            h[w] = h[w] | ((48 + m % 10) << ((i & 3) * 16))
+            m = m / 10
+            i = i - 1
+        }
+        if n < 0 { h[o + 3] = h[o + 3] | 45 }
+        return o * 8 + 2
+    }
+    let out: [i64] = []
+    jn_dec(j_f64(v), out)
+    return js_from(h, out, 0, len(out))
+}
+
+fn jn_digit_char(d: i64) -> i64 { return if d < 10 { 48 + d } else { 87 + d } }
+
+// toString(radix) for radix 2..36 (V8's way of choosing the fraction digits).
+fn jn_radix(h: [i64], x: f64, radix: i64) -> i64 {
+    let out: [i64] = []
+    if radix == 10 or not jn_finite(x) or x == 0.0 {
+        jn_dec(x, out)
+        return js_from(h, out, 0, len(out))
+    }
+    let neg = x < 0.0
+    let v = jn_abs(x)
+    let r = radix as f64
+    let mut whole = jn_floor(v)
+    let mut frac = v - whole
+    let next = f64_from_bits(f64_to_bits(v) + 1)
+    let mut delta = 0.5 * (next - v)
+    let tiny = f64_from_bits(1)
+    if delta < tiny { delta = tiny }
+    let f: [i64] = []
+    if frac >= delta {
+        while true {
+            frac = frac * r
+            delta = delta * r
+            let digit = frac as i64
+            push(f, digit)
+            frac = frac - (digit as f64)
+            if frac > 0.5 or (frac == 0.5 and (digit & 1) == 1) {
+                if frac + delta > 1.0 {
+                    // round up, carrying back
+                    while true {
+                        if len(f) == 0 { whole = whole + 1.0  break }
+                        let c = pop(f)
+                        if c + 1 < radix { push(f, c + 1)  break }
+                    }
+                    break
+                }
+            }
+            if frac < delta { break }
+        }
+    }
+    // the whole part, lowest digit first; digits below the precision are 0
+    let w: [i64] = []
+    while true {
+        let up = whole / r
+        if up < 9007199254740992.0 { break }
+        whole = up
+        push(w, 48)
+    }
+    while true {
+        let rem = whole % r
+        push(w, jn_digit_char(rem as i64))
+        whole = (whole - rem) / r
+        if whole <= 0.0 { break }
+    }
+    if neg { push(out, 45) }
+    let mut i = len(w) - 1
+    while i >= 0 { push(out, w[i])  i = i - 1 }
+    if len(f) > 0 {
+        push(out, 46)
+        i = 0
+        while i < len(f) { push(out, jn_digit_char(f[i]))  i = i + 1 }
+    }
+    return js_from(h, out, 0, len(out))
+}
+
+// The exact decimal digits of x (finite, > 0); returns n with x = 0.d * 10^n.
+fn jn_exact(x: f64, d: [i64]) -> i64 {
+    let b = f64_to_bits(x)
+    let mut e = ((b >> 52) & 2047) - 1075
+    let mut m = b & 4503599627370495
+    if e == -1075 { e = -1074 } else { m = m | 4503599627370496 }
+    while (m & 1) == 0 and e < 0 { m = m >> 1  e = e + 1 }
+    // limbs of 9 digits, lowest first
+    let l: [i64] = [m % 1000000000, (m / 1000000000) % 1000000000, m / 1000000000000000000]
+    let mut point = 0
+    let mut k = if e < 0 { 0 - e } else { e }
+    if e < 0 { point = e }
+    while k > 0 {
+        // times 2 to make it larger, times 5 (and one place to the right) for halves
+        let step = if e < 0 { min(k, 12) } else { min(k, 29) }
+        let mut f = 1
+        let mut i = 0
+        while i < step { f = f * (if e < 0 { 5 } else { 2 })  i = i + 1 }
+        let mut carry = 0
+        i = 0
+        while i < len(l) {
+            let t = l[i] * f + carry
+            l[i] = t % 1000000000
+            carry = t / 1000000000
+            i = i + 1
+        }
+        while carry > 0 { push(l, carry % 1000000000)  carry = carry / 1000000000 }
+        k = k - step
+    }
+    let mut top = len(l) - 1
+    while top > 0 and l[top] == 0 { top = top - 1 }
+    jn_putint(d, l[top])
+    let mut i = top - 1
+    while i >= 0 {
+        let mut p = 100000000
+        while p > 0 { push(d, (l[i] / p) % 10)  p = p / 10 }
+        i = i - 1
+    }
+    return len(d) + point
+}
+
+// Keeps `count` digits of d (which is exact), halves rounding up. True when the
+// rounding carried into a new leading digit.
+fn jn_cut(d: [i64], count: i64) -> bool {
+    if count < 0 { while len(d) > 0 { pop(d) }  return false }
+    if len(d) <= count { while len(d) < count { push(d, 0) }  return false }
+    let up = d[count] >= 5
+    while len(d) > count { pop(d) }
+    if not up { return false }
+    let mut i = count - 1
+    while i >= 0 {
+        if d[i] < 9 { d[i] = d[i] + 1  return false }
+        d[i] = 0
+        i = i - 1
+    }
+    push(d, 0)
+    i = len(d) - 1
+    while i > 0 { d[i] = d[i - 1]  i = i - 1 }
+    d[0] = 1
+    return true
+}
+
+// Number.prototype.toFixed; digits 0..100 (the caller throws RangeError).
+fn jn_fixed(h: [i64], x: f64, digits: i64) -> i64 {
+    let out: [i64] = []
+    if not jn_finite(x) or jn_abs(x) >= 1.0e21 {
+        jn_dec(x, out)
+        return js_from(h, out, 0, len(out))
+    }
+    if x < 0.0 { push(out, 45) }
+    let v = jn_abs(x)
+    let d: [i64] = []
+    let mut n = 0
+    if v != 0.0 {
+        n = jn_exact(v, d)
+        let want = n + digits
+        if jn_cut(d, want) { n = n + 1 }
+    }
+    // the digit at place p (p < n is before the point)
+    if n <= 0 { push(out, 48) }
+    let mut p = 0
+    while p < n { push(out, 48 + (if p < len(d) { d[p] } else { 0 }))  p = p + 1 }
+    if digits > 0 {
+        push(out, 46)
+        p = n
+        while p < n + digits {
+            push(out, 48 + (if p >= 0 and p < len(d) { d[p] } else { 0 }))
+            p = p + 1
+        }
+    }
+    return js_from(h, out, 0, len(out))
+}
+
+// toExponential; digits < 0 means as many as needed (the argument was undefined).
+fn jn_exponential(h: [i64], x: f64, digits: i64) -> i64 {
+    let out: [i64] = []
+    if not jn_finite(x) { jn_dec(x, out)  return js_from(h, out, 0, len(out)) }
+    if x < 0.0 { push(out, 45) }
+    let v = jn_abs(x)
+    let d: [i64] = []
+    let mut n = 1
+    if v == 0.0 {
+        let mut i = 0
+        while i <= max(digits, 0) { push(d, 0)  i = i + 1 }
+    } elif digits < 0 {
+        n = jn_shortest(v, d)
+    } else {
+        n = jn_exact(v, d)
+        if jn_cut(d, digits + 1) { n = n + 1  pop(d) }
+    }
+    push(out, 48 + d[0])
+    if len(d) > 1 {
+        push(out, 46)
+        let mut i = 1
+        while i < len(d) { push(out, 48 + d[i])  i = i + 1 }
+    }
+    jn_exponent(out, n - 1)
+    return js_from(h, out, 0, len(out))
+}
+
+// toPrecision; precision 1..100.
+fn jn_precision(h: [i64], x: f64, precision: i64) -> i64 {
+    let out: [i64] = []
+    if not jn_finite(x) { jn_dec(x, out)  return js_from(h, out, 0, len(out)) }
+    if x < 0.0 { push(out, 45) }
+    let v = jn_abs(x)
+    let d: [i64] = []
+    let mut n = 1
+    if v == 0.0 {
+        let mut i = 0
+        while i < precision { push(d, 0)  i = i + 1 }
+    } else {
+        n = jn_exact(v, d)
+        if jn_cut(d, precision) { n = n + 1  pop(d) }
+    }
+    let e = n - 1
+    let mut i = 0
+    if e < -6 or e >= precision {
+        push(out, 48 + d[0])
+        if precision > 1 {
+            push(out, 46)
+            i = 1
+            while i < precision { push(out, 48 + d[i])  i = i + 1 }
+        }
+        jn_exponent(out, e)
+    } elif e >= 0 {
+        while i < precision { if i == e + 1 { push(out, 46) }  push(out, 48 + d[i])  i = i + 1 }
+    } else {
+        push(out, 48)
+        push(out, 46)
+        while i < 0 - e - 1 { push(out, 48)  i = i + 1 }
+        i = 0
+        while i < precision { push(out, 48 + d[i])  i = i + 1 }
+    }
+    return js_from(h, out, 0, len(out))
+}
+
+// --- text to number -------------------------------------------------------------
+
+fn jn_dv(c: i64) -> i64 {
+    if c >= 48 and c <= 57 { return c - 48 }
+    if c >= 97 and c <= 122 { return c - 87 }
+    if c >= 65 and c <= 90 { return c - 55 }
+    return 99
+}
+
+// Reads digits[.digits][e[+-]digits] from letter a of the flat text f, no
+// further than z. end[0] gets where it stopped; a when there is no number.
+fn jn_decimal(h: [i64], f: i64, a: i64, z: i64, end: [i64]) -> f64 {
+    let mut i = a
+    let mut m = 0
+    let mut digits = 0      // significant ones taken into m
+    let mut any = 0
+    let mut scale = 0       // power of ten to apply to m
+    let mut long = false
+    while i < z {
+        let c = js_get(h, f, i) - 48
+        if c < 0 or c > 9 { break }
+        any = any + 1
+        if digits < 18 { m = m * 10 + c  if m > 0 { digits = digits + 1 } } else { scale = scale + 1  long = true }
+        i = i + 1
+    }
+    if i < z and js_get(h, f, i) == 46 {
+        let mut j = i + 1
+        let mut after = 0
+        while j < z {
+            let c = js_get(h, f, j) - 48
+            if c < 0 or c > 9 { break }
+            after = after + 1
+            if digits < 18 { m = m * 10 + c  scale = scale - 1  if m > 0 { digits = digits + 1 } } elif c != 0 { long = true }
+            j = j + 1
+        }
+        if any > 0 or after > 0 { i = j  any = any + after }
+    }
+    if any == 0 { end[0] = a  return 0.0 }
+    let mantissa_end = i
+    let mut ex = 0
+    if i < z and (js_get(h, f, i) | 32) == 101 {
+        let mut j = i + 1
+        let mut sign = 1
+        if j < z and (js_get(h, f, j) == 43 or js_get(h, f, j) == 45) {
+            if js_get(h, f, j) == 45 { sign = -1 }
+            j = j + 1
+        }
+        let mut got = false
+        while j < z {
+            let c = js_get(h, f, j) - 48
+            if c < 0 or c > 9 { break }
+            got = true
+            if ex < 100000000 { ex = ex * 10 + c }
+            j = j + 1
+        }
+        if got { i = j }
+        ex = ex * sign
+    }
+    end[0] = i
+    if m == 0 { return 0.0 }
+    let total = scale + ex
+    // exact operands give a correctly rounded result
+    if not long and m < 9007199254740992 and total >= -22 and total <= 22 {
+        let mut p = 1.0
+        let mut k = 0
+        let t = if total < 0 { 0 - total } else { total }
+        while k < t { p = p * 10.0  k = k + 1 }
+        return if total < 0 { (m as f64) / p } else { (m as f64) * p }
+    }
+    // the hard cases go to the host's reader, with a clean text
+    let parts: [str] = []
+    let mut j = a
+    let mut taken = 0
+    let mut frac = 0
+    let mut point = false
+    let mut dropped = 0
+    let mut nonzero = false
+    while j < mantissa_end {
+        let c = js_get(h, f, j)
+        if c == 46 { point = true } else {
+            if taken == 0 and c == 48 {
+                if point { frac = frac + 1 }
+            } elif taken < 800 {
+                push(parts, char_from(c))
+                taken = taken + 1
+                if point { frac = frac + 1 }
+            } else {
+                if c != 48 { nonzero = true }
+                if not point { dropped = dropped + 1 }
+            }
+        }
+        j = j + 1
+    }
+    if len(parts) == 0 { return 0.0 }
+    // beyond 800 digits only "something follows" matters
+    if nonzero { push(parts, "1")  frac = frac + 1 }
+    let e10 = ex - frac + dropped
+    if e10 + len(parts) > 400 { return jn_inf() }
+    if e10 + len(parts) < -400 { return 0.0 }
+    return parse_float(join(parts, "") + "e{e10}")
+}
+
+// The value of digits in a radix that is a power of two, rounded to nearest.
+fn jn_binary(h: [i64], f: i64, a: i64, z: i64, bits: i64) -> f64 {
+    let mut m = 0
+    let mut extra = 0
+    let mut sticky = false
+    let mut i = a
+    while i < z {
+        let d = jn_dv(js_get(h, f, i))
+        let mut k = bits - 1
+        while k >= 0 {
+            let bit = (d >> k) & 1
+            if m < 9007199254740992 { m = m * 2 + bit } else {
+                extra = extra + 1
+                if extra > 1 and bit != 0 { sticky = true }
+                if extra == 1 and bit != 0 { m = m | 4611686018427387904 }
+            }
+            k = k - 1
+        }
+        if extra > 5000 { return jn_inf() }
+        i = i + 1
+    }
+    let half = (m & 4611686018427387904) != 0
+    m = m & 4611686018427387903
+    if extra > 0 {
+        // m has 54 bits here: drop one, with the bits behind it
+        let low = m & 1
+        m = m >> 1
+        let rest = half or sticky
+        if low != 0 and (rest or (m & 1) != 0) { m = m + 1 }
+        return jn_scalbn(m as f64, extra + 1)
+    }
+    return m as f64
+}
+
+// Digits of a radix, already checked, as V8 adds them up.
+fn jn_radix_value(h: [i64], f: i64, a: i64, z: i64, radix: i64) -> f64 {
+    if radix == 10 {
+        let end: [i64] = [0]
+        return jn_decimal(h, f, a, z, end)
+    }
+    if radix == 2 { return jn_binary(h, f, a, z, 1) }
+    if radix == 4 { return jn_binary(h, f, a, z, 2) }
+    if radix == 8 { return jn_binary(h, f, a, z, 3) }
+    if radix == 16 { return jn_binary(h, f, a, z, 4) }
+    if radix == 32 { return jn_binary(h, f, a, z, 5) }
+    let mut number = 0.0
+    let mut i = a
+    while i < z and js_get(h, f, i) == 48 { i = i + 1 }
+    while i < z {
+        let mut part = 0
+        let mut mult = 1
+        while i < z and mult * radix <= 119304647 {
+            part = part * radix + jn_dv(js_get(h, f, i))
+            mult = mult * radix
+            i = i + 1
+        }
+        number = number * (mult as f64) + (part as f64)
+    }
+    return number
+}
+
+fn jn_is_word(h: [i64], f: i64, a: i64, z: i64, w: str) -> bool {
+    if z - a < len(w) { return false }
+    let mut i = 0
+    while i < len(w) {
+        if js_get(h, f, a + i) != byte_at(w, i) { return false }
+        i = i + 1
+    }
+    return true
+}
+
+// StringToNumber on a text value.
+fn jn_parse(h: [i64], v: i64) -> i64 {
+    let f = js_flat(h, v)
+    let mut a = 0
+    let mut z = js_len(h, v)
+    while a < z and uni_white(js_get(h, f, a)) { a = a + 1 }
+    while z > a and uni_white(js_get(h, f, z - 1)) { z = z - 1 }
+    if a == z { return j_num(0.0) }
+    let c = js_get(h, f, a)
+    if c == 48 and z - a > 2 {
+        let k = js_get(h, f, a + 1) | 32
+        let radix = if k == 120 { 16 } elif k == 111 { 8 } elif k == 98 { 2 } else { 0 }
+        if radix != 0 {
+            let mut i = a + 2
+            while i < z { if jn_dv(js_get(h, f, i)) >= radix { return JNAN }  i = i + 1 }
+            return j_num(jn_radix_value(h, f, a + 2, z, radix))
+        }
+    }
+    let mut neg = false
+    if c == 43 or c == 45 { neg = c == 45  a = a + 1 }
+    if a < z and js_get(h, f, a) == 73 {
+        if z - a == 8 and jn_is_word(h, f, a, z, "Infinity") { return j_num(if neg { -jn_inf() } else { jn_inf() }) }
+        return JNAN
+    }
+    let end: [i64] = [0]
+    let x = jn_decimal(h, f, a, z, end)
+    if end[0] != z or end[0] == a { return JNAN }
+    return j_num(if neg { -x } else { x })
+}
+
+// parseFloat.
+fn jn_parsefloat(h: [i64], v: i64) -> i64 {
+    let f = js_flat(h, v)
+    let mut a = 0
+    let z = js_len(h, v)
+    while a < z and uni_white(js_get(h, f, a)) { a = a + 1 }
+    let mut neg = false
+    if a < z and (js_get(h, f, a) == 43 or js_get(h, f, a) == 45) { neg = js_get(h, f, a) == 45  a = a + 1 }
+    if jn_is_word(h, f, a, z, "Infinity") { return j_num(if neg { -jn_inf() } else { jn_inf() }) }
+    let end: [i64] = [0]
+    let x = jn_decimal(h, f, a, z, end)
+    if end[0] == a { return JNAN }
+    return j_num(if neg { -x } else { x })
+}
+
+// parseInt; radix is what ToInt32 made of the argument (0 when undefined).
+fn jn_parseint(h: [i64], v: i64, radix: i64) -> i64 {
+    let f = js_flat(h, v)
+    let mut a = 0
+    let z = js_len(h, v)
+    while a < z and uni_white(js_get(h, f, a)) { a = a + 1 }
+    let mut neg = false
+    if a < z and (js_get(h, f, a) == 43 or js_get(h, f, a) == 45) { neg = js_get(h, f, a) == 45  a = a + 1 }
+    let mut r = radix
+    let mut strip = true
+    if r != 0 {
+        if r < 2 or r > 36 { return JNAN }
+        strip = r == 16
+    } else { r = 10 }
+    if strip and a + 1 < z and js_get(h, f, a) == 48 and (js_get(h, f, a + 1) | 32) == 120 {
+        a = a + 2
+        r = 16
+    }
+    let mut e = a
+    while e < z and jn_dv(js_get(h, f, e)) < r { e = e + 1 }
+    if e == a { return JNAN }
+    let x = jn_radix_value(h, f, a, e, r)
+    return j_num(if neg { -x } else { x })
+}
+
+// --- Math ---------------------------------------------------------------------
+
+fn jn_exp(x: f64) -> f64 {
+    let hx0 = jn_hi(x)
+    let xsb = (hx0 >> 31) & 1
+    let hx = hx0 & 2147483647
+    let mut hi = 0.0
+    let mut lo = 0.0
+    let mut k = 0
+    let mut t = x
+    if hx >= 1082535490 {
+        if hx >= 2146435072 {
+            if x != x { return x }
+            return if xsb == 0 { x } else { 0.0 }
+        }
+        if x > 709.782712893383973 { return jn_inf() }
+        if x < -745.13321910194110842 { return 0.0 }
+    }
+    if hx > 1071001154 {
+        if hx < 1072734898 {
+            // V8 gives e itself for 1
+            if x == 1.0 { return 2.718281828459045235 }
+            if xsb == 0 { hi = x - 6.93147180369123816490e-01  lo = 1.90821492927058770002e-10  k = 1 } else { hi = x + 6.93147180369123816490e-01  lo = -1.90821492927058770002e-10  k = -1 }
+        } else {
+            k = (1.44269504088896338700e+00 * x + (if xsb == 0 { 0.5 } else { -0.5 })) as i64
+            t = k as f64
+            hi = x - t * 6.93147180369123816490e-01
+            lo = t * 1.90821492927058770002e-10
+        }
+        t = hi - lo
+    } elif hx < 1043333120 {
+        return 1.0 + x
+    }
+    let tt = t * t
+    let c = t - tt * (1.66666666666666019037e-01 + tt * (-2.77777777770154933991e-03 + tt * (6.61375632143793436117e-05 + tt * (-1.65339022054652515390e-06 + tt * 4.13813679705723846039e-08))))
+    if k == 0 { return 1.0 - ((t * c) / (c - 2.0) - t) }
+    let y = 1.0 - ((lo - (t * c) / (2.0 - c)) - hi)
+    if k == 1024 { return y * 2.0 * jn_pow2(1023) }
+    if k >= -1021 { return y * jn_pow2(k) }
+    return y * jn_pow2(k + 1000) * 9.33263618503218878990e-302
+}
+
+fn jn_log(x0: f64) -> f64 {
+    let mut x = x0
+    let mut hx = jn_hi(x)
+    let lx = jn_lo(x)
+    let mut k = 0
+    if hx < 1048576 {
+        if ((hx & 2147483647) | lx) == 0 { return -jn_inf() }
+        if hx < 0 { return jn_nan() }
+        k = k - 54
+        x = x * 1.80143985094819840000e+16
+        hx = jn_hi(x)
+    }
+    if hx >= 2146435072 { return x + x }
+    k = k + (hx >> 20) - 1023
+    hx = hx & 1048575
+    let mut i = (hx + 614244) & 1048576
+    x = jn_mk(hx | (i ^ 1072693248), jn_lo(x))
+    k = k + (i >> 20)
+    let f = x - 1.0
+    let dk = k as f64
+    if (1048575 & (2 + hx)) < 3 {
+        if f == 0.0 {
+            if k == 0 { return 0.0 }
+            return dk * 6.93147180369123816490e-01 + dk * 1.90821492927058770002e-10
+        }
+        let r = f * f * (0.5 - 0.33333333333333333 * f)
+        if k == 0 { return f - r }
+        return dk * 6.93147180369123816490e-01 - ((r - dk * 1.90821492927058770002e-10) - f)
+    }
+    let s = f / (2.0 + f)
+    let z = s * s
+    i = hx - 398458
+    let w = z * z
+    let j = 440401 - hx
+    let t1 = w * (3.999999999940941908e-01 + w * (2.222219843214978396e-01 + w * 1.531383769920937332e-01))
+    let t2 = z * (6.666666666666735130e-01 + w * (2.857142874366239149e-01 + w * (1.818357216161805012e-01 + w * 1.479819860511658591e-01)))
+    i = i | j
+    let r = t2 + t1
+    if i > 0 {
+        let hfsq = 0.5 * f * f
+        if k == 0 { return f - (hfsq - s * (hfsq + r)) }
+        return dk * 6.93147180369123816490e-01 - ((hfsq - (s * (hfsq + r) + dk * 1.90821492927058770002e-10)) - f)
+    }
+    if k == 0 { return f - s * (f - r) }
+    return dk * 6.93147180369123816490e-01 - ((s * (f - r) - dk * 1.90821492927058770002e-10) - f)
+}
+
+// log(1+f) - f + f^2/2, the part log10 and log2 share.
+fn jn_k_log1p(f: f64) -> f64 {
+    let s = f / (2.0 + f)
+    let z = s * s
+    let w = z * z
+    let t1 = w * (3.999999999940941908e-01 + w * (2.222219843214978396e-01 + w * 1.531383769920937332e-01))
+    let t2 = z * (6.666666666666735130e-01 + w * (2.857142874366239149e-01 + w * (1.818357216161805012e-01 + w * 1.479819860511658591e-01)))
+    let r = t2 + t1
+    let hfsq = 0.5 * f * f
+    return s * (hfsq + r)
+}
+
+fn jn_log2(x0: f64) -> f64 {
+    let mut x = x0
+    let mut hx = jn_hi(x)
+    let lx = jn_lo(x)
+    let mut k = 0
+    if hx < 1048576 {
+        if ((hx & 2147483647) | lx) == 0 { return -jn_inf() }
+        if hx < 0 { return jn_nan() }
+        k = k - 54
+        x = x * 1.80143985094819840000e+16
+        hx = jn_hi(x)
+    }
+    if hx >= 2146435072 { return x + x }
+    if hx == 1072693248 and lx == 0 { return 0.0 }
+    k = k + (hx >> 20) - 1023
+    hx = hx & 1048575
+    let i = (hx + 614244) & 1048576
+    x = jn_mk(hx | (i ^ 1072693248), jn_lo(x))
+    k = k + (i >> 20)
+    let y = k as f64
+    let f = x - 1.0
+    let hfsq = 0.5 * f * f
+    let r = jn_k_log1p(f)
+    let hi = jn_clearlo(f - hfsq)
+    let lo = (f - hi) - hfsq + r
+    let mut val_hi = hi * 1.44269504072144627571e+00
+    let mut val_lo = (lo + hi) * 1.67517131648865118353e-10 + lo * 1.44269504072144627571e+00
+    let w = y + val_hi
+    val_lo = val_lo + ((y - w) + val_hi)
+    val_hi = w
+    return val_lo + val_hi
+}
+
+fn jn_log10(x0: f64) -> f64 {
+    let mut x = x0
+    let mut hx = jn_hi(x)
+    let lx = jn_lo(x)
+    let mut k = 0
+    if hx < 1048576 {
+        if ((hx & 2147483647) | lx) == 0 { return -jn_inf() }
+        if hx < 0 { return jn_nan() }
+        k = k - 54
+        x = x * 1.80143985094819840000e+16
+        hx = jn_hi(x)
+    }
+    if hx >= 2146435072 { return x + x }
+    if hx == 1072693248 and lx == 0 { return 0.0 }
+    k = k + (hx >> 20) - 1023
+    let i = if k < 0 { 1 } else { 0 }
+    hx = (hx & 1048575) | ((1023 - i) << 20)
+    let y = (k + i) as f64
+    x = jn_mk(hx, jn_lo(x))
+    let z = y * 3.69423907715893395620e-13 + 4.34294481903251816668e-01 * jn_log(x)
+    return z + y * 3.01029995663611771306e-01
+}
+
+fn jn_log1p(x: f64) -> f64 {
+    let hx = jn_hi(x)
+    let ax = hx & 2147483647
+    let mut k = 1
+    let mut f = 0.0
+    let mut c = 0.0
+    let mut hu = 1
+    let mut u = 0.0
+    if hx < 1071284858 {
+        if ax >= 1072693248 {
+            if x == -1.0 { return -jn_inf() }
+            return jn_nan()
+        }
+        if ax < 1042284544 {
+            if ax < 1016070144 { return x }
+            return x - x * x * 0.5
+        }
+        if hx > 0 or hx <= -1076707645 { k = 0  f = x  hu = 1 }
+    }
+    if hx >= 2146435072 { return x + x }
+    if k != 0 {
+        if hx < 1128267776 {
+            u = 1.0 + x
+            hu = jn_hi(u)
+            k = (hu >> 20) - 1023
+            c = if k > 0 { 1.0 - (u - x) } else { x - (u - 1.0) }
+            c = c / u
+        } else {
+            u = x
+            hu = jn_hi(u)
+            k = (hu >> 20) - 1023
+            c = 0.0
+        }
+        hu = hu & 1048575
+        if hu < 434334 {
+            u = jn_mk(hu | 1072693248, jn_lo(u))
+        } else {
+            k = k + 1
+            u = jn_mk(hu | 1071644672, jn_lo(u))
+            hu = (1048576 - hu) >> 2
+        }
+        f = u - 1.0
+    }
+    let hfsq = 0.5 * f * f
+    let dk = k as f64
+    if hu == 0 {
+        if f == 0.0 {
+            if k == 0 { return 0.0 }
+            c = c + dk * 1.90821492927058770002e-10
+            return dk * 6.93147180369123816490e-01 + c
+        }
+        let r = hfsq * (1.0 - 0.66666666666666666 * f)
+        if k == 0 { return f - r }
+        return dk * 6.93147180369123816490e-01 - ((r - (dk * 1.90821492927058770002e-10 + c)) - f)
+    }
+    let s = f / (2.0 + f)
+    let z = s * s
+    let r = z * (6.666666666666735130e-01 + z * (3.999999999940941908e-01 + z * (2.857142874366239149e-01 + z * (2.222219843214978396e-01 + z * (1.818357216161805012e-01 + z * (1.531383769920937332e-01 + z * 1.479819860511658591e-01))))))
+    if k == 0 { return f - (hfsq - s * (hfsq + r)) }
+    return dk * 6.93147180369123816490e-01 - ((hfsq - (s * (hfsq + r) + (dk * 1.90821492927058770002e-10 + c))) - f)
+}
+
+fn jn_expm1(x0: f64) -> f64 {
+    let mut x = x0
+    let mut hx = jn_hi(x)
+    let xsb = hx & 2147483648
+    hx = hx & 2147483647
+    let mut hi = 0.0
+    let mut lo = 0.0
+    let mut c = 0.0
+    let mut k = 0
+    let neg = x < 0.0
+    if hx >= 1078159482 {
+        if hx >= 1082535490 {
+            if hx >= 2146435072 {
+                if x != x { return x }
+                return if not neg { x } else { -1.0 }
+            }
+            if x > 7.09782712893383973877e+02 { return jn_inf() }
+        }
+        if neg { return -1.0 }
+    }
+    if hx > 1071001154 {
+        if hx < 1072734898 {
+            if not neg { hi = x - 6.93147180369123816490e-01  lo = 1.90821492927058770002e-10  k = 1 } else { hi = x + 6.93147180369123816490e-01  lo = -1.90821492927058770002e-10  k = -1 }
+        } else {
+            k = (1.44269504088896338700e+00 * x + (if not neg { 0.5 } else { -0.5 })) as i64
+            let t = k as f64
+            hi = x - t * 6.93147180369123816490e-01
+            lo = t * 1.90821492927058770002e-10
+        }
+        x = hi - lo
+        c = (hi - x) - lo
+    } elif hx < 1016070144 {
+        return x
+    }
+    let hfx = 0.5 * x
+    let hxs = x * hfx
+    let r1 = 1.0 + hxs * (-3.33333333333331316428e-02 + hxs * (1.58730158725481460165e-03 + hxs * (-7.93650757867487942473e-05 + hxs * (4.00821782732936239552e-06 + hxs * -2.01099218183624371326e-07))))
+    let mut t = 3.0 - r1 * hfx
+    let mut e = hxs * ((r1 - t) / (6.0 - x * t))
+    if k == 0 { return x - (x * e - hxs) }
+    let twopk = jn_mk(1072693248 + (if k == 1024 { 0 } else { k << 20 }), 0)
+    e = x * (e - c) - c
+    e = e - hxs
+    if k == -1 { return 0.5 * (x - e) - 0.5 }
+    if k == 1 {
+        if x < -0.25 { return -2.0 * (e - (x + 0.5)) }
+        return 1.0 + 2.0 * (x - e)
+    }
+    let mut y = 0.0
+    if k <= -2 or k > 56 {
+        y = 1.0 - (e - x)
+        if k == 1024 { y = y * 2.0 * jn_pow2(1023) } else { y = y * twopk }
+        return y - 1.0
+    }
+    if k < 20 {
+        t = jn_mk(1072693248 - (2097152 >> k), 0)
+        y = t - (e - x)
+        return y * twopk
+    }
+    t = jn_mk((1023 - k) << 20, 0)
+    y = x - (e + t)
+    y = y + 1.0
+    return y * twopk
+}
+
+fn jn_ksin(x: f64, y: f64, iy: i64) -> f64 {
+    let ix = jn_hi(x) & 2147483647
+    if ix < 1044381696 { return x }
+    let z = x * x
+    let v = z * x
+    let r = 8.33333333332248946124e-03 + z * (-1.98412698298579493134e-04 + z * (2.75573137070700676789e-06 + z * (-2.50507602534068634195e-08 + z * 1.58969099521155010221e-10)))
+    if iy == 0 { return x + v * (-1.66666666666666324348e-01 + z * r) }
+    return x - ((z * (0.5 * y - v * r) - y) - v * -1.66666666666666324348e-01)
+}
+fn jn_kcos(x: f64, y: f64) -> f64 {
+    let ix = jn_hi(x) & 2147483647
+    if ix < 1044381696 { return 1.0 }
+    let z = x * x
+    let r = z * (4.16666666666666019037e-02 + z * (-1.38888888888741095749e-03 + z * (2.48015872894767294178e-05 + z * (-2.75573143513906633035e-07 + z * (2.08757232129817482790e-09 + z * -1.13596475577881948265e-11)))))
+    if ix < 1070805811 { return 1.0 - (0.5 * z - (z * r - x * y)) }
+    let qx = if ix > 1072234496 { 0.28125 } else { jn_mk(ix - 2097152, 0) }
+    let iz = 0.5 * z - qx
+    let a = 1.0 - qx
+    return a - (iz - (z * r - x * y))
+}
+fn jn_ktan(x0: f64, y0: f64, iy: i64) -> f64 {
+    let mut x = x0
+    let mut y = y0
+    let hx = jn_hi(x)
+    let ix = hx & 2147483647
+    if ix < 1043333120 {
+        if (ix | jn_lo(x)) == 0 and iy == -1 { return 1.0 / jn_abs(x) }
+        if iy == 1 { return x }
+        let w = x + y
+        let z = jn_clearlo(w)
+        let v = y - (z - x)
+        let a = -1.0 / w
+        let t = jn_clearlo(a)
+        let s = 1.0 + t * z
+        return t + a * (s + t * v)
+    }
+    if ix >= 1072010280 {
+        if hx < 0 { x = -x  y = -y }
+        let z = 7.85398163397448278999e-01 - x
+        let w = 3.06161699786838301793e-17 - y
+        x = z + w
+        y = 0.0
+    }
+    let z = x * x
+    let mut w = z * z
+    let mut r = 1.33333333333201242699e-01 + w * (2.18694882948595424599e-02 + w * (3.59207910759131235356e-03 + w * (5.88041240820264096874e-04 + w * (7.81794442939557092300e-05 + w * -1.85586374855275456654e-05))))
+    let v = z * (5.39682539762260521972e-02 + w * (8.86323982359930005737e-03 + w * (1.45620945432529025516e-03 + w * (2.46463134818469906812e-04 + w * (7.14072491382608190305e-05 + w * 2.59073051863633712884e-05)))))
+    let s = z * x
+    r = y + z * (s * (r + v) + y)
+    r = r + 3.33333333333334091986e-01 * s
+    w = x + r
+    if ix >= 1072010280 {
+        let q = iy as f64
+        let sign = if hx < 0 { -1.0 } else { 1.0 }
+        return sign * (q - 2.0 * (x - (w * w / (w + q) - r)))
+    }
+    if iy == 1 { return w }
+    let z1 = jn_clearlo(w)
+    let v1 = r - (z1 - x)
+    let a = -1.0 / w
+    let t = jn_clearlo(a)
+    let s1 = 1.0 + t * z1
+    return t + a * (s1 + t * v1)
+}
+
+// The bits of 2/pi, 30 at a time: enough for the largest numbers.
+fn jn_two_over_pi() -> [i64] {
+    return [683565275, 618938706, 670080351, 301282525, 808900773, 429114425, 17299781, 598466235, 827878857, 115581988, 927694873, 154069513, 879003455, 568242635, 78028027, 679622133, 196006177, 244958978, 449936889, 20550102, 241226958, 524929093, 1043265508, 674963448, 637532033, 427884274, 1011232104, 174923629, 228570057, 1018207092, 1025047962, 509602349, 491384497, 1052663575, 754195687, 931811986, 983236311, 991033557, 874600460, 809958523, 451607603, 1002572207]
+}
+
+// x = n * pi/2 + y[0] + y[1] with |y| <= pi/4; returns n mod 4.
+fn jn_rem(x: f64, y: [f64]) -> i64 {
+    let hx = jn_hi(x)
+    let ix = hx & 2147483647
+    if ix < 1073928572 {
+        let s = if hx > 0 { 1.0 } else { -1.0 }
+        let mut z = x - s * 1.57079632673412561417e+00
+        if ix != 1073291771 {
+            y[0] = z - s * 6.07710050650619224932e-11
+            y[1] = (z - y[0]) - s * 6.07710050650619224932e-11
+        } else {
+            z = z - s * 6.07710050630396597660e-11
+            y[0] = z - s * 2.02226624879595063154e-21
+            y[1] = (z - y[0]) - s * 2.02226624879595063154e-21
+        }
+        return if hx > 0 { 1 } else { 3 }
+    }
+    if ix <= 1094263291 {
+        let t = jn_abs(x)
+        let n = (t * 6.36619772367581382433e-01 + 0.5) as i64
+        let fn_ = n as f64
+        let mut r = t - fn_ * 1.57079632673412561417e+00
+        let mut w = fn_ * 6.07710050650619224932e-11
+        let j = ix >> 20
+        y[0] = r - w
+        let mut i = j - ((jn_hi(y[0]) >> 20) & 2047)
+        if i > 16 {
+            let t2 = r
+            w = fn_ * 6.07710050630396597660e-11
+            r = t2 - w
+            w = fn_ * 2.02226624879595063154e-21 - ((t2 - r) - w)
+            y[0] = r - w
+            i = j - ((jn_hi(y[0]) >> 20) & 2047)
+            if i > 49 {
+                let t3 = r
+                w = fn_ * 2.02226624871116645580e-21
+                r = t3 - w
+                w = fn_ * 8.47842766036889956997e-32 - ((t3 - r) - w)
+                y[0] = r - w
+            }
+        }
+        y[1] = (r - y[0]) - w
+        if hx < 0 { y[0] = -y[0]  y[1] = -y[1]  return (0 - n) & 3 }
+        return n & 3
+    }
+    // huge: multiply the mantissa with the bits of 2/pi, exactly
+    let tab = jn_two_over_pi()
+    let e = ((ix >> 20) - 1023) - 52
+    let m = (f64_to_bits(x) & 4503599627370495) | 4503599627370496
+    // bits of 2/pi before place e-1 only give whole turns
+    let first = max(0, (e - 2) / 30)
+    let limbs = 8
+    let prod: [i64] = []
+    let mut i = 0
+    while i < limbs + 2 { push(prod, 0)  i = i + 1 }
+    let ml = m & 1073741823
+    let mh = m >> 30
+    i = limbs - 1
+    while i >= 0 {
+        let k = first + i
+        let t = if k < len(tab) { tab[k] } else { 0 }
+        let at = limbs - 1 - i
+        prod[at] = prod[at] + ml * t
+        prod[at + 1] = prod[at + 1] + mh * t
+        i = i - 1
+    }
+    i = 0
+    while i < limbs + 1 {
+        prod[i + 1] = prod[i + 1] + (prod[i] >> 30)
+        prod[i] = prod[i] & 1073741823
+        i = i + 1
+    }
+    // the point lies 30 * (first + limbs) - e bits from the bottom
+    let point = 30 * (first + limbs) - e
+    let mut n = jn_bits_at(prod, point, 2)
+    let half = jn_bits_at(prod, point - 1, 1)
+    // the fraction, as two doubles
+    let mut flip = false
+    if half == 1 {
+        n = n + 1
+        flip = true
+        i = 0
+        while i < limbs + 2 { prod[i] = 1073741823 - prod[i]  i = i + 1 }
+    }
+    let mut top = point - 1
+    while top > 0 and jn_bits_at(prod, top, 1) == 0 { top = top - 1 }
+    let a = jn_bits_at(prod, top - 52, 53)
+    let b = jn_bits_at(prod, top - 105, 53)
+    let fa = (a as f64) * jn_pow2(top - 52 - point)
+    let fb = (b as f64) * jn_pow2(top - 105 - point)
+    // times pi/2 in double-double
+    let ph = 1.57079632679489655800e+00
+    let pl = 6.12323399573676603587e-17
+    let p = fa * ph
+    let ah = jn_clearlo(fa)
+    let al = fa - ah
+    let bh = jn_clearlo(ph)
+    let bl = ph - bh
+    let err = ((ah * bh - p) + ah * bl + al * bh) + al * bl
+    let low = err + fa * pl + fb * ph
+    let s = p + low
+    let t = low - (s - p)
+    let mut y0 = s
+    let mut y1 = t
+    if flip { y0 = -y0  y1 = -y1 }
+    if hx < 0 { y0 = -y0  y1 = -y1  n = 0 - n }
+    y[0] = y0
+    y[1] = y1
+    return n & 3
+}
+// `count` bits (at most 53) from bit `from` of a number in limbs of 30.
+fn jn_bits_at(l: [i64], from: i64, count: i64) -> i64 {
+    let mut v = 0
+    let mut i = 0
+    while i < count {
+        let b = from + i
+        if b >= 0 and b / 30 < len(l) { v = v | (((l[b / 30] >> (b % 30)) & 1) << i) }
+        i = i + 1
+    }
+    return v
+}
+
+fn jn_sin(x: f64) -> f64 {
+    let ix = jn_hi(x) & 2147483647
+    if ix <= 1072243195 { return jn_ksin(x, 0.0, 0) }
+    if ix >= 2146435072 { return jn_nan() }
+    let y: [f64] = [0.0, 0.0]
+    let n = jn_rem(x, y)
+    if n == 0 { return jn_ksin(y[0], y[1], 1) }
+    if n == 1 { return jn_kcos(y[0], y[1]) }
+    if n == 2 { return -jn_ksin(y[0], y[1], 1) }
+    return -jn_kcos(y[0], y[1])
+}
+fn jn_cos(x: f64) -> f64 {
+    let ix = jn_hi(x) & 2147483647
+    if ix <= 1072243195 { return jn_kcos(x, 0.0) }
+    if ix >= 2146435072 { return jn_nan() }
+    let y: [f64] = [0.0, 0.0]
+    let n = jn_rem(x, y)
+    if n == 0 { return jn_kcos(y[0], y[1]) }
+    if n == 1 { return -jn_ksin(y[0], y[1], 1) }
+    if n == 2 { return -jn_kcos(y[0], y[1]) }
+    return jn_ksin(y[0], y[1], 1)
+}
+fn jn_tan(x: f64) -> f64 {
+    let ix = jn_hi(x) & 2147483647
+    if ix <= 1072243195 { return jn_ktan(x, 0.0, 1) }
+    if ix >= 2146435072 { return jn_nan() }
+    let y: [f64] = [0.0, 0.0]
+    let n = jn_rem(x, y)
+    return jn_ktan(y[0], y[1], 1 - ((n & 1) << 1))
+}
+
+fn jn_asin_r(t: f64) -> f64 {
+    let p = t * (1.66666666666666657415e-01 + t * (-3.25565818622400915405e-01 + t * (2.01212532134862925881e-01 + t * (-4.00555345006794114027e-02 + t * (7.91534994289814532176e-04 + t * 3.47933107596021167570e-05)))))
+    let q = 1.0 + t * (-2.40339491173441421878e+00 + t * (2.02094576023350569471e+00 + t * (-6.88283971605453293030e-01 + t * 7.70381505559019352791e-02)))
+    return p / q
+}
+fn jn_asin(x: f64) -> f64 {
+    let hx = jn_hi(x)
+    let ix = hx & 2147483647
+    if ix >= 1072693248 {
+        if ix == 1072693248 and jn_lo(x) == 0 { return x * 1.57079632679489655800e+00 + x * 6.12323399573676603587e-17 }
+        return jn_nan()
+    }
+    if ix < 1071644672 {
+        if ix < 1044381696 { return x }
+        let t = x * x
+        return x + x * jn_asin_r(t)
+    }
+    let w = 1.0 - jn_abs(x)
+    let t = w * 0.5
+    let r = jn_asin_r(t)
+    let s = jn_sqrt(t)
+    let mut res = 0.0
+    if ix >= 1072640819 {
+        res = 1.57079632679489655800e+00 - (2.0 * (s + s * r) - 6.12323399573676603587e-17)
+    } else {
+        let df = jn_clearlo(s)
+        let c = (t - df * df) / (s + df)
+        let p = 2.0 * s * r - (6.12323399573676603587e-17 - 2.0 * c)
+        let q = 7.85398163397448278999e-01 - 2.0 * df
+        res = 7.85398163397448278999e-01 - (p - q)
+    }
+    return if hx > 0 { res } else { -res }
+}
+fn jn_acos(x: f64) -> f64 {
+    let hx = jn_hi(x)
+    let ix = hx & 2147483647
+    if ix >= 1072693248 {
+        if ix == 1072693248 and jn_lo(x) == 0 {
+            return if hx > 0 { 0.0 } else { 3.14159265358979311600e+00 }
+        }
+        return jn_nan()
+    }
+    if ix < 1071644672 {
+        if ix <= 1012924416 { return 1.57079632679489655800e+00 }
+        let z = x * x
+        return 1.57079632679489655800e+00 - (x - (6.12323399573676603587e-17 - x * jn_asin_r(z)))
+    }
+    if hx < 0 {
+        let z = (1.0 + x) * 0.5
+        let s = jn_sqrt(z)
+        let w = jn_asin_r(z) * s - 6.12323399573676603587e-17
+        return 3.14159265358979311600e+00 - 2.0 * (s + w)
+    }
+    let z = (1.0 - x) * 0.5
+    let s = jn_sqrt(z)
+    let df = jn_clearlo(s)
+    let c = (z - df * df) / (s + df)
+    let w = jn_asin_r(z) * s + c
+    return 2.0 * (df + w)
+}
+
+fn jn_atan(x0: f64) -> f64 {
+    let mut x = x0
+    let hx = jn_hi(x)
+    let ix = hx & 2147483647
+    let mut id = -1
+    if ix >= 1141899264 {
+        if x != x { return x }
+        let v = 1.57079632679489655800e+00 + 6.12323399573676603587e-17
+        return if hx > 0 { v } else { -v }
+    }
+    if ix < 1071382528 {
+        if ix < 1044381696 { return x }
+    } else {
+        x = jn_abs(x)
+        if ix < 1072889856 {
+            if ix < 1072037888 { id = 0  x = (2.0 * x - 1.0) / (2.0 + x) } else { id = 1  x = (x - 1.0) / (x + 1.0) }
+        } elif ix < 1073971200 { id = 2  x = (x - 1.5) / (1.0 + 1.5 * x) } else { id = 3  x = -1.0 / x }
+    }
+    let z = x * x
+    let w = z * z
+    let s1 = z * (3.33333333333329318027e-01 + w * (1.42857142725034663711e-01 + w * (9.09088713343650656196e-02 + w * (6.66107313738753120669e-02 + w * (4.97687799461593236017e-02 + w * 1.62858201153657823623e-02)))))
+    let s2 = w * (-1.99999999998764832476e-01 + w * (-1.11111104054623557880e-01 + w * (-7.69187620504482999495e-02 + w * (-5.83357013379057348645e-02 + w * -3.65315727442169155270e-02))))
+    if id < 0 { return x - x * (s1 + s2) }
+    let hi = match id { 0 => 4.63647609000806093515e-01  1 => 7.85398163397448278999e-01  2 => 9.82793723247329054082e-01  _ => 1.57079632679489655800e+00 }
+    let lo = match id { 0 => 2.26987774529616870924e-17  1 => 3.06161699786838301793e-17  2 => 1.39033110312309984516e-17  _ => 6.12323399573676603587e-17 }
+    let r = hi - ((x * (s1 + s2) - lo) - x)
+    return if hx < 0 { -r } else { r }
+}
+
+fn jn_atan2(y: f64, x: f64) -> f64 {
+    let pi = 3.1415926535897931160e+00
+    let pi_lo = 1.2246467991473531772e-16
+    let pio2 = 1.5707963267948965580e+00
+    let pio4 = 7.8539816339744827900e-01
+    let hx = jn_hi(x)
+    let lx = jn_lo(x)
+    let ix = hx & 2147483647
+    let hy = jn_hi(y)
+    let ly = jn_lo(y)
+    let iy = hy & 2147483647
+    if x != x or y != y { return jn_nan() }
+    if hx == 1072693248 and lx == 0 { return jn_atan(y) }
+    let m = ((hy >> 31) & 1) | ((hx >> 30) & 2)
+    if (iy | ly) == 0 {
+        if m == 0 or m == 1 { return y }
+        return if m == 2 { pi } else { -pi }
+    }
+    if (ix | lx) == 0 { return if hy < 0 { -pio2 } else { pio2 } }
+    if ix == 2146435072 {
+        if iy == 2146435072 {
+            return match m { 0 => pio4  1 => -pio4  2 => 3.0 * pio4  _ => -3.0 * pio4 }
+        }
+        return match m { 0 => 0.0  1 => -0.0  2 => pi  _ => -pi }
+    }
+    if iy == 2146435072 { return if hy < 0 { -pio2 } else { pio2 } }
+    let k = (iy - ix) >> 20
+    let mut z = 0.0
+    let mut mm = m
+    if k > 60 { z = pio2 + 0.5 * pi_lo  mm = m & 1 }
+    elif hx < 0 and k < -60 { z = 0.0 }
+    else { z = jn_atan(jn_abs(y / x)) }
+    if mm == 0 { return z }
+    if mm == 1 { return -z }
+    if mm == 2 { return pi - (z - pi_lo) }
+    return (z - pi_lo) - pi
+}
+
+fn jn_sinh(x: f64) -> f64 {
+    let h = if x < 0.0 { -0.5 } else { 0.5 }
+    let ax = jn_abs(x)
+    if x != x { return x }
+    if ax < 22.0 {
+        if ax < 3.7252902984619140625e-09 { return x }
+        let t = jn_expm1(ax)
+        if ax < 1.0 { return h * (2.0 * t - t * t / (t + 1.0)) }
+        return h * (t + t / (t + 1.0))
+    }
+    if ax < 709.7822265625 { return h * jn_exp(ax) }
+    if ax <= 710.4758600739439 {
+        let w = jn_exp(0.5 * ax)
+        let t = h * w
+        return t * w
+    }
+    return x * jn_inf()
+}
+fn jn_cosh(x: f64) -> f64 {
+    let ix = jn_hi(x) & 2147483647
+    let ax = jn_abs(x)
+    if x != x { return x }
+    if ix < 1071001155 {
+        let t = jn_expm1(ax)
+        let w = 1.0 + t
+        if ix < 1015021568 { return w }
+        return 1.0 + (t * t) / (w + w)
+    }
+    if ix < 1077280768 {
+        let t = jn_exp(ax)
+        return 0.5 * t + 0.5 / t
+    }
+    if ix < 1082535490 { return 0.5 * jn_exp(ax) }
+    if ax <= 710.4758600739439 {
+        let w = jn_exp(0.5 * ax)
+        let t = 0.5 * w
+        return t * w
+    }
+    return jn_inf()
+}
+fn jn_tanh(x: f64) -> f64 {
+    let jx = jn_hi(x)
+    let ix = jx & 2147483647
+    if x != x { return x }
+    if ix >= 2146435072 { return if jx >= 0 { 1.0 } else { -1.0 } }
+    let mut z = 0.0
+    if ix < 1077280768 {
+        if ix < 1043333120 { return x }
+        if ix >= 1072693248 {
+            let t = jn_expm1(2.0 * jn_abs(x))
+            z = 1.0 - 2.0 / (t + 2.0)
+        } else {
+            let t = jn_expm1(-2.0 * jn_abs(x))
+            z = -t / (t + 2.0)
+        }
+    } else { z = 1.0 }
+    return if jx >= 0 { z } else { -z }
+}
+fn jn_asinh(x: f64) -> f64 {
+    let hx = jn_hi(x)
+    let ix = hx & 2147483647
+    if ix >= 2146435072 { return x + x }
+    if ix < 1043333120 { return x }
+    let mut w = 0.0
+    if ix > 1102053376 { w = jn_log(jn_abs(x)) + 6.93147180559945286227e-01 }
+    elif ix > 1073741824 {
+        let t = jn_abs(x)
+        w = jn_log(2.0 * t + 1.0 / (jn_sqrt(x * x + 1.0) + t))
+    } else {
+        let t = x * x
+        w = jn_log1p(jn_abs(x) + t / (1.0 + jn_sqrt(1.0 + t)))
+    }
+    return if hx > 0 { w } else { -w }
+}
+fn jn_acosh(x: f64) -> f64 {
+    let hx = jn_hi(x)
+    if x != x { return x }
+    if hx < 1072693248 { return jn_nan() }
+    if hx >= 1102053376 {
+        if hx >= 2146435072 { return x + x }
+        return jn_log(x) + 6.93147180559945286227e-01
+    }
+    if x == 1.0 { return 0.0 }
+    if hx > 1073741824 {
+        let t = x * x
+        return jn_log(2.0 * x - 1.0 / (x + jn_sqrt(t - 1.0)))
+    }
+    let t = x - 1.0
+    return jn_log1p(t + jn_sqrt(2.0 * t + t * t))
+}
+fn jn_atanh(x: f64) -> f64 {
+    let hx = jn_hi(x)
+    let ix = hx & 2147483647
+    let ax = jn_abs(x)
+    if x != x { return x }
+    if ax > 1.0 { return jn_nan() }
+    if ax == 1.0 { return if hx >= 0 { jn_inf() } else { -jn_inf() } }
+    if ix < 1043333120 { return x }
+    let v = jn_mk(ix, jn_lo(x))
+    let mut t = 0.0
+    if ix < 1071644672 {
+        t = v + v
+        t = 0.5 * jn_log1p(t + t * v / (1.0 - v))
+    } else {
+        t = 0.5 * jn_log1p((v + v) / (1.0 - v))
+    }
+    return if hx >= 0 { t } else { -t }
+}
+
+fn jn_cbrt(x: f64) -> f64 {
+    let hx0 = jn_hi(x)
+    let low = jn_lo(x)
+    let sign = hx0 & 2147483648
+    let hx = hx0 & 2147483647
+    if hx >= 2146435072 { return x + x }
+    let ax = jn_mk(hx, low)
+    let mut t = 0.0
+    if hx < 1048576 {
+        if (hx | low) == 0 { return x }
+        t = jn_mk(1129316352, 0)
+        t = t * ax
+        let high = jn_hi(t)
+        t = jn_mk(sign | ((high & 2147483647) / 3 + 696219795), jn_lo(t))
+    } else {
+        t = jn_mk(sign | (hx / 3 + 715094163), 0)
+    }
+    let r = (t * t) * (t / x)
+    t = t * ((1.87595182427177009643 + r * (-1.88497979543377169875 + r * 1.621429720105354466140)) + ((r * r) * r) * (-0.758397934778766047570 + r * 0.145996192886612446982))
+    t = f64_from_bits((f64_to_bits(t) + 2147483648) & -1073741824)
+    let s = t * t
+    let q = x / s
+    let w = t + t
+    let q2 = (q - t) / (w + q)
+    return t + t * q2
+}
+
+fn jn_pow(x: f64, y: f64) -> f64 {
+    if y != y { return jn_nan() }
+    if y == 0.0 { return 1.0 }
+    if x != x { return jn_nan() }
+    let hx = jn_hi(x)
+    let lx = jn_lo(x)
+    let hy = jn_hi(y)
+    let ly = jn_lo(y)
+    let mut ix = hx & 2147483647
+    let iy = hy & 2147483647
+    let mut yisint = 0
+    if hx < 0 {
+        if iy >= 1128267776 { yisint = 2 }
+        elif iy >= 1072693248 {
+            let k = (iy >> 20) - 1023
+            if k > 20 {
+                let j = ly >> (52 - k)
+                if ((j << (52 - k)) & 4294967295) == ly { yisint = 2 - (j & 1) }
+            } elif ly == 0 {
+                let j = iy >> (20 - k)
+                if (j << (20 - k)) == iy { yisint = 2 - (j & 1) }
+            }
+        }
+    }
+    if ly == 0 {
+        if iy == 2146435072 {
+            // the language differs from C here
+            if ((ix - 1072693248) | lx) == 0 { return jn_nan() }
+            if ix >= 1072693248 { return if hy >= 0 { y } else { 0.0 } }
+            return if hy < 0 { -y } else { 0.0 }
+        }
+        if iy == 1072693248 { return if hy < 0 { 1.0 / x } else { x } }
+        if hy == 1073741824 { return x * x }
+        if hy == 1071644672 and hx >= 0 { return jn_sqrt(x) }
+    }
+    let mut ax = jn_abs(x)
+    if lx == 0 and (ix == 2146435072 or ix == 0 or ix == 1072693248) {
+        let mut z = ax
+        if hy < 0 { z = 1.0 / z }
+        if hx < 0 {
+            if ((ix - 1072693248) | yisint) == 0 { z = jn_nan() } elif yisint == 1 { z = -z }
+        }
+        return z
+    }
+    let mut n = if hx < 0 { 0 } else { 1 }
+    if (n | yisint) == 0 { return jn_nan() }
+    let mut s = 1.0
+    if (n | (yisint - 1)) == 0 { s = -1.0 }
+    let mut t1 = 0.0
+    let mut t2 = 0.0
+    if iy > 1105199104 {
+        if iy > 1139802112 {
+            if ix <= 1072693247 { return if hy < 0 { jn_inf() } else { 0.0 } }
+            return if hy > 0 { jn_inf() } else { 0.0 }
+        }
+        if ix < 1072693247 { return if hy < 0 { s * jn_inf() } else { s * 0.0 } }
+        if ix > 1072693248 { return if hy > 0 { s * jn_inf() } else { s * 0.0 } }
+        let t = ax - 1.0
+        let w = (t * t) * (0.5 - t * (0.3333333333333333333333 - t * 0.25))
+        let u = 1.44269502162933349609e+00 * t
+        let v = t * 1.92596299112661746887e-08 - w * 1.44269504088896338700e+00
+        t1 = jn_clearlo(u + v)
+        t2 = v - (t1 - u)
+    } else {
+        n = 0
+        if ix < 1048576 {
+            ax = ax * 9007199254740992.0
+            n = n - 53
+            ix = jn_hi(ax)
+        }
+        n = n + (ix >> 20) - 1023
+        let j = ix & 1048575
+        ix = j | 1072693248
+        let mut k = 0
+        if j <= 235662 { k = 0 } elif j < 767610 { k = 1 } else { k = 0  n = n + 1  ix = ix - 1048576 }
+        ax = jn_mk(ix, jn_lo(ax))
+        let bp = if k == 0 { 1.0 } else { 1.5 }
+        let mut u = ax - bp
+        let mut v = 1.0 / (ax + bp)
+        let ss = u * v
+        let s_h = jn_clearlo(ss)
+        let t_h0 = jn_mk(((ix >> 1) | 536870912) + 524288 + (k << 18), 0)
+        let t_l0 = ax - (t_h0 - bp)
+        let s_l = v * ((u - s_h * t_h0) - s_h * t_l0)
+        let mut s2 = ss * ss
+        let mut r = s2 * s2 * (5.99999999999994648725e-01 + s2 * (4.28571428578550184252e-01 + s2 * (3.33333329818377432918e-01 + s2 * (2.72728123808534006489e-01 + s2 * (2.30660745775561754067e-01 + s2 * 2.06975017800338417784e-01)))))
+        r = r + s_l * (s_h + ss)
+        s2 = s_h * s_h
+        let t_h = jn_clearlo(3.0 + s2 + r)
+        let t_l = r - ((t_h - 3.0) - s2)
+        u = s_h * t_h
+        v = s_l * t_h + t_l * ss
+        let p_h = jn_clearlo(u + v)
+        let p_l = v - (p_h - u)
+        let z_h = 9.61796700954437255859e-01 * p_h
+        let dp_l = if k == 0 { 0.0 } else { 1.35003920212974897128e-08 }
+        let dp_h = if k == 0 { 0.0 } else { 5.84962487220764160156e-01 }
+        let z_l = -7.02846165095275826516e-09 * p_h + p_l * 9.61796693925975554329e-01 + dp_l
+        let t = n as f64
+        t1 = jn_clearlo((z_h + z_l) + dp_h + t)
+        t2 = z_l - (((t1 - t) - dp_h) - z_h)
+    }
+    // results that are ordinary numbers are computed with twice the digits
+    let size = y * (t1 + t2)
+    if size < 1021.0 and size > -1021.0 and iy <= 1139802112 {
+        let v = jn_pow_close(jn_abs(x), y)
+        return s * v
+    }
+    let y1 = jn_clearlo(y)
+    let p_l = (y - y1) * t1 + y * t2
+    let mut p_h = y1 * t1
+    let mut z = p_l + p_h
+    let j = jn_hi(z)
+    let i0 = jn_lo(z)
+    if j >= 1083179008 {
+        if ((j - 1083179008) | i0) != 0 { return s * jn_inf() }
+        if p_l + 8.0085662595372944372e-17 > z - p_h { return s * jn_inf() }
+    } elif (j & 2147483647) >= 1083231232 {
+        if j != -1064252416 or i0 != 0 { return s * 0.0 }
+        if p_l <= z - p_h { return s * 0.0 }
+    }
+    let i = j & 2147483647
+    let mut k = (i >> 20) - 1023
+    n = 0
+    if i > 1071644672 {
+        n = j + (1048576 >> (k + 1))
+        k = ((n & 2147483647) >> 20) - 1023
+        let t = jn_mk(n & ~(1048575 >> k), 0)
+        n = ((n & 1048575) | 1048576) >> (20 - k)
+        if j < 0 { n = 0 - n }
+        p_h = p_h - t
+    }
+    let t = jn_clearlo(p_l + p_h)
+    let u = t * 6.93147182464599609375e-01
+    let v = (p_l - (t - p_h)) * 6.93147180559945286227e-01 + t * -1.90465429995776804525e-09
+    z = u + v
+    let w = v - (z - u)
+    let tz = z * z
+    let t3 = z - tz * (1.66666666666666019037e-01 + tz * (-2.77777777770154933991e-03 + tz * (6.61375632143793436117e-05 + tz * (-1.65339022054652515390e-06 + tz * 4.13813679705723846039e-08))))
+    let r = (z * t3) / (t3 - 2.0) - (w + z * w)
+    z = 1.0 - (r - z)
+    let jz = jn_hi(z) + (n << 20)
+    if (jz >> 20) <= 0 { z = jn_scalbn(z, n) } else { z = jn_mk(jn_hi(z) + (n << 20), jn_lo(z)) }
+    return s * z
+}
+
+// Two doubles as one number of about 106 bits.
+struct Dd { h: f64, l: f64 }
+fn jn_dsum(a: f64, b: f64) -> Dd {
+    let s = a + b
+    let v = s - a
+    return Dd { h: s, l: (a - (s - v)) + (b - v) }
+}
+fn jn_dprod(a: f64, b: f64) -> Dd {
+    let p = a * b
+    let c = 134217729.0 * a
+    let ah = c - (c - a)
+    let al = a - ah
+    let d = 134217729.0 * b
+    let bh = d - (d - b)
+    let bl = b - bh
+    return Dd { h: p, l: ((ah * bh - p) + ah * bl + al * bh) + al * bl }
+}
+fn jn_dadd(a: Dd, b: Dd) -> Dd {
+    let s = jn_dsum(a.h, b.h)
+    let t = s.l + a.l + b.l
+    let h = s.h + t
+    return Dd { h: h, l: t - (h - s.h) }
+}
+fn jn_dmul(a: Dd, b: Dd) -> Dd {
+    let p = jn_dprod(a.h, b.h)
+    let t = p.l + a.h * b.l + a.l * b.h
+    let h = p.h + t
+    return Dd { h: h, l: t - (h - p.h) }
+}
+fn jn_ddiv(a: Dd, b: Dd) -> Dd {
+    let q = a.h / b.h
+    let p = jn_dmul(b, Dd { h: q, l: 0.0 })
+    let r = jn_dadd(a, Dd { h: -p.h, l: -p.l })
+    let q2 = r.h / b.h
+    let h = q + q2
+    return Dd { h: h, l: q2 - (h - q) }
+}
+// x^y for a finite x > 0 whose result is far from the ends of the range.
+fn jn_pow_close(x: f64, y: f64) -> f64 {
+    let ln2 = Dd { h: 6.93147180559945286227e-01, l: 2.3190468138462995842e-17 }
+    let mut v = x
+    let mut k = 0
+    if v < 2.2250738585072014e-308 { v = v * 18014398509481984.0  k = -54 }
+    let b = f64_to_bits(v)
+    k = k + (b >> 52) - 1023
+    let mut m = f64_from_bits((b & 4503599627370495) | 4607182418800017408)
+    if m > 1.4142135623730951 { m = m * 0.5  k = k + 1 }
+    let one = Dd { h: 1.0, l: 0.0 }
+    let s = jn_ddiv(Dd { h: m - 1.0, l: 0.0 }, jn_dsum(m, 1.0))
+    let s2 = jn_dmul(s, s)
+    let mut term = s
+    let mut sum = s
+    let mut i = 3
+    while i < 45 {
+        term = jn_dmul(term, s2)
+        sum = jn_dadd(sum, jn_ddiv(term, Dd { h: i as f64, l: 0.0 }))
+        if jn_abs(term.h) < 1.0e-34 { break }
+        i = i + 2
+    }
+    let kl = jn_dmul(ln2, Dd { h: k as f64, l: 0.0 })
+    let lg = jn_dadd(kl, Dd { h: 2.0 * sum.h, l: 2.0 * sum.l })
+    let z = jn_dmul(lg, Dd { h: y, l: 0.0 })
+    // e^z = 2^n * (e^(r/64))^64
+    let n = jn_floor(z.h / ln2.h + 0.5)
+    let nl = jn_dmul(ln2, Dd { h: n, l: 0.0 })
+    let r0 = jn_dadd(z, Dd { h: -nl.h, l: -nl.l })
+    let r = Dd { h: r0.h * 0.015625, l: r0.l * 0.015625 }
+    term = one
+    let mut e = Dd { h: 0.0, l: 0.0 }
+    i = 1
+    while i < 24 {
+        term = jn_ddiv(jn_dmul(term, r), Dd { h: i as f64, l: 0.0 })
+        e = jn_dadd(e, term)
+        if jn_abs(term.h) < 1.0e-36 { break }
+        i = i + 1
+    }
+    // squaring 1 + e keeping the 1 aside
+    i = 0
+    while i < 6 {
+        e = jn_dadd(jn_dmul(e, e), Dd { h: 2.0 * e.h, l: 2.0 * e.l })
+        i = i + 1
+    }
+    let w = jn_dadd(one, e)
+    return jn_scalbn(w.h + w.l, n as i64)
+}
+
+// Math.fround and Math.f16round.
+fn jn_fround(x: f64) -> f64 { return jn_narrow(x, 24, -126, 127) }
+fn jn_f16round(x: f64) -> f64 { return jn_narrow(x, 11, -14, 15) }
+fn jn_narrow(x: f64, bits: i64, low: i64, high: i64) -> f64 {
+    if x != x or x == 0.0 or not jn_finite(x) { return x }
+    let b = f64_to_bits(x) & 9223372036854775807
+    let mut e = (b >> 52) - 1023
+    if (b >> 52) == 0 { return jn_copysign(0.0, x) }
+    let m = (b & 4503599627370495) | 4503599627370496
+    // how many low bits go; more when the result is subnormal
+    let mut drop = 53 - bits
+    if e < low { drop = drop + (low - e) }
+    if drop > 54 { return jn_copysign(0.0, x) }
+    let mut q = m >> drop
+    let rest = m - (q << drop)
+    let half = 1 << (drop - 1)
+    if rest > half or (rest == half and (q & 1) == 1) { q = q + 1 }
+    if q == 0 { return jn_copysign(0.0, x) }
+    let v = jn_scalbn(q as f64, e - 52 + drop)
+    // too large for the narrow format
+    if v >= jn_pow2(high) * 2.0 { return jn_copysign(jn_inf(), x) }
+    return jn_copysign(v, x)
+}
+fn jn_clz32(x: i64) -> i64 {
+    let v = x & 4294967295
+    let mut n = 0
+    while n < 32 and (v & (2147483648 >> n)) == 0 { n = n + 1 }
+    return n
+}
+fn jn_imul(a: i64, b: i64) -> i64 {
+    let v = wrapping_mul(a & 4294967295, b & 4294967295) & 4294967295
+    if v >= 2147483648 { return v - 4294967296 }
+    return v
+}
+// Math.sign
+fn jn_sign(x: f64) -> f64 {
+    if x != x or x == 0.0 { return x }
+    return if x < 0.0 { -1.0 } else { 1.0 }
+}
+
+// Math.hypot of a list, as V8 adds it up.
+fn jn_hypot(a: [f64]) -> f64 {
+    let n = len(a)
+    let mut top = 0.0
+    let mut nan = false
+    let mut i = 0
+    while i < n {
+        let v = jn_abs(a[i])
+        if v != v { nan = true } elif v > top { top = v }
+        i = i + 1
+    }
+    if top == jn_inf() { return top }
+    if nan { return jn_nan() }
+    if top == 0.0 { return 0.0 }
+    let mut sum = 0.0
+    let mut comp = 0.0
+    i = 0
+    while i < n {
+        let q = jn_abs(a[i]) / top
+        let part = q * q - comp
+        let t = sum + part
+        comp = (t - sum) - part
+        sum = t
+        i = i + 1
+    }
+    return jn_sqrt(sum) * top
+}
+
+// Math.sumPrecise: the exact sum, rounded once. The sum is kept in limbs of 32
+// bits that cover every place a double can have.
+fn jn_sum_precise(a: [f64]) -> f64 {
+    let acc: [i64] = []
+    let mut i = 0
+    while i < 70 { push(acc, 0)  i = i + 1 }
+    let mut pos = false
+    let mut neg = false
+    let mut nan = false
+    let mut any = false       // something other than -0
+    let n = len(a)
+    let mut since = 0
+    i = 0
+    while i < n {
+        let b = f64_to_bits(a[i])
+        i = i + 1
+        let ex = (b >> 52) & 2047
+        let mut m = b & 4503599627370495
+        if ex == 2047 {
+            if m != 0 { nan = true } elif b < 0 { neg = true } else { pos = true }
+            continue
+        }
+        if b != (0 - 9223372036854775807 - 1) { any = true }
+        if ex != 0 { m = m | 4503599627370496 }
+        let place = if ex == 0 { 0 } else { ex - 1 }
+        let k = place >> 5
+        let s = place & 31
+        let lo = (m << s) & 4294967295
+        let mid = (m >> (32 - s)) & 4294967295
+        let high = if s == 0 { 0 } else { m >> (64 - s) }
+        let sign = if b < 0 { -1 } else { 1 }
+        acc[k] = acc[k] + sign * lo
+        acc[k + 1] = acc[k + 1] + sign * mid
+        acc[k + 2] = acc[k + 2] + sign * high
+        since = since + 1
+        if since > 1000000 { jn_carry(acc)  since = 0 }
+    }
+    if nan or (pos and neg) { return jn_nan() }
+    if pos { return jn_inf() }
+    if neg { return -jn_inf() }
+    if not any { return -0.0 }
+    jn_carry(acc)
+    let mut negative = false
+    if acc[69] < 0 {
+        negative = true
+        i = 0
+        while i < 70 { acc[i] = -acc[i]  i = i + 1 }
+        jn_carry(acc)
+    }
+    let mut top = 69
+    while top >= 0 and acc[top] == 0 { top = top - 1 }
+    if top < 0 { return 0.0 }
+    let mut high = 32 * top + 31
+    while ((acc[top] >> (high - 32 * top)) & 1) == 0 { high = high - 1 }
+    // 53 bits from the top, rounded with everything below; place 0 is 2^-1074
+    let mut m = 0
+    let low = max(0, high - 52)
+    let mut p = high
+    while p >= low { m = m * 2 + ((acc[p >> 5] >> (p & 31)) & 1)  p = p - 1 }
+    if low > 0 {
+        let half = (acc[(low - 1) >> 5] >> ((low - 1) & 31)) & 1
+        let mut rest = false
+        let mut q = 0
+        while q < ((low - 1) >> 5) { if acc[q] != 0 { rest = true }  q = q + 1 }
+        if (acc[(low - 1) >> 5] & ((1 << ((low - 1) & 31)) - 1)) != 0 { rest = true }
+        if half == 1 and (rest or (m & 1) == 1) { m = m + 1 }
+    }
+    let r = jn_scalbn(m as f64, low - 1074)
+    return if negative { -r } else { r }
+}
+fn jn_carry(acc: [i64]) {
+    let mut i = 0
+    while i < 69 {
+        let c = acc[i] >> 32
+        acc[i] = acc[i] - (c << 32)
+        acc[i + 1] = acc[i + 1] + c
+        i = i + 1
+    }
+}
