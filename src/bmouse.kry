@@ -38,6 +38,7 @@ use bedit
 use bkey
 use bfar
 use bdecl
+use bdnd
 
 let PG_OVER = 78       // the element of this window the mouse is over
 let PG_MOUSE = 91      // of all windows: a block of MO_WORDS
@@ -70,7 +71,13 @@ let MO_MOVEX = 26      // number * 8: how far it moved since the last event
 let MO_MOVEY = 27
 let MO_IN = 28         // 8 while it is over the page
 let MO_PICK = 29       // the element the host shows a list, calendar ... for
-let MO_WORDS = 30
+let MO_DT = 30         // the DataTransfer of what is dragged
+let MO_DSRC = 31       // what is dragged
+let MO_DOVER = 32      // what it is over
+let MO_DOP = 33        // number * 8: 0 it cannot be dropped there, 1 copy, 2 link, 3 move
+let MO_DX = 34         // where the button went down, as MO_X
+let MO_DY = 35
+let MO_WORDS = 36
 
 let DR_NONE = 0
 let DR_TEXT = 1        // picks text of the page
@@ -81,6 +88,10 @@ let DR_TRACKY = 5      // pressed beside the thumb
 let DR_TRACKX = 6
 let DR_RANGE = 7       // a slider
 let DR_SIZE = 8        // the corner of a box that can be resized
+let DR_WAIT = 9        // pressed on something that can be dragged
+let DR_DND = 10        // something is dragged, see bdnd.kry
+let DR_ROLL = 11       // the middle button: the page rolls the way the mouse is from where it was pressed
+let DR_GONE = 12       // the press that ended that; nothing hears of it
 
 let QM_PICK = 26       // choose for a field: PK_..., x, y, width, height of it (1/64 px of the outermost window), bits, how many lines; text: see mo_pick
 let QM_MENU = 27       // the menu of the right button: x, y, bits (1 text can be typed here, 2 something is picked, 4 a link, 8 a picture, 16 a password); text: link, picture, picked text, a line each
@@ -387,6 +398,11 @@ fn mo_mouse(h: [i64], w: World, kind: i64, x: i64, y: i64, button: i64, buttons:
     h[m + MO_BUTTONS] = buttons * 8
     h[m + MO_MODS] = mods * 8
     if kind == 1 or kind == 2 { mo_acted(w) }
+    let drag = h[m + MO_DRAG] >> 3
+    if drag == DR_GONE { if buttons == 0 { h[m + MO_DRAG] = 0 }  h[H_SP] = sp  return }
+    if drag == DR_ROLL and kind == 1 { h[m + MO_DRAG] = DR_GONE * 8  h[m + MO_ON] = 0  mo_unsaid(h)  h[H_SP] = sp  return }
+    if drag == DR_ROLL and kind != 2 { h[H_SP] = sp  return }
+    if drag == DR_DND and kind != 1 { jw_to(h, w, 0)  dn_mouse(h, w, kind, buttons)  jw_to(h, w, 0)  h[H_SP] = sp  return }
     if kind == 3 {
         mo_unsaid(h)
         if fa_any(h) { let told = fa_mouse(h, w, 0, 3, 0, 0, 0, 0, 0, 0) }
@@ -538,6 +554,18 @@ fn mo_press(h: [i64], w: World, e: i64, x: i64, y: i64, button: i64, count: i64,
         if bf_istext(h, e) { let at = mo_fieldat(h, w, e, x, y)  if at < bf_sel(h, e, FM_FROM) or at > bf_sel(h, e, FM_TO) { bf_select(h, w, e, at, at, 0) } }
         return
     }
+    if button == 1 and mo_linkof(h, e) == 0 and h[m + MO_DRAG] == 0 and h[m + MO_QUIET] == 0 and not bf_istext(h, e) {
+        if mo_canroll(h, w, 0, 0, 64) or mo_canroll(h, w, 0, 0, -64) or mo_inroller(h, w, e) {
+            h[m + MO_DRAG] = DR_ROLL * 8
+            h[m + MO_ON] = e * 8 + 1
+            h[m + MO_DX] = h[m + MO_X]
+            h[m + MO_DY] = h[m + MO_Y]
+            h[m + MO_CURSOR] = 56
+            h[m + MO_SAID] = 0
+            bq_say(h, w, QM_POINT, [7], js_text(h, "\n"))
+        }
+        return
+    }
     if button != 0 { return }
     let k = fd_kind(h, e)
     if k != 0 and bf_isoff(h, e) { return }
@@ -551,6 +579,23 @@ fn mo_press(h: [i64], w: World, e: i64, x: i64, y: i64, button: i64, count: i64,
     let shift = (h[m + MO_MODS] & 8) != 0
     if bf_istext(h, e) { mo_pressfield(h, w, e, x, y, count, shift)  return }
     mo_presstext(h, w, e, x, y, count, shift)
+    let had = h[m + MO_DRAG]
+    if had == 0 or had == DR_TEXT * 8 { if not dn_press(h, w, e) { h[m + MO_DRAG] = had } }
+}
+// Is e in something of its own that can be scrolled?
+fn mo_inroller(h: [i64], w: World, e: i64) -> bool {
+    let mut p = e
+    while p != 0 {
+        if mo_canroll(h, w, p, 0, 64) or mo_canroll(h, w, p, 0, -64) { return true }
+        p = mo_up(h, p)
+    }
+    return false
+}
+// Further from where it was pressed is faster, px a second.
+fn mo_rollspeed(d: i64) -> i64 {
+    let p = max(0, (if d < 0 { 0 - d } else { d }) / 64 - 12)
+    let v = min(6000, p * 4 + p * p / 9)
+    return if d < 0 { 0 - v } else { v }
 }
 
 // --- scrollbars --------------------------------------------------------------
@@ -661,6 +706,7 @@ fn mo_drag(h: [i64], w: World, x: i64, y: i64) {
     let on = h[m + MO_ON] >> 3
     let e = if h[m + MO_ON] == h[H_DOC] { 0 } else { on }
     if on != 0 and e != 0 and not mo_alive(h, on) { h[m + MO_DRAG] = 0  return }
+    if d == DR_WAIT { dn_pull(h, w)  return }
     if d == DR_TEXT { mo_extend(h, w, x, y)  return }
     if d == DR_FIELD { mo_extendfield(h, w, e, x, y)  return }
     if d == DR_RANGE { mo_slide(h, w, e, x)  return }
@@ -699,8 +745,15 @@ fn mo_drop(h: [i64], w: World, x: i64, y: i64) {
     let m = mo_state(h)
     let d = h[m + MO_DRAG] >> 3
     let on = h[m + MO_ON] >> 3
+    if d == DR_ROLL and raw_us() / 1000 - (h[m + MO_SINCE] >> 3) < 400 {
+        // a short press: it rolls until the next one
+        let dx = (h[m + MO_X] - h[m + MO_DX]) >> 9
+        let dy = (h[m + MO_Y] - h[m + MO_DY]) >> 9
+        if dx * dx + dy * dy < 200 { return }
+    }
     h[m + MO_DRAG] = 0
     h[m + MO_ON] = 0
+    if d == DR_ROLL { mo_unsaid(h) }
     if d == DR_RANGE and mo_alive(h, on) { bf_commit(h, w, on, FT_RANGE) }
 }
 // The slider goes where the mouse is.
@@ -954,6 +1007,27 @@ fn mo_again(h: [i64], w: World) {
     let x = h[m + MO_X] >> 3
     let y = h[m + MO_Y] >> 3
     let now = raw_us() / 1000
+    if d == DR_ROLL {
+        let e = h[m + MO_ON] >> 3
+        if not mo_alive(h, e) { h[m + MO_DRAG] = 0  return }
+        let gone = min(100, now - (h[m + MO_LATCHT] >> 3))
+        h[m + MO_LATCHT] = now * 8
+        let dx = mo_rollspeed((h[m + MO_X] - h[m + MO_DX]) >> 3) * 64 * gone / 1000
+        let dy = mo_rollspeed((h[m + MO_Y] - h[m + MO_DY]) >> 3) * 64 * gone / 1000
+        let b = mo_ref(h, e)
+        if b != 0 { jw_go(h, w, b) }
+        if dy != 0 { let r = mo_roll(h, w, e, 0, dy, 2) }
+        if dx != 0 { let r = mo_roll(h, w, e, dx, 0, 2) }
+        jw_to(h, w, 0)
+        return
+    }
+    if d == DR_WAIT or d == DR_GONE { return }
+    if d == DR_DND {
+        // near the edge the page scrolls
+        let dy = if y < 1600 { y - 1600 } elif y > w[WN][WN_HEIGHT] * 64 - 1600 { y - w[WN][WN_HEIGHT] * 64 + 1600 } else { 0 }
+        if dy != 0 { if bv_put(h, w, 0, w[WN][WN_SCROLLX], w[WN][WN_SCROLLY] + dy / 2) { dn_over(h, w) } }
+        return
+    }
     if d != 0 {
         let e = h[m + MO_DOWN] >> 3
         if not mo_alive(h, e) { h[m + MO_DRAG] = 0  return }
@@ -1271,6 +1345,32 @@ fn mo_picked(h: [i64], w: World, line: i64, value: str, final: bool) {
     jw_to(h, w, 0)
 }
 // The person chose files (none: they changed their mind). nums: size and time of each; b: all bytes in a row.
+fn mo_filelist(h: [i64], w: World, names: [str], types: [str], nums: [i64], b: [i64]) -> i64 {
+    let sp = h[H_SP]
+    let l = jl_new(h, len(names) + 1)
+    j_hold(h, j_ref(l))
+    let mut at = 0
+    let mut i = 0
+    while i < len(names) {
+        let part: [i64] = []
+        let end = min(len(b), at + nums[i * 2])
+        while at < end { push(part, b[at])  at = at + 1 }
+        let d = by_block(h, part)
+        j_hold(h, j_ref(d - 2))
+        let t = js_text(h, types[i])
+        j_hold(h, t)
+        let q = by_blob(h, d, 0, len(part), t)
+        j_hold(h, q * 8 + 1)
+        let n = js_text(h, names[i])
+        j_hold(h, n)
+        let f = by_file(h, w, q, n)
+        h[f + BB_TIME] = j_num(nums[i * 2 + 1] as f64 * 1000.0)
+        let k = jl_push(h, l, f * 8 + 1)
+        i = i + 1
+    }
+    h[H_SP] = sp
+    return l
+}
 fn mo_files(h: [i64], w: World, names: [str], types: [str], nums: [i64], b: [i64]) {
     let m = mo_state(h)
     let e = h[m + MO_PICK] >> 3
@@ -1282,27 +1382,8 @@ fn mo_files(h: [i64], w: World, names: [str], types: [str], nums: [i64], b: [i64
     let sp = h[H_SP]
     if fd_kind(h, e) == FT_FILE and not bf_isoff(h, e) {
         if len(names) == 0 { be_fire(h, w, e, js_atomof(h, "cancel"), true, false) } else {
-            let l = jl_new(h, len(names) + 1)
+            let l = mo_filelist(h, w, names, types, nums, b)
             j_hold(h, j_ref(l))
-            let mut at = 0
-            let mut i = 0
-            while i < len(names) {
-                let part: [i64] = []
-                let end = min(len(b), at + nums[i * 2])
-                while at < end { push(part, b[at])  at = at + 1 }
-                let d = by_block(h, part)
-                j_hold(h, j_ref(d - 2))
-                let t = js_text(h, types[i])
-                j_hold(h, t)
-                let q = by_blob(h, d, 0, len(part), t)
-                j_hold(h, q * 8 + 1)
-                let n = js_text(h, names[i])
-                j_hold(h, n)
-                let f = by_file(h, w, q, n)
-                h[f + BB_TIME] = j_num(nums[i * 2 + 1] as f64 * 1000.0)
-                let k = jl_push(h, l, f * 8 + 1)
-                i = i + 1
-            }
             let c = fd_need(h, e)
             h[c + FM_FILES] = j_ref(l)
             h[c + FM_FILEOBJ] = 0

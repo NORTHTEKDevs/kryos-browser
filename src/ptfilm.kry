@@ -1,0 +1,118 @@
+// Moving pictures (GIF, animated PNG and WebP). The painter opens one the first time it draws it, and
+// notes who shows it; fq_turn moves on what is due and was seen since its last step, so a picture that
+// scrolled away costs nothing. What shows it differs by fq_mark in the next display list.
+use paint
+use ptimg
+use pict
+
+let FQ_LIST = 0      // the world list with the file
+let FQ_SIZE = 1      // its length: another file may come into the same list
+let FQ_PLACE = 2     // in p[0].pics
+let FQ_AT = 3        // the picture of the film shown now
+let FQ_DUE = 4       // when the next one is to come (raw_ms)
+let FQ_LEFT = 5      // how often it still plays, -1 for ever
+let FQ_SEEN = 6      // drawn since the last step
+let FQ_COPY = 7      // place in p[0].pics of the copy in another size, -1 none
+let FQ_COPYAT = 8    // what that copy shows
+let FQ_FILM = 9      // in VFILM
+let FQ_LEN = 10
+// All films of the page. VFDUE: 0 when the next is due (0 never), 1 the time now (raw_ms), as the page told it.
+let VFILM: [[Film]] = []
+let VFDUE: [i64] = [0, 0]
+
+fn fq_word(b: [i64], i: i64) -> i64 { return ((b[i] & 255) << 24) | ((b[i + 1] & 255) << 16) | ((b[i + 2] & 255) << 8) | (b[i + 3] & 255) }
+// May this file move?
+fn fq_moves(b: [i64]) -> bool {
+    let n = len(b)
+    if n < 32 { return false }
+    if b[0] == 71 and b[1] == 73 and b[2] == 70 { return true }
+    if b[0] == 82 and b[1] == 73 and b[8] == 87 and b[9] == 69 { return fq_word(b, 12) == 1448097880 and (b[20] & 2) != 0 }
+    if b[0] != 137 or b[1] != 80 { return false }
+    let mut at = 8
+    while at + 12 <= n {
+        let kind = fq_word(b, at + 4)
+        if kind == 1633899596 { return true }                   // acTL
+        if kind == 1229209940 { return false }                  // IDAT
+        at = at + 12 + fq_word(b, at)
+    }
+    return false
+}
+fn fq_find(fm: [i64], n: i64, size: i64) -> i64 {
+    let mut i = 0
+    while i < len(fm) { if fm[i + FQ_LIST] == n and fm[i + FQ_SIZE] == size { return i }  i = i + FQ_LEN }
+    return -1
+}
+// Opens the file b of world list n; the place of its numbers in fm, -1: a still picture.
+fn fq_open(fm: [i64], n: i64, b: [i64]) -> i64 {
+    if not fq_moves(b) { return -1 }
+    let f = pict_open(b)
+    if f[0].count < 2 { return -1 }
+    let at = len(fm)
+    push(VFILM, f)
+    let row = [n, len(b), -1, 0, VFDUE[1] + pict_delay(f, 0), if f[0].loops == 0 { -1 } else { f[0].loops - 1 }, 1, -1, -1, len(VFILM) - 1]
+    let mut i = 0
+    while i < FQ_LEN { push(fm, row[i])  i = i + 1 }
+    fq_due(fm)
+    return at
+}
+fn fq_picture(fm: [i64], i: i64) -> Pict { return pict_frame(VFILM[fm[i + FQ_FILM]], fm[i + FQ_AT]) }
+// The film whose picture is at this place; -1 none.
+fn fq_at(fm: [i64], place: i64) -> i64 {
+    let mut i = 0
+    while i < len(fm) { if fm[i + FQ_PLACE] == place { return i }  i = i + FQ_LEN }
+    return -1
+}
+fn fq_ends(fm: [i64], i: i64) -> bool { return fm[i + FQ_LEFT] == 0 and fm[i + FQ_AT] + 1 >= VFILM[fm[i + FQ_FILM]][0].count }
+fn fq_due(fm: [i64]) {
+    let mut i = 0
+    while i < len(fm) {
+        if fm[i + FQ_SEEN] == 1 and not fq_ends(fm, i) { if VFDUE[0] == 0 or fm[i + FQ_DUE] < VFDUE[0] { VFDUE[0] = fm[i + FQ_DUE] } }
+        i = i + FQ_LEN
+    }
+}
+// Moves on what is due. True: something looks different now.
+fn fq_turn(p: [Pt]) -> bool {
+    let now = VFDUE[1]
+    let mut any = false
+    let mut i = 0
+    while i < len(p[0].fm) {
+        if p[0].fm[i + FQ_SEEN] == 1 and now >= p[0].fm[i + FQ_DUE] and not fq_ends(p[0].fm, i) {
+            fq_step(p[0].fm, i, now)
+            let at = p[0].fm[i + FQ_PLACE]
+            if at >= 0 { p[0].pics[at] = fq_picture(p[0].fm, i) }
+            any = true
+        }
+        i = i + FQ_LEN
+    }
+    return any
+}
+fn fq_step(fm: [i64], i: i64, now: i64) {
+    let k = fm[i + FQ_FILM]
+    // one that was away for long goes on where it stopped
+    if now - fm[i + FQ_DUE] > 1000 { fm[i + FQ_DUE] = now }
+    let mut turns = 0
+    while fm[i + FQ_DUE] <= now and turns < 200 {
+        if fm[i + FQ_AT] + 1 < VFILM[k][0].count { fm[i + FQ_AT] = fm[i + FQ_AT] + 1 }
+        elif fm[i + FQ_LEFT] == 0 { break }
+        else {
+            fm[i + FQ_AT] = 0
+            if fm[i + FQ_LEFT] > 0 { fm[i + FQ_LEFT] = fm[i + FQ_LEFT] - 1 }
+        }
+        fm[i + FQ_DUE] = fm[i + FQ_DUE] + pict_delay(VFILM[k], fm[i + FQ_AT])
+        turns = turns + 1
+    }
+    fm[i + FQ_SEEN] = 0
+}
+// Who shows a film: a style by its number, a node by its number below 0.
+fn fq_shown(p: [Pt], who: i64, place: i64) {
+    if len(p[0].fm) == 0 or place < 0 { return }
+    let i = fq_at(p[0].fm, place)
+    if i >= 0 { p[0].moves[who] = i + 1 }
+}
+// What the display list notes for it.
+fn fq_mark(p: [Pt], who: i64) -> i64 {
+    if len(p[0].fm) == 0 { return 0 }
+    if not contains(p[0].moves, who) { return 0 }
+    let i = p[0].moves[who] - 1
+    return (p[0].fm[i + FQ_AT] + 1) * 8191 + p[0].fm[i + FQ_LEFT]
+}
