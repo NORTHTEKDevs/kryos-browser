@@ -37,6 +37,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if p == "/file": return self.give(b"0123456789" * int(q.get("n", 10)), type_="application/octet-stream", more=[("Content-Disposition", 'attachment; filename="' + q.get("name", "file.bin") + '"')])
         if p == "/deny": return self.give("<!doctype html><title>Denied</title>secret", more=[("X-Frame-Options", "DENY")])
         if p == "/csp": return self.give("<!doctype html><title>Csp</title><p id=p>quiet</p><script>p.textContent='inline ran'</script><script src=/title.js></script>", more=[("Content-Security-Policy", q["p"])])
+        if p == "/with": return self.give((here / q["f"]).read_bytes().replace(b"$P", str(self.server.server_address[1]).encode()), type_=q.get("ct") or types.get(pathlib.Path(q["f"]).suffix), more=[tuple(x.split(": ", 1)) for x in q["h"].split("|")])   # a file with more header lines
         if p == "/page": return self.give("<!doctype html><title>" + q.get("t", "Page") + "</title>" + q.get("b", ""))
         if p.startswith("/mem/"): b, t, more = self.server.mem[up.unquote(p[5:])]; return self.give(b, type_=t, more=more)
         if p == "/endless":    # an answer that never ends

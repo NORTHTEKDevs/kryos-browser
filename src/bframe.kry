@@ -28,10 +28,15 @@ use bclone
 use bparse
 use bview
 use csanim
+use bbytes
+use bcsp
+use bfar
+use bmouse
+use csp
 
 // What a frame element remembers (EX_FRAME)
 let FZ_WIN = 1         // its window as scripts see it (C_REMOTE), the same as long as the element stays
-let FZ_STATE = 2       // number * 8: 0 the empty document every frame starts with, 1 a page here, 2 a page elsewhere
+let FZ_STATE = 2       // number * 8: 0 the empty document every frame starts with, 1 a page here, 2 a page elsewhere, 3 it cannot be shown
 let FZ_WAIT = 3        // 8: the page around waits with its load event
 let FZ_LOAD = 4        // number * 8 of the load that is on its way
 let FZ_SEEN = 5        // number * 8: how often the page inside changed its looks
@@ -56,7 +61,7 @@ fn fr_block(h: [i64], w: World, p: i64) -> i64 {
     if e == 0 { return 0 }
     let r = bn_extra(h, e, EX_FRAME) >> 3
     if r == 0 { return 0 }
-    if h[r + FZ_STATE] != 0 { return 0 }
+    if h[r + FZ_STATE] != 0 or not pol_lets(fa_box(h, e), SB_ORIGIN) { return 0 }
     // somebody looks at the empty document: now it is made, by the window with the element
     let home = h[H_HERE]
     let b = fr_ofnode(h, e)
@@ -89,10 +94,31 @@ fn fr_above(h: [i64], top: bool) -> i64 {
     while top and h[b + RB_UP] != 0 { b = h[b + RB_UP] >> 3 }
     if top and h[b + RB_NO] == 0 {
         // the first window can be a frame of a page elsewhere itself
-        let p = h[(h[b + RB_PAGE] >> 3) + PG_PARENT]
+        let p = fr_home(h, PG_TOPWIN)
         if p != 0 { return p }
+        let q = fr_home(h, PG_PARENT)
+        if q != 0 { return q }
     }
     return h[b + RB_PROXY]
+}
+// What scripts see as the window with this block (0: there is only one).
+fn fr_windowof(h: [i64], b: i64) -> i64 { return if b == 0 or b == h[H_HERE] { if h[H_HERE] == 0 { h[H_GLOBAL] } else { h[(h[H_HERE] >> 3) + RB_PROXY] } } else { h[(b >> 3) + RB_PROXY] } }
+// Word i of the page block of the first window.
+fn fr_home(h: [i64], i: i64) -> i64 {
+    let b = h[H_HOME] >> 3
+    return if b == 0 or h[H_HERE] == 0 or h[H_HERE] == h[H_HOME] { bl_pg(h, i) } else { h[(h[b + RB_PAGE] >> 3) + (if i < 100 { i } else { i - 20 })] }
+}
+// May the window whose script asks send the running one somewhere else? One that is locked up only what is inside it.
+fn fr_maysend(h: [i64], w: World) {
+    let from = h[H_FROM]
+    if from == 0 or from == h[H_HERE] { return }
+    let box = h[(h[(from >> 3) + RB_PAGE] >> 3) + PG_BOX - 20] >> 3
+    if box == 0 or pol_lets(box, SB_TOP) or pol_lets(box, SB_TOPUSER) and mo_active(w) { return }
+    let mut b = h[H_HERE] >> 3
+    let mut i = 0
+    while b != 0 and i < 100 { if b * 8 == (from >> 3) * 8 { return }  b = h[b + RB_UP] >> 3  i = i + 1 }
+    let me = js_str(h, h[(h[(from >> 3) + RB_DOC] >> 3) + DN_URL])
+    bx_fail(h, "SecurityError", "The frame '" + me + "' may not send another window somewhere else: it is sandboxed and lacks the word allow-top-navigation.")
 }
 // The address a script's own addresses are relative to: that of the window that called.
 fn fr_basehere(h: [i64]) -> i64 {
@@ -240,6 +266,8 @@ fn fr_make(h: [i64], w: World, e: i64, r: i64, url: i64) -> i64 {
     let name = dm_attr(h, e, h[K_name])
     let old = h[p + 7] >> 3
     let called = if old == 0 { name } else { h[(h[old + RB_PAGE] >> 3) + PG_NAME] }
+    let box = fa_box(h, e)
+    let rules = cy_text(h)
     let b = jw_new(h)
     h[b + RB_PROXY] = p * 8 + 1
     h[b + RB_FRAME] = e * 8 + 1
@@ -268,10 +296,12 @@ fn fr_make(h: [i64], w: World, e: i64, r: i64, url: i64) -> i64 {
     h[p + 2] = j_ref(sh_root(h, bx_proto(h, IF_Window)))
     bl_put(h, PG_NAME, called)
     let u = js_str(h, url)
+    if box != 0 { bl_put(h, PG_BOX, box * 8) }
     if starts_with(u, "about:") {
         bl_put(h, PG_ORIGIN, origin)
         h[(h[H_DOC] >> 3) + DN_BASE] = base
     }
+    if starts_with(u, "about:") or starts_with(u, "blob:") { cy_add(h, rules, false) }
     if not starts_with(u, "about:blank") { bl_put(h, PG_REFERRER, js_text(h, bw_nofrag(js_str(h, from)))) }
     jw_to(h, w, up)
     return b
@@ -373,7 +403,14 @@ fn fr_go(h: [i64], w: World, e: i64, url: i64) {
         jw_to(h, w, home)
         return
     }
-    h[r + FZ_LOAD] = bl_ask(h, w, LD_FRAME, url, e * 8 + 1, j_ref(r), 0, 1) * 8
+    let box = fa_box(h, e)
+    let mut there = url
+    if starts_with(u, "blob:") and not pol_lets(box, SB_ORIGIN) {
+        // locked up it may not run here: its bytes go out as an address of their own
+        let o = by_find(h, w, u)
+        if o != 0 { there = js_text(h, "data:" + js_str(h, h[o + BB_TYPE]) + ";base64," + cy_base(by_list(h, by_place(h, o), h[o + BB_FROM] >> 3, h[o + BB_SIZE] >> 3))) }
+    }
+    h[r + FZ_LOAD] = bl_ask(h, w, LD_FRAME, there, e * 8 + 1, j_ref(r), 0, 1 | box << 8) * 8
     jw_to(h, w, home)
 }
 fn fr_goself(h: [i64], w: World, url: i64) { let b = h[H_HERE] >> 3  if h[b + RB_LIVE] != 0 { fr_go(h, w, h[b + RB_FRAME] >> 3, url) } }
@@ -381,7 +418,9 @@ fn fr_goself(h: [i64], w: World, url: i64) { let b = h[H_HERE] >> 3  if h[b + RB
 fn fr_goabove(h: [i64], w: World, url: i64, top: bool, how: i64) {
     let home = h[H_HERE]
     let mut b = h[(home >> 3) + RB_UP] >> 3
+    if not fa_lets(h, SB_TOP) and not (fa_lets(h, SB_TOPUSER) and mo_active(w)) { bp_console(h, w, 3, js_text(h, "This frame may not send the page around it somewhere else (sandbox)."))  return }
     while top and h[b + RB_UP] != 0 { b = h[b + RB_UP] >> 3 }
+    if top and h[b + RB_NO] == 0 and fr_home(h, PG_PARENT) != 0 { bq_say(h, w, QM_FRAMEGO, [-2], url)  return }
     jw_go(h, w, b)
     bw_go(h, w, url, h[H_BASE], how)
     jw_to(h, w, home)
@@ -396,9 +435,18 @@ fn fr_answer(h: [i64], w: World, e: i64, r: i64, status: i64, type_: str, charse
     fr_end(h, w, r)
     if type_ == "@elsewhere" or status == 0 {
         let p = h[r + FZ_WIN] >> 3
-        h[r + FZ_STATE] = 16
-        h[p + 6] = no
         h[p + 2] = j_ref(sh_root(h, NULL))
+        bl_put(h, PG_SHOWN, 8)
+        if status != 0 {
+            // its load event comes when the page there says so
+            h[r + FZ_STATE] = FZ_FAR * 8
+            h[r + FZ_SEEN] = h[r + FZ_SEEN] + 8     // painted again: that says where the hole is
+            h[p + 6] = no
+            fa_add(h, e, no >> 3)
+            fa_tell(h, w)
+            return
+        }
+        h[r + FZ_STATE] = FZ_DEAD * 8
         bl_fire(h, e, h[K_load])
         fr_unwait(h, r)
         return
@@ -415,6 +463,12 @@ fn fr_text(h: [i64], w: World, e: i64, text: i64) {
     let r = bn_extra(h, e, EX_FRAME) >> 3
     if r == 0 { return }
     let up = h[H_HERE]
+    let box = fa_box(h, e)
+    if not pol_lets(box, SB_ORIGIN) {
+        fr_unask(h, w, r)
+        h[r + FZ_LOAD] = bl_ask(h, w, LD_FRAME, js_text(h, "about:srcdoc"), e * 8 + 1, j_ref(r), text, 1 | box << 8) * 8
+        return
+    }
     fr_end(h, w, r)
     h[r + FZ_STATE] = 8
     let b = fr_make(h, w, e, r, js_text(h, "about:srcdoc"))
@@ -448,7 +502,7 @@ fn fr_loaded(h: [i64], w: World) {
 fn fr_end(h: [i64], w: World, r: i64) {
     let p = h[r + FZ_WIN] >> 3
     let b = h[p + 7] >> 3
-    if b != 0 { fr_shut(h, w, b) } elif h[r + FZ_STATE] == 16 { bq_say(h, w, QM_FRAMEGONE, [h[p + 6] >> 3], 0) }
+    if b != 0 { fr_shut(h, w, b) } elif h[r + FZ_STATE] == FZ_FAR * 8 { fa_shut(h, w, h[p + 6] >> 3) }
     h[p + 7] = 0
     h[p + 6] = 0
     h[r + FZ_STATE] = 0
@@ -463,7 +517,7 @@ fn fr_gone(h: [i64], w: World, e: i64) {
     fr_unask(h, w, r)
     let p = h[r + FZ_WIN] >> 3
     let b = h[p + 7] >> 3
-    if b != 0 { fr_shut(h, w, b) } elif h[r + FZ_STATE] == 16 { bq_say(h, w, QM_FRAMEGONE, [h[p + 6] >> 3], 0) }
+    if b != 0 { fr_shut(h, w, b) } elif h[r + FZ_STATE] == FZ_FAR * 8 { fa_shut(h, w, h[p + 6] >> 3) }
     fr_unwait(h, r)
     h[H_SP] = sp
 }
@@ -478,6 +532,9 @@ fn fr_shut(h: [i64], w: World, b: i64) {
     }
     if be_wanted(h, h[K_unload]) { be_fire(h, w, h[H_GLOBAL] >> 3, h[K_unload], false, false) }
     // frames in it
+    let f = bl_pg(h, PG_FAR) >> 3
+    let mut k = 0
+    while f != 0 and k < jl_len(h, f) { if h[f + 4 + k] == j_ref(b) { fa_shut(h, w, h[f + 2 + k] >> 3) } else { k = k + 3 } }
     let l = h[H_REALMS] >> 3
     let mut i = 1
     while i < jl_len(h, l) { let c = h[l + 2 + i] >> 3  if c != 0 { if h[c + RB_UP] == j_ref(b) and h[c + RB_LIVE] != 0 { fr_shut(h, w, c) } }  i = i + 1 }
@@ -566,7 +623,10 @@ fn fr_stored(h: [i64], w: World, o: i64, name: i64, old: i64, v: i64) {
 // --- a whole page from its bytes ---------------------------------------------------
 
 // The document of the running window from what the network gave.
-fn bl_page(h: [i64], w: World, type0: str, charset: str, bytes: [i64]) {
+// (after the character set, on lines of their own, stands what the site allows it: bcsp.kry)
+fn bl_page(h: [i64], w: World, type0: str, charset0: str, bytes: [i64]) {
+    let charset = split(charset0, "\n")[0]
+    if len(charset) < len(charset0) { cy_add(h, substr(charset0, len(charset) + 1, len(charset0)), false) }
     let d = h[H_DOC] >> 3
     let type_ = if type0 == "" { "text/html" } else { type0 }
     h[d + DN_TYPE] = js_text(h, type_)
@@ -666,6 +726,9 @@ fn b_contentDocument(h: [i64], w: World, at: i64, n: i64) -> i64 {
 }
 // The object for the window of page `no` elsewhere.
 fn bm_framewindow(h: [i64], no: i64) -> i64 {
+    if no == -1 { return fr_home(h, PG_PARENT) }
+    if no == -2 { let t = fr_home(h, PG_TOPWIN)  return if t != 0 { t } else { fr_home(h, PG_PARENT) } }
+    if no >= 1000000000 { return bw_remote(h, no) }
     let d = h[H_DOC] >> 3
     let mut e = dm_walk(h, d, d)
     while e != 0 {

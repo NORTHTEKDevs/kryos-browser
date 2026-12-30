@@ -1,0 +1,220 @@
+// The web platform for scripts, part 26: frames whose page is of another origin or locked up (sandbox).
+// Such a page runs in a process of its own (hframe.kry). Here is only its element: the painter leaves a hole
+// where it is, the browser lays the picture of the frame under it. Mouse, wheel and keyboard over the frame
+// go on to it, what it has to say comes as PM_FRAME. Prefix fa_.
+use js
+use jsk
+use jval
+use jworld
+use jrun
+use dom
+use url
+use csp
+use raw
+use bweb
+use bnode
+use bevent
+use bload
+use bwin
+use bhtml
+use bframe
+use bkey
+use bmouse
+use bview
+use bcsp
+use lagen
+use laquery
+use la
+use ptrun
+use bpage
+use jrealm
+
+let PG_FAR = 94        // for all windows: list, 3 words each: number * 8, the element, the window it is in
+let PG_BOX = 108       // number * 8: what sandbox leaves this window (SB_ bits), 0 it is not locked up
+let PG_TOPWIN = 109    // the window of the tab when it is neither this one nor the one around it
+let QM_FRAMES = 36     // of each frame elsewhere: number, width, height (device px), scale, 1 it is seen, x, y, colour behind it
+let QM_INFRAME = 37    // the mouse is over a frame elsewhere: number, kind (10: the wheel), x, y in it, the rest as PM_MOUSE or PM_WHEEL
+let QM_KEYS = 38       // who has the keyboard now: number of the frame or 0 this page, the way Tab came
+let QM_ROLL = 39       // the wheel goes on in the page around: dx, dy, how
+let BT_FARLOAD = 18    // task: the page of the frame elsewhere a (number b) has loaded
+let FZ_FAR = 2         // FZ_STATE: a page elsewhere
+let FZ_DEAD = 3        // there should be one, but it cannot be had
+let FTOLD: [i64] = []  // what the browser was told last
+let FHOV: [i64] = [0]  // the frame elsewhere the mouse is over
+
+fn fa_any(h: [i64]) -> bool { return h[H_PAGE] != 0 and bl_count(h, PG_FAR) > 0 }
+fn fa_add(h: [i64], e: i64, no: i64) {
+    let mut l = bl_list(h, PG_FAR)
+    l = jl_push(h, l, no * 8)
+    l = jl_push(h, l, e * 8 + 1)
+    l = jl_push(h, l, h[H_HERE])
+    bl_put(h, PG_FAR, j_ref(l))
+}
+// The frame is not needed any more: its process may go.
+fn fa_shut(h: [i64], w: World, no: i64) { fa_del(h, no)  bq_say(h, w, QM_FRAMEGONE, [no], 0) }
+fn fa_place(h: [i64], no: i64) -> i64 {
+    let l = bl_pg(h, PG_FAR) >> 3
+    if l == 0 { return -1 }
+    let mut i = 0
+    while i < jl_len(h, l) { if h[l + 2 + i] == no * 8 { return i }  i = i + 3 }
+    return -1
+}
+fn fa_del(h: [i64], no: i64) { let i = fa_place(h, no)  if i >= 0 { pt_farcut(h[(bl_pg(h, PG_FAR) >> 3) + 3 + i] >> 3)  bl_cut(h, bl_pg(h, PG_FAR) >> 3, i, 3) }  if FHOV[0] == no { FHOV[0] = 0 } }
+// Number of the page in frame e when it is elsewhere, 0 else.
+fn fa_number(h: [i64], e: i64) -> i64 {
+    if e == 0 { return 0 }
+    if not fr_isframe(h, e) { return 0 }
+    let r = bn_extra(h, e, EX_FRAME) >> 3
+    if r == 0 { return 0 }
+    return if h[r + FZ_STATE] == FZ_FAR * 8 { h[(h[r + FZ_WIN] >> 3) + 6] >> 3 } else { 0 }
+}
+// For the painter: 0 nothing of the kind, 1 a hole, 2 a frame whose page cannot be had
+fn bv_far(h: [i64], e: i64) -> i64 {
+    let r = bn_extra(h, e, EX_FRAME) >> 3
+    if r == 0 { return 0 }
+    return if h[r + FZ_STATE] == FZ_FAR * 8 { 1 } elif h[r + FZ_STATE] == FZ_DEAD * 8 { 2 } else { 0 }
+}
+
+// --- what is allowed -------------------------------------------------------------
+
+fn fa_lets(h: [i64], what: i64) -> bool { return pol_lets(bl_pg(h, PG_BOX) >> 3, what) }
+// The lock of what will be shown in frame e of the running window.
+fn fa_box(h: [i64], e: i64) -> i64 {
+    let a = dm_attr(h, e, h[K_sandbox])
+    let mine = if a == 0 { 0 } else { pol_box(pol_words(js_str(h, a))) }
+    return pol_both(mine, bl_pg(h, PG_BOX) >> 3)
+}
+
+// --- where they are ----------------------------------------------------------------
+
+// Tells the browser about size and place of every frame elsewhere when something changed.
+fn fa_tell(h: [i64], w: World) {
+    let l = bl_pg(h, PG_FAR) >> 3
+    if l == 0 { return }
+    let home = h[H_HERE]
+    let out: [i64] = []
+    let k = w[WN][WN_SCALE]
+    let pw = w[WN][WN_WIDTH] * k / 1000
+    let ph = w[WN][WN_HEIGHT] * k / 1000
+    let mut i = 0
+    while i < jl_len(h, l) {
+        let no = h[l + 2 + i] >> 3
+        let e = h[l + 3 + i] >> 3
+        jw_to(h, w, h[l + 4 + i])
+        i = i + 3
+        let r: [i64] = []
+        let mut wide = 0
+        let mut high = 0
+        if dm_bit(h, e, DB_IN) { if mo_corner(h, w, e, r) { wide = r[2]  high = r[3] } }
+        let q = pt_farat(e)
+        let mut s = k
+        let mut seen = 0
+        let mut x = 0
+        let mut y = 0
+        let mut back = 16777215
+        if q >= 0 and wide > 0 and high > 0 {
+            s = PFAR[q + 5]
+            x = PFAR[q + 1]
+            y = PFAR[q + 2]
+            back = PFAR[q + 6]
+            if x < pw + 1 and y < ph + 1 and x + PFAR[q + 3] > 0 and y + PFAR[q + 4] > 0 { seen = 1 }
+        }
+        push(out, no)
+        push(out, (wide * s + 63999) / 64000)
+        push(out, (high * s + 63999) / 64000)
+        push(out, s)
+        push(out, seen)
+        push(out, x)
+        push(out, y)
+        push(out, back)
+    }
+    jw_to(h, w, home)
+    let mut same = len(out) == len(FTOLD)
+    i = 0
+    while same and i < len(out) { if out[i] != FTOLD[i] { same = false }  i = i + 1 }
+    if same { return }
+    while len(FTOLD) > 0 { pop(FTOLD) }
+    i = 0
+    while i < len(out) { push(FTOLD, out[i])  i = i + 1 }
+    if len(out) > 0 { bq_say(h, w, QM_FRAMES, out, 0) }
+}
+
+// --- mouse and keyboard --------------------------------------------------------------
+
+// The mouse is at x, y (1/64 px) of the running window over e. True: that is a frame elsewhere and it gets it.
+fn fa_mouse(h: [i64], w: World, e: i64, kind: i64, x: i64, y: i64, a: i64, b: i64, mods: i64, count: i64) -> bool {
+    let mut no = if kind == 3 { 0 } else { fa_number(h, e) }
+    let r: [i64] = []
+    if no != 0 {
+        if not mo_corner(h, w, e, r) { no = 0 }
+        elif x < r[0] or y < r[1] or x >= r[0] + r[2] or y >= r[1] + r[3] { no = 0 }
+    }
+    if kind != 10 {
+        let old = FHOV[0]
+        if old != no and old != 0 { bq_say(h, w, QM_INFRAME, [old, 3, 0, 0, 0, 0, 0, 0], 0)  mo_unsaid(h) }
+        FHOV[0] = no
+    }
+    if no == 0 { return false }
+    if kind == 1 {
+        bm_lightdismiss(h, w, e)
+        if bl_pg(h, PG_FOCUS) != e * 8 + 1 { bm_setfocus(h, w, e) }
+    }
+    bq_say(h, w, QM_INFRAME, [no, kind, x - r[0], y - r[1], a, b, mods, count], 0)
+    return true
+}
+// The focus went from old to e: a frame elsewhere gets the keyboard, or gives it back.
+fn fa_focus(h: [i64], w: World, old: i64, e: i64) {
+    if not fa_any(h) { return }
+    let no = fa_number(h, e)
+    if no != 0 { bq_say(h, w, QM_KEYS, [no, 0], 0) } elif fa_number(h, old) != 0 { bq_say(h, w, QM_KEYS, [0, 0], 0) }
+}
+
+// --- what comes from there -------------------------------------------------------------
+
+// what: 1 its page is there, 2 its process is gone, 3 it wants to go to an address of ours, 4 the wheel goes on
+// here (a, b, how), 5 Tab leaves it (a: the way)
+fn fa_came(h: [i64], w: World, no: i64, what: i64, a: i64, b: i64, how: i64, text: str) {
+    let i = fa_place(h, no)
+    if i < 0 { return }
+    let l = bl_pg(h, PG_FAR) >> 3
+    let e = h[l + 3 + i] >> 3
+    let sp = h[H_SP]
+    j_hold(h, e * 8 + 1)
+    jw_to(h, w, h[l + 4 + i])
+    let r = bn_extra(h, e, EX_FRAME) >> 3
+    if r != 0 { match what {
+        1 => { bl_task(h, TK_INTERNAL, BT_FARLOAD * 8, e * 8 + 1, no * 8) }     // after the messages that came before
+        2 => { fa_lost(h, e, r)  fa_del(h, no)  bl_put(h, PG_SHOWN, 8)  fr_unwait(h, r) }
+        3 => { fr_go(h, w, e, js_text(h, text)) }
+        4 => { let did = mo_roll(h, w, e, a, b, how) }
+        5 => {
+            let k = ky_st(h)
+            h[k + ED_KEYED] = 8
+            if bl_pg(h, PG_FOCUS) != e * 8 + 1 { bl_put(h, PG_FOCUS, e * 8 + 1) }
+            ky_tab(h, w, a < 0)
+        }
+        _ => {}
+    } }
+    jw_to(h, w, 0)
+    h[H_SP] = sp
+}
+fn fa_loaded(h: [i64], w: World, e: i64, no: i64) {
+    let r = bn_extra(h, e, EX_FRAME) >> 3
+    if r == 0 or fa_place(h, no) < 0 { return }
+    be_fire(h, w, e, h[K_load], false, false)
+    be_rest(h, w)
+    fr_unwait(h, r)
+}
+fn fa_lost(h: [i64], e: i64, r: i64) {
+    h[r + FZ_STATE] = FZ_DEAD * 8
+    h[r + FZ_SEEN] = h[r + FZ_SEEN] + 8
+    h[(h[r + FZ_WIN] >> 3) + 6] = 0
+}
+// The text that asks for a page in frame e: its name, the rules it takes over, the address, for srcdoc the rest.
+fn fa_ask(h: [i64], e: i64, url: str, doc: i64) -> i64 {
+    let name = dm_attr(h, e, h[K_name])
+    let near = starts_with(url, "data:") or doc != 0
+    let mut t = js_text(h, (if name == 0 { "" } else { replace(js_str(h, name), "\n", " ") }) + "\n" + (if near { replace(cy_text(h), "\n", char_from(1)) } else { "" }) + "\n" + url)
+    if doc != 0 { t = js_join(h, js_join(h, t, js_text(h, "\n" + js_str(h, bh_base(h, h[H_DOC] >> 3)) + "\n")), doc) }
+    return t
+}

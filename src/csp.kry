@@ -1,0 +1,311 @@
+// Content-Security-Policy: what a site allows its own pages to load and run, and the words of
+// sandbox. Only the rules, nothing of a page and nothing of the browser: both use this. Prefix pol_.
+use url
+
+// What a source can be: 1 everything of the net, 2 'self', 3 a scheme, 4 a host, 5 a nonce, 6 a hash, 7 another word in ''
+struct Source { kind: i64, scheme: str, host: str, port: i64, path: str }
+struct Rule { policy: i64, name: str, list: [Source] }
+
+// Words for sandbox: what stays allowed
+let SB_ON = 1            // it is locked up at all
+let SB_SCRIPTS = 2
+let SB_ORIGIN = 4        // it keeps its own origin
+let SB_FORMS = 8
+let SB_POPUPS = 16
+let SB_TOP = 32          // it may send the whole tab somewhere else
+let SB_TOPUSER = 64      // the same, after the person did something in it
+let SB_MODALS = 128
+let SB_DOWNLOADS = 256
+
+fn pol_words(s: str) -> [str] {
+    let r: [str] = []
+    for w in split(replace(replace(replace(replace(s, "\t", " "), "\n", " "), "\r", " "), chr(12), " "), " ") { if w != "" { push(r, w) } }
+    return r
+}
+fn pol_source(w: str) -> Source {
+    let l = to_lower(w)
+    if w == "*" { return Source { kind: 1, scheme: "", host: "", port: -1, path: "" } }
+    if starts_with(w, "'") {
+        if l == "'self'" { return Source { kind: 2, scheme: "", host: "", port: -1, path: "" } }
+        let q = if ends_with(w, "'") and len(w) > 1 { substr(w, 1, len(w) - 1) } else { "" }
+        if starts_with(l, "'nonce-") { return Source { kind: 5, scheme: "", host: "", port: -1, path: substr(q, min(6, len(q)), len(q)) } }
+        if starts_with(l, "'sha256-") or starts_with(l, "'sha384-") or starts_with(l, "'sha512-") { return Source { kind: 6, scheme: "", host: "", port: -1, path: pol_hash(q) } }
+        return Source { kind: 7, scheme: "", host: l, port: -1, path: "" }
+    }
+    if ends_with(w, ":") and not contains(w, "/") and not contains(w, ".") { return Source { kind: 3, scheme: substr(l, 0, len(l) - 1), host: "", port: -1, path: "" } }
+    let mut scheme = ""
+    let mut rest = w
+    let i = index_of(w, "://")
+    if i > 0 { scheme = to_lower(substr(w, 0, i))  rest = substr(w, i + 3, len(w)) }
+    let j = index_of(rest, "/")
+    let path = if j < 0 { "" } else { url_unpercent(split(split(substr(rest, j, len(rest)), "?")[0], "#")[0]) }
+    let mut host = to_lower(if j < 0 { rest } else { substr(rest, 0, j) })
+    let mut port = -1
+    let k = index_of(host, ":")
+    if k >= 0 {
+        let p = substr(host, k + 1, len(host))
+        port = -3
+        if p == "*" { port = -2 } elif len(p) > 0 and len(p) < 6 { port = pol_number(p) }
+        host = substr(host, 0, k)
+    }
+    return Source { kind: 4, scheme: scheme, host: host, port: port, path: path }
+}
+fn pol_number(s: str) -> i64 {
+    let mut n = 0
+    let mut i = 0
+    while i < len(s) { let c = byte_at(s, i)  if c < 48 or c > 57 { return -3 }  n = n * 10 + c - 48  i = i + 1 }
+    return n
+}
+// "SHA256-ab_-" and "sha256-ab/+" are the same.
+fn pol_hash(s: str) -> str {
+    let i = index_of(s, "-")
+    if i < 0 { return s }
+    let mut v = replace(replace(substr(s, i + 1, len(s)), "-", "+"), "_", "/")
+    while ends_with(v, "=") { v = substr(v, 0, len(v) - 1) }
+    return to_lower(substr(s, 0, i)) + "-" + v
+}
+// Adds what a header (or, meta, an element of the page) says. Each policy counts for itself.
+@capabilities(compute)
+fn pol_read(r: [Rule], text: str, meta: bool) {
+    let mut no = 0
+    let mut i = 0
+    while i < len(r) { no = max(no, r[i].policy)  i = i + 1 }
+    for p in split(replace(text, "\n", ","), ",") {
+        no = no + 1
+        let seen: map<str, i64> = {}
+        for d in split(p, ";") {
+            let w = pol_words(d)
+            if len(w) == 0 { continue }
+            let name = to_lower(w[0])
+            if contains(seen, name) { continue }
+            seen[name] = 1
+            if meta and (name == "report-uri" or name == "frame-ancestors" or name == "sandbox") { continue }
+            let l: [Source] = []
+            let mut k = 1
+            while k < len(w) {
+                if name == "sandbox" { push(l, Source { kind: 7, scheme: "", host: to_lower(w[k]), port: -1, path: "" }) } elif to_lower(w[k]) != "'none'" { push(l, pol_source(w[k])) }
+                k = k + 1
+            }
+            push(r, Rule { policy: no, name: name, list: l })
+        }
+    }
+}
+fn pol_most(r: [Rule]) -> i64 { let mut n = 0  let mut i = 0  while i < len(r) { n = max(n, r[i].policy)  i = i + 1 }  return n }
+
+// Which rule speaks for `kind` when it says nothing of its own.
+fn pol_chain(kind: str) -> [str] {
+    return match kind {
+        "script-src-elem" => ["script-src-elem", "script-src", "default-src"],
+        "script-src-attr" => ["script-src-attr", "script-src", "default-src"],
+        "script-src" => ["script-src", "default-src"],
+        "style-src-elem" => ["style-src-elem", "style-src", "default-src"],
+        "style-src-attr" => ["style-src-attr", "style-src", "default-src"],
+        "frame-src" => ["frame-src", "child-src", "default-src"],
+        "worker-src" => ["worker-src", "child-src", "script-src", "default-src"],
+        "img-src" => ["img-src", "default-src"],
+        "font-src" => ["font-src", "default-src"],
+        "connect-src" => ["connect-src", "default-src"],
+        "media-src" => ["media-src", "default-src"],
+        "object-src" => ["object-src", "default-src"],
+        "manifest-src" => ["manifest-src", "default-src"],
+        _ => [kind]
+    }
+}
+// Place of the rule of policy `no` for kind, -1: it says nothing about it.
+fn pol_find(r: [Rule], no: i64, kind: str) -> i64 {
+    for n in pol_chain(kind) {
+        let mut i = 0
+        while i < len(r) { if r[i].policy == no and r[i].name == n { return i }  i = i + 1 }
+    }
+    return -1
+}
+fn pol_has(r: [Rule], name: str) -> bool { let mut i = 0  while i < len(r) { if r[i].name == name { return true }  i = i + 1 }  return false }
+fn pol_word(r: [Rule], at: i64, word: str) -> bool {
+    let mut i = 0
+    while i < len(r[at].list) { if r[at].list[i].kind == 7 and r[at].list[i].host == word { return true }  i = i + 1 }
+    return false
+}
+
+// --- does an address fit? -----------------------------------------------------
+
+fn pol_scheme(a: str, b: str) -> bool { return a == b or a == "http" and b == "https" or a == "ws" and (b == "wss" or b == "http" or b == "https") or a == "wss" and b == "https" }
+fn pol_port(u: Url) -> i64 { return if u.port >= 0 { u.port } elif u.scheme == "https" or u.scheme == "wss" { 443 } elif u.scheme == "http" or u.scheme == "ws" { 80 } else { -1 } }
+// me: the page's own origin. moved: a redirect led there, then the path does not count.
+fn pol_fits(s: Source, me: Url, u: Url, moved: bool) -> bool {
+    if s.kind == 1 { return u.scheme == "http" or u.scheme == "https" or u.scheme == "ws" or u.scheme == "wss" or u.scheme == "ftp" or u.scheme == me.scheme }
+    if s.kind == 3 { return pol_scheme(s.scheme, u.scheme) }
+    if s.kind == 2 {
+        if not me.ok or me.host == "" or me.host != u.host { return false }
+        if me.scheme == u.scheme and pol_port(me) == pol_port(u) { return true }
+        let usual = me.port < 0 and u.port < 0 or pol_port(me) == pol_port(u)
+        return usual and (u.scheme == "https" or u.scheme == "wss" or me.scheme == "http" and u.scheme == "ws")
+    }
+    if s.kind != 4 or u.host == "" { return false }
+    if not pol_scheme(if s.scheme != "" { s.scheme } else { me.scheme }, u.scheme) { return false }
+    if starts_with(s.host, "*.") { if not ends_with(u.host, substr(s.host, 1, len(s.host))) { return false } } elif s.host != u.host and s.host != "*" { return false }
+    let p = pol_port(u)
+    if s.port == -1 { if u.port >= 0 { return false } } elif s.port != -2 and s.port != p and not (s.port == 80 and p == 443) { return false }
+    if s.path == "" or moved { return true }
+    let path = url_unpercent(url_pathname(u))
+    if s.path == "/" and path == "" { return true }
+    return if ends_with(s.path, "/") { starts_with(path, s.path) } else { path == s.path }
+}
+fn pol_listfits(r: [Rule], at: i64, me: Url, u: Url, moved: bool) -> bool {
+    let mut i = 0
+    while i < len(r[at].list) { if pol_fits(r[at].list[i], me, u, moved) { return true }  i = i + 1 }
+    return false
+}
+// "" when the address may be used for kind, else the rule that forbids it.
+fn pol_url(r: [Rule], kind: str, me: str, url: str, moved: bool) -> str {
+    let n = pol_most(r)
+    if n == 0 { return "" }
+    let m = url_parse(me, "")
+    let u = url_parse(url, "")
+    let mut no = 1
+    while no <= n {
+        let at = pol_find(r, no, kind)
+        if at >= 0 { if not pol_listfits(r, at, m, u, moved) { return pol_text(r, at) } }
+        no = no + 1
+    }
+    return ""
+}
+// A rule as it was written, nearly.
+fn pol_text(r: [Rule], at: i64) -> str {
+    let mut s = r[at].name
+    let mut i = 0
+    if len(r[at].list) == 0 { s = s + " 'none'" }
+    while i < len(r[at].list) {
+        let k = r[at].list[i].kind
+        let x = r[at].list[i].path
+        s = s + " " + (if k == 1 { "*" } elif k == 2 { "'self'" } elif k == 3 { r[at].list[i].scheme + ":" } elif k == 5 { "'nonce-" + x + "'" } elif k == 6 { "'" + x + "'" } elif k == 7 { r[at].list[i].host }
+            else { (if r[at].list[i].scheme != "" { r[at].list[i].scheme + "://" } else { "" }) + r[at].list[i].host + (if r[at].list[i].port == -2 { ":*" } elif r[at].list[i].port >= 0 { ":{r[at].list[i].port}" } else { "" }) + x })
+        i = i + 1
+    }
+    return s
+}
+
+// --- scripts and styles -------------------------------------------------------
+
+fn pol_nonce(r: [Rule], at: i64, nonce: str) -> bool {
+    if nonce == "" { return false }
+    let mut i = 0
+    while i < len(r[at].list) { if r[at].list[i].kind == 5 and r[at].list[i].path == nonce { return true }  i = i + 1 }
+    return false
+}
+// Is one of these hashes ("sha256-...") in the rule? all: every one of them must be.
+fn pol_hashed(r: [Rule], at: i64, hashes: [str], all: bool) -> bool {
+    let mut n = 0
+    for x in hashes {
+        let mut i = 0
+        while i < len(r[at].list) { if r[at].list[i].kind == 6 and r[at].list[i].path == x { n = n + 1  break }  i = i + 1 }
+    }
+    return if all { n > 0 and n == len(hashes) } else { n > 0 }
+}
+// Does any rule name hashes, so that somebody has to work them out?
+fn pol_wantshash(r: [Rule]) -> bool {
+    let mut i = 0
+    while i < len(r) {
+        let mut j = 0
+        while j < len(r[i].list) { if r[i].list[j].kind == 6 { return true }  j = j + 1 }
+        i = i + 1
+    }
+    return false
+}
+fn pol_kinds(r: [Rule], at: i64) -> i64 {
+    let mut n = 0
+    let mut i = 0
+    while i < len(r[at].list) { let k = r[at].list[i].kind  if k == 5 or k == 6 { n = 1 }  i = i + 1 }
+    return n
+}
+// A script from an address. known: hashes the element itself demands. parser: it stood in the page's text.
+fn pol_script(r: [Rule], me: str, url: str, nonce: str, known: [str], parser: bool, moved: bool) -> str {
+    let n = pol_most(r)
+    if n == 0 { return "" }
+    let m = url_parse(me, "")
+    let u = url_parse(url, "")
+    let mut no = 1
+    while no <= n {
+        let at = pol_find(r, no, "script-src-elem")
+        no = no + 1
+        if at < 0 { continue }
+        if pol_nonce(r, at, nonce) or pol_hashed(r, at, known, true) { continue }
+        if pol_word(r, at, "'strict-dynamic'") { if not parser { continue } } elif pol_listfits(r, at, m, u, moved) { continue }
+        return pol_text(r, at)
+    }
+    return ""
+}
+// Text in the page that is a script or a style. kind: script-src-elem, script-src-attr, style-src-elem, style-src-attr.
+fn pol_inline(r: [Rule], kind: str, nonce: str, hashes: [str]) -> str {
+    let n = pol_most(r)
+    let mut no = 1
+    let attr = ends_with(kind, "-attr")
+    while no <= n {
+        let at = pol_find(r, no, kind)
+        no = no + 1
+        if at < 0 { continue }
+        if not attr and pol_nonce(r, at, nonce) { continue }
+        if (not attr or pol_word(r, at, "'unsafe-hashes'")) and pol_hashed(r, at, hashes, false) { continue }
+        if pol_word(r, at, "'unsafe-inline'") and pol_kinds(r, at) == 0 and not (starts_with(kind, "script") and pol_word(r, at, "'strict-dynamic'")) { continue }
+        return pol_text(r, at)
+    }
+    return ""
+}
+// eval and the like
+fn pol_eval(r: [Rule]) -> str {
+    let n = pol_most(r)
+    let mut no = 1
+    while no <= n {
+        let at = pol_find(r, no, "script-src")
+        no = no + 1
+        if at >= 0 { if not pol_word(r, at, "'unsafe-eval'") { return pol_text(r, at) } }
+    }
+    return ""
+}
+// May a page with these rules (its own origin: me) be shown inside pages of these origins?
+fn pol_framable(r: [Rule], me: str, around: [str]) -> bool {
+    let m = url_parse(me, "")
+    let mut i = 0
+    while i < len(r) {
+        if r[i].name == "frame-ancestors" { for o in around { if not pol_listfits(r, i, m, url_parse(o, ""), true) { return false } } }
+        i = i + 1
+    }
+    return true
+}
+
+// --- sandbox ------------------------------------------------------------------
+
+fn pol_box(words: [str]) -> i64 {
+    let mut b = SB_ON
+    for w in words {
+        b = b | (match to_lower(w) {
+            "allow-scripts" => SB_SCRIPTS,
+            "allow-same-origin" => SB_ORIGIN,
+            "allow-forms" => SB_FORMS,
+            "allow-popups" => SB_POPUPS,
+            "allow-top-navigation" => SB_TOP | SB_TOPUSER,
+            "allow-top-navigation-by-user-activation" => SB_TOPUSER,
+            "allow-modals" => SB_MODALS,
+            "allow-downloads" => SB_DOWNLOADS,
+            _ => 0
+        })
+    }
+    return b
+}
+// What the rules of a page itself lock, 0 nothing.
+fn pol_boxof(r: [Rule]) -> i64 {
+    let mut b = 0
+    let mut i = 0
+    while i < len(r) {
+        if r[i].name == "sandbox" {
+            let w: [str] = []
+            let mut j = 0
+            while j < len(r[i].list) { push(w, r[i].list[j].host)  j = j + 1 }
+            b = pol_both(b, pol_box(w))
+        }
+        i = i + 1
+    }
+    return b
+}
+// Two locks, one in the other: allowed is what both allow.
+fn pol_both(a: i64, b: i64) -> i64 { return if a == 0 { b } elif b == 0 { a } else { a & b | SB_ON } }
+fn pol_lets(box: i64, what: i64) -> bool { return box == 0 or (box & what) != 0 }
