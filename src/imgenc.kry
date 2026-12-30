@@ -1,0 +1,336 @@
+// Writing pictures: PNG and baseline JPEG, from premultiplied 0xAARRGGBB
+// pixels (what canvas.toDataURL and toBlob hand out).
+use pack
+
+// straight colour of one premultiplied pixel
+fn ie_plain(c: i64) -> i64 {
+    let a = (c >> 24) & 255
+    if a == 255 or c == 0 { return c }
+    if a == 0 { return 0 }
+    let r = min(255, (((c >> 16) & 255) * 255 + a / 2) / a)
+    let g = min(255, (((c >> 8) & 255) * 255 + a / 2) / a)
+    let b = min(255, ((c & 255) * 255 + a / 2) / a)
+    return (a << 24) | (r << 16) | (g << 8) | b
+}
+fn ie_u32(out: [i64], v: i64) { push(out, (v >> 24) & 255)  push(out, (v >> 16) & 255)  push(out, (v >> 8) & 255)  push(out, v & 255) }
+fn ie_chunk(out: [i64], table: [i64], name: str, data: [i64]) {
+    ie_u32(out, len(data))
+    let from = len(out)
+    let mut i = 0
+    while i < 4 { push(out, byte_at(name, i))  i = i + 1 }
+    i = 0
+    while i < len(data) { push(out, data[i])  i = i + 1 }
+    ie_u32(out, pk_crc(table, out, from, 0))
+}
+fn ie_paeth(a: i64, b: i64, c: i64) -> i64 {
+    let p = a + b - c
+    let pa = if p > a { p - a } else { a - p }
+    let pb = if p > b { p - b } else { b - p }
+    let pc = if p > c { p - c } else { c - p }
+    if pa <= pb and pa <= pc { return a }
+    if pb <= pc { return b }
+    return c
+}
+
+// 8 bit RGBA, or RGB when nothing shines through; each row filtered the way
+// that leaves the smallest numbers.
+@capabilities(compute)
+fn ie_png(px: [i64], w: i64, h: i64) -> [i64] {
+    let out: [i64] = [137, 80, 78, 71, 13, 10, 26, 10]
+    if w <= 0 or h <= 0 or len(px) < w * h { return [] }
+    let mut solid = true
+    let mut i = 0
+    while i < w * h { if (px[i] >> 24) != 255 { solid = false  break }  i = i + 1 }
+    let n = if solid { 3 } else { 4 }
+    let wide = w * n
+    let raw: [i64] = []
+    let prev: [i64] = []
+    let cur: [i64] = []
+    i = 0
+    while i < wide { push(prev, 0)  push(cur, 0)  i = i + 1 }
+    let mut y = 0
+    while y < h {
+        let mut x = 0
+        while x < w {
+            let c = ie_plain(px[y * w + x])
+            cur[x * n] = (c >> 16) & 255
+            cur[x * n + 1] = (c >> 8) & 255
+            cur[x * n + 2] = c & 255
+            if n == 4 { cur[x * n + 3] = (c >> 24) & 255 }
+            x = x + 1
+        }
+        // try none, left, up, paeth
+        let mut best = 0
+        let mut least = 9000000000
+        let mut f = 0
+        while f < 4 {
+            let mut sum = 0
+            let mut k = 0
+            while k < wide and sum < least {
+                let a = if k >= n { cur[k - n] } else { 0 }
+                let p = if f == 0 { 0 } elif f == 1 { a } elif f == 2 { prev[k] } else { ie_paeth(a, prev[k], if k >= n { prev[k - n] } else { 0 }) }
+                let d = (cur[k] - p) & 255
+                sum = sum + (if d < 128 { d } else { 256 - d })
+                k = k + 1
+            }
+            if sum < least { least = sum  best = f }
+            f = f + 1
+        }
+        push(raw, if best == 3 { 4 } else { best })
+        let mut k = 0
+        while k < wide {
+            let a = if k >= n { cur[k - n] } else { 0 }
+            let p = if best == 0 { 0 } elif best == 1 { a } elif best == 2 { prev[k] } else { ie_paeth(a, prev[k], if k >= n { prev[k - n] } else { 0 }) }
+            push(raw, (cur[k] - p) & 255)
+            k = k + 1
+        }
+        k = 0
+        while k < wide { prev[k] = cur[k]  k = k + 1 }
+        y = y + 1
+    }
+    let table = pk_crctable()
+    let head: [i64] = []
+    ie_u32(head, w)
+    ie_u32(head, h)
+    push(head, 8)
+    push(head, if solid { 2 } else { 6 })
+    push(head, 0)
+    push(head, 0)
+    push(head, 0)
+    ie_chunk(out, table, "IHDR", head)
+    ie_chunk(out, table, "IDAT", pk_pack(raw, 2))
+    let none_: [i64] = []
+    ie_chunk(out, table, "IEND", none_)
+    return out
+}
+
+// --- JPEG ---------------------------------------------------------------------
+
+fn ie_zigzag() -> [i64] {
+    return [0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5, 12, 19, 26, 33, 40, 48, 41, 34, 27, 20, 13, 6, 7, 14, 21, 28, 35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51, 58, 59, 52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63]
+}
+// Annex K: how many codes of each length, then the symbols
+fn ie_dc_counts(k: i64) -> [i64] { return if k == 0 { [0, 1, 5, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0] } else { [0, 3, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0] } }
+fn ie_ac_counts(k: i64) -> [i64] { return if k == 0 { [0, 2, 1, 3, 3, 2, 4, 3, 5, 5, 4, 4, 0, 0, 1, 125] } else { [0, 2, 1, 2, 4, 4, 3, 4, 7, 5, 4, 4, 0, 1, 2, 119] } }
+fn ie_ac_symbols(k: i64) -> [i64] {
+    if k == 0 {
+        return [1, 2, 3, 0, 4, 17, 5, 18, 33, 49, 65, 6, 19, 81, 97, 7, 34, 113, 20, 50, 129, 145, 161, 8, 35, 66, 177, 193, 21, 82, 209, 240, 36, 51, 98, 114, 130, 9, 10, 22, 23, 24, 25, 26, 37, 38, 39, 40, 41, 42, 52, 53, 54, 55, 56, 57, 58, 67, 68, 69, 70, 71, 72, 73, 74, 83, 84, 85, 86, 87, 88, 89, 90, 99, 100, 101, 102, 103, 104, 105, 106, 115, 116, 117, 118, 119, 120, 121, 122, 131, 132, 133, 134, 135, 136, 137, 138, 146, 147, 148, 149, 150, 151, 152, 153, 154, 162, 163, 164, 165, 166, 167, 168, 169, 170, 178, 179, 180, 181, 182, 183, 184, 185, 186, 194, 195, 196, 197, 198, 199, 200, 201, 202, 210, 211, 212, 213, 214, 215, 216, 217, 218, 225, 226, 227, 228, 229, 230, 231, 232, 233, 234, 241, 242, 243, 244, 245, 246, 247, 248, 249, 250]
+    }
+    return [0, 1, 2, 3, 17, 4, 5, 33, 49, 6, 18, 65, 81, 7, 97, 113, 19, 34, 50, 129, 8, 20, 66, 145, 161, 177, 193, 9, 35, 51, 82, 240, 21, 98, 114, 209, 10, 22, 36, 52, 225, 37, 241, 23, 24, 25, 26, 38, 39, 40, 41, 42, 53, 54, 55, 56, 57, 58, 67, 68, 69, 70, 71, 72, 73, 74, 83, 84, 85, 86, 87, 88, 89, 90, 99, 100, 101, 102, 103, 104, 105, 106, 115, 116, 117, 118, 119, 120, 121, 122, 130, 131, 132, 133, 134, 135, 136, 137, 138, 146, 147, 148, 149, 150, 151, 152, 153, 154, 162, 163, 164, 165, 166, 167, 168, 169, 170, 178, 179, 180, 181, 182, 183, 184, 185, 186, 194, 195, 196, 197, 198, 199, 200, 201, 202, 210, 211, 212, 213, 214, 215, 216, 217, 218, 226, 227, 228, 229, 230, 231, 232, 233, 234, 242, 243, 244, 245, 246, 247, 248, 249, 250]
+}
+// symbol -> code | length << 16
+fn ie_codes(counts: [i64], symbols: [i64]) -> [i64] {
+    let t: [i64] = []
+    let mut i = 0
+    while i < 256 { push(t, 0)  i = i + 1 }
+    let mut code = 0
+    let mut k = 0
+    let mut bits = 1
+    while bits <= 16 {
+        let mut c = 0
+        while c < counts[bits - 1] { t[symbols[k]] = code | (bits << 16)  code = code + 1  k = k + 1  c = c + 1 }
+        code = code << 1
+        bits = bits + 1
+    }
+    return t
+}
+// s: the bits waiting, how many
+fn ie_put(out: [i64], s: [i64], v: i64, n: i64) {
+    s[0] = ((s[0] << n) | (v & ((1 << n) - 1))) & 4294967295
+    s[1] = s[1] + n
+    while s[1] >= 8 {
+        let b = (s[0] >> (s[1] - 8)) & 255
+        push(out, b)
+        if b == 255 { push(out, 0) }
+        s[1] = s[1] - 8
+    }
+}
+// one number: its size class by table t, then its low bits
+fn ie_value(out: [i64], s: [i64], t: [i64], run: i64, v: i64) {
+    let mut size = 0
+    let mut a = if v < 0 { 0 - v } else { v }
+    while a > 0 { a = a >> 1  size = size + 1 }
+    let c = t[(run << 4) | size]
+    ie_put(out, s, c & 65535, c >> 16)
+    if size > 0 { ie_put(out, s, if v < 0 { v - 1 } else { v }, size) }
+}
+// cosines of the 8x8 transform, row by frequency
+fn ie_cosines() -> [f64] {
+    let t: [f64] = []
+    let mut u = 0
+    while u < 8 {
+        let mut x = 0
+        while x < 8 {
+            push(t, cos((((2 * x + 1) * u) as f64) * 3.14159265358979323846 / 16.0) * (if u == 0 { 0.35355339059327373 } else { 0.5 }))
+            x = x + 1
+        }
+        u = u + 1
+    }
+    return t
+}
+// transforms, quantizes and writes one block; gives its first number
+fn ie_block(out: [i64], s: [i64], block: [f64], tmp: [f64], co: [f64], q: [i64], zz: [i64], nums: [i64], dc: [i64], ac: [i64], last: i64) -> i64 {
+    let mut y = 0
+    while y < 8 {
+        let mut u = 0
+        while u < 8 {
+            let mut v = 0.0
+            let mut x = 0
+            while x < 8 { v = v + block[y * 8 + x] * co[u * 8 + x]  x = x + 1 }
+            tmp[y * 8 + u] = v
+            u = u + 1
+        }
+        y = y + 1
+    }
+    let mut u = 0
+    while u < 8 {
+        let mut vv = 0
+        while vv < 8 {
+            let mut v = 0.0
+            let mut k = 0
+            while k < 8 { v = v + tmp[k * 8 + u] * co[vv * 8 + k]  k = k + 1 }
+            let d = v / (q[vv * 8 + u] as f64)
+            nums[vv * 8 + u] = if d < 0.0 { 0 - ((0.5 - d) as i64) } else { (d + 0.5) as i64 }
+            vv = vv + 1
+        }
+        u = u + 1
+    }
+    ie_value(out, s, dc, 0, nums[0] - last)
+    let mut run = 0
+    let mut i = 1
+    while i < 64 {
+        let v = max(-1023, min(1023, nums[zz[i]]))
+        if v == 0 { run = run + 1 }
+        else {
+            while run > 15 { let c = ac[240]  ie_put(out, s, c & 65535, c >> 16)  run = run - 16 }
+            ie_value(out, s, ac, run, v)
+            run = 0
+        }
+        i = i + 1
+    }
+    if run > 0 { let c = ac[0]  ie_put(out, s, c & 65535, c >> 16) }
+    return nums[0]
+}
+fn ie_marker(out: [i64], m: i64, size: i64) { push(out, 255)  push(out, m)  push(out, (size >> 8) & 255)  push(out, size & 255) }
+
+// quality 1 to 100. A JPEG has no transparency: the picture lies on black.
+@capabilities(compute)
+fn ie_jpeg(px: [i64], w: i64, h: i64, quality: i64) -> [i64] {
+    if w <= 0 or h <= 0 or w > 65535 or h > 65535 or len(px) < w * h { return [] }
+    let base = [[16, 11, 10, 16, 24, 40, 51, 61, 12, 12, 14, 19, 26, 58, 60, 55, 14, 13, 16, 24, 40, 57, 69, 56, 14, 17, 22, 29, 51, 87, 80, 62, 18, 22, 37, 56, 68, 109, 103, 77, 24, 35, 55, 64, 81, 104, 113, 92, 49, 64, 78, 87, 103, 121, 120, 101, 72, 92, 95, 98, 112, 100, 103, 99],
+        [17, 18, 24, 47, 99, 99, 99, 99, 18, 21, 26, 66, 99, 99, 99, 99, 24, 26, 56, 99, 99, 99, 99, 99, 47, 66, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99]]
+    let good = max(1, min(100, quality))
+    let scale = if good < 50 { 5000 / good } else { 200 - good * 2 }
+    let zz = ie_zigzag()
+    let luma: [i64] = []
+    let chroma: [i64] = []
+    let mut i = 0
+    while i < 64 {
+        push(luma, max(1, min(255, (base[0][i] * scale + 50) / 100)))
+        push(chroma, max(1, min(255, (base[1][i] * scale + 50) / 100)))
+        i = i + 1
+    }
+    let out: [i64] = [255, 216]
+    ie_marker(out, 224, 16)
+    for c in [74, 70, 73, 70, 0, 1, 1, 0, 0, 1, 0, 1, 0, 0] { push(out, c) }
+    ie_marker(out, 219, 132)
+    push(out, 0)
+    i = 0
+    while i < 64 { push(out, luma[zz[i]])  i = i + 1 }
+    push(out, 1)
+    i = 0
+    while i < 64 { push(out, chroma[zz[i]])  i = i + 1 }
+    ie_marker(out, 192, 17)
+    push(out, 8)
+    push(out, h >> 8)
+    push(out, h & 255)
+    push(out, w >> 8)
+    push(out, w & 255)
+    for c in [3, 1, 34, 0, 2, 17, 1, 3, 17, 1] { push(out, c) }
+    let dc_symbols: [i64] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
+    ie_marker(out, 196, 2 + 2 * (17 + 12) + 2 * (17 + 162))
+    let mut t = 0
+    while t < 2 {
+        let counts = ie_dc_counts(t)
+        push(out, t)
+        i = 0
+        while i < 16 { push(out, counts[i])  i = i + 1 }
+        i = 0
+        while i < 12 { push(out, dc_symbols[i])  i = i + 1 }
+        let ac = ie_ac_counts(t)
+        let symbols = ie_ac_symbols(t)
+        push(out, 16 + t)
+        i = 0
+        while i < 16 { push(out, ac[i])  i = i + 1 }
+        i = 0
+        while i < 162 { push(out, symbols[i])  i = i + 1 }
+        t = t + 1
+    }
+    ie_marker(out, 218, 12)
+    for c in [3, 1, 0, 2, 17, 3, 17, 0, 63, 0] { push(out, c) }
+    let dcl = ie_codes(ie_dc_counts(0), dc_symbols)
+    let dcc = ie_codes(ie_dc_counts(1), dc_symbols)
+    let acl = ie_codes(ie_ac_counts(0), ie_ac_symbols(0))
+    let acc = ie_codes(ie_ac_counts(1), ie_ac_symbols(1))
+    let co = ie_cosines()
+    let s = [0, 0]
+    let block: [f64] = []
+    let tmp: [f64] = []
+    let nums: [i64] = []
+    let yy: [f64] = []
+    let cb: [f64] = []
+    let cr: [f64] = []
+    i = 0
+    while i < 64 { push(block, 0.0)  push(tmp, 0.0)  push(nums, 0)  i = i + 1 }
+    i = 0
+    while i < 256 { push(yy, 0.0)  push(cb, 0.0)  push(cr, 0.0)  i = i + 1 }
+    let mut lasty = 0
+    let mut lastb = 0
+    let mut lastr = 0
+    let mut my = 0
+    while my < h {
+        let mut mx = 0
+        while mx < w {
+            // 16 x 16 pixels; the edge ones stand in for those outside
+            i = 0
+            while i < 256 {
+                let c = px[min(h - 1, my + i / 16) * w + min(w - 1, mx + i % 16)]
+                let r = ((c >> 16) & 255) as f64
+                let g = ((c >> 8) & 255) as f64
+                let b = (c & 255) as f64
+                yy[i] = 0.299 * r + 0.587 * g + 0.114 * b - 128.0
+                cb[i] = 0.0 - 0.168736 * r - 0.331264 * g + 0.5 * b
+                cr[i] = 0.5 * r - 0.418688 * g - 0.081312 * b
+                i = i + 1
+            }
+            let mut q = 0
+            while q < 4 {
+                let from = (q / 2) * 128 + (q % 2) * 8
+                i = 0
+                while i < 64 { block[i] = yy[from + (i / 8) * 16 + i % 8]  i = i + 1 }
+                lasty = ie_block(out, s, block, tmp, co, luma, zz, nums, dcl, acl, lasty)
+                q = q + 1
+            }
+            i = 0
+            while i < 64 {
+                let a = (i / 8) * 32 + (i % 8) * 2
+                block[i] = (cb[a] + cb[a + 1] + cb[a + 16] + cb[a + 17]) / 4.0
+                i = i + 1
+            }
+            lastb = ie_block(out, s, block, tmp, co, chroma, zz, nums, dcc, acc, lastb)
+            i = 0
+            while i < 64 {
+                let a = (i / 8) * 32 + (i % 8) * 2
+                block[i] = (cr[a] + cr[a + 1] + cr[a + 16] + cr[a + 17]) / 4.0
+                i = i + 1
+            }
+            lastr = ie_block(out, s, block, tmp, co, chroma, zz, nums, dcc, acc, lastr)
+            mx = mx + 16
+        }
+        my = my + 16
+    }
+    if s[1] > 0 { ie_put(out, s, 127, 8 - s[1]) }
+    push(out, 255)
+    push(out, 217)
+    return out
+}
