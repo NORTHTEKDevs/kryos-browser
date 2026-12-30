@@ -1,0 +1,424 @@
+// The web platform for scripts, part 5: custom elements, and what elements are made as.
+use js
+use jsk
+use jval
+use jprop
+use jrun
+use jgen
+use jworld
+use jbase
+use dom
+use bweb
+use btab
+use bnode
+use bevent
+use bpage
+
+//web show CustomElementRegistry
+
+// A definition (block):
+let CD_NAME = 1
+let CD_LOCAL = 2       // the element it is made of
+let CD_CTOR = 3
+let CD_WATCH = 4       // list block of attribute names or 0
+let CD_FN = 5          // from here: connected, disconnected, adopted, attributeChanged, connectedMove, formAssociated, formReset, formDisabled, formStateRestore (UNDEF: none)
+let CD_STACK = 14      // list block: elements being upgraded (0: already made)
+let CD_BITS = 15       // number * 8: 1 form associated, 2 no internals, 4 no shadow
+let CD_WORDS = 16
+let CF_CONNECTED = 0
+let CF_DISCONNECTED = 1
+let CF_ADOPTED = 2
+let CF_ATTR = 3
+let CF_MOVE = 4
+let CF_FORM = 5
+let CF_RESET = 6
+let CF_DISABLED = 7
+let CF_RESTORE = 8
+// Registry: 6 list block name, promise ..., 7 number * 8: 1 busy defining
+
+// The definition for local name `name` with is="is" (0: none); 0 when there is none.
+fn bc_lookup(h: [i64], name: i64, is: i64) -> i64 {
+    let l = h[H_CEDEFS] >> 3
+    if l == 0 { return 0 }
+    let n = jl_len(h, l)
+    let mut i = 0
+    while i < n {
+        let d = h[l + 2 + i] >> 3
+        if h[d + CD_LOCAL] == name and (h[d + CD_NAME] == name or h[d + CD_NAME] == is) { return d }
+        i = i + 1
+    }
+    return 0
+}
+fn bc_def(h: [i64], e: i64) -> i64 { return bn_extra(h, e, EX_CEDEF) >> 3 }
+fn bc_state(h: [i64], e: i64) -> i64 { return bn_extra(h, e, EX_CUSTOM) >> 3 }
+let CS_UNDEFINED = 1
+let CS_FAILED = 2
+let CS_CUSTOM = 3
+
+// --- reactions ---------------------------------------------------------------
+
+// A reaction: six words: function or 0 (become custom), number of arguments * 8, arguments.
+fn bc_queue(h: [i64], e: i64, f: i64, n: i64, a: i64, b: i64, c: i64, d: i64) {
+    let mut l = if bn_extra(h, e, EX_CEQUEUE) == 0 { jl_new(h, 6) } else { bn_extra(h, e, EX_CEQUEUE) >> 3 }
+    l = jl_push(h, l, f)
+    l = jl_push(h, l, n * 8)
+    l = jl_push(h, l, a)
+    l = jl_push(h, l, b)
+    l = jl_push(h, l, c)
+    l = jl_push(h, l, d)
+    bn_setextra(h, e, EX_CEQUEUE, j_ref(l))
+    h[H_CEQ] = j_ref(jl_push(h, if h[H_CEQ] == 0 { jl_new(h, 4) } else { h[H_CEQ] >> 3 }, e * 8 + 1))
+}
+fn bc_react(h: [i64], e: i64, which: i64, n: i64, a: i64, b: i64, c: i64, d: i64) {
+    let def = bc_def(h, e)
+    if def == 0 { return }
+    let f = h[def + CD_FN + which]
+    if f == UNDEF or f == 0 { return }
+    bc_queue(h, e, f, n, a, b, c, d)
+}
+// Runs what waits. Called when a function that can change elements is about to return.
+fn bh_react(h: [i64], w: World) {
+    while h[H_CEQ] != 0 {
+        let l = h[H_CEQ] >> 3
+        h[H_CEQ] = 0
+        let sp = h[H_SP]
+        j_hold(h, j_ref(l))
+        let n = jl_len(h, l)
+        let mut i = 0
+        while i < n { bc_runqueue(h, w, h[l + 2 + i] >> 3)  i = i + 1 }
+        h[H_SP] = sp
+    }
+}
+fn bc_runqueue(h: [i64], w: World, e: i64) {
+    while true {
+        let q = bn_extra(h, e, EX_CEQUEUE) >> 3
+        if q == 0 { return }
+        // take the first one out
+        let n = jl_len(h, q)
+        if n == 0 { bn_setextra(h, e, EX_CEQUEUE, 0)  return }
+        let f = h[q + 2]
+        let c = h[q + 3] >> 3
+        let a = [h[q + 4], h[q + 5], h[q + 6], h[q + 7]]
+        let mut i = 6
+        while i < n { h[q + 2 + i - 6] = h[q + 2 + i]  i = i + 1 }
+        h[q + 1] = (n - 6) * 8
+        i = n - 6
+        while i < n { h[q + 2 + i] = 0  i = i + 1 }
+        let sp = h[H_SP]
+        j_hold(h, f)
+        i = 0
+        while i < 4 { j_hold(h, a[i])  i = i + 1 }
+        be_enter(w)
+        try {
+            if f == 0 { bc_upgrade(h, w, e, a[0] >> 3) } else {
+                let at = jc_area(h, f, e * 8 + 1, c)
+                i = 0
+                while i < c { h[at + i] = a[i]  i = i + 1 }
+                jc_done(h, w, at, c)
+            }
+        } catch x { h[H_SP] = sp + 5  be_failed(h, w, x) }
+        h[H_SP] = sp
+        w[WN][WN_DEPTH] = w[WN][WN_DEPTH] - 1
+    }
+}
+
+// --- becoming a custom element -----------------------------------------------
+
+fn bc_upgrade(h: [i64], w: World, e: i64, def: i64) {
+    if bc_def(h, e) != 0 or bc_state(h, e) >= CS_FAILED { return }
+    bn_setextra(h, e, EX_CEDEF, j_ref(def))
+    bn_setextra(h, e, EX_CUSTOM, CS_FAILED * 8)
+    let l = h[e + DN_ATTRS] >> 3
+    if l != 0 {
+        let n = jl_len(h, l)
+        let mut i = 0
+        while i < n { bc_attr(h, w, e, h[l + 2 + i], 0, h[l + 3 + i])  i = i + 2 }
+    }
+    if (h[e + 12] & 128) != 0 { bc_react(h, e, CF_CONNECTED, 0, 0, 0, 0, 0) }
+    h[def + CD_STACK] = j_ref(jl_push(h, h[def + CD_STACK] >> 3, e * 8 + 1))
+    let mut bad = ""
+    let sp = h[H_SP]
+    try {
+        if (h[def + CD_BITS] & 32) != 0 and h[e + DN_SHADOW] != 0 { bx_fail(h, "NotSupportedError", "The element already has a ShadowRoot though it is disabled by disabledFeatures static field.") }
+        let r = jc_apply(h, w, h[def + CD_CTOR], UNDEF, 0, 0, h[def + CD_CTOR])
+        if r != e * 8 + 1 { jr_type(h, "The custom element constructor did not produce the element being upgraded.") }
+    } catch x { bad = x }
+    let s = h[def + CD_STACK] >> 3
+    let n = jl_len(h, s)
+    h[s + 1] = (n - 1) * 8
+    h[s + 1 + n] = 0
+    if bad != "" {
+        bn_setextra(h, e, EX_CEDEF, 0)
+        bn_setextra(h, e, EX_CEQUEUE, 0)
+        throw bad
+    }
+    h[H_SP] = sp
+    bn_setextra(h, e, EX_CUSTOM, CS_CUSTOM * 8)
+    bp_customized(h, w, e, def)
+    dm_restyle(h, e)
+}
+fn bc_tryupgrade(h: [i64], e: i64) {
+    if bc_def(h, e) != 0 or bc_state(h, e) >= CS_FAILED { return }
+    let def = bc_lookup(h, h[e + DN_NAME], bn_extra(h, e, EX_IS))
+    if def != 0 { bc_queue(h, e, 0, 1, j_ref(def), 0, 0, 0) }
+}
+// HTMLElement and its kinds called with new: from a class of the page.
+fn bh_newelement(h: [i64], w: World, at: i64, k: i64) -> i64 {
+    let nt = h[at - 2]
+    let l = h[H_CEDEFS] >> 3
+    let mut def = 0
+    if l != 0 {
+        let n = jl_len(h, l)
+        let mut i = 0
+        while i < n { let d = h[l + 2 + i] >> 3  if h[d + CD_CTOR] == nt { def = d }  i = i + 1 }
+    }
+    if def == 0 or nt == h[at - 6] { return jr_type(h, "Illegal constructor") }
+    if h[def + CD_NAME] == h[def + CD_LOCAL] { if k != IF_HTMLElement { return jr_type(h, "Illegal constructor: autonomous custom elements must extend HTMLElement") } } elif bc_ifaceof(h, h[def + CD_LOCAL]) != k { return jr_type(h, "Illegal constructor: localName does not match the HTML element interface") }
+    let p = jp_get(h, w, nt, h[K_prototype], nt)
+    let proto = if j_isobj(p) { p } else { bx_proto(h, k) }
+    j_hold(h, proto)
+    let s = h[def + CD_STACK] >> 3
+    let n = jl_len(h, s)
+    if n == 0 {
+        let e = dm_element(h, h[H_DOC] >> 3, h[def + CD_LOCAL], DS_HTML)
+        h[e + 2] = j_ref(sh_root(h, proto))
+        bn_setextra(h, e, EX_CUSTOM, CS_CUSTOM * 8)
+        bn_setextra(h, e, EX_CEDEF, j_ref(def))
+        if h[def + CD_NAME] != h[def + CD_LOCAL] { bn_setextra(h, e, EX_IS, h[def + CD_NAME]) }
+        return e * 8 + 1
+    }
+    let v = h[s + 1 + n]
+    if v == 0 { return jr_type(h, "This instance is already constructed") }
+    jp_setproto(h, w, v >> 3, proto)
+    h[s + 1 + n] = 0
+    return v
+}
+fn bc_ifaceof(h: [i64], name: i64) -> i64 {
+    let t = h[H_DOMFORMS] >> 3
+    let tag = dm_tag(h, name) - 1000
+    if tag < 0 { return if dm_dashed(h, name) { IF_HTMLElement } else { IF_HTMLUnknownElement } }
+    let m = h[t + 1 + DM_FORMS + tag + 16]
+    return if m == 0 { IF_HTMLUnknownElement } else { m >> 19 }
+}
+// document.createElement. options: a text or { is }
+fn bc_create(h: [i64], w: World, at: i64, d: i64, name: i64, options: i64) -> i64 {
+    let mut is = 0
+    if j_isobj(options) { let v = jp_get(h, w, options, h[K_is], options)  if v != UNDEF { is = js_atom(h, jr_str(h, w, v)) } }
+    let def = if d == h[H_DOC] >> 3 { bc_lookup(h, name, is) } else { 0 }
+    if def == 0 {
+        let e = dm_element(h, d, name, DS_HTML)
+        if is != 0 { bn_setextra(h, e, EX_IS, is)  bn_setextra(h, e, EX_CUSTOM, CS_UNDEFINED * 8) }
+        return e * 8 + 1
+    }
+    if h[def + CD_NAME] != name {
+        let e = dm_element(h, d, name, DS_HTML)
+        j_hold(h, e * 8 + 1)
+        bn_setextra(h, e, EX_IS, is)
+        try { bc_upgrade(h, w, e, def) } catch x { be_failed(h, w, x) }
+        return e * 8 + 1
+    }
+    let sp = h[H_SP]
+    try {
+        let r = jc_apply(h, w, h[def + CD_CTOR], UNDEF, 0, 0, h[def + CD_CTOR])
+        j_hold(h, r)
+        if not bx_is(h, r, IF_HTMLElement, IT_HTMLElement) { jr_type(h, "The result must implement HTMLElement interface") }
+        let e = r >> 3
+        let bad = if h[e + DN_ATTRS] != 0 and jl_len(h, max(h[e + DN_ATTRS] >> 3, 1)) > 0 { "attributes" } elif dm_first(h, e) != 0 { "children" } elif dm_parent(h, e) != 0 { "a parent" } elif dm_doc(h, e) != d { "a different document" } elif h[e + DN_NAME] != name { "a different local name" } else { "" }
+        if bad != "" { bx_fail(h, "NotSupportedError", "Failed to execute 'createElement' on 'Document': The result must not have " + bad) }
+        return r
+    } catch x { h[H_SP] = sp  be_failed(h, w, x) }
+    let e = dm_element(h, d, name, DS_HTML)
+    h[e + 1] = (h[e + 1] & 524287) | (IF_HTMLUnknownElement << 19)
+    bn_reproto(h, e)
+    bn_setextra(h, e, EX_CUSTOM, CS_FAILED * 8)
+    return e * 8 + 1
+}
+fn bc_clone(h: [i64], w: World, n: i64, doc: i64) -> i64 {
+    let e = dm_element(h, doc, h[n + DN_NAME], h[n + DN_SPACE] >> 3)
+    h[e + DN_PREFIX] = h[n + DN_PREFIX]
+    if h[n + DN_SPACE] != 0 {
+        h[e + 1] = (h[e + 1] & 524287) | (h[n + 1] & ~524287)
+        bn_reproto(h, e)
+        let v = bn_extra(h, n, EX_SPACE)
+        if v != 0 { bn_setextra(h, e, EX_SPACE, v) }
+    }
+    let is = bn_extra(h, n, EX_IS)
+    if is != 0 { bn_setextra(h, e, EX_IS, is) }
+    if h[H_CEDEFS] != 0 and h[n + DN_SPACE] == 0 and doc == h[H_DOC] >> 3 { bc_tryupgrade(h, e) }
+    return e
+}
+
+// --- what bnode.kry tells ----------------------------------------------------
+
+fn bc_attr(h: [i64], w: World, e: i64, name: i64, old: i64, value: i64) {
+    let def = bc_def(h, e)
+    if def == 0 { return }
+    if h[def + CD_WATCH] == 0 { return }
+    let local = bn_attrlocal(h, e, name)
+    if not bn_tokenhas(h, h[def + CD_WATCH] >> 3, local) { return }
+    bc_react(h, e, CF_ATTR, 4, local, if old == 0 { NULL } else { old }, if value == 0 { NULL } else { value }, bn_attrns(h, e, name))
+}
+fn bc_adopted(h: [i64], w: World, e: i64, old: i64, doc: i64) { if bc_state(h, e) == CS_CUSTOM { bc_react(h, e, CF_ADOPTED, 2, old * 8 + 1, doc * 8 + 1, 0, 0) } }
+fn bc_inserted(h: [i64], w: World, e: i64) {
+    let s = bc_state(h, e)
+    if s == CS_CUSTOM { bc_react(h, e, CF_CONNECTED, 0, 0, 0, 0, 0) } elif s < CS_FAILED and h[e + DN_SPACE] == 0 { if s != 0 or dm_dashed(h, h[e + DN_NAME]) or bn_extra(h, e, EX_IS) != 0 { bc_tryupgrade(h, e) } }
+}
+fn bc_removed(h: [i64], w: World, e: i64) { if bc_state(h, e) == CS_CUSTOM { bc_react(h, e, CF_DISCONNECTED, 0, 0, 0, 0, 0) } }
+fn bc_upgradeall(h: [i64], w: World, f: i64) { }
+
+// --- customElements ----------------------------------------------------------
+
+fn bc_goodname(h: [i64], v: i64) -> bool {
+    let s = js_str(h, v)
+    let n = js_len(h, v)
+    if n == 0 { return false }
+    let f = js_flat(h, v)
+    let c = js_get(h, f, 0)
+    if c < 97 or c > 122 or not dm_dashed(h, v) { return false }
+    let mut i = 0
+    while i < n { let x = js_get(h, f, i)  if (x >= 65 and x <= 90) or x == 0 or dm_blank(x) or x == 47 or x == 62 { return false }  i = i + 1 }
+    return not contains(" annotation-xml color-profile font-face font-face-src font-face-uri font-face-format font-face-name missing-glyph ", " " + s + " ")
+}
+//web get Window.customElements
+fn b_customElements(h: [i64], w: World, at: i64, n: i64) -> i64 { return bc_registry(h) * 8 + 1 }
+fn bc_registry(h: [i64]) -> i64 {
+    let d = h[H_DOC] >> 3
+    let v = bn_extra(h, d, EX_CEDEF)
+    if v != 0 { return v >> 3 }
+    let r = bx_new(h, IF_CustomElementRegistry, 8)
+    bn_setextra(h, d, EX_CEDEF, r * 8 + 1)
+    return r
+}
+//web CustomElementRegistry.define
+fn b_ce_define(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let r = h[at - 5] >> 3
+    let name = js_atom(h, h[at])
+    let c = h[at + 1]
+    if not jr_isctor(h, c) { return bx_type(h, at, "parameter 2 is not of type 'Function'.") }
+    if not bc_goodname(h, name) { bx_error(h, at, "SyntaxError", "\"" + js_str(h, name) + "\" is not a valid custom element name") }
+    let l0 = h[H_CEDEFS] >> 3
+    let count = if l0 == 0 { 0 } else { jl_len(h, l0) }
+    let mut i = 0
+    while i < count {
+        let d = h[l0 + 2 + i] >> 3
+        if h[d + CD_NAME] == name { bx_error(h, at, "NotSupportedError", "the name \"" + js_str(h, name) + "\" has already been used with this registry") }
+        if h[d + CD_CTOR] == c { bx_error(h, at, "NotSupportedError", "this constructor has already been used with this registry") }
+        i = i + 1
+    }
+    let mut local = name
+    let ext = bd_str(h, w, h[at + 2], h[K_extends], 0)
+    if ext != 0 {
+        local = js_atom(h, ext)
+        if bc_goodname(h, local) { bx_error(h, at, "NotSupportedError", "\"" + js_str(h, local) + "\" is a valid custom element name") }
+        if bc_ifaceof(h, local) == IF_HTMLUnknownElement { bx_error(h, at, "NotSupportedError", "\"" + js_str(h, local) + "\" is an HTMLUnknownElement") }
+    }
+    if h[r + 7] != 0 { bx_error(h, at, "NotSupportedError", "The registry is already defining an element") }
+    h[r + 7] = 8
+    let d = j_alloc(h, CD_WORDS, T_VALS)
+    j_hold(h, j_ref(d))
+    h[d + CD_NAME] = name
+    h[d + CD_LOCAL] = local
+    h[d + CD_CTOR] = c
+    h[d + CD_STACK] = j_ref(jl_new(h, 2))
+    let mut bad = ""
+    try { bc_read(h, w, d, c) } catch e { bad = e }
+    h[r + 7] = 0
+    if bad != "" { throw bad }
+    h[H_CEDEFS] = j_ref(jl_push(h, if h[H_CEDEFS] == 0 { jl_new(h, 4) } else { h[H_CEDEFS] >> 3 }, j_ref(d)))
+    // the ones that are there already
+    bc_scan(h, h[H_DOC] >> 3, local, name)
+    let p = h[r + 6] >> 3
+    if p != 0 {
+        let m = jl_len(h, p)
+        i = 0
+        while i < m { if h[p + 2 + i] == name { h[p + 2 + i] = 0  jq_resolve(h, w, h[p + 3 + i] >> 3, c)  break }  i = i + 2 }
+    }
+    return UNDEF
+}
+fn bc_scan(h: [i64], root: i64, local: i64, name: i64) {
+    let mut e = dm_walk(h, root, root)
+    while e != 0 {
+        if ((h[e + 1] >> 3) & 255) == 34 {
+            if h[e + DN_NAME] == local and h[e + DN_SPACE] == 0 { if local == name or bn_extra(h, e, EX_IS) == name { bc_tryupgrade(h, e) } }
+            let s = h[e + DN_SHADOW] >> 3
+            if s != 0 { if bn_isshadow(h, s) { bc_scan(h, s, local, name) } }
+        }
+        e = dm_walk(h, e, root)
+    }
+}
+fn bc_read(h: [i64], w: World, d: i64, c: i64) {
+    let p = jp_get(h, w, c, h[K_prototype], c)
+    if not j_isobj(p) { jr_type(h, "Failed to execute 'define' on 'CustomElementRegistry': constructor prototype is not an object") }
+    let names = [h[K_connectedCallback], h[K_disconnectedCallback], h[K_adoptedCallback], h[K_attributeChangedCallback], h[K_connectedMoveCallback], h[K_formAssociatedCallback], h[K_formResetCallback], h[K_formDisabledCallback], h[K_formStateRestoreCallback]]
+    let mut i = 0
+    while i < 5 { bc_take(h, w, d, p, i, names[i])  i = i + 1 }
+    if h[d + CD_FN + CF_ATTR] != UNDEF { h[d + CD_WATCH] = bc_words(h, w, c, h[K_observedAttributes]) }
+    let off = bc_words(h, w, c, h[K_disabledFeatures]) >> 3
+    if off != 0 {
+        if bn_tokenhas(h, off, js_atomof(h, "internals")) { h[d + CD_BITS] = h[d + CD_BITS] | 16 }
+        if bn_tokenhas(h, off, js_atomof(h, "shadow")) { h[d + CD_BITS] = h[d + CD_BITS] | 32 }
+    }
+    let fa = jp_get(h, w, c, h[K_formAssociated], c)
+    if fa != UNDEF and jr_bool(h, fa) {
+        h[d + CD_BITS] = h[d + CD_BITS] | 8
+        i = 5
+        while i < 9 { bc_take(h, w, d, p, i, names[i])  i = i + 1 }
+    }
+}
+fn bc_take(h: [i64], w: World, d: i64, p: i64, i: i64, name: i64) {
+    let v = jp_get(h, w, p, name, p)
+    if v != UNDEF and not jr_callable(h, v) { jr_type(h, "Failed to execute 'define' on 'CustomElementRegistry': \"" + js_str(h, name) + "\" is not a callable object") }
+    h[d + CD_FN + i] = v
+}
+fn bc_words(h: [i64], w: World, c: i64, key: i64) -> i64 {
+    let v = jp_get(h, w, c, key, c)
+    if v == UNDEF { return 0 }
+    if not j_isobj(v) { jr_type(h, "Failed to execute 'define' on 'CustomElementRegistry': The provided value cannot be converted to a sequence.") }
+    let l = bx_list(h, w, v)
+    let n = jl_len(h, l >> 3)
+    let mut i = 0
+    while i < n { let s = js_atom(h, jr_str(h, w, h[(l >> 3) + 2 + i]))  h[(l >> 3) + 2 + i] = s  i = i + 1 }
+    return l
+}
+//web CustomElementRegistry.get
+fn b_ce_get(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let name = js_atom(h, h[at])
+    let l = h[H_CEDEFS] >> 3
+    let c = if l == 0 { 0 } else { jl_len(h, l) }
+    let mut i = 0
+    while i < c { let d = h[l + 2 + i] >> 3  if h[d + CD_NAME] == name { return h[d + CD_CTOR] }  i = i + 1 }
+    return UNDEF
+}
+//web CustomElementRegistry.getName
+fn b_ce_getName(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let l = h[H_CEDEFS] >> 3
+    let c = if l == 0 { 0 } else { jl_len(h, l) }
+    let mut i = 0
+    while i < c { let d = h[l + 2 + i] >> 3  if h[d + CD_CTOR] == h[at] { return h[d + CD_NAME] }  i = i + 1 }
+    return NULL
+}
+//web CustomElementRegistry.whenDefined
+fn b_ce_when(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let r = h[at - 5] >> 3
+    let name = js_atom(h, h[at])
+    if not bc_goodname(h, name) { bx_error(h, at, "SyntaxError", "\"" + js_str(h, name) + "\" is not a valid custom element name") }
+    let have = b_ce_get(h, w, at, n)
+    let p = jq_new(h)
+    if have != UNDEF { j_hold(h, p * 8 + 1)  jq_resolve(h, w, p, have)  return p * 8 + 1 }
+    let mut l = if h[r + 6] == 0 { jl_new(h, 4) } else { h[r + 6] >> 3 }
+    let c = jl_len(h, l)
+    let mut i = 0
+    while i < c { if h[l + 2 + i] == name { return h[l + 3 + i] }  i = i + 2 }
+    l = jl_push(h, l, name)
+    l = jl_push(h, l, p * 8 + 1)
+    h[r + 6] = j_ref(l)
+    return p * 8 + 1
+}
+//web CustomElementRegistry.upgrade
+fn b_ce_upgrade(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    if h[H_CEDEFS] == 0 { return UNDEF }
+    let root = h[at] >> 3
+    let mut e = root
+    while e != 0 { if dm_iselement(h, e) { if h[e + DN_SPACE] == 0 { bc_tryupgrade(h, e) } }  e = dm_walk(h, e, root) }
+    return UNDEF
+}

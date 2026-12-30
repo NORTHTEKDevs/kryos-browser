@@ -1,0 +1,791 @@
+// The web platform for scripts, part 1: how the tables of btab.kry become interfaces, and
+// what happens around every function: checking `this`, counting and turning arguments,
+// mirrored attributes. The functions themselves are in the other b*.kry files; tools/webgen.py
+// explains the //web lines, docs/PAGE.md how to write them.
+//
+// Every object of an interface has the interface's number in its class word (bits 19 up of
+// h[o + 1]). Numbers are given so that an interface and all that inherit from it are
+// neighbours: "is it a Node" is IF_Node <= number <= IT_Node.
+use js
+use jsk
+use jval
+use jprop
+use jrun
+use jgen
+use jnum
+use jworld
+use jbase
+use jtab
+use jtyped
+use btab
+use bnode
+use bevent
+use bcustom
+use dom
+use url
+
+// Fixed places (330 to 359 are kept free for the page by tools/names.py).
+let H_WEB = 330        // block: per interface BI_SIZE words
+let H_WOPS = 331       // block: what to do for each function, OP_...
+let H_WNAMES = 332     // block: names
+let H_WENUMS = 333     // block: known values: count, name of the type, values ...
+let H_WINDOW = 334     // the global object as EventTarget (same as h[H_GLOBAL])
+let H_CEQ = 335        // elements waiting for custom element reactions, or 0
+let H_EVENT = 336      // window.event
+let H_RANGES = 337     // list block of live ranges
+let H_WATCH = 338      // list block of mutation observers with something to do
+let H_WATCHED = 339    // number * 8: how many nodes are being observed
+let H_NODEITERS = 340  // list block of live NodeIterators
+let H_CEDEFS = 341     // custom elements: list block name, constructor, ...
+let H_TREECHANGED = 342 // number * 8: grows when nodes come or go
+let H_ATTRCHANGED = 343 // number * 8: grows when attributes change
+let H_WANTED = 344     // number * 8: kinds of listeners that exist, WL_...
+let H_SCRIPT = 345     // document.currentScript
+let H_TIMERS = 346
+let H_STORE = 347      // localStorage, sessionStorage objects
+
+let BI_SIZE = 6
+let BI_PROTO = 0
+let BI_CTOR = 1
+let BI_WORDS = 2       // number * 8: words of an event of this kind
+let BI_NAME = 3
+let BI_OP = 4          // number * 8: its constructor's place in the ops, or -8
+let BI_FORM = 5        // form of new objects
+
+let OP_KIND = 0
+let OP_ID = 1          // function number + k * 65536, or what the kind needs
+let OP_LO = 2
+let OP_HI = 3
+let OP_FLAGS = 4       // 1 gives a promise, 2 custom elements react, 8 `this` may be left out, 16 several forms, 32 constructor, 64 setter
+let OP_NEED = 5
+let OP_ARGS = 6
+let OP_NAME = 7
+let OP_IFACE = 8
+let OP_FIRST = 9       // per argument: type + marks, more about it, default, name
+
+let C_WEB = 42         // an object without ideas of its own
+let C_EVENT = 43
+
+// Listeners of every EventTarget are at this word (DN_LISTEN of nodes).
+let ET_LISTEN = 13
+let ET_WORDS = 14
+
+// --- setting up --------------------------------------------------------------
+
+fn bx_numbers(h: [i64], parts: [str], names: i64) -> i64 {
+    let u: [i64] = []
+    let mut p = 0
+    while p < len(parts) {
+        let t = split(parts[p], " ")
+        let n = len(t)
+        let mut i = 0
+        while i < n { push(u, parse_int(t[i]))  i = i + 1 }
+        p = p + 1
+    }
+    let n = len(u)
+    let b = j_alloc(h, n + 1, T_VALS)
+    let mut i = 0
+    while i < n {
+        let x = u[i]
+        // tag 7: a name
+        h[b + 1 + i] = if x > 0 and (x & 7) == 7 { h[names + 1 + (x >> 3)] } else { x }
+        i = i + 1
+    }
+    return b
+}
+fn bx_names(h: [i64]) -> i64 {
+    let l: [str] = []
+    let parts = bt_names()
+    let mut p = 0
+    while p < len(parts) {
+        let t = split(parts[p], " ")
+        let mut i = 0
+        while i < len(t) { push(l, t[i])  i = i + 1 }
+        p = p + 1
+    }
+    let b = j_alloc(h, len(l) + 1, T_VALS)
+    h[H_WNAMES] = j_ref(b)
+    let mut i = 0
+    while i < len(l) {
+        let s = l[i]
+        h[b + 1 + i] = if s == "~~" { h[H_BASE] } else { js_atomof(h, if contains(s, "~") { join(split(s, "~"), " ") } else { s }) }
+        i = i + 1
+    }
+    return b
+}
+fn bx_if(h: [i64], k: i64) -> i64 { return (h[H_WEB] >> 3) + 1 + (k - 1) * 6 }
+fn bx_proto(h: [i64], k: i64) -> i64 { return h[(h[H_WEB] >> 3) + 1 + (k - 1) * 6] }
+fn bx_ctor(h: [i64], k: i64) -> i64 { return h[(h[H_WEB] >> 3) + 2 + (k - 1) * 6] }
+fn bx_iface(h: [i64], o: i64) -> i64 { return (h[o + 1] >> 19) & 65535 }
+// Is v an object of an interface from lo to hi?
+fn bx_is(h: [i64], v: i64, lo: i64, hi: i64) -> bool {
+    if (v & -562949953421305) != 1 { return false }
+    let k = (h[(v >> 3) + 1] >> 19) & 65535
+    return k >= lo and k <= hi
+}
+
+// Once per page, after jb_start. global: the window object, made by the host with ET_WORDS own words or more.
+fn bx_start(h: [i64], w: World) {
+    let names = bx_names(h)
+    h[H_WOPS] = j_ref(bx_numbers(h, bt_ops(), names))
+    h[H_WENUMS] = j_ref(bx_numbers(h, bt_enums(), names))
+    h[H_WEB] = j_ref(j_alloc(h, (IF_COUNT + IF_SPACES) * 6 + 1, T_VALS))
+    let t = bx_numbers(h, bt_ifaces(), names)
+    let end = h[t] >> 8
+    let ops = (h[H_WOPS] >> 3) + 1
+    let mut p = t + 1
+    let mut k = 1
+    while p < end {
+        let e = bx_if(h, k)
+        let name = h[p]
+        let up = h[p + 1] >> 3
+        let fl = h[p + 3] >> 3
+        let op = h[p + 4] >> 3
+        let count = h[p + 6] >> 3
+        h[e + BI_NAME] = name
+        h[e + BI_WORDS] = h[p + 2]
+        h[e + BI_OP] = op * 8
+        let mut over = if up != 0 { bx_proto(h, up) } else { h[P_ObjectPrototype] }
+        if name == h[K_DOMException] { over = h[P_ErrorPrototype] }
+        let o = jo_make(h, C_OBJECT, sh_root(h, over), 0, max(4, count * 2))
+        h[e + BI_PROTO] = o * 8 + 1
+        let mut own = o
+        let mut ctor = 0
+        if (fl & 1) != 0 {
+            let f = jr_native(h, NATIVE_web, name, h[p + 5] >> 3, true)
+            h[f + NX_A] = op * 8
+            if up != 0 {
+                h[f + 2] = j_ref(sh_root(h, bx_ctor(h, up)))
+                jo_add(h, f, h[K_length], j_int(h[p + 5] >> 3), A_C)
+                jo_add(h, f, h[K_name], name, A_C)
+            }
+            jo_add(h, f, h[K_prototype], o * 8 + 1, 0)
+            jo_add(h, o, h[K_constructor], f * 8 + 1, A_W | A_C)
+            h[e + BI_CTOR] = f * 8 + 1
+            ctor = f
+            jo_add(h, o, h[Y_toStringTag], name, A_C)
+            bx_global(h, w, name, f * 8 + 1, A_W | A_C)
+            if (fl & 4) != 0 { own = h[H_GLOBAL] >> 3 }
+        } else {
+            jo_add(h, o, h[Y_toStringTag], name, A_C)
+            bx_global(h, w, name, o * 8 + 1, A_W | A_C)
+        }
+        let mut m = p + 7
+        let last = m + count * 5
+        while m < last { bx_member(h, w, own, o, ctor, h[m] >> 3, h[m + 1], h[m + 2], h[m + 3], h[m + 4] >> 3)  m = m + 5 }
+        p = last
+        k = k + 1
+    }
+    h[H_WINDOW] = h[H_GLOBAL]
+    let g = h[H_GLOBAL] >> 3
+    h[g + 1] = h[g + 1] | (IF_Window << 19)
+    let fs = split(join(bt_factories(), " "), " ")
+    let mut i = 0
+    while i + 1 < len(fs) {
+        if fs[i] != "~" {
+            let f = jr_native(h, NATIVE_webfactory, js_atomof(h, fs[i]), 0, true)
+            h[f + NX_A] = parse_int(fs[i + 1]) * 8
+            let like = if fs[i] == "Image" { IF_HTMLImageElement } elif fs[i] == "Option" { IF_HTMLOptionElement } else { IF_HTMLAudioElement }
+            jo_add(h, f, h[K_prototype], bx_proto(h, like), 0)
+            bx_global(h, w, js_atomof(h, fs[i]), f * 8 + 1, A_W | A_C)
+        }
+        i = i + 2
+    }
+}
+fn bx_global(h: [i64], w: World, name: i64, v: i64, at: i64) { jp_plain(h, w, h[H_GLOBAL] >> 3, name, -1, 23, v, 0, at) }
+fn bx_fn(h: [i64], op: i64, name: i64, length: i64) -> i64 {
+    let f = jr_native(h, NATIVE_web, name, length, false)
+    h[f + NX_A] = op * 8
+    return f * 8 + 1
+}
+fn bx_member(h: [i64], w: World, own: i64, proto: i64, ctor: i64, kind: i64, name: i64, a: i64, b: i64, at: i64) {
+    if kind == 0 or kind == 3 {
+        let o = if kind == 3 { ctor } else { own }
+        let f = bx_fn(h, a >> 3, name, b >> 3)
+        jp_plain(h, w, o, name, -1, 23, f, 0, at)
+        return
+    }
+    if kind == 1 or kind == 5 {
+        let g = bx_fn(h, a >> 3, js_join(h, js_text(h, "get "), name), 0)
+        let s = if b < 0 { UNDEF } else { bx_fn(h, b >> 3, js_join(h, js_text(h, "set "), name), 1) }
+        jo_add(h, if kind == 5 { ctor } else { own }, name, jo_pair(h, g, s), at | A_ACC)
+        return
+    }
+    if kind == 2 {
+        jo_add(h, ctor, name, a, at)
+        jo_add(h, own, name, a, at)
+        return
+    }
+    if kind == 4 {
+        let ap = h[P_ArrayPrototype] >> 3
+        jo_add(h, proto, h[Y_iterator], bx_own(h, ap, h[K_values]), A_W | A_C)
+        if a != 0 {
+            jo_add(h, proto, h[K_entries], bx_own(h, ap, h[K_entries]), 7)
+            jo_add(h, proto, h[K_keys], bx_own(h, ap, h[K_keys]), 7)
+            jo_add(h, proto, h[K_values], bx_own(h, ap, h[K_values]), 7)
+            jo_add(h, proto, h[K_forEach], bx_own(h, ap, h[K_forEach]), 7)
+        }
+        return
+    }
+    if kind == 6 {
+        // name, value lists: entries, keys, values, forEach
+        let l = jo_new(h, h[P_IteratorPrototype])
+        jo_add(h, l, h[K_next], jr_native(h, NATIVE_webpairnext, h[K_next], 0, false) * 8 + 1, 7)
+        jo_add(h, l, h[Y_toStringTag], js_join(h, name, js_text(h, " Iterator")), A_C)
+        let mut k = 0
+        while k < 4 {
+            let nm = if k == 0 { h[K_entries] } elif k == 1 { h[K_keys] } elif k == 2 { h[K_values] } else { h[K_forEach] }
+            let f = jr_native(h, NATIVE_webpairs, nm, if k == 3 { 1 } else { 0 }, false)
+            h[f + NX_A] = (a >> 3) * 8
+            h[f + NX_A + 1] = k * 8
+            jo_add(h, proto, nm, f * 8 + 1, 7)
+            if k == 0 { jo_add(h, proto, h[Y_iterator], f * 8 + 1, A_W | A_C) }
+            k = k + 1
+        }
+        // the iterator's prototype is found through the op
+        h[(h[H_WOPS] >> 3) + 1 + (a >> 3) + OP_NEED] = l * 8 + 1
+        return
+    }
+    if kind == 7 {
+        let o = jo_new(h, NULL)
+        let t = split(js_str(h, name), " ")
+        let mut i = 0
+        while i < len(t) { jo_add(h, o, js_atomof(h, t[i]), TRUE, 7)  i = i + 1 }
+        jo_add(h, proto, h[Y_unscopables], o * 8 + 1, A_C)
+        return
+    }
+    if kind == 8 { bx_global(h, w, name, ctor * 8 + 1, A_W | A_C) }
+}
+fn bx_own(h: [i64], o: i64, key: i64) -> i64 {
+    let q = sh_find(h, h[o + 2] >> 3, key)
+    if q < 0 { return UNDEF }
+    return jo_slot(h, o, q >> 4)
+}
+
+// --- making objects ----------------------------------------------------------
+
+// A new object of interface k. words: all own words, counted from 0 (at least 6).
+fn bx_new(h: [i64], k: i64, words: i64) -> i64 { return bx_newas(h, k, C_WEB, words) }
+fn bx_newas(h: [i64], k: i64, class: i64, words: i64) -> i64 {
+    let e = bx_if(h, k)
+    if h[e + BI_FORM] == 0 { h[e + BI_FORM] = j_ref(sh_root(h, h[e])) }
+    return jo_make(h, class | (k << 16), h[e + BI_FORM] >> 3, words - 6, 0)
+}
+// In a constructor: the same, with the prototype of new.target.
+fn bx_made(h: [i64], w: World, at: i64, k: i64, words: i64) -> i64 {
+    let o = bx_new(h, k, words)
+    let nt = h[at - 2]
+    if nt != UNDEF and nt != bx_ctor(h, k) {
+        let p = jr_protofrom(h, w, nt, bx_proto(h, k))
+        h[o + 2] = j_ref(sh_root(h, p))
+    }
+    return o
+}
+
+// A DOMException is thrown.
+fn bx_fail(h: [i64], name: str, msg: str) -> i64 {
+    jr_throwv(h, bx_exception(h, js_text(h, name), js_text(h, msg)))
+    return 0
+}
+fn bx_exception(h: [i64], name: i64, msg: i64) -> i64 {
+    let o = bx_newas(h, IF_DOMException, C_ERROR, 9)
+    h[o + 7] = name
+    h[o + 8] = msg
+    jo_add(h, o, h[K_stack], 0, A_W | A_C)
+    return o * 8 + 1
+}
+// "Failed to execute 'appendChild' on 'Node': "
+fn bx_where(h: [i64], op: i64) -> str {
+    let fl = h[op + OP_FLAGS] >> 3
+    let i = js_str(h, h[op + OP_IFACE])
+    if (fl & 32) != 0 { return "Failed to construct '" + i + "': " }
+    if (fl & 64) != 0 { return "Failed to set the '" + js_str(h, h[op + OP_NAME]) + "' property on '" + i + "': " }
+    return "Failed to execute '" + js_str(h, h[op + OP_NAME]) + "' on '" + i + "': "
+}
+// The op of the running function (for bx_where, bx_k).
+fn bx_op(h: [i64], at: i64) -> i64 { return (h[H_WOPS] >> 3) + 1 + (h[(h[at - 6] >> 3) + NX_A] >> 3) }
+fn bx_k(h: [i64], at: i64) -> i64 { return h[bx_op(h, at) + OP_ID] >> 19 }
+fn bx_error(h: [i64], at: i64, name: str, msg: str) -> i64 { let t = bx_where(h, bx_op(h, at)) + msg  return bx_fail(h, name, t) }
+fn bx_type(h: [i64], at: i64, msg: str) -> i64 { let t = bx_where(h, bx_op(h, at)) + msg  return jr_type(h, t) }
+
+// --- calling -----------------------------------------------------------------
+
+//js hidden web/0
+fn n_web(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let op = (h[H_WOPS] >> 3) + 1 + (h[(h[at - 6] >> 3) + NX_A] >> 3)
+    let fl = h[op + 4] >> 3
+    if (fl & 1) != 0 { return bx_promised(h, w, at, n, op, fl) }
+    return bx_run(h, w, at, n, op, fl)
+}
+fn bx_promised(h: [i64], w: World, at: i64, n: i64, op: i64, fl: i64) -> i64 {
+    let sp = h[H_SP]
+    try { return bx_run(h, w, at, n, op, fl) } catch e {
+        if e != "js" { throw e }
+        h[H_SP] = sp
+        let p = jq_new(h)
+        let v = h[H_EXC]
+        h[H_EXC] = 0
+        jq_reject(h, w, p, v)
+        return p * 8 + 1
+    }
+    return UNDEF
+}
+fn bx_run(h: [i64], w: World, at: i64, n: i64, op: i64, fl: i64) -> i64 {
+    let kind = h[op] >> 3
+    if (fl & 32) != 0 {
+        if kind == 8 { return jr_type(h, "Illegal constructor") }
+        if h[at - 2] == UNDEF { return jr_type(h, bx_where(h, op) + "Please use the 'new' operator, this DOM object constructor cannot be called as a function.") }
+    } else {
+        let lo = h[op + 2] >> 3
+        if lo != 0 {
+            let mut t = h[at - 5]
+            if (fl & 8) != 0 and (t == UNDEF or t == NULL) { t = h[H_GLOBAL]  h[at - 5] = t }
+            if (t & -562949953421305) != 1 { return jr_type(h, "Illegal invocation") }
+            let k = (h[(t >> 3) + 1] >> 19) & 65535
+            if k < lo or k > (h[op + 3] >> 3) { return jr_type(h, "Illegal invocation") }
+        }
+    }
+    // the short ways
+    if kind == 1 { let v = h[(h[at - 5] >> 3) + (h[op + 1] >> 3)]  return if v == 0 { NULL } else { v } }
+    if n < (h[op + 5] >> 3) and kind != 6 {
+        let need = h[op + 5] >> 3
+        return jr_type(h, bx_where(h, op) + "{need} argument" + (if need == 1 { "" } else { "s" }) + " required, but only {n} present.")
+    }
+    if kind == 0 {
+        let count = h[op + 6] >> 3
+        if count > 0 { bx_args(h, w, at, n, op, count) }
+        let r = bt_call(h, w, (h[op + 1] >> 3) & 65535, at, n)
+        if (fl & 2) != 0 and h[H_CEQ] != 0 { return bx_reacted(h, w, r) }
+        return r
+    }
+    let o = h[at - 5] >> 3
+    match kind {
+        2 => { h[o + (h[op + 1] >> 3)] = bx_conv(h, w, h[at], h[op + 9] >> 3, h[op + 10], op, 0)  return UNDEF }
+        3 => { return bx_refget(h, w, o, op) }
+        4 => {
+            let v = bx_conv(h, w, h[at], h[op + 9] >> 3, h[op + 10], op, 0)
+            if v != 0 { h[at] = v  bx_refset(h, w, o, h[op + 1], v, h[op + 9] >> 3, op) }
+            if (fl & 2) != 0 and h[H_CEQ] != 0 { return bx_reacted(h, w, UNDEF) }
+            return UNDEF
+        }
+        5 => { return bh_onget(h, w, o, h[op + 1]) }
+        6 => { bh_onset(h, w, o, h[op + 1], h[at])  return UNDEF }
+        7 => { return bh_newevent(h, w, at, n, op) }
+        9 => { return bx_enumget(h, o, op) }
+        10 => { return bh_newelement(h, w, at, h[op + 1] >> 3) }
+        11 => { jp_define(h, w, o, js_atom(h, h[op + 7]), 23, h[at], 0, A_ALL)  return UNDEF }
+        12 => {
+            let q = jp_get(h, w, h[at - 5], js_atom(h, h[op + 7]), h[at - 5])
+            if j_isobj(q) { j_hold(h, q)  jp_setv(h, w, q, h[op + 1], h[at]) }
+            return UNDEF
+        }
+        13 => { return bh_tokens(h, o, h[op + 1]) }
+        _ => { return UNDEF }
+    }
+    return UNDEF
+}
+fn bx_reacted(h: [i64], w: World, r: i64) -> i64 {
+    j_hold(h, r)
+    bh_react(h, w)
+    return r
+}
+//js hidden webfactory/0
+fn n_webfactory(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    if h[at - 2] == UNDEF { return jr_type(h, "Please use the 'new' operator, this DOM object constructor cannot be called as a function.") }
+    return bt_call(h, w, h[(h[at - 6] >> 3) + NX_A] >> 3, at, n)
+}
+
+// --- arguments ---------------------------------------------------------------
+
+fn bx_args(h: [i64], w: World, at: i64, n: i64, op: i64, count: i64) {
+    if count > 6 {
+        let mut i = max(n, 6)
+        while i < count { h[at + i] = UNDEF  i = i + 1 }
+        if h[H_SP] < at + count { h[H_SP] = at + count }
+        if h[H_SP] + 80 >= h[H_STACKEND] { throw "stack" }
+    }
+    let mut i = 0
+    let mut p = op + 9
+    while i < count {
+        let t = h[p] >> 3
+        if (t & 256) != 0 {
+            let mut k = i
+            while k < n { h[at + k] = bx_conv(h, w, h[at + k], t, h[p + 1], op, k)  k = k + 1 }
+            return
+        }
+        let v = h[at + i]
+        if v == UNDEF and (t & 128) != 0 { h[at + i] = h[p + 2] } else { h[at + i] = bx_conv(h, w, v, t, h[p + 1], op, i) }
+        p = p + 4
+        i = i + 1
+    }
+}
+fn bx_param(h: [i64], op: i64, i: i64) -> str {
+    if (h[op + OP_FLAGS] & 512) != 0 { return bx_where(h, op) }
+    return bx_where(h, op) + "parameter {i + 1} "
+}
+fn bx_bad(h: [i64], op: i64, i: i64, what: str) -> i64 {
+    if (h[op + OP_FLAGS] & 512) != 0 { return jr_type(h, bx_where(h, op) + "Failed to convert value to '" + what + "'.") }
+    return jr_type(h, bx_where(h, op) + "parameter {i + 1} is not of type '" + what + "'.")
+}
+// v as type t; ex says more about it. A setter whose value is not among the known ones gets 0: nothing is set.
+fn bx_conv(h: [i64], w: World, v: i64, t: i64, ex: i64, op: i64, i: i64) -> i64 {
+    let k = t & 63
+    if (t & 64) != 0 and (v == NULL or v == UNDEF) { return NULL }
+    match k {
+        0 => { return v }
+        24 => { return v }
+        1 => {
+            if j_isstr(v) { return v }
+            if v == NULL and (t & 512) != 0 { return h[H_BASE] }
+            return jr_str(h, w, v)
+        }
+        2 => { return bx_scalar(h, jr_str(h, w, v)) }
+        3 => {
+            let s = jr_str(h, w, v)
+            let f = js_flat(h, s)
+            let n = js_len(h, s)
+            let mut j = 0
+            while j < n { if js_get(h, f, j) > 255 { return jr_type(h, bx_where(h, op) + "String contains non ISO-8859-1 code point.") }  j = j + 1 }
+            return s
+        }
+        4 => { return if jr_bool(h, v) { TRUE } else { FALSE } }
+        5 => { if j_isint(v) { return v }  return bx_int(h, w, v, 32, true, t, op) }
+        6 => { if j_isint(v) and j_toint(v) >= 0 { return v }  return bx_int(h, w, v, 32, false, t, op) }
+        7 => { return bx_int(h, w, v, 64, true, t, op) }
+        8 => { return bx_int(h, w, v, 64, false, t, op) }
+        9 => { return bx_int(h, w, v, 16, true, t, op) }
+        10 => { return bx_int(h, w, v, 16, false, t, op) }
+        11 => { return bx_int(h, w, v, 8, false, t, op) }
+        12 => { return bx_int(h, w, v, 8, true, t, op) }
+        13 => {
+            let x = jr_num(h, w, v)
+            if not jn_finite(j_f64(x)) { return jr_type(h, bx_where(h, op) + "The provided double value is non-finite.") }
+            return x
+        }
+        14 => { return jr_num(h, w, v) }
+        15 => {
+            let e = (ex >> 3) & 65535
+            if j_isobj(v) {
+                let q = (h[(v >> 3) + 1] >> 19) & 65535
+                if q >= e and q <= (ex >> 19) { return v }
+            }
+            return bx_bad(h, op, i, js_str(h, h[bx_if(h, e) + BI_NAME]))
+        }
+        16 => { if j_isobj(v) { if (h[(v >> 3) + 1] & 4096) != 0 { return v } }  return bx_bad(h, op, i, "Function") }
+        17 => { if j_isobj(v) { return v }  return bx_bad(h, op, i, "Object") }
+        18 => {
+            if v == UNDEF or v == NULL { return UNDEF }
+            if j_isobj(v) { return v }
+            return jr_type(h, bx_where(h, op) + "The provided value is not of type '" + js_str(h, ex) + "'.")
+        }
+        19 => { if j_isobj(v) { return v }  return bx_bad(h, op, i, "object") }
+        20 => { return bx_seq(h, w, v, ex >> 3, op, i) }
+        21 => { if bx_is(h, v, IF_Node, IT_Node) { return v }  return jr_str(h, w, v) }
+        22 => { if j_isobj(v) { return v }  return NULL }
+        23 => {
+            if j_isobj(v) { let c = (h[(v >> 3) + 1] >> 3) & 255  if c == C_BUFFER or c == C_TYPED or c == C_VIEW { return v } }
+            return bx_bad(h, op, i, "BufferSource")
+        }
+        25 => {
+            let s = js_atom(h, jr_str(h, w, v))
+            let e = (h[H_WENUMS] >> 3) + 1 + (ex >> 3)
+            let n = h[e] >> 3
+            let mut j = 0
+            while j < n { if h[e + 2 + j] == s { return s }  j = j + 1 }
+            if (h[op + OP_FLAGS] & 512) != 0 { return 0 }
+            return jr_type(h, bx_where(h, op) + "The provided value '" + js_str(h, s) + "' is not a valid enum value of type " + js_str(h, h[e + 1]) + ".")
+        }
+        _ => { return v }
+    }
+    return v
+}
+// Whole numbers as Web IDL wants them.
+fn bx_int(h: [i64], w: World, v: i64, bits: i64, signed: bool, t: i64, op: i64) -> i64 {
+    let mut x = j_f64(jr_num(h, w, v))
+    let top = if bits == 64 { 9007199254740991.0 } elif signed { ((1 << (bits - 1)) - 1) as f64 } else { ((1 << bits) - 1) as f64 }
+    let low = if not signed { 0.0 } elif bits == 64 { -9007199254740991.0 } else { 0.0 - ((1 << (bits - 1)) as f64) }
+    if (t & 2048) != 0 {
+        if not jn_finite(x) { return jr_type(h, bx_where(h, op) + "Value is not a finite number.") }
+        x = jn_trunc(x)
+        if x < low or x > top { return jr_type(h, bx_where(h, op) + "Value is outside the '" + (if signed { "" } else { "unsigned " }) + (if bits == 64 { "long long" } elif bits == 32 { "long" } elif bits == 16 { "short" } else { "byte" }) + "' value range.") }
+        return j_num(x + 0.0)
+    }
+    if (t & 1024) != 0 {
+        if x != x { return JZERO }
+        x = min_d(max_d(x, low), top)
+        // to the nearest, halves to the even one
+        let f = jn_floor(x)
+        let d = x - f
+        let r = if d < 0.5 { f } elif d > 0.5 { f + 1.0 } elif f % 2.0 == 0.0 { f } else { f + 1.0 }
+        return j_num(r + 0.0)
+    }
+    if not jn_finite(x) { return JZERO }
+    x = jn_trunc(x)
+    if bits == 64 {
+        let m = x % 18446744073709551616.0
+        let mut y = m
+        if signed { if y >= 9223372036854775808.0 { y = y - 18446744073709551616.0 } elif y < -9223372036854775808.0 { y = y + 18446744073709551616.0 } } elif y < 0.0 { y = y + 18446744073709551616.0 }
+        return j_num(y + 0.0)
+    }
+    let mut n = jn_touint32(x) & ((1 << bits) - 1)
+    if signed and n >= (1 << (bits - 1)) { n = n - (1 << bits) }
+    return j_numi(n)
+}
+fn min_d(a: f64, b: f64) -> f64 { return if a < b { a } else { b } }
+fn max_d(a: f64, b: f64) -> f64 { return if a > b { a } else { b } }
+// Halves of letters without the other half become U+FFFD.
+fn bx_scalar(h: [i64], s: i64) -> i64 {
+    let n = js_len(h, s)
+    let f = js_flat(h, s)
+    let mut i = 0
+    let mut out = 0
+    while i < n {
+        let c = js_get(h, f, i)
+        if c >= 55296 and c < 57344 {
+            if c < 56320 and i + 1 < n { let d = js_get(h, f, i + 1)  if d >= 56320 and d < 57344 { i = i + 2  continue } }
+            if out == 0 {
+                out = js_blank(h, n)
+                let mut j = 0
+                while j < n { js_put(h, out >> 3, j, js_get(h, f, j))  j = j + 1 }
+            }
+            js_put(h, out >> 3, i, 65533)
+        }
+        i = i + 1
+    }
+    return if out == 0 { s } else { out }
+}
+// Anything that can be iterated becomes a list block (a j_ref value).
+fn bx_seq(h: [i64], w: World, v: i64, inner: i64, op: i64, i: i64) -> i64 {
+    if not j_isobj(v) { return jr_type(h, bx_param(h, op, i) + "The provided value cannot be converted to a sequence.") }
+    let f = jp_get(h, w, v, h[Y_iterator], v)
+    if f == UNDEF or f == NULL { return jr_type(h, bx_param(h, op, i) + "The object must have a callable @@iterator property.") }
+    let l = bx_list(h, w, v)
+    let t = inner & 65535
+    if t != 0 {
+        let n = jl_len(h, l >> 3)
+        let mut j = 0
+        while j < n { let x = bx_conv(h, w, h[(l >> 3) + 2 + j], t, (inner >> 16) * 8, op, i)  h[(l >> 3) + 2 + j] = x  j = j + 1 }
+    }
+    return l
+}
+// The same without types. The list is held until the function returns.
+fn bx_list(h: [i64], w: World, v: i64) -> i64 {
+    let sp = h[H_SP]
+    j_hold(h, j_ref(jl_new(h, 8)))
+    let p = ji_start(h, w, v)
+    while ji_step(h, w, p) {
+        let x = h[p + 3]
+        let l = jl_push(h, h[sp] >> 3, x)
+        h[sp] = j_ref(l)
+    }
+    h[H_SP] = sp + 1
+    return h[sp]
+}
+
+// --- dictionaries ------------------------------------------------------------
+// d is what bx_conv gave for a dictionary: an object or UNDEF.
+
+fn bd_get(h: [i64], w: World, d: i64, key: i64) -> i64 { return if d == UNDEF { UNDEF } else { jp_get(h, w, d, key, d) } }
+fn bd_bool(h: [i64], w: World, d: i64, key: i64, other: bool) -> bool {
+    let v = bd_get(h, w, d, key)
+    return if v == UNDEF { other } else { jr_bool(h, v) }
+}
+// A text, or `other` (any value) when it is not there. Held.
+fn bd_str(h: [i64], w: World, d: i64, key: i64, other: i64) -> i64 {
+    let v = bd_get(h, w, d, key)
+    if v == UNDEF { return other }
+    let s = jr_str(h, w, v)
+    j_hold(h, s)
+    return s
+}
+fn bd_num(h: [i64], w: World, d: i64, key: i64, other: f64) -> f64 {
+    let v = bd_get(h, w, d, key)
+    return if v == UNDEF { other } else { jr_f64(h, w, v) }
+}
+
+// --- mirrored attributes -----------------------------------------------------
+
+let BX_NONE = -9223372036854775807
+// "Rules for parsing integers": the number at the start, or BX_NONE.
+fn bx_parseint(h: [i64], v: i64) -> i64 {
+    let n = js_len(h, v)
+    let f = js_flat(h, v)
+    let mut i = 0
+    while i < n and dm_blank(js_get(h, f, i)) { i = i + 1 }
+    let mut minus = false
+    if i < n { let c = js_get(h, f, i)  if c == 45 or c == 43 { minus = c == 45  i = i + 1 } }
+    let mut x = 0
+    let from = i
+    while i < n {
+        let c = js_get(h, f, i)
+        if c < 48 or c > 57 { break }
+        if x < 100000000000000 { x = x * 10 + c - 48 }
+        i = i + 1
+    }
+    if i == from { return BX_NONE }
+    return if minus { 0 - x } else { x }
+}
+// "Rules for parsing floating-point number values", NaN when there is none.
+fn bx_parsefloat(h: [i64], v: i64) -> f64 {
+    let n = js_len(h, v)
+    let f = js_flat(h, v)
+    let mut i = 0
+    while i < n and dm_blank(js_get(h, f, i)) { i = i + 1 }
+    let from = if i < n and js_get(h, f, i) == 43 { i + 1 } else { i }
+    let mut j = if i < n and (js_get(h, f, i) == 43 or js_get(h, f, i) == 45) { i + 1 } else { i }
+    if j >= n { return jn_nan() }
+    let c = js_get(h, f, j)
+    if not (c >= 48 and c <= 57) and not (c == 46 and j + 1 < n and js_get(h, f, j + 1) >= 48 and js_get(h, f, j + 1) <= 57) { return jn_nan() }
+    let x = j_f64(jn_parsefloat(h, js_part(h, v, from, n)))
+    if not jn_finite(x) { return jn_nan() }
+    return x
+}
+
+fn bx_refget(h: [i64], w: World, o: i64, op: i64) -> i64 {
+    let name = h[op + 1]
+    let t = h[op + 9] >> 3
+    let a = dm_attr(h, o, name)
+    let how = t >> 16
+    match t & 63 {
+        4 => { return if a != 0 { TRUE } else { FALSE } }
+        5 => {
+            let other = h[op + 11]
+            let base = if other != UNDEF { j_toint(other) } elif how == 2 { -1 } else { 0 }
+            if a == 0 { return j_int(base) }
+            let n = bx_parseint(h, a)
+            if n == BX_NONE or n > 2147483647 or n < -2147483648 or (how == 2 and n < 0) { return j_int(base) }
+            return j_int(n)
+        }
+        6 => {
+            let other = h[op + 11]
+            let base = if other != UNDEF { j_toint(other) } elif how == 3 or how == 4 { 1 } else { 0 }
+            if a == 0 { return j_int(base) }
+            let n = bx_parseint(h, a)
+            if how == 5 {
+                let lo = h[op + 12] >> 3
+                let hi = h[op + 16] >> 3
+                if n == BX_NONE or n < 0 { return j_int(base) }
+                return j_int(max(lo, min(hi, n)))
+            }
+            if n == BX_NONE or n > 2147483647 or n < 0 or ((how == 3 or how == 4) and n == 0) { return j_int(base) }
+            return j_int(n)
+        }
+        13 => {
+            let other = h[op + 11]
+            let base = if other != UNDEF { other } else { JZERO }
+            if a == 0 { return base }
+            let x = bx_parsefloat(h, a)
+            if x != x { return base }
+            return j_num(x)
+        }
+        15 => { return bh_refelement(h, o, name, (h[op + 10] >> 3) & 65535) }
+        20 => { return bh_refelements(h, o, name) }
+        _ => {
+            if a == 0 { return if (t & 64) != 0 { NULL } else { h[H_BASE] } }
+            if how == 1 { return bx_url(h, o, a) }
+            return a
+        }
+    }
+    return NULL
+}
+// The address in an attribute, made whole.
+fn bx_url(h: [i64], o: i64, a: i64) -> i64 {
+    let u = url_parse(js_str(h, a), js_str(h, bh_base(h, dm_doc(h, o))))
+    if not u.ok { return a }
+    return js_text(h, url_href(u))
+}
+fn bx_refset(h: [i64], w: World, o: i64, name: i64, v: i64, t: i64, op: i64) {
+    match t & 63 {
+        4 => { if v == TRUE { bh_setattr(h, w, o, name, h[H_BASE]) } else { bh_delattr(h, w, o, name) } }
+        5 => {
+            if (t >> 16) == 2 and j_toint(v) < 0 { bx_fail(h, "IndexSizeError", bx_where(h, op) + "The value provided ({j_toint(v)}) is negative.") }
+            bh_setattr(h, w, o, name, js_ofnum(h, v))
+        }
+        6 => {
+            let how = t >> 16
+            if how == 3 and v == JZERO { bx_fail(h, "IndexSizeError", bx_where(h, op) + "The value provided is 0, which is an invalid size.") }
+            let big = j_f64(v) > 2147483647.0
+            let other = h[op + 11]
+            let x = if big or (how == 4 and v == JZERO) { if other != UNDEF { other } elif how >= 3 and how < 5 { j_int(1) } else { JZERO } } else { v }
+            bh_setattr(h, w, o, name, js_ofnum(h, x))
+        }
+        13 => { bh_setattr(h, w, o, name, js_ofnum(h, v)) }
+        15 => { bh_setrefelement(h, w, o, name, v) }
+        20 => { bh_setrefelement(h, w, o, name, v) }
+        _ => { if v == NULL { bh_delattr(h, w, o, name) } else { bh_setattr(h, w, o, name, v) } }
+    }
+}
+// An attribute that has a list of known values.
+fn bx_enumget(h: [i64], o: i64, op: i64) -> i64 {
+    let a = dm_attr(h, o, h[op + 1])
+    if a == 0 { return h[op + 11] }
+    let e = (h[H_WENUMS] >> 3) + 1 + (h[op + 10] >> 3)
+    let n = h[e] >> 3
+    let low = bx_low(h, a)
+    let mut j = 0
+    while j < n { if h[e + 2 + j] == low { return low }  j = j + 1 }
+    return h[op + 12]
+}
+// The unique text with A-Z made small (only those).
+fn bx_low(h: [i64], v: i64) -> i64 {
+    let n = js_len(h, v)
+    let f = js_flat(h, v)
+    let mut i = 0
+    while i < n { let c = js_get(h, f, i)  if c >= 65 and c <= 90 { break }  i = i + 1 }
+    if i == n { return js_atom(h, v) }
+    let out = js_blank(h, n)
+    i = 0
+    while i < n { let c = js_get(h, f, i)  js_put(h, out >> 3, i, if c >= 65 and c <= 90 { c + 32 } else { c })  i = i + 1 }
+    return js_atom(h, out)
+}
+
+// --- pairs: URLSearchParams, Headers, FormData -------------------------------
+
+// The iterator: 6 the object, 7 number * 8: how far, 8 number * 8: 0 entries 1 keys 2 values, 9 number * 8: op
+//js hidden webpairs/0
+fn n_webpairs(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let f = h[at - 6] >> 3
+    let op = (h[H_WOPS] >> 3) + 1 + (h[f + NX_A] >> 3)
+    let k = h[f + NX_A + 1] >> 3
+    let t = h[at - 5]
+    if not bx_is(h, t, h[op + 2] >> 3, h[op + 3] >> 3) { return jr_type(h, "Illegal invocation") }
+    if k < 3 {
+        let o = jo_make(h, C_WEB, sh_root(h, h[op + OP_NEED]), 4, 0)
+        h[o + 6] = t
+        h[o + 8] = k * 8
+        h[o + 9] = (h[f + NX_A] >> 3) * 8
+        return o * 8 + 1
+    }
+    let g = h[at]
+    if not j_isobj(g) or (h[(g >> 3) + 1] & 4096) == 0 { return jr_type(h, "Failed to execute 'forEach' on '" + js_str(h, h[op + OP_IFACE]) + "': parameter 1 is not of type 'Function'.") }
+    let mut i = 0
+    while true {
+        let l = bt_call(h, w, h[op + 1] >> 3, at, n) >> 3
+        if i * 2 >= jl_len(h, l) { break }
+        let a = h[l + 2 + i * 2]
+        let b = h[l + 3 + i * 2]
+        jc_call3(h, w, g, h[at + 1], b, a, t)
+        i = i + 1
+    }
+    return UNDEF
+}
+//js hidden webpairnext/0
+fn n_webpairnext(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let t = h[at - 5]
+    if not j_isobj(t) { return jr_type(h, "Illegal invocation") }
+    let o = t >> 3
+    if ((h[o + 1] >> 3) & 255) != C_WEB or not j_isobj(h[o + 6]) { return jr_type(h, "Illegal invocation") }
+    let op = (h[H_WOPS] >> 3) + 1 + (h[o + 9] >> 3)
+    let i = h[o + 7] >> 3
+    h[at - 5] = h[o + 6]
+    let l = bt_call(h, w, h[op + 1] >> 3, at, n) >> 3
+    if i * 2 >= jl_len(h, l) { return ji_result(h, UNDEF, true) }
+    h[o + 7] = (i + 1) * 8
+    let k = h[o + 8] >> 3
+    if k == 1 { return ji_result(h, h[l + 2 + i * 2], false) }
+    if k == 2 { return ji_result(h, h[l + 3 + i * 2], false) }
+    let r = ja_new(h, 2)
+    ja_push(h, r, h[l + 2 + i * 2])
+    ja_push(h, r, h[l + 3 + i * 2])
+    return ji_result(h, r * 8 + 1, false)
+}

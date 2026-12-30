@@ -1,0 +1,937 @@
+// The web platform for scripts, part 3: events. Listeners, handlers from attributes, the way
+// an event takes through the tree, AbortController.
+use js
+use jsk
+use jval
+use jprop
+use jrun
+use jgen
+use jworld
+use jbase
+use dom
+use bweb
+use btab
+use bnode
+use bpage
+
+//web show EventTarget Event UIEvent MouseEvent KeyboardEvent FocusEvent InputEvent CompositionEvent PointerEvent WheelEvent CustomEvent ErrorEvent MessageEvent StorageEvent
+//web show PopStateEvent HashChangeEvent PageTransitionEvent ProgressEvent PromiseRejectionEvent SubmitEvent FormDataEvent ToggleEvent AnimationEvent TransitionEvent BeforeUnloadEvent CloseEvent TrackEvent ClipboardEvent DragEvent TouchEvent AbortSignal AbortController
+
+// Numbers of the page in w[WN].
+let WN_TICK = 0
+let WN_DEPTH = 1       // scripts running inside each other
+let WN_ORIGIN = 2      // when the page began, microseconds of the clock
+let WN_REPORT = 3      // 1 while an error is being reported
+let WN_SIZE = 32
+
+let EV_TYPE = 6
+let EV_TARGET = 7
+let EV_CURRENT = 8
+let EV_PHASE = 9
+let EV_BITS = 10       // number * 8: EB_...
+let EV_TIME = 11
+let EV_PATH = 12       // list block, 4 words each: who, target seen from there or 0, relatedTarget, number * 8 (1 its tree is closed, 2 its slot is in a closed one)
+let EV_BUBBLES = 13
+let EV_CANCELABLE = 14
+let EV_COMPOSED = 15
+let EV_RELATED = 16
+let EB_STOP = 1
+let EB_NOW = 2
+let EB_CANCELED = 4
+let EB_PASSIVE = 8
+let EB_GOING = 16
+let EB_READY = 32
+let EB_TRUSTED = 64
+
+// A listener (block): 1 type, 2 what to call, 3 number * 8, 4 AbortSignal or 0
+let LS_TYPE = 1
+let LS_CALL = 2
+let LS_BITS = 3
+let LS_SIGNAL = 4
+let LB_CAPTURE = 1
+let LB_ONCE = 2
+let LB_PASSIVE = 4
+let LB_HANDLER = 8     // an on... handler
+let LB_GONE = 16
+let LB_TEXT = 32       // ... that is still the text of the attribute
+
+// --- listeners ---------------------------------------------------------------
+
+// Somebody listens for this type now (H_WANTED: list block of types).
+fn be_want(h: [i64], type: i64) {
+    if be_wanted(h, type) { return }
+    h[H_WANTED] = j_ref(jl_push(h, if h[H_WANTED] == 0 { jl_new(h, 16) } else { h[H_WANTED] >> 3 }, type))
+}
+// Does anybody? Events of our own that nobody waits for are not even made.
+fn be_wanted(h: [i64], type: i64) -> bool {
+    let l = h[H_WANTED] >> 3
+    if l == 0 { return false }
+    let end = l + 2 + (h[l + 1] >> 3)
+    let mut i = l + 2
+    while i < end { if h[i] == type { return true }  i = i + 1 }
+    return false
+}
+fn be_push(h: [i64], t: i64, type: i64, f: i64, bits: i64, signal: i64) {
+    let b = j_alloc(h, 5, T_VALS)
+    h[b + LS_TYPE] = type
+    h[b + LS_CALL] = f
+    h[b + LS_BITS] = bits * 8
+    h[b + LS_SIGNAL] = signal
+    h[t + 13] = j_ref(jl_push(h, if h[t + 13] == 0 { jl_new(h, 2) } else { h[t + 13] >> 3 }, j_ref(b)))
+    be_want(h, type)
+}
+// Takes one listener out. Who walks the list just now keeps the old one.
+fn be_drop(h: [i64], t: i64, ls: i64) {
+    h[ls + LS_BITS] = h[ls + LS_BITS] | (LB_GONE * 8)
+    let l = h[t + 13] >> 3
+    if l == 0 { return }
+    let n = jl_len(h, l)
+    let mut m = jl_new(h, n)
+    let mut i = 0
+    while i < n { if h[l + 2 + i] >> 3 != ls { m = jl_push(h, m, h[l + 2 + i]) }  i = i + 1 }
+    h[t + 13] = if jl_len(h, m) == 0 { 0 } else { j_ref(m) }
+}
+fn be_find(h: [i64], t: i64, type: i64, f: i64, capture: bool) -> i64 {
+    let l = h[t + 13] >> 3
+    if l == 0 { return 0 }
+    let n = jl_len(h, l)
+    let mut i = 0
+    while i < n {
+        let b = h[l + 2 + i] >> 3
+        if h[b + LS_TYPE] == type and h[b + LS_CALL] == f and (h[b + LS_BITS] & 64) == 0 and ((h[b + LS_BITS] & 8) != 0) == capture { return b }
+        i = i + 1
+    }
+    return 0
+}
+fn be_flag(h: [i64], w: World, v: i64, key: i64) -> bool {
+    if j_isobj(v) { return jr_bool(h, jp_get(h, w, v, key, v)) }
+    return key == h[K_capture] and v != UNDEF and jr_bool(h, v)
+}
+//web EventTarget.addEventListener
+fn b_addEventListener(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let t = h[at - 5] >> 3
+    let o = h[at + 2]
+    let mut bits = 0
+    let mut signal = 0
+    if be_flag(h, w, o, h[K_capture]) { bits = LB_CAPTURE }
+    if j_isobj(o) {
+        if be_flag(h, w, o, h[K_once]) { bits = bits | LB_ONCE }
+        let p = jp_get(h, w, o, h[K_passive], o)
+        if p != UNDEF { if jr_bool(h, p) { bits = bits | LB_PASSIVE } } elif be_softly(h, t, js_atom(h, h[at])) { bits = bits | LB_PASSIVE }
+        let s = jp_get(h, w, o, h[K_signal], o)
+        if s != UNDEF {
+            if not bx_is(h, s, IF_AbortSignal, IT_AbortSignal) { return bx_type(h, at, "member signal is not of type AbortSignal.") }
+            signal = s
+        }
+    } elif be_softly(h, t, js_atom(h, h[at])) { bits = bits | LB_PASSIVE }
+    let f = h[at + 1]
+    if f == NULL { return UNDEF }
+    if signal != 0 { if h[(signal >> 3) + AS_REASON] != UNDEF { return UNDEF } }
+    let type = js_atom(h, h[at])
+    if be_find(h, t, type, f, (bits & LB_CAPTURE) != 0) != 0 { return UNDEF }
+    be_push(h, t, type, f, bits, signal)
+    if signal != 0 { let l = h[t + 13] >> 3  bb_after(h, signal >> 3, 0, t * 8 + 1, h[l + 1 + jl_len(h, l)]) }
+    return UNDEF
+}
+// Wheel and touch listeners at the top cannot stop scrolling unless they say so.
+fn be_softly(h: [i64], t: i64, type: i64) -> bool {
+    if type != h[K_touchstart] and type != h[K_touchmove] and type != h[K_wheel] and type != h[K_mousewheel] { return false }
+    if t == h[H_GLOBAL] >> 3 { return true }
+    let c = (h[t + 1] >> 3) & 255
+    return c == C_DOC or dm_is(h, t, h[K_html]) or dm_is(h, t, h[K_body])
+}
+//web EventTarget.removeEventListener
+fn b_removeEventListener(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let t = h[at - 5] >> 3
+    let capture = be_flag(h, w, h[at + 2], h[K_capture])
+    let b = be_find(h, t, js_atom(h, h[at]), h[at + 1], capture)
+    if b != 0 { be_drop(h, t, b) }
+    return UNDEF
+}
+//web new EventTarget
+fn b_newEventTarget(h: [i64], w: World, at: i64, n: i64) -> i64 { return bx_made(h, w, at, IF_EventTarget, ET_WORDS) * 8 + 1 }
+
+// --- on... handlers ----------------------------------------------------------
+
+// <body onload> and some more speak for the window.
+fn be_holder(h: [i64], o: i64, type: i64) -> i64 {
+    if ((h[o + 1] >> 3) & 255) != C_ELEMENT { return o }
+    if not dm_is(h, o, h[K_body]) and not dm_is(h, o, h[K_frameset]) { return o }
+    if not (type == h[K_load] or type == h[K_error] or type == h[K_blur] or type == h[K_focus] or type == h[K_resize] or type == h[K_scroll]
+        or contains(" afterprint beforeprint beforeunload hashchange languagechange message messageerror offline online pagehide pageshow popstate rejectionhandled storage unhandledrejection unload ", " " + js_str(h, type) + " ")) { return o }
+    return if h[o + DN_DOC] == h[H_DOC] { h[H_GLOBAL] >> 3 } else { 0 }
+}
+fn be_handler(h: [i64], t: i64, type: i64) -> i64 {
+    let l = h[t + 13] >> 3
+    if l == 0 { return 0 }
+    let n = jl_len(h, l)
+    let mut i = 0
+    while i < n { let b = h[l + 2 + i] >> 3  if h[b + LS_TYPE] == type and (h[b + LS_BITS] & 64) != 0 { return b }  i = i + 1 }
+    return 0
+}
+fn bh_onget(h: [i64], w: World, o: i64, type: i64) -> i64 {
+    let t = be_holder(h, o, type)
+    if t == 0 { return NULL }
+    let b = be_handler(h, t, type)
+    if b == 0 { return NULL }
+    if (h[b + LS_BITS] & (LB_TEXT * 8)) != 0 { be_compile(h, w, t, b) }
+    return h[b + LS_CALL]
+}
+fn bh_onset(h: [i64], w: World, o: i64, type: i64, v: i64) {
+    let t = be_holder(h, o, type)
+    if t != 0 { be_sethandler(h, t, type, if j_isobj(v) { v } else { NULL }, LB_HANDLER) }
+}
+fn be_sethandler(h: [i64], t: i64, type: i64, v: i64, bits: i64) {
+    let b = be_handler(h, t, type)
+    if v == NULL { if b != 0 { be_drop(h, t, b) }  return }
+    if b != 0 { h[b + LS_CALL] = v  h[b + LS_BITS] = bits * 8  return }
+    be_push(h, t, type, v, bits, 0)
+}
+// An attribute called on... was written (value a text) or removed (0).
+fn be_attr(h: [i64], e: i64, name: i64, value: i64) {
+    let type = js_atom(h, js_part(h, name, 2, js_len(h, name)))
+    let t = be_holder(h, e, type)
+    if t != 0 { be_sethandler(h, t, type, if value == 0 { NULL } else { value }, LB_HANDLER | LB_TEXT) }
+}
+// Makes a function of the text of an attribute; NULL when it is none.
+fn be_compile(h: [i64], w: World, t: i64, b: i64) {
+    let text = h[b + LS_CALL]
+    let type = js_str(h, h[b + LS_TYPE])
+    h[b + LS_CALL] = NULL
+    h[b + LS_BITS] = h[b + LS_BITS] & ~(LB_TEXT * 8)
+    let win = t == h[H_GLOBAL] >> 3
+    // only attributes that are known as handlers, and only where scripts may run
+    if not bn_protohas(h, t, js_atomof(h, "on" + type)) and not win { be_drop(h, t, b)  return }
+    if not win { if h[t + DN_DOC] != h[H_DOC] { return } }
+    let sp = h[H_SP]
+    j_hold(h, j_ref(b))
+    j_hold(h, text)
+    let head = "function on" + type + "(" + (if win and type == "error" { "event, source, lineno, colno, error" } else { "event" }) + ") \{\n"
+    let body = js_join(h, js_join(h, js_text(h, head), text), js_text(h, "\n\}"))
+    j_hold(h, body)
+    let e = if win { bn_body(h, h[H_DOC] >> 3) } else { t }
+    let form = if win { 0 } else { bp_formof(h, t) }
+    try {
+        jb_whole(h, w, js_join(h, js_join(h, js_text(h, "("), body), js_text(h, ")")))
+        let open = if win { "(function()\{return " } else { "(function($kryosd,$kryosf,$kryose)\{with($kryosd)" + (if form != 0 { "with($kryosf)" } else { "" }) + "with($kryose)return " }
+        let src = js_join(h, js_join(h, js_text(h, open), body), js_text(h, "\})"))
+        let p = jr_prepare(h, w, src, 0, false, 0, false, 0, h[(h[H_DOC] >> 3) + DN_URL])
+        let f = jr_runtop(h, w, p, 0, h[H_GLOBAL], UNDEF)
+        h[b + LS_CALL] = jc_call3(h, w, f, UNDEF, h[H_DOC], bn_val(form), bn_val(e))
+    } catch x {
+        if x != "js" { jr_convert(h, x)  if h[H_STOPPED] != 0 { throw "stop" } }
+        let v = h[H_EXC]
+        h[H_EXC] = 0
+        h[H_SP] = sp
+        be_report(h, w, v)
+    }
+    h[H_SP] = sp
+}
+
+// --- making events -----------------------------------------------------------
+
+fn be_now(w: World) -> f64 { return ((raw_us() - w[WN][WN_ORIGIN]) / 100) as f64 / 10.0 }
+// An event of interface k with nothing said about it yet.
+fn be_blank(h: [i64], w: World, k: i64) -> i64 {
+    let e = bx_if(h, k)
+    let words = max(17, h[e + BI_WORDS] >> 3)
+    let o = bx_newas(h, k, C_EVENT, words)
+    h[o + EV_TYPE] = h[H_BASE]
+    h[o + EV_TIME] = j_num(be_now(w))
+    h[o + EV_BUBBLES] = FALSE
+    h[o + EV_CANCELABLE] = FALSE
+    h[o + EV_COMPOSED] = FALSE
+    let op = (h[H_WOPS] >> 3) + 1 + (h[e + BI_OP] >> 3)
+    if h[op] == 7 * 8 {
+        let n = h[op + OP_ARGS] >> 3
+        let mut i = 1
+        while i < n {
+            let p = op + OP_FIRST + i * 4
+            let word = h[p] >> 19
+            if h[o + word] == 0 { h[o + word] = be_default(h, h[p] >> 3, h[p + 2]) }
+            i = i + 1
+        }
+    }
+    return o
+}
+fn be_default(h: [i64], t: i64, d: i64) -> i64 {
+    if (t & 63) == 20 { let a = ja_new(h, 0)  jo_setflag(h, a, F_FIXED)  return a * 8 + 1 }
+    if d != UNDEF { return d }
+    return if (t & 64) != 0 { NULL } else { UNDEF }
+}
+// new XEvent(type, init)
+fn bh_newevent(h: [i64], w: World, at: i64, n: i64, op: i64) -> i64 {
+    let k = h[op + OP_ID] >> 3
+    let type = js_atom(h, jr_str(h, w, h[at]))
+    let d = h[at + 1]
+    if d != UNDEF and d != NULL and not j_isobj(d) { return jr_type(h, bx_where(h, op) + "The provided value is not of type '" + js_str(h, h[op + OP_NAME]) + "Init'.") }
+    let o = be_blank(h, w, k)
+    j_hold(h, o * 8 + 1)
+    h[o + EV_TYPE] = type
+    h[o + EV_BITS] = EB_READY * 8
+    if h[at - 2] != bx_ctor(h, k) {
+        let p = jr_protofrom(h, w, h[at - 2], bx_proto(h, k))
+        h[o + 2] = j_ref(sh_root(h, p))
+    }
+    let c = h[op + OP_ARGS] >> 3
+    let mut i = 1
+    while i < c {
+        let p = op + OP_FIRST + i * 4
+        let t = h[p] >> 3
+        let v = if j_isobj(d) { jp_get(h, w, d, h[p + 3], d) } else { UNDEF }
+        if v != UNDEF {
+            let x = bx_conv(h, w, v, t, h[p + 1], op, 1)
+            h[o + (t >> 16)] = if (t & 63) == 20 { be_frozen(h, x >> 3) } else { x }
+        } elif (t & 32768) != 0 { return jr_type(h, bx_where(h, op) + "Failed to read the '" + js_str(h, h[p + 3]) + "' property from '" + js_str(h, h[op + OP_NAME]) + "Init': Required member is undefined.") }
+        i = i + 1
+    }
+    return o * 8 + 1
+}
+// A JS list that cannot be changed, of what is in list block l.
+fn be_frozen(h: [i64], l: i64) -> i64 {
+    let n = jl_len(h, l)
+    let a = ja_new(h, n)
+    let mut i = 0
+    while i < n { ja_push(h, a, h[l + 2 + i])  i = i + 1 }
+    jo_setflag(h, a, F_FIXED)
+    return a * 8 + 1
+}
+// An event of our own (isTrusted), to be filled in further and sent.
+fn be_new(h: [i64], w: World, k: i64, type: i64, bubbles: bool, cancelable: bool) -> i64 {
+    let o = be_blank(h, w, k)
+    h[o + EV_TYPE] = type
+    h[o + EV_BITS] = (EB_READY | EB_TRUSTED) * 8
+    h[o + EV_BUBBLES] = j_bool(bubbles)
+    h[o + EV_CANCELABLE] = j_bool(cancelable)
+    return o
+}
+// Makes and sends a plain one. True unless somebody prevented what usually follows.
+fn be_fire(h: [i64], w: World, target: i64, type: i64, bubbles: bool, cancelable: bool) -> bool {
+    if not be_wanted(h, type) { return true }
+    return be_send(h, w, be_new(h, w, IF_Event, type, bubbles, cancelable), target)
+}
+//web Document.createEvent
+fn b_createEvent(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let s = js_str(h, bx_low(h, h[at]))
+    let k = if s == "event" or s == "events" or s == "htmlevents" or s == "svgevents" { IF_Event } elif s == "customevent" { IF_CustomEvent } elif s == "mouseevent" or s == "mouseevents" { IF_MouseEvent }
+        elif s == "uievent" or s == "uievents" { IF_UIEvent } elif s == "keyboardevent" { IF_KeyboardEvent } elif s == "messageevent" { IF_MessageEvent } elif s == "focusevent" { IF_FocusEvent }
+        elif s == "compositionevent" or s == "textevent" { IF_CompositionEvent } elif s == "hashchangeevent" { IF_HashChangeEvent } elif s == "storageevent" { IF_StorageEvent }
+        elif s == "beforeunloadevent" { IF_BeforeUnloadEvent } elif s == "dragevent" { IF_DragEvent } elif s == "touchevent" { IF_TouchEvent } else { 0 }
+    if k == 0 { return bx_error(h, at, "NotSupportedError", "The provided event type ('" + js_str(h, h[at]) + "') is invalid.") }
+    let o = be_blank(h, w, k)
+    return o * 8 + 1
+}
+
+// --- sending -----------------------------------------------------------------
+
+fn be_isnode(h: [i64], o: i64) -> bool { let c = (h[o + 1] >> 3) & 255  return c >= C_DOC and c <= C_ATTR }
+// a as it looks from b: out of shadow trees b cannot see into.
+fn be_retarget(h: [i64], a: i64, b: i64) -> i64 {
+    if h[H_SHADOWS] == 0 or a == 0 { return a }
+    let mut x = a
+    while true {
+        if not be_isnode(h, x) { return x }
+        let r = bn_root(h, x, false)
+        if not bn_isshadow(h, r) { return x }
+        if be_isnode(h, b) { if bs_over(h, r, b) { return x } }
+        x = h[r + SR_HOST] >> 3
+    }
+    return x
+}
+// Is a the node b or above it, shadow roots counted as inside their host?
+fn bs_over(h: [i64], a: i64, b: i64) -> bool {
+    let mut c = b
+    while c != 0 {
+        if c == a { return true }
+        let p = h[c + 6] >> 3
+        if p != 0 { c = p  continue }
+        if not bn_isshadow(h, c) { return false }
+        c = h[c + SR_HOST] >> 3
+    }
+    return false
+}
+fn be_up(h: [i64], t: i64, ev: i64, first: i64) -> i64 {
+    if not be_isnode(h, t) { return 0 }
+    let c = (h[t + 1] >> 3) & 255
+    if c == C_DOC { return if t == h[H_DOC] >> 3 and h[ev + EV_TYPE] != h[K_load] { h[H_GLOBAL] >> 3 } else { 0 } }
+    if h[H_SHADOWS] != 0 {
+        if bn_isshadow(h, t) {
+            if h[ev + EV_COMPOSED] != TRUE and bn_root(h, first, false) == t { return 0 }
+            return h[t + SR_HOST] >> 3
+        }
+        let s = bs_slotof(h, t)
+        if s != 0 { return s }
+    }
+    return h[t + 6] >> 3
+}
+fn be_step(h: [i64], l: i64, who: i64, target: i64, related: i64, bits: i64) -> i64 {
+    let mut m = jl_push(h, l, who * 8 + 1)
+    m = jl_push(h, m, if target == 0 { 0 } else { target * 8 + 1 })
+    m = jl_push(h, m, if related == 0 { NULL } else { related * 8 + 1 })
+    return jl_push(h, m, bits * 8)
+}
+fn be_closed(h: [i64], t: i64) -> i64 { return if bn_isshadow(h, t) and (h[t + SR_BITS] & 8) != 0 { 1 } else { 0 } }
+// Sends the event. True: go on with what usually follows.
+fn be_send(h: [i64], w: World, ev: i64, target: i64) -> bool {
+    let sp = h[H_SP]
+    j_hold(h, ev * 8 + 1)
+    j_hold(h, target * 8 + 1)
+    h[ev + EV_BITS] = h[ev + EV_BITS] | (EB_GOING * 8)
+    let click = h[ev + EV_TYPE] == h[K_click] and bx_is(h, ev * 8 + 1, IF_MouseEvent, IT_MouseEvent)
+    let rel = if j_isobj(h[ev + EV_RELATED]) { h[ev + EV_RELATED] >> 3 } else { 0 }
+    let mut related = be_retarget(h, rel, target)
+    let mut act = 0
+    let mut l = jl_new(h, 32)
+    let mut hears = false
+    let mut cleared = false
+    if target != related or target == rel {
+        l = be_step(h, l, target, target, related, be_closed(h, target))
+        hears = h[target + 13] != 0
+        if click and bp_acts(h, target) { act = target }
+        let mut t = target
+        let mut top = if h[H_SHADOWS] != 0 and be_isnode(h, target) { bn_root(h, target, false) } else { 0 }
+        let mut p = be_up(h, target, ev, target)
+        let mut from = target
+        while p != 0 {
+            // came we here through a slot of a closed tree?
+            let slot = if h[H_SHADOWS] != 0 and be_isnode(h, from) { h[from + 6] >> 3 != p and be_isnode(h, p) and bs_isslot(h, p) and not bn_isshadow(h, from) } else { false }
+            let bits = be_closed(h, p) | (if slot { be_closed(h, bn_root(h, p, false)) * 2 } else { 0 })
+            related = be_retarget(h, rel, p)
+            let inside = if top == 0 or not be_isnode(h, p) { true } else { bs_over(h, top, p) }
+            if inside {
+                if click and act == 0 and h[ev + EV_BUBBLES] == TRUE and bp_acts(h, p) { act = p }
+                l = be_step(h, l, p, 0, related, bits)
+            } elif p == related { break } else {
+                t = p
+                top = bn_root(h, p, false)
+                if click and act == 0 and bp_acts(h, p) { act = p }
+                l = be_step(h, l, p, p, related, bits)
+            }
+            if h[p + 13] != 0 { hears = true }
+            from = p
+            p = be_up(h, p, ev, target)
+        }
+        if h[H_SHADOWS] != 0 { cleared = (be_isnode(h, t) and bn_isshadow(h, bn_root(h, t, false))) or (rel != 0 and related != 0 and be_isnode(h, related) and bn_isshadow(h, bn_root(h, related, false))) }
+        h[ev + EV_PATH] = j_ref(l)
+        h[ev + EV_TARGET] = target * 8 + 1
+        let mut before = 0
+        if act != 0 { before = bp_preact(h, w, act) }
+        if hears {
+            let n = jl_len(h, l)
+            let mut i = n - 4
+            while i >= 0 {
+                if h[(h[l + 2 + i] >> 3) + 13] != 0 {
+                    h[ev + EV_PHASE] = if h[l + 3 + i] != 0 { 2 } else { 1 }
+                    be_call(h, w, ev, l, i, true)
+                }
+                i = i - 4
+            }
+            i = 0
+            while i < n {
+                if h[(h[l + 2 + i] >> 3) + 13] != 0 and (h[l + 3 + i] != 0 or h[ev + EV_BUBBLES] == TRUE) {
+                    h[ev + EV_PHASE] = if h[l + 3 + i] != 0 { 2 } else { 3 }
+                    be_call(h, w, ev, l, i, false)
+                }
+                i = i + 4
+            }
+        }
+        be_settle(h, ev, l, jl_len(h, l) - 4)
+        if act != 0 {
+            h[ev + EV_BITS] = h[ev + EV_BITS] & ~((EB_GOING | EB_STOP | EB_NOW) * 8)
+            h[ev + EV_PHASE] = 0
+            h[ev + EV_CURRENT] = 0
+            h[ev + EV_PATH] = 0
+            if (h[ev + EV_BITS] & 32) == 0 { bp_act(h, w, act, ev, before) } else { bp_unact(h, w, act, before) }
+        }
+    }
+    h[ev + EV_BITS] = h[ev + EV_BITS] & ~((EB_GOING | EB_STOP | EB_NOW) * 8)
+    h[ev + EV_PHASE] = 0
+    h[ev + EV_CURRENT] = 0
+    h[ev + EV_PATH] = 0
+    if cleared { h[ev + EV_TARGET] = 0  h[ev + EV_RELATED] = NULL }
+    h[H_SP] = sp
+    return (h[ev + EV_BITS] & 32) == 0
+}
+// target and relatedTarget as they are for place i of the way.
+fn be_settle(h: [i64], ev: i64, l: i64, i: i64) {
+    let mut j = i
+    while j > 0 and h[l + 3 + j] == 0 { j = j - 4 }
+    h[ev + EV_TARGET] = h[l + 3 + j]
+    if h[ev + EV_RELATED] != 0 and h[ev + EV_RELATED] != NULL { h[ev + EV_RELATED] = h[l + 4 + i] }
+}
+fn be_call(h: [i64], w: World, ev: i64, l: i64, i: i64, capture: bool) {
+    be_settle(h, ev, l, i)
+    if (h[ev + EV_BITS] & (EB_STOP * 8)) != 0 { return }
+    let who = h[l + 2 + i] >> 3
+    h[ev + EV_CURRENT] = who * 8 + 1
+    let type = h[ev + EV_TYPE]
+    let found = be_listeners(h, w, ev, who, type, capture)
+    // the names from before the standard, for events of our own
+    if not found and (h[ev + EV_BITS] & (EB_TRUSTED * 8)) != 0 {
+        let old = if type == h[K_animationend] { "webkitAnimationEnd" } elif type == h[K_animationstart] { "webkitAnimationStart" } elif type == h[K_animationiteration] { "webkitAnimationIteration" } elif type == h[K_transitionend] { "webkitTransitionEnd" } else { "" }
+        if old != "" { h[ev + EV_TYPE] = js_atomof(h, old)  be_listeners(h, w, ev, who, h[ev + EV_TYPE], capture)  h[ev + EV_TYPE] = type }
+    }
+}
+fn be_listeners(h: [i64], w: World, ev: i64, who: i64, type: i64, capture: bool) -> bool {
+    let q = h[who + 13] >> 3
+    if q == 0 { return false }
+    let n = jl_len(h, q)
+    let sp = h[H_SP]
+    j_hold(h, j_ref(q))
+    let shadow = if h[H_SHADOWS] != 0 { be_isnode(h, who) and bn_isshadow(h, bn_root(h, who, false)) } else { false }
+    let mut found = false
+    let mut i = 0
+    while i < n {
+        let b = h[q + 2 + i] >> 3
+        i = i + 1
+        if h[b + LS_TYPE] != type { continue }
+        let bits = h[b + LS_BITS] >> 3
+        if (bits & LB_GONE) != 0 { continue }
+        found = true
+        if ((bits & LB_CAPTURE) != 0) != capture { continue }
+        if (bits & LB_ONCE) != 0 { be_drop(h, who, b) }
+        if (bits & LB_TEXT) != 0 { be_compile(h, w, who, b) }
+        let f = h[b + LS_CALL]
+        if f == NULL { continue }
+        let old = h[H_EVENT]
+        j_hold(h, old)
+        h[H_EVENT] = if shadow { UNDEF } else { ev * 8 + 1 }
+        if (bits & LB_PASSIVE) != 0 { h[ev + EV_BITS] = h[ev + EV_BITS] | (EB_PASSIVE * 8) }
+        be_enter(w)
+        let sp2 = h[H_SP]
+        try { if (bits & LB_HANDLER) != 0 { be_runhandler(h, w, ev, who, f) } else { be_runlistener(h, w, ev, who, f) } } catch e {
+            h[ev + EV_BITS] = h[ev + EV_BITS] & ~(EB_PASSIVE * 8)
+            be_failed(h, w, e)
+        }
+        h[H_SP] = sp2
+        h[ev + EV_BITS] = h[ev + EV_BITS] & ~(EB_PASSIVE * 8)
+        h[H_EVENT] = old
+        be_leave(h, w)
+        if (h[ev + EV_BITS] & (EB_NOW * 8)) != 0 { break }
+    }
+    h[H_SP] = sp
+    return found
+}
+fn be_runlistener(h: [i64], w: World, ev: i64, who: i64, f: i64) {
+    if jr_callable(h, f) { jc_call1(h, w, f, who * 8 + 1, ev * 8 + 1)  return }
+    let m = jp_get(h, w, f, h[K_handleEvent], f)
+    if not jr_callable(h, m) { jr_type(h, "EventListener.handleEvent is not a function") }
+    jc_call1(h, w, m, f, ev * 8 + 1)
+}
+fn be_runhandler(h: [i64], w: World, ev: i64, who: i64, f: i64) {
+    if not jr_callable(h, f) { return }
+    let type = h[ev + EV_TYPE]
+    if type == h[K_error] and bx_is(h, ev * 8 + 1, IF_ErrorEvent, IT_ErrorEvent) and who == h[H_GLOBAL] >> 3 {
+        let at = jc_area(h, f, who * 8 + 1, 5)
+        h[at] = h[ev + EF_ErrorEvent_message]
+        h[at + 1] = h[ev + EF_ErrorEvent_filename]
+        h[at + 2] = h[ev + EF_ErrorEvent_lineno]
+        h[at + 3] = h[ev + EF_ErrorEvent_colno]
+        h[at + 4] = h[ev + EF_ErrorEvent_error]
+        if jc_done(h, w, at, 5) == TRUE { be_cancel(h, ev) }
+        return
+    }
+    let r = jc_call1(h, w, f, who * 8 + 1, ev * 8 + 1)
+    if type == h[K_beforeunload] and bx_iface(h, ev) == IF_BeforeUnloadEvent {
+        if r != UNDEF and r != NULL { be_cancel(h, ev)  if js_len(h, h[ev + EV_WORDS]) == 0 { h[ev + EV_WORDS] = jr_str(h, w, r) } }
+        return
+    }
+    if r == FALSE { be_cancel(h, ev) }
+}
+let EV_WORDS = 17      // first word of the kinds of events (BeforeUnloadEvent: returnValue)
+fn be_cancel(h: [i64], ev: i64) { if h[ev + EV_CANCELABLE] == TRUE and (h[ev + EV_BITS] & (EB_PASSIVE * 8)) == 0 { h[ev + EV_BITS] = h[ev + EV_BITS] | (EB_CANCELED * 8) } }
+
+// Around every script the page starts. When the outermost one is over the promise jobs run.
+fn be_enter(w: World) { w[WN][WN_DEPTH] = w[WN][WN_DEPTH] + 1 }
+fn be_leave(h: [i64], w: World) {
+    w[WN][WN_DEPTH] = w[WN][WN_DEPTH] - 1
+    if w[WN][WN_DEPTH] == 0 { be_rest(h, w) }
+}
+fn be_rest(h: [i64], w: World) {
+    if h[H_CEQ] != 0 { bh_react(h, w) }
+    if jq_waiting(h) { w[WN][WN_DEPTH] = 1  jq_run(h, w)  w[WN][WN_DEPTH] = 0 }
+    if h[H_CATCHERS] != 0 { be_rejections(h, w) }
+}
+// A script failed with e (what `catch` gave): tells the page.
+fn be_failed(h: [i64], w: World, e: str) {
+    if e != "js" { jr_convert(h, e)  if h[H_STOPPED] != 0 { throw "stop" } }
+    let v = h[H_EXC]
+    h[H_EXC] = 0
+    be_report(h, w, v)
+}
+// Calls a function of the page from outside: errors are reported, promise jobs run. UNDEF when it failed.
+fn be_run(h: [i64], w: World, f: i64, this: i64, l: i64) -> i64 {
+    let sp = h[H_SP]
+    j_hold(h, f)
+    let mut r = UNDEF
+    be_enter(w)
+    try { r = jc_apply(h, w, f, this, l + 2, if l == 0 { 0 } else { jl_len(h, l) }, UNDEF) } catch e { h[H_SP] = sp + 1  be_failed(h, w, e) }
+    h[H_SP] = sp
+    j_hold(h, r)
+    be_leave(h, w)
+    h[H_SP] = sp
+    return r
+}
+
+// --- errors nobody caught ----------------------------------------------------
+
+fn be_report(h: [i64], w: World, v: i64) {
+    let sp = h[H_SP]
+    j_hold(h, v)
+    let msg = js_text(h, "Uncaught " + (if j_isobj(v) { js_str(h, jr_errtext(h, w, v)) } else { jr_show(h, v) }))
+    j_hold(h, msg)
+    let mut go = true
+    if w[WN][WN_REPORT] == 0 and be_wanted(h, h[K_error]) {
+        w[WN][WN_REPORT] = 1
+        let e = be_new(h, w, IF_ErrorEvent, h[K_error], false, true)
+        h[e + EF_ErrorEvent_message] = msg
+        h[e + EF_ErrorEvent_error] = v
+        be_place(h, w, e, v)
+        try { go = be_send(h, w, e, h[H_GLOBAL] >> 3) } catch x { w[WN][WN_REPORT] = 0  throw x }
+        w[WN][WN_REPORT] = 0
+    }
+    if go { bp_console(h, w, 3, if j_isobj(v) { be_stack(h, w, v, msg) } else { msg }) }
+    h[H_SP] = sp
+}
+fn be_stack(h: [i64], w: World, v: i64, msg: i64) -> i64 {
+    if ((h[(v >> 3) + 1] >> 3) & 255) != C_ERROR { return msg }
+    let mut s = UNDEF
+    try { s = jp_get(h, w, v, h[K_stack], v) } catch e { h[H_EXC] = 0 }
+    return if j_isstr(s) { js_join(h, js_text(h, "Uncaught "), s) } else { msg }
+}
+// Where it happened, from the first line of its stack: "    at name (address:line:column)".
+fn be_place(h: [i64], w: World, e: i64, v: i64) {
+    h[e + EF_ErrorEvent_filename] = h[(h[H_DOC] >> 3) + DN_URL]
+    if not j_isobj(v) { return }
+    if ((h[(v >> 3) + 1] >> 3) & 255) != C_ERROR { return }
+    let s = js_str(h, be_stack(h, w, v, h[H_BASE]))
+    let lines = split(s, "\n")
+    let mut i = 0
+    while i < len(lines) {
+        let t = trim(lines[i])
+        if starts_with(t, "at ") {
+            let mut p = substr(t, 3, len(t))
+            let q = index_of(p, "(")
+            if q >= 0 and ends_with(p, ")") { p = substr(p, q + 1, len(p) - 1) }
+            let parts = split(p, ":")
+            let n = len(parts)
+            if n >= 3 {
+                let line = be_int(parts[n - 2])
+                let col = be_int(parts[n - 1])
+                if line >= 0 and col >= 0 {
+                    h[e + EF_ErrorEvent_lineno] = j_int(line)
+                    h[e + EF_ErrorEvent_colno] = j_int(col)
+                    h[e + EF_ErrorEvent_filename] = js_text(h, substr(p, 0, len(p) - len(parts[n - 1]) - len(parts[n - 2]) - 2))
+                }
+            }
+            return
+        }
+        i = i + 1
+    }
+}
+fn be_int(s: str) -> i64 { try { return parse_int(s) } catch e { return -1 } return -1 }
+// Promises that failed and that nobody asked about until now.
+fn be_rejections(h: [i64], w: World) {
+    let l = h[H_CATCHERS] >> 3
+    h[H_CATCHERS] = 0
+    let sp = h[H_SP]
+    j_hold(h, j_ref(l))
+    let n = jl_len(h, l)
+    let mut i = 0
+    while i < n {
+        let p = h[l + 2 + i]
+        i = i + 1
+        if p == 0 or h[(p >> 3) + PX_SEEN] != 0 { continue }
+        let v = h[(p >> 3) + PX_VALUE]
+        let mut go = true
+        if be_wanted(h, h[K_unhandledrejection]) {
+            let e = be_new(h, w, IF_PromiseRejectionEvent, h[K_unhandledrejection], false, true)
+            h[e + EF_PromiseRejectionEvent_promise] = p
+            h[e + EF_PromiseRejectionEvent_reason] = v
+            go = be_send(h, w, e, h[H_GLOBAL] >> 3)
+        }
+        if go { bp_console(h, w, 3, js_join(h, js_text(h, "Uncaught (in promise) "), if j_isobj(v) { jr_errtext(h, w, v) } else { js_text(h, jr_show(h, v)) })) }
+        h[(p >> 3) + PX_SEEN] = 16
+    }
+    h[H_SP] = sp
+}
+// Somebody asked after all (jh_caught).
+fn be_caught(h: [i64], p: i64) {
+    if h[p + PX_SEEN] == 16 { h[H_REJLATE] = j_ref(jl_push(h, if h[H_REJLATE] == 0 { jl_new(h, 2) } else { h[H_REJLATE] >> 3 }, p * 8 + 1)) }
+}
+let H_REJLATE = 358
+
+//web EventTarget.dispatchEvent
+fn b_dispatchEvent(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let e = h[at] >> 3
+    if (h[e + EV_BITS] & (EB_GOING * 8)) != 0 { bx_error(h, at, "InvalidStateError", "The event is already being dispatched.") }
+    if (h[e + EV_BITS] & (EB_READY * 8)) == 0 { bx_error(h, at, "InvalidStateError", "The event provided is uninitialized.") }
+    h[e + EV_BITS] = h[e + EV_BITS] & ~(EB_TRUSTED * 8)
+    be_enter(w)
+    let mut r = true
+    try { r = be_send(h, w, e, h[at - 5] >> 3) } catch x { w[WN][WN_DEPTH] = w[WN][WN_DEPTH] - 1  throw x }
+    w[WN][WN_DEPTH] = w[WN][WN_DEPTH] - 1
+    return j_bool(r)
+}
+
+// --- Event and its kinds -----------------------------------------------------
+
+//web get Event.srcElement
+fn b_srcElement(h: [i64], w: World, at: i64, n: i64) -> i64 { let v = h[(h[at - 5] >> 3) + EV_TARGET]  return if v == 0 { NULL } else { v } }
+//web get Event.eventPhase
+fn b_eventPhase(h: [i64], w: World, at: i64, n: i64) -> i64 { return j_int(h[(h[at - 5] >> 3) + EV_PHASE]) }
+//web Event.stopPropagation #1
+//web Event.stopImmediatePropagation #3
+fn b_stopPropagation(h: [i64], w: World, at: i64, n: i64) -> i64 { let e = h[at - 5] >> 3  h[e + EV_BITS] = h[e + EV_BITS] | (bx_k(h, at) * 8)  return UNDEF }
+//web Event.preventDefault
+fn b_preventDefault(h: [i64], w: World, at: i64, n: i64) -> i64 { be_cancel(h, h[at - 5] >> 3)  return UNDEF }
+//web get Event.defaultPrevented #4
+//web get Event.isTrusted #64
+//web get Event.cancelBubble #1
+fn b_eventbit(h: [i64], w: World, at: i64, n: i64) -> i64 { return j_bool((h[(h[at - 5] >> 3) + EV_BITS] & (bx_k(h, at) * 8)) != 0) }
+//web set Event.cancelBubble
+fn b_setcancelBubble(h: [i64], w: World, at: i64, n: i64) -> i64 { let e = h[at - 5] >> 3  if h[at] == TRUE { h[e + EV_BITS] = h[e + EV_BITS] | (EB_STOP * 8) }  return UNDEF }
+//web get Event.returnValue
+fn b_returnValue(h: [i64], w: World, at: i64, n: i64) -> i64 { return j_bool((h[(h[at - 5] >> 3) + EV_BITS] & (EB_CANCELED * 8)) == 0) }
+//web set Event.returnValue
+fn b_setreturnValue(h: [i64], w: World, at: i64, n: i64) -> i64 { if h[at] == FALSE { be_cancel(h, h[at - 5] >> 3) }  return UNDEF }
+//web get BeforeUnloadEvent.returnValue
+fn b_buvalue(h: [i64], w: World, at: i64, n: i64) -> i64 { let v = h[(h[at - 5] >> 3) + EV_WORDS]  return if v == 0 { h[H_BASE] } else { v } }
+//web set BeforeUnloadEvent.returnValue
+fn b_setbuvalue(h: [i64], w: World, at: i64, n: i64) -> i64 { h[(h[at - 5] >> 3) + EV_WORDS] = h[at]  return UNDEF }
+//web Event.composedPath
+fn b_composedPath(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let e = h[at - 5] >> 3
+    let r = ja_new(h, 8)
+    let l = h[e + EV_PATH] >> 3
+    if l == 0 { return r * 8 + 1 }
+    let c = jl_len(h, l)
+    let cur = h[e + EV_CURRENT]
+    // how deep in closed trees the running listener is
+    let mut hide = 0
+    let mut me = 0
+    let mut i = c - 4
+    while i >= 0 {
+        let b = h[l + 5 + i] >> 3
+        if (b & 1) != 0 { hide = hide + 1 }
+        if h[l + 2 + i] == cur { me = i  break }
+        if (b & 2) != 0 { hide = hide - 1 }
+        i = i - 4
+    }
+    let front: [i64] = []
+    let mut level = hide
+    let mut most = hide
+    i = me - 4
+    while i >= 0 {
+        let b = h[l + 5 + i] >> 3
+        if (b & 1) != 0 { level = level + 1 }
+        if level <= most { push(front, h[l + 2 + i]) }
+        if (b & 2) != 0 { level = level - 1  if level < most { most = level } }
+        i = i - 4
+    }
+    i = len(front) - 1
+    while i >= 0 { ja_push(h, r, front[i])  i = i - 1 }
+    ja_push(h, r, cur)
+    level = hide
+    most = hide
+    i = me + 4
+    while i < c {
+        let b = h[l + 5 + i] >> 3
+        if (b & 2) != 0 { level = level + 1 }
+        if level <= most { ja_push(h, r, h[l + 2 + i]) }
+        if (b & 1) != 0 { level = level - 1  if level < most { most = level } }
+        i = i + 4
+    }
+    return r * 8 + 1
+}
+fn be_init(h: [i64], at: i64) -> bool {
+    let e = h[at - 5] >> 3
+    if (h[e + EV_BITS] & (EB_GOING * 8)) != 0 { return false }
+    h[e + EV_BITS] = EB_READY * 8
+    h[e + EV_TARGET] = 0
+    h[e + EV_TYPE] = js_atom(h, h[at])
+    h[e + EV_BUBBLES] = if h[at + 1] == TRUE { TRUE } else { FALSE }
+    h[e + EV_CANCELABLE] = if h[at + 2] == TRUE { TRUE } else { FALSE }
+    return true
+}
+//web Event.initEvent
+fn b_initEvent(h: [i64], w: World, at: i64, n: i64) -> i64 { be_init(h, at)  return UNDEF }
+//web CustomEvent.initCustomEvent
+fn b_initCustomEvent(h: [i64], w: World, at: i64, n: i64) -> i64 { if be_init(h, at) { h[(h[at - 5] >> 3) + EF_CustomEvent_detail] = if n > 3 { h[at + 3] } else { NULL } }  return UNDEF }
+fn be_fill(h: [i64], at: i64, n: i64, i: i64, word: i64) { if i < n { h[(h[at - 5] >> 3) + word] = h[at + i] } }
+//web UIEvent.initUIEvent
+fn b_initUIEvent(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    if be_init(h, at) { be_fill(h, at, n, 3, EF_UIEvent_view)  be_fill(h, at, n, 4, EF_UIEvent_detail) }
+    return UNDEF
+}
+//web MouseEvent.initMouseEvent
+fn b_initMouseEvent(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    if not be_init(h, at) { return UNDEF }
+    let to = [EF_UIEvent_view, EF_UIEvent_detail, EF_MouseEvent_screenX, EF_MouseEvent_screenY, EF_MouseEvent_clientX, EF_MouseEvent_clientY, EF_MouseEvent_ctrlKey, EF_MouseEvent_altKey, EF_MouseEvent_shiftKey, EF_MouseEvent_metaKey, EF_MouseEvent_button, EV_RELATED]
+    let mut i = 0
+    while i < 12 { be_fill(h, at, n, i + 3, to[i])  i = i + 1 }
+    return UNDEF
+}
+//web KeyboardEvent.initKeyboardEvent
+fn b_initKeyboardEvent(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    if not be_init(h, at) { return UNDEF }
+    let to = [EF_UIEvent_view, EF_KeyboardEvent_key, EF_KeyboardEvent_location, EF_KeyboardEvent_ctrlKey, EF_KeyboardEvent_altKey, EF_KeyboardEvent_shiftKey, EF_KeyboardEvent_metaKey]
+    let mut i = 0
+    while i < 7 { be_fill(h, at, n, i + 3, to[i])  i = i + 1 }
+    return UNDEF
+}
+//web CompositionEvent.initCompositionEvent
+fn b_initCompositionEvent(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    if be_init(h, at) { be_fill(h, at, n, 3, EF_UIEvent_view)  be_fill(h, at, n, 4, EF_CompositionEvent_data) }
+    return UNDEF
+}
+//web MessageEvent.initMessageEvent
+fn b_initMessageEvent(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    if not be_init(h, at) { return UNDEF }
+    let to = [EF_MessageEvent_data, EF_MessageEvent_origin, EF_MessageEvent_lastEventId, EF_MessageEvent_source]
+    let mut i = 0
+    while i < 4 { be_fill(h, at, n, i + 3, to[i])  i = i + 1 }
+    if n > 7 { let v = if h[at + 7] == UNDEF { be_default(h, 20, UNDEF) } else { be_frozen(h, h[at + 7] >> 3) }  h[(h[at - 5] >> 3) + EF_MessageEvent_ports] = v }
+    return UNDEF
+}
+//web StorageEvent.initStorageEvent
+fn b_initStorageEvent(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    if not be_init(h, at) { return UNDEF }
+    let to = [EF_StorageEvent_key, EF_StorageEvent_oldValue, EF_StorageEvent_newValue, EF_StorageEvent_url, EF_StorageEvent_storageArea]
+    let mut i = 0
+    while i < 5 { be_fill(h, at, n, i + 3, to[i])  i = i + 1 }
+    return UNDEF
+}
+//web get UIEvent.which
+fn b_which(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let e = h[at - 5] >> 3
+    if bx_is(h, h[at - 5], IF_MouseEvent, IT_MouseEvent) { return j_int(j_toint(h[e + EF_MouseEvent_button]) + 1) }
+    if bx_is(h, h[at - 5], IF_KeyboardEvent, IT_KeyboardEvent) { let c = h[e + EF_KeyboardEvent_charCode]  return if c != JZERO and c != 0 { c } else { h[e + EF_KeyboardEvent_keyCode] } }
+    return JZERO
+}
+//web MouseEvent.getModifierState
+//web KeyboardEvent.getModifierState
+fn b_getModifierState(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let e = h[at - 5] >> 3
+    let mouse = bx_is(h, h[at - 5], IF_MouseEvent, IT_MouseEvent)
+    let s = js_str(h, h[at])
+    let q = if s == "Control" { if mouse { EF_MouseEvent_ctrlKey } else { EF_KeyboardEvent_ctrlKey } } elif s == "Shift" { if mouse { EF_MouseEvent_shiftKey } else { EF_KeyboardEvent_shiftKey } }
+        elif s == "Alt" { if mouse { EF_MouseEvent_altKey } else { EF_KeyboardEvent_altKey } } elif s == "Meta" { if mouse { EF_MouseEvent_metaKey } else { EF_KeyboardEvent_metaKey } }
+        elif s == "AltGraph" { if mouse { EF_MouseEvent_modifierAltGraph } else { EF_KeyboardEvent_modifierAltGraph } } elif s == "CapsLock" { if mouse { EF_MouseEvent_modifierCapsLock } else { EF_KeyboardEvent_modifierCapsLock } }
+        elif s == "NumLock" { if mouse { EF_MouseEvent_modifierNumLock } else { EF_KeyboardEvent_modifierNumLock } } else { 0 }
+    return if q == 0 { FALSE } else { h[e + q] }
+}
+
+// --- AbortController ---------------------------------------------------------
+// AbortSignal: 13 listeners, 14 reason (UNDEF: not aborted), 15 list block of what to do then (number * 8, a, b), 16 signals that follow this one, 17 number * 8: 1 follows others, 18 the ones it follows
+
+let AS_REASON = 14
+let AS_TODO = 15
+let AS_BELOW = 16
+let AS_BITS = 17
+let AS_ABOVE = 18
+let AS_WORDS = 19
+
+fn bb_signal(h: [i64]) -> i64 { let s = bx_new(h, IF_AbortSignal, AS_WORDS)  h[s + AS_REASON] = UNDEF  return s }
+// kind 0: listener b of object a goes; others belong to who asked (bp_aborted).
+fn bb_after(h: [i64], s: i64, kind: i64, a: i64, b: i64) {
+    let mut l = if h[s + AS_TODO] == 0 { jl_new(h, 3) } else { h[s + AS_TODO] >> 3 }
+    l = jl_push(h, l, kind * 8)
+    l = jl_push(h, l, a)
+    l = jl_push(h, l, b)
+    h[s + AS_TODO] = j_ref(l)
+}
+fn bb_reason(h: [i64], v: i64) -> i64 { return if v == UNDEF { bx_exception(h, h[K_AbortError], js_text(h, "signal is aborted without reason")) } else { v } }
+fn bb_abort(h: [i64], w: World, s: i64, reason: i64) {
+    if h[s + AS_REASON] != UNDEF { return }
+    let r = bb_reason(h, reason)
+    h[s + AS_REASON] = r
+    let sp = h[H_SP]
+    j_hold(h, r)
+    j_hold(h, s * 8 + 1)
+    // the ones that follow it are aborted before anybody is told
+    let l = h[s + AS_BELOW] >> 3
+    let mut told = jl_new(h, 4)
+    told = jl_push(h, told, s * 8 + 1)
+    if l != 0 {
+        let n = jl_len(h, l)
+        let mut i = 0
+        while i < n { let d = h[l + 2 + i] >> 3  if h[d + AS_REASON] == UNDEF { h[d + AS_REASON] = r  told = jl_push(h, told, d * 8 + 1) }  i = i + 1 }
+    }
+    j_hold(h, j_ref(told))
+    let n = jl_len(h, told)
+    let mut i = 0
+    while i < n {
+        let d = h[told + 2 + i] >> 3
+        let q = h[d + AS_TODO] >> 3
+        h[d + AS_TODO] = 0
+        if q != 0 {
+            j_hold(h, j_ref(q))
+            let c = jl_len(h, q)
+            let mut k = 0
+            while k < c {
+                if h[q + 2 + k] == 0 { be_drop(h, h[q + 3 + k] >> 3, h[q + 4 + k] >> 3) } else { bp_aborted(h, w, h[q + 2 + k] >> 3, h[q + 3 + k], h[q + 4 + k], r) }
+                k = k + 3
+            }
+        }
+        be_fire(h, w, d, h[K_abort], false, false)
+        i = i + 1
+    }
+    h[H_SP] = sp
+}
+//web new AbortController
+fn b_newAbortController(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let c = bx_made(h, w, at, IF_AbortController, 7)
+    h[c + 6] = bb_signal(h) * 8 + 1
+    return c * 8 + 1
+}
+//web field AbortController signal=6
+//web AbortController.abort
+fn b_abort(h: [i64], w: World, at: i64, n: i64) -> i64 { bb_abort(h, w, h[(h[at - 5] >> 3) + 6] >> 3, h[at])  return UNDEF }
+//web field AbortSignal reason=14
+//web get AbortSignal.aborted
+fn b_aborted(h: [i64], w: World, at: i64, n: i64) -> i64 { return j_bool(h[(h[at - 5] >> 3) + AS_REASON] != UNDEF) }
+//web AbortSignal.throwIfAborted
+fn b_throwIfAborted(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let r = h[(h[at - 5] >> 3) + AS_REASON]
+    if r != UNDEF { jr_throwv(h, r) }
+    return UNDEF
+}
+//web static AbortSignal.abort
+fn b_signalabort(h: [i64], w: World, at: i64, n: i64) -> i64 { let s = bb_signal(h)  h[s + AS_REASON] = bb_reason(h, h[at])  return s * 8 + 1 }
+//web static AbortSignal.timeout
+fn b_signaltimeout(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let s = bb_signal(h)
+    bp_timer(h, w, 2, s * 8 + 1, j_f64(h[at]), UNDEF)
+    return s * 8 + 1
+}
+//web static AbortSignal.any
+fn b_signalany(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let s = bb_signal(h)
+    let l = h[at] >> 3
+    let c = jl_len(h, l)
+    let mut i = 0
+    while i < c { let q = h[l + 2 + i] >> 3  if h[q + AS_REASON] != UNDEF { h[s + AS_REASON] = h[q + AS_REASON]  return s * 8 + 1 }  i = i + 1 }
+    h[s + AS_BITS] = 8
+    let mut up = jl_new(h, 2)
+    i = 0
+    while i < c {
+        let q = h[l + 2 + i] >> 3
+        // of one that follows others: those
+        if h[q + AS_BITS] == 0 { up = bn_addkey(h, up, q * 8 + 1) } else {
+            let a = h[q + AS_ABOVE] >> 3
+            let m = if a == 0 { 0 } else { jl_len(h, a) }
+            let mut k = 0
+            while k < m { up = bn_addkey(h, up, h[a + 2 + k])  k = k + 1 }
+        }
+        i = i + 1
+    }
+    h[s + AS_ABOVE] = j_ref(up)
+    i = 0
+    while i < jl_len(h, up) {
+        let q = h[up + 2 + i] >> 3
+        h[q + AS_BELOW] = j_ref(jl_push(h, if h[q + AS_BELOW] == 0 { jl_new(h, 2) } else { h[q + AS_BELOW] >> 3 }, s * 8 + 1))
+        i = i + 1
+    }
+    return s * 8 + 1
+}

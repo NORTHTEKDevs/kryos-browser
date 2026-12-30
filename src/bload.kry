@@ -1,0 +1,694 @@
+// The web platform for scripts, part 6: how a page lives. The reader and its scripts, what
+// must be loaded, timers, and one turn of all that waits. The host calls bl_start, bl_feed,
+// bl_answer and bl_turn; what the page wants from it stands in w[WQ] (QM_...).
+use js
+use jsk
+use jval
+use jprop
+use jrun
+use jgen
+use jnum
+use jworld
+use jbase
+use jmod
+use jgc
+use dom
+use hread
+use encode
+use url
+use raw
+use bweb
+use btab
+use bnode
+use bevent
+use bcustom
+use bwatch
+use bpage
+use bwin
+use bform
+use bstyle
+
+// More of the world.
+let WR = 6             // the state of the HTML reader
+let WE = 7             // tables of encodings, or empty
+
+let WN_WIDTH = 4
+let WN_HEIGHT = 5
+let WN_SCALE = 6       // thousandths
+let WN_SCROLLX = 7
+let WN_SCROLLY = 8
+let WN_FLAGS = 9       // 1 hidden, 2 no focus, 4 dark, 8 reduced motion
+
+// The page (block at h[H_PAGE]):
+let H_PAGE = 360
+let PG_TASKS = 1       // list block, 4 words each: number * 8, a, b, c
+let PG_TASKAT = 2      // number * 8: how many of them are done
+let PG_TIMERS = 3      // list block, 7 words each: number * 8, due (ms, a script number), every (ms or UNDEF), what (number * 8), whom, arguments, depth * 8
+let PG_TIMERNO = 4
+let PG_FRAMES = 5      // list block: number * 8, function
+let PG_LOADS = 6       // list block, 5 words each: number * 8, kind * 8, whom, a, b
+let PG_LOADNO = 7
+let PG_DEFER = 8       // scripts for after the reading, in order
+let PG_ORDER = 9       // scripts put in by scripts with async = false, in order
+let PG_BITS = 10       // number * 8: PB_...
+let PG_WAIT = 11       // the script the reader waits for, or 0
+let PG_HOLD = 12       // number * 8: what the load event waits for
+let PG_SHEETS = 13     // number * 8: style sheets scripts must wait for
+let PG_DEPTH = 14      // number * 8: how deep timers are nested now
+let PG_NAV = 15        // navigator, location, history, performance, screen ...: made when asked for
+let PG_LOC = 16
+let PG_HIST = 17
+let PG_PERF = 18
+let PG_SCREEN = 19
+let PG_NAME = 20
+let PG_COUNTS = 21     // console.count, console.time
+let PG_IDLE = 22
+let PG_STATE = 23      // history.state
+let PG_MEDIA = 24      // list of MediaQueryList objects
+let PG_NAMED = 25      // names of elements as properties of the window: list id, element, kept while nothing changes
+let PG_NAMEDAT = 26
+let PG_FOCUS = 27      // the element with the focus or 0
+let PG_SPARE = 28      // more of these from 28 to 59, see who uses them
+let PG_WORDS = 60
+let PB_READ = 1        // the reader is finished
+let PB_READY = 2       // DOMContentLoaded was sent
+let PB_LOADED = 4      // load was sent
+let PB_HELD = 8        // the reader waits for a script or a sheet
+let PB_LAST = 16       // all input is there
+
+// Kinds of loads
+let LD_SCRIPT = 1
+let LD_SHEET = 2
+let LD_IMAGE = 3
+let LD_FETCH = 4
+let LD_MODULE = 5
+let LD_FONT = 6
+let LD_FRAME = 7
+let LD_IMPORT = 8
+
+// Messages to the host in w[WQ]: kind, count of words that follow, words. Texts are: length, units.
+let QM_LOAD = 1        // number, kind, bits, text address
+let QM_CONSOLE = 2     // level (0 log 1 info 2 warn 3 error 4 debug), text
+let QM_TITLE = 3       // text
+let QM_GO = 4          // how (0 new entry, 1 replace), text address
+let QM_CANCEL = 5      // number of a load
+let QM_STATE = 6       // 0 loading, 1 interactive, 2 complete
+let QM_HISTORY = 7     // -1 back ...
+let QM_URL = 8         // the address changed without loading: how, text
+let QM_COOKIE = 9      // text
+let QM_DIALOG = 10     // kind, text, text
+let QM_OPEN = 11       // text address, text name
+let QM_CLOSE = 12
+let QM_SCROLL = 13     // x, y
+let QM_CLIP = 14       // text for the clipboard
+
+fn bq_text(w: World, h: [i64], v: i64) {
+    let n = js_len(h, v)
+    let f = js_flat(h, v)
+    push(w[WQ], n)
+    let mut i = 0
+    while i < n { push(w[WQ], js_get(h, f, i))  i = i + 1 }
+}
+fn bq_say(h: [i64], w: World, kind: i64, nums: [i64], v: i64) {
+    push(w[WQ], kind)
+    push(w[WQ], len(nums) + (if v == 0 { 0 } else { js_len(h, v) + 1 }))
+    let mut i = 0
+    while i < len(nums) { push(w[WQ], nums[i])  i = i + 1 }
+    if v != 0 { bq_text(w, h, v) }
+}
+
+fn bl_pg(h: [i64], i: i64) -> i64 { return h[(h[H_PAGE] >> 3) + i] }
+fn bl_put(h: [i64], i: i64, v: i64) { h[(h[H_PAGE] >> 3) + i] = v }
+fn bl_bit(h: [i64], b: i64) -> bool { return (h[(h[H_PAGE] >> 3) + PG_BITS] & (b * 8)) != 0 }
+fn bl_setbit(h: [i64], b: i64) { let p = (h[H_PAGE] >> 3) + PG_BITS  h[p] = h[p] | (b * 8) }
+fn bl_clearbit(h: [i64], b: i64) { let p = (h[H_PAGE] >> 3) + PG_BITS  h[p] = h[p] & ~(b * 8) }
+fn bl_list(h: [i64], i: i64) -> i64 { let v = bl_pg(h, i)  return if v == 0 { jl_new(h, 8) } else { v >> 3 } }
+fn bl_count(h: [i64], i: i64) -> i64 { let v = bl_pg(h, i)  return if v == 0 { 0 } else { jl_len(h, v >> 3) } }
+// Takes n words from place `from` out of a list block.
+fn bl_cut(h: [i64], l: i64, from: i64, n: i64) {
+    let c = jl_len(h, l)
+    let mut i = from
+    while i + n < c { h[l + 2 + i] = h[l + 2 + i + n]  i = i + 1 }
+    while i < c { h[l + 2 + i] = 0  i = i + 1 }
+    h[l + 1] = (c - n) * 8
+}
+
+// --- starting ----------------------------------------------------------------
+
+// A script world with a window and an empty document at `url`. Everything else follows from bl_feed or bl_whole.
+fn bl_world(h: [i64], w: World, url: str) {
+    while len(w[WN]) < WN_SIZE { push(w[WN], 0) }
+    while len(w) < 24 { push(w, []) }
+    w[WN][WN_TICK] = 1000000000
+    w[WN][WN_ORIGIN] = raw_us()
+    if w[WN][WN_WIDTH] == 0 { w[WN][WN_WIDTH] = 1280  w[WN][WN_HEIGHT] = 720  w[WN][WN_SCALE] = 1000 }
+    let g = jo_make(h, C_WINDOW | F_ODD, sh_root(h, NULL), ET_WORDS - 6, 64)
+    jb_start(h, w, g * 8 + 1)
+    h[H_WNSHTML] = js_atomof(h, "http://www.w3.org/1999/xhtml")
+    h[H_WNSSVG] = js_atomof(h, "http://www.w3.org/2000/svg")
+    h[H_WNSMATH] = js_atomof(h, "http://www.w3.org/1998/Math/MathML")
+    h[H_WNSXLINK] = js_atomof(h, "http://www.w3.org/1999/xlink")
+    h[H_WNSXML] = js_atomof(h, "http://www.w3.org/XML/1998/namespace")
+    h[H_WNSXMLNS] = js_atomof(h, "http://www.w3.org/2000/xmlns/")
+    bx_start(h, w)
+    bw_window(h, g)
+    bp_forms(h)
+    h[H_PAGE] = j_ref(j_alloc(h, PG_WORDS, T_VALS))
+    h[H_EVENT] = UNDEF
+    h[H_SCRIPT] = NULL
+    let d = dm_document(h, js_text(h, url))
+    h[d + 1] = (h[d + 1] & 524287) | (IF_HTMLDocument << 19)
+    bn_reproto(h, d)
+    h[d + DN_CHARSET] = js_text(h, "UTF-8")
+    h[d + DN_TYPE] = js_text(h, "text/html")
+    h[d + DN_WINDOW] = h[H_GLOBAL]
+    h[H_DOC] = d * 8 + 1
+    bs_start(h, w)
+}
+// Starts reading a page.
+fn bl_start(h: [i64], w: World) {
+    let d = h[H_DOC] >> 3
+    h[H_NEWS] = j_ref(jl_new(h, 32))
+    let r = hr_new(h, d, true)
+    let mut i = 0
+    while len(w[WR]) > 0 { pop(w[WR]) }
+    while i < len(r) { push(w[WR], r[i])  i = i + 1 }
+    h[d + DN_PARSER] = r[0]
+}
+// More letters of the page (units), and whether these were the last.
+fn bl_feed(h: [i64], w: World, u: [i64], last: bool) {
+    hr_feed(h, w[WR], u, 0, len(u))
+    if last { hr_end(h, w[WR])  bl_setbit(h, PB_LAST) }
+}
+
+// --- tasks -------------------------------------------------------------------
+
+let TK_FIRE = 1        // event a at object b (bits c: 8 bubbles, 16 cancelable)
+let TK_CALL = 2        // function a with the arguments in list c
+let TK_SCRIPT = 3      // script element a, its text b, address c (b 0: it failed)
+let TK_INTERNAL = 4    // bp_task(a, b, c)
+fn bl_task(h: [i64], kind: i64, a: i64, b: i64, c: i64) {
+    let mut l = bl_list(h, PG_TASKS)
+    l = jl_push(h, l, kind * 8)
+    l = jl_push(h, l, a)
+    l = jl_push(h, l, b)
+    l = jl_push(h, l, c)
+    bl_put(h, PG_TASKS, j_ref(l))
+}
+fn bl_fire(h: [i64], o: i64, type: i64) { bl_task(h, TK_FIRE, type, o * 8 + 1, 0) }
+fn bl_dotask(h: [i64], w: World) -> bool {
+    let at = bl_pg(h, PG_TASKAT) >> 3
+    let l = bl_pg(h, PG_TASKS) >> 3
+    if l == 0 { return false }
+    if at >= jl_len(h, l) { if at > 0 { bl_put(h, PG_TASKS, 0)  bl_put(h, PG_TASKAT, 0) }  return false }
+    let kind = h[l + 2 + at] >> 3
+    let a = h[l + 3 + at]
+    let b = h[l + 4 + at]
+    let c = h[l + 5 + at]
+    bl_put(h, PG_TASKAT, (at + 4) * 8)
+    if at > 400 { bl_cut(h, l, 0, at + 4)  bl_put(h, PG_TASKAT, 0) }
+    let sp = h[H_SP]
+    j_hold(h, a)
+    j_hold(h, b)
+    j_hold(h, c)
+    match kind {
+        1 => { be_fire(h, w, b >> 3, a, (c & 8) != 0, (c & 16) != 0) }
+        2 => { be_run(h, w, a, UNDEF, c >> 3) }
+        3 => { bl_loaded(h, w, a >> 3, b, c) }
+        _ => { bp_task(h, w, a >> 3, b, c) }
+    }
+    h[H_SP] = sp
+    be_rest(h, w)
+    return true
+}
+
+// --- timers ------------------------------------------------------------------
+
+// what: 1 a function or text of the page, 2 an AbortSignal, 3 selectionchange, 4 bp_task
+fn bp_timer(h: [i64], w: World, what: i64, whom: i64, ms: f64, args: i64) -> i64 { return bl_timer(h, w, what, whom, ms, UNDEF, args) }
+fn bl_timer(h: [i64], w: World, what: i64, whom: i64, ms: f64, every: i64, args: i64) -> i64 {
+    let no = (bl_pg(h, PG_TIMERNO) >> 3) + 1
+    bl_put(h, PG_TIMERNO, no * 8)
+    bl_addtimer(h, w, no, what, whom, ms, every, args, (bl_pg(h, PG_DEPTH) >> 3) + 1)
+    return no
+}
+fn bl_addtimer(h: [i64], w: World, no: i64, what: i64, whom: i64, ms: f64, every: i64, args: i64, depth: i64) {
+    let mut t = if ms > 0.0 { ms } else { 0.0 }
+    if depth > 5 and t < 4.0 { t = 4.0 }
+    let mut l = bl_list(h, PG_TIMERS)
+    l = jl_push(h, l, no * 8)
+    l = jl_push(h, l, j_num(be_now(w) + t))
+    l = jl_push(h, l, every)
+    l = jl_push(h, l, what * 8)
+    l = jl_push(h, l, whom)
+    l = jl_push(h, l, args)
+    l = jl_push(h, l, depth * 8)
+    bl_put(h, PG_TIMERS, j_ref(l))
+}
+fn bl_untimer(h: [i64], no: i64) {
+    let l = bl_pg(h, PG_TIMERS) >> 3
+    if l == 0 { return }
+    let n = jl_len(h, l)
+    let mut i = 0
+    while i < n { if h[l + 2 + i] == no * 8 { bl_cut(h, l, i, 7)  return }  i = i + 7 }
+}
+// The timer that is due first; -1 when there is none.
+fn bl_first(h: [i64]) -> i64 {
+    let l = bl_pg(h, PG_TIMERS) >> 3
+    if l == 0 { return -1 }
+    let n = jl_len(h, l)
+    let mut best = -1
+    let mut at = 0.0
+    let mut i = 0
+    while i < n { let t = j_f64(h[l + 3 + i])  if best < 0 or t < at { best = i  at = t }  i = i + 7 }
+    return best
+}
+fn bl_dotimer(h: [i64], w: World) -> bool {
+    let i = bl_first(h)
+    if i < 0 { return false }
+    let l = bl_pg(h, PG_TIMERS) >> 3
+    if j_f64(h[l + 3 + i]) > be_now(w) { return false }
+    let no = h[l + 2 + i] >> 3
+    let every = h[l + 4 + i]
+    let what = h[l + 5 + i] >> 3
+    let whom = h[l + 6 + i]
+    let args = h[l + 7 + i]
+    let depth = h[l + 8 + i] >> 3
+    let sp = h[H_SP]
+    j_hold(h, whom)
+    j_hold(h, args)
+    // an interval stays in the list, so that clearInterval in the function finds it
+    if every == UNDEF { bl_cut(h, l, i, 7) } else { h[l + 3 + i] = j_num(1.0e300) }
+    bl_put(h, PG_DEPTH, depth * 8)
+    match what {
+        1 => { if j_isstr(whom) { bl_eval(h, w, whom) } else { be_run(h, w, whom, h[H_GLOBAL], if args == UNDEF { 0 } else { args >> 3 }) } }
+        2 => { bb_abort(h, w, whom >> 3, bx_exception(h, h[K_TimeoutError], js_text(h, "signal timed out"))) }
+        3 => { h[(whom >> 3) + 9] = 0  be_fire(h, w, h[(whom >> 3) + 8] >> 3, h[K_selectionchange], false, false) }
+        _ => { bp_task(h, w, what, whom, args) }
+    }
+    bl_put(h, PG_DEPTH, 0)
+    if every != UNDEF {
+        let l2 = bl_pg(h, PG_TIMERS) >> 3
+        let n = if l2 == 0 { 0 } else { jl_len(h, l2) }
+        let mut k = 0
+        while k < n {
+            if h[l2 + 2 + k] == no * 8 {
+                let t = j_f64(every)
+                h[l2 + 3 + k] = j_num(be_now(w) + (if depth >= 5 and t < 4.0 { 4.0 } else { t }))
+                h[l2 + 8 + k] = min(depth + 1, 1000) * 8
+                break
+            }
+            k = k + 7
+        }
+    }
+    h[H_SP] = sp
+    be_rest(h, w)
+    return true
+}
+// Text given to setTimeout.
+fn bl_eval(h: [i64], w: World, text: i64) {
+    let sp = h[H_SP]
+    be_enter(w)
+    try { jr_script(h, w, text, h[(h[H_DOC] >> 3) + DN_URL]) } catch e { h[H_SP] = sp  be_failed(h, w, e) }
+    h[H_SP] = sp
+    be_leave(h, w)
+}
+
+// --- one turn ----------------------------------------------------------------
+
+// Does what waits, for about `budget` ms. Gives how many ms may pass before it must be called again
+// (0: at once, -1: only when something comes).
+fn bl_turn(h: [i64], w: World, budget: i64) -> i64 {
+    let from = raw_ms()
+    let mut more = true
+    while more {
+        if h[H_USED] > h[H_LIMIT] { jr_clean(h, w) }
+        more = bl_dotask(h, w)
+        if bl_read(h, w) { more = true }
+        if bl_dotimer(h, w) { more = true }
+        if raw_ms() - from >= budget { return 0 }
+    }
+    let i = bl_first(h)
+    if i < 0 { return -1 }
+    let t = j_f64(h[(bl_pg(h, PG_TIMERS) >> 3) + 3 + i]) - be_now(w)
+    return if t < 0.0 { 0 } elif t > 1000000.0 { 1000000 } else { (t as i64) + 1 }
+}
+// Callbacks for the next picture. Before layout and painting.
+fn bl_frame(h: [i64], w: World) {
+    let l = bl_pg(h, PG_FRAMES) >> 3
+    if l == 0 { return }
+    let sp = h[H_SP]
+    j_hold(h, j_ref(l))
+    bl_put(h, PG_FRAMES, 0)
+    let now = j_num(be_now(w))
+    let n = jl_len(h, l)
+    let mut i = 0
+    while i < n {
+        let f = h[l + 3 + i]
+        if f != 0 { let a = jl_push(h, jl_new(h, 1), now)  j_hold(h, j_ref(a))  h[l + 2 + i] = 0  be_run(h, w, f, UNDEF, a) }
+        i = i + 2
+    }
+    h[H_SP] = sp
+}
+// Reads on when nothing is in the way. True when something was done.
+fn bl_read(h: [i64], w: World) -> bool {
+    if bl_bit(h, PB_READ) { return bl_finish(h, w) }
+    if (h[H_DOC] & 7) == 0 { return false }
+    if h[(h[H_DOC] >> 3) + DN_PARSER] == 0 or bl_bit(h, PB_HELD) or len(w[WR]) == 0 { return false }
+    let got = hr_run(h, w[WR], 60000)
+    bp_news(h, w)
+    if got == 0 { return false }
+    if got == -2 { return true }
+    if got == -1 {
+        bl_setbit(h, PB_READ)
+        h[(h[H_DOC] >> 3) + DN_PARSER] = 0
+        bl_ready(h, w, 1)
+        return true
+    }
+    bl_parserscript(h, w, got)
+    return true
+}
+fn bl_ready(h: [i64], w: World, state: i64) {
+    let d = h[H_DOC] >> 3
+    h[d + DN_STATE] = state * 8
+    bq_say(h, w, QM_STATE, [state], 0)
+    be_fire(h, w, d, h[K_readystatechange], false, false)
+    be_rest(h, w)
+}
+// The reader is done: scripts that waited for that, then the events of a finished page.
+fn bl_finish(h: [i64], w: World) -> bool {
+    if not bl_bit(h, PB_READY) {
+        if bl_pg(h, PG_SHEETS) != 0 { return false }
+        let l = bl_pg(h, PG_DEFER) >> 3
+        if l != 0 {
+            if jl_len(h, l) > 0 {
+                let e = h[l + 2] >> 3
+                if h[e + DN_MORE] == 0 { return false }
+                bl_cut(h, l, 0, 1)
+                bl_runloaded(h, w, e)
+                return true
+            }
+        }
+        bl_setbit(h, PB_READY)
+        be_fire(h, w, h[H_DOC] >> 3, h[K_DOMContentLoaded], true, false)
+        be_rest(h, w)
+        return true
+    }
+    if not bl_bit(h, PB_LOADED) and bl_pg(h, PG_HOLD) == 0 and bl_count(h, PG_ORDER) == 0 {
+        bl_setbit(h, PB_LOADED)
+        bl_ready(h, w, 2)
+        be_fire(h, w, h[H_GLOBAL] >> 3, h[K_load], false, false)
+        be_rest(h, w)
+        if be_wanted(h, h[K_pageshow]) { let e = be_new(h, w, IF_PageTransitionEvent, h[K_pageshow], false, false)  h[e + EF_PageTransitionEvent_persisted] = FALSE  be_send(h, w, e, h[H_GLOBAL] >> 3)  be_rest(h, w) }
+        return true
+    }
+    return false
+}
+fn bl_hold(h: [i64], n: i64) { bl_put(h, PG_HOLD, bl_pg(h, PG_HOLD) + n * 8) }
+
+// --- loading -----------------------------------------------------------------
+
+// Asks the host for something. bits: 1 with cookies, 2 may not delay the load event. Gives the number of the load.
+fn bl_ask(h: [i64], w: World, kind: i64, url: i64, whom: i64, a: i64, b: i64, bits: i64) -> i64 {
+    let no = (bl_pg(h, PG_LOADNO) >> 3) + 1
+    bl_put(h, PG_LOADNO, no * 8)
+    let mut l = bl_list(h, PG_LOADS)
+    l = jl_push(h, l, no * 8)
+    l = jl_push(h, l, kind * 8)
+    l = jl_push(h, l, whom)
+    l = jl_push(h, l, a)
+    l = jl_push(h, l, b)
+    bl_put(h, PG_LOADS, j_ref(l))
+    bq_say(h, w, QM_LOAD, [no, kind, bits], url)
+    return no
+}
+// The answer: status (0: it failed), type and charset from the header, the address it came from, the bytes.
+fn bl_answer(h: [i64], w: World, no: i64, status: i64, type: str, charset: str, url: str, bytes: [i64]) {
+    let l = bl_pg(h, PG_LOADS) >> 3
+    if l == 0 { return }
+    let n = jl_len(h, l)
+    let mut i = 0
+    while i < n and h[l + 2 + i] != no * 8 { i = i + 5 }
+    if i >= n { return }
+    let kind = h[l + 3 + i] >> 3
+    let whom = h[l + 4 + i]
+    let a = h[l + 5 + i]
+    let b = h[l + 6 + i]
+    let sp = h[H_SP]
+    j_hold(h, whom)
+    j_hold(h, a)
+    j_hold(h, b)
+    bl_cut(h, l, i, 5)
+    let good = status >= 200 and status < 300
+    match kind {
+        1 => {
+            let text = if good { bl_decode(h, w, bytes, charset, if a == 0 { "" } else { js_str(h, a) }) } else { 0 }
+            j_hold(h, text)
+            bl_task(h, TK_SCRIPT, whom, text, js_text(h, url))
+        }
+        2 => { bs_loaded(h, w, whom >> 3, if good { bl_decode(h, w, bytes, charset, if a == 0 { "" } else { js_str(h, a) }) } else { 0 }, type, url) }
+        _ => { bp_answer(h, w, kind, whom, a, b, status, type, charset, url, bytes) }
+    }
+    h[H_SP] = sp
+}
+// Bytes as a text: the mark at the start, then the header, then what the page said, then UTF-8.
+fn bl_decode(h: [i64], w: World, b: [i64], charset: str, other: str) -> i64 {
+    let bom = en_bom(b)
+    let mut id = bom[0]
+    if id == 0 and charset != "" { id = en_for_label(charset) }
+    if id == 0 and other != "" { id = en_for_label(other) }
+    if id == 0 { id = EN_UTF8 }
+    let from = bom[1]
+    let u = en_decode_all(w[WE], id, b, from)
+    return js_from(h, u, 0, len(u))
+}
+
+// --- scripts -----------------------------------------------------------------
+// What a script element remembers in DN_MORE: a block 1 text, 2 address, 3 number * 8: kind (1 classic, 2 module), bits 4 it failed
+
+let SX_TEXT = 1
+let SX_URL = 2
+let SX_KIND = 3
+
+// 1 script, 2 module, 3 import map, 0 something else
+fn bl_kind(h: [i64], e: i64) -> i64 {
+    let t = dm_attr(h, e, h[K_type])
+    let l = dm_attr(h, e, h[K_language])
+    if t == 0 { if l == 0 { return 1 }  if js_len(h, l) == 0 { return 1 } } elif js_len(h, t) == 0 { return 1 }
+    let s = if t != 0 { trim(js_str(h, bx_low(h, t))) } else { "text/" + js_str(h, bx_low(h, l)) }
+    if s == "module" { return 2 }
+    if s == "importmap" { return 3 }
+    return if bl_isjs(s) { 1 } else { 0 }
+}
+fn bl_isjs(s: str) -> bool {
+    return contains(" application/ecmascript application/javascript application/x-ecmascript application/x-javascript text/ecmascript text/javascript text/javascript1.0 text/javascript1.1 text/javascript1.2 text/javascript1.3 text/javascript1.4 text/javascript1.5 text/jscript text/livescript text/x-ecmascript text/x-javascript ", " " + s + " ")
+}
+// "Prepare the script element". parser: the reader just closed it.
+// 0 nothing to do now, 1 it ran, 2 the reader must wait for it
+fn bl_script(h: [i64], w: World, e: i64, parser: bool) -> i64 {
+    if dm_bit(h, e, DB_STARTED) or not dm_bit(h, e, DB_IN) or h[e + DN_DOC] != h[H_DOC] { return 0 }
+    let src = dm_attr(h, e, h[K_src])
+    let text = bn_childtext(h, e)
+    if src == 0 and js_len(h, text) == 0 { return 0 }
+    let kind = bl_kind(h, e)
+    if kind == 0 { return 0 }
+    dm_setbit(h, e, DB_STARTED)
+    if kind == 1 and dm_hasattr(h, e, h[K_nomodule]) { return 0 }
+    if kind == 1 and dm_hasattr(h, e, h[K_event]) and dm_hasattr(h, e, h[K_for]) {
+        if trim(js_str(h, bx_low(h, dm_attr(h, e, h[K_for])))) != "window" { return 0 }
+        let ev = trim(js_str(h, bx_low(h, dm_attr(h, e, h[K_event]))))
+        if ev != "onload" and ev != "onload()" { return 0 }
+    }
+    let base = bh_base(h, h[H_DOC] >> 3)
+    let force = not parser and not bn_noforce(h, e)
+    let async = dm_hasattr(h, e, h[K_async]) or force
+    if src != 0 {
+        if kind == 3 { bl_fire(h, e, h[K_error])  return 0 }
+        let u = url_parse(trim(js_str(h, src)), js_str(h, base))
+        if js_len(h, src) == 0 or not u.ok { bl_fire(h, e, h[K_error])  return 0 }
+        let href = js_text(h, url_href(u))
+        j_hold(h, href)
+        bl_hold(h, 1)
+        if kind == 2 {
+            if not async and parser { bl_put(h, PG_DEFER, j_ref(jl_push(h, bl_list(h, PG_DEFER), e * 8 + 1))) } elif not async { bl_put(h, PG_ORDER, j_ref(jl_push(h, bl_list(h, PG_ORDER), e * 8 + 1))) }
+            jm_load(h, w, e, href, async)
+            return 0
+        }
+        bl_ask(h, w, LD_SCRIPT, href, e * 8 + 1, dm_attr(h, e, h[K_charset]), 0, if dm_hasattr(h, e, h[K_crossorigin]) and js_str(h, bx_low(h, dm_attr(h, e, h[K_crossorigin]))) != "use-credentials" { 4 } else { 1 })
+        if parser and dm_hasattr(h, e, h[K_defer]) and not async { bl_put(h, PG_DEFER, j_ref(jl_push(h, bl_list(h, PG_DEFER), e * 8 + 1)))  return 0 }
+        if parser and not async { bl_put(h, PG_WAIT, e * 8 + 1)  return 2 }
+        if not async { bl_put(h, PG_ORDER, j_ref(jl_push(h, bl_list(h, PG_ORDER), e * 8 + 1))) }
+        return 0
+    }
+    if kind == 3 { jm_importmap(h, w, e, text, base)  return 0 }
+    if kind == 2 {
+        bl_hold(h, 1)
+        if not async and parser { bl_put(h, PG_DEFER, j_ref(jl_push(h, bl_list(h, PG_DEFER), e * 8 + 1))) }
+        jm_inline(h, w, e, text, base, async)
+        return 0
+    }
+    if parser and bl_pg(h, PG_SHEETS) != 0 {
+        bl_keep(h, e, text, h[(h[H_DOC] >> 3) + DN_URL], 1)
+        bl_put(h, PG_WAIT, e * 8 + 1)
+        return 2
+    }
+    bl_run(h, w, e, text, h[(h[H_DOC] >> 3) + DN_URL])
+    return 1
+}
+fn bl_keep(h: [i64], e: i64, text: i64, url: i64, kind: i64) {
+    let b = j_alloc(h, 4, T_VALS)
+    h[b + SX_TEXT] = text
+    h[b + SX_URL] = url
+    h[b + SX_KIND] = kind * 8
+    h[e + DN_MORE] = j_ref(b)
+}
+// Runs the text of a classic script element.
+fn bl_run(h: [i64], w: World, e: i64, text: i64, url: i64) {
+    let sp = h[H_SP]
+    let old = h[H_SCRIPT]
+    j_hold(h, old)
+    j_hold(h, text)
+    h[H_SCRIPT] = if bn_root(h, e, false) == h[H_DOC] >> 3 { e * 8 + 1 } else { NULL }
+    be_enter(w)
+    let sp2 = h[H_SP]
+    try { jr_script(h, w, text, url) } catch x { h[H_SP] = sp2  be_failed(h, w, x) }
+    h[H_SP] = sp2
+    h[H_SCRIPT] = old
+    be_leave(h, w)
+    h[H_SP] = sp
+}
+// A script that was asked for is there (text 0: it is not).
+fn bl_loaded(h: [i64], w: World, e: i64, text: i64, url: i64) {
+    bl_keep(h, e, text, url, if text == 0 { 5 } else { 1 })
+    if h[(h[H_PAGE] >> 3) + PG_WAIT] == e * 8 + 1 { bl_unheld(h, w)  return }
+    let d = bl_pg(h, PG_DEFER) >> 3
+    if d != 0 { if bn_tokenhas(h, d, e * 8 + 1) { return } }
+    let o = bl_pg(h, PG_ORDER) >> 3
+    if o != 0 { if bn_tokenhas(h, o, e * 8 + 1) {
+        while jl_len(h, o) > 0 {
+            let f = h[o + 2] >> 3
+            if h[f + DN_MORE] == 0 { return }
+            bl_cut(h, o, 0, 1)
+            bl_runloaded(h, w, f)
+        }
+        return
+    } }
+    bl_runloaded(h, w, e)
+}
+fn bl_runloaded(h: [i64], w: World, e: i64) {
+    let b = h[e + DN_MORE] >> 3
+    h[e + DN_MORE] = 0
+    let kind = h[b + SX_KIND] >> 3
+    if (kind & 3) == 2 { jm_run(h, w, e, h[b + SX_TEXT])  bl_hold(h, -1)  return }
+    if (kind & 4) != 0 { be_fire(h, w, e, h[K_error], false, false)  be_rest(h, w)  bl_hold(h, -1)  return }
+    let sp = h[H_SP]
+    j_hold(h, e * 8 + 1)
+    bl_run(h, w, e, h[b + SX_TEXT], h[b + SX_URL])
+    if h[b + SX_URL] != h[(h[H_DOC] >> 3) + DN_URL] {
+        be_fire(h, w, e, h[K_load], false, false)
+        be_rest(h, w)
+        bl_hold(h, -1)
+    }
+    h[H_SP] = sp
+}
+// The reader closed script e.
+fn bl_parserscript(h: [i64], w: World, e: i64) {
+    let sp = h[H_SP]
+    j_hold(h, e * 8 + 1)
+    be_rest(h, w)
+    let r = bl_script(h, w, e, true)
+    if r == 2 { bl_setbit(h, PB_HELD) }
+    h[H_SP] = sp
+}
+// Something the reader waited for came.
+fn bl_unheld(h: [i64], w: World) {
+    if not bl_bit(h, PB_HELD) { return }
+    let e = bl_pg(h, PG_WAIT) >> 3
+    if e != 0 {
+        if h[e + DN_MORE] == 0 or bl_pg(h, PG_SHEETS) != 0 { return }
+        bl_put(h, PG_WAIT, 0)
+        bl_runloaded(h, w, e)
+        // was it in the middle of document.write?
+        if not bl_goon(h, w) { return }
+    }
+    bl_clearbit(h, PB_HELD)
+}
+// Goes on with what document.write left; false when it stopped at another script.
+fn bl_goon(h: [i64], w: World) -> bool {
+    if h[(h[H_DOC] >> 3) + DN_PARSER] == 0 { return true }
+    let mut s = hr_written(h, w[WR])
+    while s != 0 {
+        bp_news(h, w)
+        if bl_script(h, w, s, true) == 2 { return false }
+        s = hr_written(h, w[WR])
+    }
+    bp_news(h, w)
+    return true
+}
+//web Document.write #0
+//web Document.writeln #1
+fn b_write(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let mut s = h[H_BASE]
+    let mut i = 0
+    while i < n { let v = jr_str(h, w, h[at + i])  s = js_join(h, s, v)  h[at + i] = s  i = i + 1 }
+    if bx_k(h, at) == 1 { s = js_join(h, s, js_letter(h, 10)) }
+    let d = h[at - 5] >> 3
+    if h[d + DN_KIND] != 0 { bx_error(h, at, "InvalidStateError", "Only HTML documents support write().") }
+    if d != h[H_DOC] >> 3 { return UNDEF }
+    if h[d + DN_PARSER] == 0 {
+        if not bl_bit(h, PB_READ) { return UNDEF }
+        bl_open(h, w)
+    }
+    let mut e = hr_insert(h, w[WR], s)
+    bp_news(h, w)
+    while e != 0 {
+        if bl_script(h, w, e, true) == 2 { bl_setbit(h, PB_HELD)  return UNDEF }
+        e = hr_written(h, w[WR])
+        bp_news(h, w)
+    }
+    return UNDEF
+}
+// document.open: everything goes, a new reader starts.
+fn bl_open(h: [i64], w: World) {
+    let d = h[H_DOC] >> 3
+    bn_replaceall(h, w, d, 0)
+    bl_start(h, w)
+    bl_clearbit(h, PB_READ | PB_READY | PB_LOADED | PB_LAST)
+    h[d + DN_STATE] = 0
+}
+//web Document.open
+fn b_docopen(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    if n > 2 { return bw_open(h, w, jr_str(h, w, h[at]), jr_str(h, w, h[at + 1])) }
+    let d = h[at - 5] >> 3
+    if h[d + DN_KIND] != 0 { bx_error(h, at, "InvalidStateError", "Only HTML documents support open().") }
+    if d == h[H_DOC] >> 3 and h[d + DN_PARSER] == 0 { bl_open(h, w) }
+    return h[at - 5]
+}
+//web Document.close
+fn b_docclose(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let d = h[at - 5] >> 3
+    if h[d + DN_KIND] != 0 { bx_error(h, at, "InvalidStateError", "Only HTML documents support close().") }
+    if d == h[H_DOC] >> 3 and h[d + DN_PARSER] != 0 and not bl_bit(h, PB_LAST) { hr_end(h, w[WR])  bl_setbit(h, PB_LAST) }
+    return UNDEF
+}
+//web get Document.currentScript
+fn b_currentScript(h: [i64], w: World, at: i64, n: i64) -> i64 { return if h[at - 5] == h[H_DOC] { h[H_SCRIPT] } else { NULL } }
+//web get Document.readyState
+fn b_readyState(h: [i64], w: World, at: i64, n: i64) -> i64 { let s = h[(h[at - 5] >> 3) + DN_STATE] >> 3  return js_text(h, if s == 0 { "loading" } elif s == 1 { "interactive" } else { "complete" }) }
+//web get HTMLScriptElement.async
+fn b_script_async(h: [i64], w: World, at: i64, n: i64) -> i64 { let e = h[at - 5] >> 3  return j_bool(dm_hasattr(h, e, h[K_async]) or (not dm_bit(h, e, DB_PARSED) and not bn_noforce(h, e))) }
+//web set HTMLScriptElement.async
+fn b_script_setasync(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let e = h[at - 5] >> 3
+    bn_setextra(h, e, EX_NOFORCE, 8)
+    if h[at] == TRUE { bh_setattr(h, w, e, h[K_async], h[H_BASE]) } else { bh_delattr(h, w, e, h[K_async]) }
+    return UNDEF
+}
+let EX_NOFORCE = 61    // script: async was set or taken away, so it is no longer async by itself
+fn bn_noforce(h: [i64], e: i64) -> bool { return bn_extra(h, e, EX_NOFORCE) != 0 }
+//web get HTMLScriptElement.text
+fn b_script_text(h: [i64], w: World, at: i64, n: i64) -> i64 { return bn_childtext(h, h[at - 5] >> 3) }
+//web set HTMLScriptElement.text
+fn b_script_settext(h: [i64], w: World, at: i64, n: i64) -> i64 { bn_settext(h, w, h[at - 5] >> 3, h[at])  return UNDEF }
+//web static HTMLScriptElement.supports
+fn b_script_supports(h: [i64], w: World, at: i64, n: i64) -> i64 { let s = js_str(h, h[at])  return j_bool(s == "classic" or s == "module" or s == "importmap") }
