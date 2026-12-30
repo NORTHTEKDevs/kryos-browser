@@ -1,5 +1,5 @@
 # Runs pages of web-platform-tests in the page engine without a window.
-#   python test/page/check.py [folder or file ...]     default: dom
+#   python test/page/check.py [folder or file ...]     default: dom; own/... are ours (test/page/own)
 # env: N processes at once (3), MS time per page (8000), STRESS=words cleans and checks the memory that often (lists only BROKEN pages), SHOW=1 every failure, SAVE=1 keep the result as known
 # A page counts by its tests. test/page/known.txt has the tests that fail and are known to; new ones make this fail.
 import concurrent.futures as cf, ctypes, json, os, pathlib, re, subprocess, sys, time
@@ -23,10 +23,10 @@ def put(p, s):
 def pages(args):
     out = []
     for a in args:
-        p = wpt / a
+        top = here if a.split("/")[0] == "own" else wpt; p = top / a
         fs = [p] if p.is_file() else sorted(q for q in p.rglob("*") if q.is_file())
         for f in fs:
-            r = f.relative_to(wpt).as_posix(); parts = r.split("/")
+            r = f.relative_to(top).as_posix(); parts = r.split("/")
             if any(x in ("resources", "support", "tools", "crashtests", "reftest") for x in parts[:-1]) or re.search(r"-ref\.|-manual\.|\.tentative|\.https|\.serviceworker|\.sharedworker|\.worker\.|\.headers$", r): continue
             if r.endswith((".any.js", ".window.js")):
                 t = f.read_text(encoding="utf8", errors="replace"); meta = re.findall(r"^// META: (\w+)=(.*)$", t, re.M)
@@ -48,7 +48,7 @@ def sub(t):
     return re.sub(r"\{\{(?:hosts|domains)\[(\w*)\](?:\[(\w*)\])?\}\}", lambda m: (m[2] or m[1]) + ".web-platform.test", t)
 def run(p):
     t0 = time.time()
-    try: r = subprocess.run([str(exe), f"{HOST}/{p}", str(MS) + (":" + STRESS if STRESS else ""), str(gen), str(wpt)], capture_output=True, timeout=MS / 1000 + 6, creationflags=0x4000)
+    try: r = subprocess.run([str(exe), f"{HOST}/{p}", str(MS) + (":" + STRESS if STRESS else ""), str(gen), str(wpt), str(here)], capture_output=True, timeout=MS / 1000 + 6, creationflags=0x4000)
     except subprocess.TimeoutExpired: return p, [], "hangs", [], time.time() - t0
     s = r.stdout.decode("utf8", "replace").replace("\r", ""); tests, state, other = [], "", []
     for l in s.split("\n"):
@@ -60,7 +60,7 @@ def run(p):
     if r.returncode: state = f"stopped {r.returncode} " + " ".join(r.stderr.decode("utf8", "replace").split())[:200]
     return p, tests, state, other, time.time() - t0
 def main():
-    put(gen / "resources/testharnessreport.js", REPORT)
+    put(gen / "resources/testharnessreport.js", REPORT); put(gen / "resources/testdriver-vendor.js", (here / "driver.js").read_text(encoding="utf8"))
     together(); todo = pages([a.rstrip("/") for a in sys.argv[1:]] or ["dom"]); full = os.environ.get("SHOW"); known = here / "known.txt"
     old = set(known.read_text(encoding="utf8").split("\n")) if known.exists() else set()
     good = total = 0; bad = []; lost = []; slow = []; t0 = time.time()
