@@ -167,6 +167,9 @@ let OP_GETTER = 166    // a object, b function, c 1 get 2 set [key]
 let OP_VAROBJ = 167    // block for names that evals may add
 let OP_THISSET = 168   // a: super() was called twice?
 let OP_PARENT = 169    // a: the constructor above this one
+let OP_FINDNAME = 170  // a: who has this name now [name]; for names in with and eval
+let OP_PUTNAME = 171   // a value, b who has it [name]
+let OP_TAKENAME = 172  // a, b who has it [name]
 
 // state of the translation: s
 let G_NEXT = 0       // next free register
@@ -382,7 +385,14 @@ fn g_seek(h: [i64], s: [i64], name: i64) -> i64 {
     while i != 0 {
         let b = i >> 3
         let kind = h[b + 3] >> 3
-        if kind == 1 or kind == 2 { return 1 }
+        if kind == 3 { i = h[b + 1]  continue }
+        if kind != 0 {
+            // this and its like are no properties of a with object
+            if not g_inner(h, name) { return 1 }
+            out = out + 1
+            i = h[b + 1]
+            continue
+        }
         let q = sh_find(h, h[b + 2] >> 3, name)
         if q >= 0 {
             s[40] = out
@@ -396,11 +406,22 @@ fn g_seek(h: [i64], s: [i64], name: i64) -> i64 {
     return 0
 }
 
+fn g_inner(h: [i64], name: i64) -> bool { return name == h[K_this] or name == h[K_newtarget] or name == h[K_ownfunction] }
+// Must the holder of this name be found before a value is worked out for it?
+fn g_moving(h: [i64], a: [i64], s: [i64], t: i64) -> bool {
+    if (a[t] & 127) != N_ID { return false }
+    if (a[t + 5] & 2) != 0 { return true }
+    let d = a[t + 4]
+    if d != 0 { return s[G_GOAL] == 2 and g_loose(a, s, d) }
+    return g_seek(h, s, a[t + 2]) == 1
+}
+
 // The value of a name. dst -1: any register. soft: no error when it does not exist.
 fn g_name(h: [i64], a: [i64], s: [i64], c: [i64], n: i64, dst: i64, soft: bool) -> i64 {
     let d = a[n + 4]
     let name = a[n + 2]
-    if d != 0 and (a[n + 5] & 2) == 0 and not g_loose(a, s, d) {
+    let inner = g_inner(h, name)
+    if d != 0 and ((a[n + 5] & 2) == 0 or inner) and not g_loose(a, s, d) {
         let p = a[d + 5]
         if p > 0 {
             if (a[d + 4] & DF_EARLY) != 0 and a[d + 3] != KD_VAR and ((a[n] >> 8) < (a[d] >> 8) or (a[a[d + 8] + 7] & SK_SWITCH) != 0) or (name == h[K_this] and (s[G_FLAGS] & FN_DERIVED) != 0) { g_pos(a, s, c, a[n] >> 8)  g_ek(c, OP_CHECK, p - 1, 0, 0, g_key(h, s, name)) }
@@ -415,7 +436,7 @@ fn g_name(h: [i64], a: [i64], s: [i64], c: [i64], n: i64, dst: i64, soft: bool) 
     }
     let to = if dst < 0 { g_tmp(s) } else { dst }
     g_pos(a, s, c, a[n] >> 8)
-    let w = if (a[n + 5] & 2) != 0 or d != 0 { 1 } else { g_seek(h, s, name) }
+    let w = if (a[n + 5] & 2) != 0 and not inner or d != 0 { 1 } else { g_seek(h, s, name) }
     let k = g_key(h, s, name)
     if w == 2 { g_ek(c, if s[42] == 2 { OP_GETIMP } else { OP_GETENV }, to, s[40], s[41], k)  return to }
     let bit = if soft { 1 } else { 0 }
@@ -731,7 +752,7 @@ fn g_un(h: [i64], a: [i64], s: [i64], c: [i64], n: i64, dst: i64) -> i64 {
     let t = a[n + 2]
     let x = a[n + 3]
     let k = a[x] & 127
-    if t == 45 and k == N_NUM { return g_loadv(h, s, c, j_num(0.0 - j_f64(a[x + 2])), dst) }
+    if t == 45 and k == N_NUM { return g_loadv(h, s, c, j_num(j_f64(a[x + 2]) * -1.0), dst) }
     if t == W_delete {
         let to = if dst < 0 { g_tmp(s) } else { dst }
         let mut y = x
@@ -891,7 +912,7 @@ fn g_call(h: [i64], a: [i64], s: [i64], c: [i64], n: i64, dst: i64, how: i64) ->
     s[0] = mark
     let to = if dst < 0 { g_tmp(s) } else { dst }
     g_reach(s, at + 15)
-    if how == 2 and a[n + 5] == 1 { g_ek(c, OP_EVAL, at, count, to, g_konst(h, s, s[G_INFO])) } else { g_e(c, if how == 0 { OP_NEW } else { OP_CALL }, at, count, to) }
+    if how == 2 and a[n + 5] == 1 { g_ek(c, OP_EVAL, at, count, to, g_konst(h, s, if s[46] != 0 { s[46] } else { s[G_INFO] })) } else { g_e(c, if how == 0 { OP_NEW } else { OP_CALL }, at, count, to) }
     return to
 }
 fn g_tpl(h: [i64], a: [i64], s: [i64], first: i64) -> i64 {
@@ -1073,8 +1094,12 @@ fn g_set(h: [i64], a: [i64], s: [i64], c: [i64], n: i64, dst: i64) -> i64 {
             if d != 0 and (a[t + 5] & 2) == 0 and a[d + 5] > 0 and not g_loose(a, s, d) and dst < 0 and g_direct(a, v) and a[d + 3] != KD_CONST and a[d + 3] != KD_IMPORT and a[d + 3] != KD_FNNAME and (a[d + 4] & DF_EARLY) == 0 {
                 return g_named(h, a, s, c, v, a[t + 2], a[d + 5] - 1)
             }
+            let moving = not g_calm(a, v) and g_moving(h, a, s, t)
+            let who = if moving { g_tmp(s) } else { 0 }
+            if moving { g_ek(c, OP_FINDNAME, who, 0, 0, g_key(h, s, a[t + 2])) }
             r = g_named(h, a, s, c, v, a[t + 2], dst)
             g_pos(a, s, c, a[n] >> 8)
+            if moving { g_ek(c, OP_PUTNAME, r, who, 0, g_key(h, s, a[t + 2]))  return g_give(s, c, mark, r, dst) }
             let m2 = s[0]
             g_store(h, a, s, c, t, r, false)
             s[0] = m2
@@ -1115,7 +1140,13 @@ fn g_set(h: [i64], a: [i64], s: [i64], c: [i64], n: i64, dst: i64) -> i64 {
     let mut o = 0
     let mut i = 0
     let mut th = 0
-    if k == N_ID {
+    let moving = g_moving(h, a, s, t)
+    if moving {
+        o = g_tmp(s)
+        g_pos(a, s, c, a[t] >> 8)
+        g_ek(c, OP_FINDNAME, o, 0, 0, g_key(h, s, a[t + 2]))
+        g_ek(c, OP_TAKENAME, to, o, 0, g_key(h, s, a[t + 2]))
+    } elif k == N_ID {
         let r = g_name(h, a, s, c, t, -1, false)
         if not logic and g_calm(a, v) and r != to {
             // a plain variable and a plain value: straight into it
@@ -1165,7 +1196,7 @@ fn g_set(h: [i64], a: [i64], s: [i64], c: [i64], n: i64, dst: i64) -> i64 {
         g_e(c, g_binop(op), to, to, r)
     }
     g_pos(a, s, c, a[t] >> 8)
-    if k == N_ID { g_store(h, a, s, c, t, to, false) } elif k == N_DOT { g_ek(c, OP_SETP, o, to, g_ic(s), g_key(h, s, a[t + 3])) } elif k == N_INDEX { g_e(c, OP_SETE, o, i, to) } elif k == N_PRIVATE { g_e(c, OP_SETPRIV, o, i, to) } else { g_ek(c, OP_SETSUPER, to, o, i, th) }
+    if moving { g_ek(c, OP_PUTNAME, to, o, 0, g_key(h, s, a[t + 2])) } elif k == N_ID { g_store(h, a, s, c, t, to, false) } elif k == N_DOT { g_ek(c, OP_SETP, o, to, g_ic(s), g_key(h, s, a[t + 3])) } elif k == N_INDEX { g_e(c, OP_SETE, o, i, to) } elif k == N_PRIVATE { g_e(c, OP_SETPRIV, o, i, to) } else { g_ek(c, OP_SETSUPER, to, o, i, th) }
     if skip >= 0 { g_aim(c, skip, len(c)) }
     s[0] = mark
     if dst < 0 { g_tmp(s)  return to }
@@ -1198,11 +1229,12 @@ fn g_update(h: [i64], a: [i64], s: [i64], c: [i64], n: i64, dst: i64, want: bool
         s[0] = mark
         return if dst < 0 { g_tmp(s) } else { dst }
     }
-    if k == N_ID and front {
-        let r = g_name(h, a, s, c, t, -1, false)
-        let d = a[t + 4]
-        g_pos(a, s, c, a[n] >> 8)
-        if d != 0 and (a[t + 5] & 2) == 0 and a[d + 5] == r + 1 and a[d + 3] != KD_CONST and a[d + 3] != KD_IMPORT and a[d + 3] != KD_FNNAME {
+    let moving = g_moving(h, a, s, t)
+    let d = if k == N_ID { a[t + 4] } else { 0 }
+    if d != 0 and front and not moving {
+        if a[d + 5] > 0 and a[d + 3] != KD_CONST and a[d + 3] != KD_IMPORT and a[d + 3] != KD_FNNAME and not g_loose(a, s, d) {
+            let r = g_name(h, a, s, c, t, -1, false)
+            g_pos(a, s, c, a[n] >> 8)
             g_e(c, op, r, r, 0)
             if dst < 0 or dst == r { return r }
             g_e(c, OP_MOV, dst, r, 0)
@@ -1213,7 +1245,12 @@ fn g_update(h: [i64], a: [i64], s: [i64], c: [i64], n: i64, dst: i64, want: bool
     let mut o = 0
     let mut i = 0
     let mut th = 0
-    if k == N_ID { g_name(h, a, s, c, t, to, false) } elif k == N_DOT {
+    if moving {
+        o = g_tmp(s)
+        g_pos(a, s, c, a[t] >> 8)
+        g_ek(c, OP_FINDNAME, o, 0, 0, g_key(h, s, a[t + 2]))
+        g_ek(c, OP_TAKENAME, to, o, 0, g_key(h, s, a[t + 2]))
+    } elif k == N_ID { g_name(h, a, s, c, t, to, false) } elif k == N_DOT {
         o = g_base(h, a, s, c, t, n)
         g_ek(c, OP_GETP, to, o, g_ic(s), g_key(h, s, a[t + 3]))
     } elif k == N_INDEX {
@@ -1241,7 +1278,7 @@ fn g_update(h: [i64], a: [i64], s: [i64], c: [i64], n: i64, dst: i64, want: bool
         g_e(c, OP_NUMERIC, to, to, 0)
         g_e(c, op, nw, to, 0)
     }
-    if k == N_ID { g_store(h, a, s, c, t, nw, false) } elif k == N_DOT { g_ek(c, OP_SETP, o, nw, g_ic(s), g_key(h, s, a[t + 3])) } elif k == N_INDEX { g_e(c, OP_SETE, o, i, nw) } elif k == N_PRIVATE { g_e(c, OP_SETPRIV, o, i, nw) } else { g_ek(c, OP_SETSUPER, nw, o, i, th) }
+    if moving { g_ek(c, OP_PUTNAME, nw, o, 0, g_key(h, s, a[t + 2])) } elif k == N_ID { g_store(h, a, s, c, t, nw, false) } elif k == N_DOT { g_ek(c, OP_SETP, o, nw, g_ic(s), g_key(h, s, a[t + 3])) } elif k == N_INDEX { g_e(c, OP_SETE, o, i, nw) } elif k == N_PRIVATE { g_e(c, OP_SETPRIV, o, i, nw) } else { g_ek(c, OP_SETSUPER, nw, o, i, th) }
     s[0] = mark
     if dst < 0 { g_tmp(s)  return to }
     g_e(c, OP_MOV, dst, to, 0)
@@ -2352,6 +2389,23 @@ fn g_function(h: [i64], a: [i64], s: [i64], c: [i64], t: i64, b: i64) {
         g_given(h, a, s, c, sc)
     } else {
         g_given(h, a, s, c, sc)
+        if (a[sc + 7] & SK_EVAL) != 0 and (fl & FN_STRICT) == 0 {
+            // an eval between the parameters must not declare one of them again
+            let info = g_info(h, s[G_INFO], 3)
+            let shape = h[info + 2] >> 3
+            d = a[sc + 4]
+            let mut k = 0
+            let mut args = (fl & FN_ARROW) != 0
+            while d != 0 or not args {
+                let name = if d == 0 { h[K_arguments] } else { a[d + 2] }
+                if name == h[K_arguments] { args = true }
+                if d == 0 or a[d + 3] == KD_PARAM or a[d + 3] == KD_IMPL and not g_inner(h, name) {
+                    if sh_find(h, shape, name) < 0 { sh_desc_add(h, h[shape + S_DESC] >> 3, name, 0)  k = k + 1  h[shape + S_COUNT] = k * 8 }
+                }
+                if d != 0 { d = a[d + 1] }
+            }
+            s[46] = j_ref(info)
+        }
         let mut i = 0
         p = a[b + 3]
         while p != 0 {
@@ -2367,6 +2421,7 @@ fn g_function(h: [i64], a: [i64], s: [i64], c: [i64], t: i64, b: i64) {
             p = a[p + 1]
         }
     }
+    s[46] = 0
     let inner = a[b + 5]
     if inner != 0 {
         g_open(h, a, s, c, inner)
