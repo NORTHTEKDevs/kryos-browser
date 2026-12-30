@@ -37,7 +37,7 @@ def same(case, got, want):
 
 # --- the script both run -----------------------------------------------------
 
-LOCALES = ["en-US"]
+LOCALES = ["en-US", "en-GB", "de-DE", "fr-FR", "es-ES", "it-IT", "pt-BR", "pt-PT", "nl-NL", "sv-SE", "da-DK", "nb-NO", "fi-FI", "pl-PL", "cs-CZ", "sk-SK", "hu-HU", "ro-RO", "el-GR", "tr-TR", "ru-RU", "uk-UA", "bg-BG", "hr-HR", "sr-RS", "sl-SI", "et-EE", "lv-LV", "lt-LT", "he-IL", "ar", "fa-IR", "hi-IN", "bn-BD", "th-TH", "vi-VN", "id-ID", "ms-MY", "ja-JP", "ko-KR", "zh-CN", "zh-TW"]
 CUR = "USD EUR GBP JPY CNY CAD AUD CHF INR KRW MXN BRL HKD NZD TWD ILS VND SEK NOK DKK PLN RUB TRY ZAR SGD THB PHP KWD BHD CLP ISK HUF XXX".split()
 UNITS = "acre bit byte celsius centimeter day degree fahrenheit fluid-ounce foot gallon gigabit gigabyte gram hectare hour inch kilobit kilobyte kilogram kilometer liter megabit megabyte meter microsecond mile mile-scandinavian milliliter millimeter millisecond minute month nanosecond ounce percent petabyte pound second stone terabit terabyte week yard year kilometer-per-hour mile-per-hour meter-per-second byte-per-second".split()
 ZONES = ["UTC", "America/New_York", "Europe/Berlin", "Europe/London", "Asia/Tokyo", "Asia/Kolkata", "America/Los_Angeles", "America/Chicago", "Australia/Sydney", "Pacific/Auckland", "Europe/Moscow", "America/Sao_Paulo", "+05:30", "Asia/Shanghai", "Europe/Paris", "America/Denver", "America/Anchorage", "Pacific/Honolulu", "Asia/Dubai", "Africa/Cairo"]
@@ -119,7 +119,7 @@ def script(seed, per):
     J = json.dumps
     for loc in LOCALES:
         l = J(loc)
-        share = 1 if loc == "en-US" else 6
+        share = 1 if loc == "en-US" else 12
         for _ in range(per // share):
             add("number", "new Intl.NumberFormat(%s, %s).format(%s)" % (l, J(numopts(R)), number(R)))
         for _ in range(per // share // 4):
@@ -152,6 +152,13 @@ def script(seed, per):
             for style in ["long", "short", "narrow"]:
                 for count in range(5):
                     add("list", "new Intl.ListFormat(%s, {type: '%s', style: '%s'}).format(%s)" % (l, kind, style, J([word(R) for _ in range(count)])))
+    for loc in LOCALES[1:]:
+        for _ in range(20):
+            a = word(R); b = word(R)
+            add("collate", "Math.sign(new Intl.Collator(%s).compare(%s, %s))" % (J(loc), J(a), J(b)))
+        for kind, codes in (("language", "en de fr es ja zh"), ("region", "US GB DE FR JP CN"), ("currency", "USD EUR JPY GBP CHF")):
+            for c in codes.split():
+                add("names", "new Intl.DisplayNames(%s, {type: '%s'}).of('%s')" % (J(loc), kind, c))
     for _ in range(per // 4):
         a = word(R); b = word(R)
         if R.random() < .5: b = a.swapcase()
