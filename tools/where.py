@@ -85,6 +85,12 @@ if not k.CreateProcessW(None, line, None, None, True, 1, None, None, C.byref(si)
 ps, ev, code = {}, EV(), 0
 def show(p, pid, t, what):
     print(f"== process {pid}: {what}"); st = [x for x in p.stack(t) if not re.match(r"(_ZN|_RN|std::|core::)", x)]
+    if len(st) < 3:  # outside of our code from the start: whatever looks like a return address
+        ctx(t, 0x100003); d = p.read(struct.unpack_from("<16Q", raw, off + 120)[4], 65536) or b""; st.append("on the stack:")
+        for (v,) in struct.iter_unpack("<Q", d[:len(d) // 8 * 8]):
+            if 4096 < v - p.base < p.size:
+                x = v - p.base; j = bisect.bisect(p.at, x) - 1; n = syms[bisect.bisect(keys, x + pref - 1) - 1][1]
+                if j >= 0 and x < struct.unpack_from("<III", p.pd, j * 12)[1] and n != st[-1]: st.append(n)
     print("\n".join("   " + x for x in st[:40])); sys.stdout.flush()
 while k.WaitForDebugEvent(C.byref(ev), 0xFFFFFFFF):
     u, go = bytes(ev.u), 0x10002; P = lambda i: struct.unpack_from("<Q", u, i)[0]
