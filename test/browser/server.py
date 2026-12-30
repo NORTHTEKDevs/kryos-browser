@@ -1,7 +1,35 @@
 """The sites the browser checks visit: a.localhost, b.localhost ... are different sites on one local server."""
-import http.server, json, pathlib, socketserver, threading, time, urllib.parse as up
+import base64, hashlib, http.server, json, pathlib, socket, socketserver, struct, threading, time, zlib, urllib.parse as up
 here = pathlib.Path(__file__).parent / "pages"
 types = {".html": "text/html; charset=utf-8", ".css": "text/css", ".js": "text/javascript", ".png": "image/png", ".svg": "image/svg+xml", ".json": "application/json", ".txt": "text/plain", ".woff2": "font/woff2", ".ttf": "font/ttf"}
+
+
+# --- WebSocket (RFC 6455), as a server must and, on demand, as it must not
+
+def ws_frame(op, data=b"", fin=True, rsv=0, mask=False, length=None):
+    n = len(data) if length is None else length
+    b = bytes([(128 if fin else 0) | rsv | op])
+    m = 128 if mask else 0
+    if n < 126: b += bytes([m | n])
+    elif n < 65536 and length is None: b += bytes([m | 126]) + struct.pack(">H", n)
+    else: b += bytes([m | 127]) + struct.pack(">Q", n)
+    if mask: return b + b"\0\0\0\0" + data
+    return b + data
+
+
+def ws_read(f):
+    """One frame from the client: (op, fin, data, masked); None at the end."""
+    h = f.read(2)
+    if len(h) < 2: return None
+    n = h[1] & 127
+    if n == 126: n = struct.unpack(">H", f.read(2))[0]
+    elif n == 127: n = struct.unpack(">Q", f.read(8))[0]
+    key = f.read(4) if h[1] & 128 else b"\0\0\0\0"
+    data = f.read(n)
+    if len(data) < n: return None
+    k = (key * (n // 4 + 1))[:n]
+    data = (int.from_bytes(data, "little") ^ int.from_bytes(k, "little")).to_bytes(n, "little")
+    return h[0] & 15, bool(h[0] & 128), data, bool(h[1] & 128)
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
@@ -18,6 +46,119 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.end_headers()
         if self.command != "HEAD": self.wfile.write(body)
 
+    def websocket(self, q):
+        mode = q.get("mode", "echo")
+        key = self.headers.get("Sec-WebSocket-Key", "")
+        accept = base64.b64encode(hashlib.sha1((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest()).decode()
+        offered = [x.strip() for x in (self.headers.get("Sec-WebSocket-Protocol") or "").split(",") if x.strip()]
+        self.close_connection = True
+        if mode == "refuse": return self.give("no", 403)
+        out = ["HTTP/1.1 101 Switching Protocols", "Upgrade: websocket", "Connection: Upgrade", "Sec-WebSocket-Accept: " + (accept if mode != "badaccept" else "AAAA" + accept[4:])]
+        if q.get("p"): out.append("Sec-WebSocket-Protocol: " + q["p"])
+        elif offered: out.append("Sec-WebSocket-Protocol: " + offered[-1])
+        zipped = mode == "deflate" and "permessage-deflate" in (self.headers.get("Sec-WebSocket-Extensions") or "")
+        if zipped: out.append("Sec-WebSocket-Extensions: permessage-deflate; server_no_context_takeover; client_no_context_takeover")
+        if q.get("setcookie"): out.append("Set-Cookie: " + q["setcookie"])
+        w = self.wfile
+        w.write(("\r\n".join(out) + "\r\n\r\n").encode())
+        send = lambda *a, **k: w.write(ws_frame(*a, **k))
+        closed = False
+        def close(code=1000, reason=b""):
+            nonlocal closed
+            if not closed: closed = True; send(8, struct.pack(">H", code) + reason)
+        try:
+            if mode == "hello": send(1, json.dumps({"cookie": self.headers.get("Cookie", ""), "origin": self.headers.get("Origin", ""), "protocols": offered, "path": self.path}).encode())
+            if mode == "frag":
+                send(1, b"frag", fin=False); send(9, b"between"); send(0, b"men", fin=False); send(9, b""); send(0, b"ted \xc3", fin=False); send(0, b"\xa9")
+            if mode == "masked": send(1, b"no", mask=True)
+            if mode == "badutf8": send(1, b"ok\xff")
+            if mode == "splitbad": send(1, b"\xc3", fin=False); send(0, b"\x28")
+            if mode == "huge": w.write(b"\x82\x7f" + b"\xff" * 8)
+            if mode == "big": w.write(ws_frame(2, length=100 << 20))
+            if mode == "badop": send(3, b"x")
+            if mode == "lonecont": send(0, b"x")
+            if mode == "longping": send(9, b"x" * 126)
+            if mode == "rsv": send(1, b"x", rsv=64)
+            if mode == "badclose": send(8, struct.pack(">H", 1005))
+            if mode == "close": close(3001, b"bye now")
+            if mode == "closeempty": send(8); closed = True
+            if mode == "drop": self.connection.shutdown(socket.SHUT_RDWR); return
+            if mode == "flood":
+                for i in range(int(q.get("n", 100))): send(2, struct.pack(">I", i) + b"x" * (int(q.get("size", 1000)) - 4))
+                close()
+            if mode == "deflate" and zipped:
+                c = zlib.compressobj(9, zlib.DEFLATED, -15)
+                send(1, (c.compress(b"packed " * 1000) + c.flush(zlib.Z_SYNC_FLUSH))[:-4], rsv=64)
+            part, kind = b"", 0
+            while True:
+                m = ws_read(self.rfile)
+                if m is None: break
+                op, fin, data, masked = m
+                with self.server.lock: self.server.frames.append((mode, op, len(data), masked, data[:200]))
+                if not masked: close(1002); break
+                if op == 8:
+                    if mode == "never": time.sleep(20); break
+                    if not closed: send(8, data[:2]); closed = True
+                    break
+                if op == 9: send(10, data); continue
+                if op == 10: send(1, b"pong " + data); continue
+                if op: kind, part = op, b""
+                part += data
+                if not fin: continue
+                if mode == "sink": send(1, str(len(part)).encode()); continue
+                if part == b"close me": close(4000, b"asked to"); continue
+                if mode != "never": send(kind, part)
+        except OSError: return
+        try: self.connection.shutdown(socket.SHUT_WR); self.rfile.read(65536)
+        except OSError: pass
+
+    def events(self, q):
+        """An event stream. mode=plain: the pieces given in turn; again: tells the Last-Event-ID."""
+        mode = q.get("mode", "plain")
+        last = self.headers.get("Last-Event-ID", "").encode("latin1").decode("utf-8", "replace")
+        with self.server.lock: n = self.server.counts[q.get("k", mode)] = self.server.counts.get(q.get("k", mode), 0) + 1
+        origin = self.headers.get("Origin")
+        more = []
+        if q.get("cors"): more = [("Access-Control-Allow-Origin", origin or "*")] + ([("Access-Control-Allow-Credentials", "true")] if q["cors"] == "2" else [])
+        self.close_connection = True
+        if mode == "status": return self.give("data: x\n\n", int(q["s"]), "text/event-stream")
+        self.send_response(200)
+        self.send_header("Content-Type", q.get("ct", "text/event-stream"))
+        self.send_header("Connection", "close")
+        for k, v in more: self.send_header(k, v)
+        self.end_headers()
+        def put(b): self.wfile.write(b); self.wfile.flush()
+        try:
+            if mode == "plain":
+                # a mark at the start, all three line ends, pieces cut in the middle of names, of CR LF and of letters
+                for b in [b"\xef\xbb", b"\xbfda", b"ta: one\r", b"\n\r\n", b"data:two\rdata:  lines\r\r", b": remark\nevent: own\ndata: \xc3", b"\xa9\nid: 7\n\n", b"data\n\n", b"id: 8\n\ndata: after\nnonsense: x\n\n", b"retry: 100\nretry: 5x\ndata: unfinished"]:
+                    put(b); time.sleep(0.02)
+            elif mode == "again":
+                if n == 1: put(b"retry: 50\nid: \xc3\xa9 1\ndata: first\n\n")
+                elif n == 2: put(("data: " + last + "|" + self.headers.get("Accept", "") + "\n\n").encode())
+                else: put(b"data: third\n\n"); time.sleep(20)
+            elif mode == "hold":
+                put(("data: " + self.headers.get("Cookie", "none") + "\n\n").encode()); time.sleep(20)
+        except OSError: return
+
+    def pieces(self, q):
+        """A chunked body: n pieces, ms apart. mode=flood: for ever, counted; hold: one and silence."""
+        mode = q.get("mode", "n")
+        self.send_response(200); self.send_header("Content-Type", q.get("ct", "text/plain")); self.send_header("Transfer-Encoding", "chunked"); self.end_headers()
+        def put(b): self.wfile.write(b"%x\r\n" % len(b) + b + b"\r\n"); self.wfile.flush()
+        try:
+            if mode == "n":
+                for i in range(int(q.get("n", 3))):
+                    put(b"piece %d;" % i); time.sleep(int(q.get("ms", 100)) / 1000)
+            elif mode == "hold": put(b"one"); time.sleep(20)
+            else:
+                k = q.get("k", "f")
+                while True:
+                    put(b"z" * 65536)
+                    with self.server.lock: self.server.counts[k] = self.server.counts.get(k, 0) + 65536
+            self.wfile.write(b"0\r\n\r\n")
+        except OSError: self.close_connection = True
+
     def do(self):
         n = int(self.headers.get("Content-Length") or 0)
         self.body = self.rfile.read(n)
@@ -26,6 +167,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
         with self.server.lock: self.server.log.append((host, self.command, self.path, dict(self.headers.items()), self.body))
         origin = self.headers.get("Origin")
         cors = [("Access-Control-Allow-Origin", origin or "*"), ("Access-Control-Allow-Credentials", "true"), ("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE"), ("Access-Control-Allow-Headers", "content-type, x-own")] if q.get("cors") else []
+        if p == "/ws": return self.websocket(q)
+        if p == "/sse": return self.events(q)
+        if p == "/pieces": return self.pieces(q)
+        if p == "/count": return self.give(str(self.server.counts.get(q["k"], 0)), type_="text/plain", more=cors)
         if p == "/echo":       # what came, as a page or as JSON
             d = {"method": self.command, "host": host, "cookie": self.headers.get("Cookie", ""), "type": self.headers.get("Content-Type", ""), "body": self.body.decode("utf-8", "replace"), "query": u.query, "origin": origin or "", "referer": self.headers.get("Referer", "")}
             if q.get("json"): return self.give(json.dumps(d), type_="application/json", more=cors)
@@ -64,7 +209,7 @@ class Server(http.server.ThreadingHTTPServer):
 
 def start(port=0):
     s = Server(("127.0.0.1", port), Handler)
-    s.lock = threading.Lock(); s.log = []; s.mem = {}
+    s.lock = threading.Lock(); s.log = []; s.mem = {}; s.counts = {}; s.frames = []
     threading.Thread(target=s.serve_forever, daemon=True).start()
     return s
 

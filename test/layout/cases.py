@@ -370,6 +370,25 @@ for c in ["1px solid", "5px solid", "3px double", "10px solid", "0 none"]:
 # --- large pages -----------------------------------------------------------------
 NAV = '<nav style="display:flex;gap:16px;padding:8px 16px;border-bottom:1px solid;align-items:center"><b>Site</b>' + "".join(f"<a href=#>{w.title()}</a>" for w in WORDS[:6]) + '<input placeholder="Search" style="margin-left:auto"><button>Go</button></nav>'
 
+# --- boxes placed in inline boxes ------------------------------------------------
+IN = "span,a{position:relative}i{position:absolute;width:10px;height:10px;background:red}b{position:absolute;background:#9cf}"
+for where in ["left:0;top:0", "right:0;top:0", "right:-5px;bottom:-5px", "left:50%;top:100%", "left:0;right:0;top:0;bottom:0;width:auto;height:auto", "", "top:-4px", "left:-6px", "width:100%;height:100%;left:0;top:0"]:
+    add("inabs", f'<div>some <span>words<i style="{where}"></i></span> after</div><div>some <span><i style="{where}"></i></span> after</div>', IN)
+    add("inabs", f'<p>some <a style="padding:2px 6px;border:1px solid">link<i style="{where}"></i></a> after</p><p>{words(9, 3)} <span>{words(12, 4)}<i style="{where}"></i></span> {words(5, 5)}</p>', IN + "body{width:300px}")
+    add("inabs", f'<table border=1><tr><td height=80><span>x<i style="{where}"></i></span><td style="vertical-align:bottom">a <span><i style="{where}"></i>b</span></table>', IN)
+for al in ["left", "center", "right"]:
+    add("inabs", f'<div style="text-align:{al}">words <span>in<b style="left:0;top:100%">menu entry</b></span></div><div style="text-align:{al}">words <span><b style="top:3px">menu</b></span></div>', IN)
+add("inabs", '<div style="display:flex;height:60px;align-items:center"><div>a <span>b<i style="right:-8px;top:-8px"></i></span></div><button>c <span>d<i style="right:0;top:0"></i></span></button></div>', IN)
+add("inabs", '<span>outer <span style="left:5px;top:5px">inner<i style="right:0;bottom:0"></i></span><i style="left:0;top:0"></i></span>', IN)
+add("inabs", '<div>x <span>y <em style="display:inline-block;padding:4px">z<i style="right:0;top:0"></i></em></span></div>', IN)
+add("inabs", '<div>x <span style="position:static">y<i style="right:0;top:0"></i></span></div><div style="position:relative">x <span style="position:static">y<i style="right:0;top:0"></i></span></div>', IN)
+add("inabs", '<ul><li><a>one<b style="left:0;top:20px;width:120px">under it</b></a></li><li style="display:inline"><a>two<b style="left:0;top:20px;width:120px">under it</b></a></li></ul>', IN)
+add("inabs", '<div style="columns:2">' + words(20, 8) + ' <span>word<i style="right:0;top:0"></i></span> ' + words(20, 9) + '</div>', IN)
+add("inabs", '<div dir=rtl>x <span>y<i style="left:0;top:0"></i></span> z <span>w<i style="right:0;top:0"></i></span></div>', IN)
+add("inabs", '<div style="overflow:auto;width:100px;height:40px">a <span>b<b style="left:0;top:50px;width:150px;height:30px"></b></span></div>', IN)
+for d in ["inline-block", "inline-flex", "inline-grid", "inline", "inline-table"]:
+    add("inabs", f'<div style="display:flex"><span style="display:{d};float:left">{words(3, 2)}</span><span style="display:{d}">x</span></div><div style="display:grid"><em style="display:{d}">{words(3, 2)}</em></div>', "em{margin:4px}")
+
 def page(name, body, css="", quirks=False):
     head = "" if quirks else "<!DOCTYPE html>"
     CASES[f"page-{name}"] = f"{head}<style>body{{margin:0;font:14px Arial}}{css}</style><body>{body}"

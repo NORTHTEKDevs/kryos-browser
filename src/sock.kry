@@ -1,0 +1,793 @@
+// WebSocket connections (RFC 6455), a thread each, apart from the workers that load pages. The host
+// says where to and with which cookies; the thread does the handshake, the frames and the closing.
+// Threads share only a block of numbers and raw memory named in the messages. Prefix sk_.
+use raw
+use url
+use net
+use http
+use stash
+use tls
+use cert
+use bcsp
+use std::ffi::{open, sym, call0, call1, call2, call3, call4, read_i8, read_i64, write_i8, write_i64}
+use agent
+
+extern {
+    fn kryos_net_resolve(host: i64, host_len: i64, out: i64, max: i64) -> i64
+}
+
+let SK_MOST = 64              // connections in all
+let SK_PER_SITE = 30          // of the pages of one origin
+let SK_MESSAGE = 67108864     // the largest message taken
+let SK_WINDOW = 4194304       // bytes handed to a page that has not seen them, before reading stops
+let SK_HANDSHAKE = 30000
+let SK_CLOSING = 10000        // the longest a close handshake may take
+// the shared block: the channel back, the event of the host, SetEvent; then 4 words per slot
+let SK_BACK = 0
+let SK_EVENT = 8
+let SK_SET = 16
+let SK_SLOTS = 64
+let SK_SLOT = 32              // stop (the id that must end), acked bytes, channel of orders, event to wake it
+
+let SKB: [i64] = [0]          // the shared block, host side
+let SKS: [i64] = []           // per slot: 1 its thread runs, 2 it is busy
+
+// orders: 1 open, 2 send, 3 close, 9 end the thread
+// news: 1 open, 2 message, 3 sent, 4 closed
+struct News { slot: i64, id: i64, kind: i64, a: i64, b: i64, c: i64, ptr: i64, size: i64, one: str, two: str, list: [str] }
+
+@capabilities(all)
+fn sk_begin() {
+    if SKB[0] != 0 { return }
+    let s = alloc(SK_SLOTS + 64 * SK_SLOT)
+    let mut i = 0
+    while i < SK_SLOTS + 64 * SK_SLOT { write_i64(s + i, 0)  i = i + 8 }
+    let k = open("kernel32.dll")
+    write_i64(s + SK_BACK, chan())
+    write_i64(s + SK_EVENT, call4(sym(k, "CreateEventA"), 0, 0, 0, 0))
+    write_i64(s + SK_SET, sym(k, "SetEvent"))
+    SKB[0] = s
+    i = 0
+    while i < SK_MOST { push(SKS, 0)  i = i + 1 }
+}
+@capabilities(all)
+fn sk_event() -> i64 { return if SKB[0] == 0 { 0 } else { read_i64(SKB[0] + SK_EVENT) } }
+fn sk_at(s: i64, slot: i64) -> i64 { return s + SK_SLOTS + slot * SK_SLOT }
+@capabilities(all)
+fn sk_order(slot: i64, b: [i64]) {
+    let at = sk_at(SKB[0], slot)
+    pk_post(read_i64(at + 16), b)
+    call1(read_i64(SKB[0] + SK_SET), read_i64(at + 24))
+}
+// Starts a connection in a free slot, or -1. address: "" to ask the system. reach: may go to private addresses.
+@capabilities(all)
+fn sk_open(id: i64, url: str, origin: str, protocols: str, cookie: str, mapped: str, reach: bool) -> i64 {
+    sk_begin()
+    let mut slot = -1
+    let mut i = 0
+    while i < SK_MOST { if SKS[i] < 2 { slot = i  if SKS[i] == 1 { break } }  i = i + 1 }
+    if slot < 0 { return -1 }
+    let at = sk_at(SKB[0], slot)
+    if SKS[slot] == 0 {
+        write_i64(at + 16, chan())
+        // an event that resets by hand, as sockets signal it
+        write_i64(at + 24, call4(sym(open("kernel32.dll"), "CreateEventA"), 0, 1, 0, 0))
+        let shared_ = SKB[0]
+        spawn sk_thread(shared_, slot)
+    }
+    SKS[slot] = 2
+    write_i64(at, 0)
+    write_i64(at + 8, 0)
+    let b: [i64] = []
+    pk_int(b, 1)
+    pk_int(b, id)
+    pk_str(b, url)
+    pk_str(b, origin)
+    pk_str(b, protocols)
+    pk_str(b, cookie)
+    pk_str(b, mapped)
+    pk_int(b, if reach { 1 } else { 0 })
+    sk_order(slot, b)
+    return slot
+}
+// The raw block p (size n) is the thread's from now on.
+@capabilities(all)
+fn sk_send(slot: i64, id: i64, op: i64, p: i64, n: i64) {
+    let b: [i64] = []
+    pk_int(b, 2)
+    pk_int(b, id)
+    pk_int(b, op)
+    pk_int(b, p)
+    pk_int(b, n)
+    sk_order(slot, b)
+}
+// code 0: none. now: the page is gone, do not wait for the other side.
+@capabilities(all)
+fn sk_close(slot: i64, id: i64, code: i64, reason: str, now: bool) {
+    let b: [i64] = []
+    pk_int(b, 3)
+    pk_int(b, id)
+    pk_int(b, code)
+    pk_str(b, reason)
+    pk_int(b, if now { 1 } else { 0 })
+    if now { write_i64(sk_at(SKB[0], slot), id) }
+    sk_order(slot, b)
+}
+@capabilities(all)
+fn sk_ack(slot: i64, n: i64) {
+    let at = sk_at(SKB[0], slot)
+    write_i64(at + 8, read_i64(at + 8) + n)
+    call1(read_i64(SKB[0] + SK_SET), read_i64(at + 24))
+}
+// All news that is there. A closed connection frees its slot.
+@capabilities(all)
+fn sk_news() -> [News] {
+    let mut out: [News] = []
+    if SKB[0] == 0 { return out }
+    let back = read_i64(SKB[0] + SK_BACK)
+    while chan_try_recv(back) == 1 {
+        let r = rd_new(chan_last_recv())
+        let slot = rd_int(r)
+        let id = rd_int(r)
+        let kind = rd_int(r)
+        let a = rd_int(r)
+        let b = rd_int(r)
+        let c = rd_int(r)
+        let p = rd_int(r)
+        let size = rd_int(r)
+        let one = rd_str(r)
+        let two = rd_str(r)
+        let list = rd_list(r)
+        rd_end(r)
+        if kind == 4 { SKS[slot] = 1 }
+        push(out, News { slot: slot, id: id, kind: kind, a: a, b: b, c: c, ptr: p, size: size, one: one, two: two, list: list })
+    }
+    return out
+}
+// Ends every connection and thread.
+@capabilities(all)
+fn sk_end() {
+    if SKB[0] == 0 { return }
+    let mut i = 0
+    while i < SK_MOST {
+        if SKS[i] > 0 {
+            let at = sk_at(SKB[0], i)
+            write_i64(at, -1)
+            let b: [i64] = []
+            pk_int(b, 9)
+            pk_int(b, 0)
+            sk_order(i, b)
+            SKS[i] = 0
+        }
+        i = i + 1
+    }
+}
+
+// --- the thread ------------------------------------------------------------------------------
+
+struct Conn {
+    s: i64, slot: i64, id: i64, tls: bool, fd: i64, zip: bool,
+    send_close: bool, got_close: bool, now: bool, dead: bool, failed: bool,
+    code: i64, reason: str, closing: i64,
+    queued: i64, written: i64, delivered: i64,
+    op: i64, packed: bool,
+    calls: [i64]
+}
+
+@capabilities(all)
+fn sk_say(c: [Conn], kind: i64, a: i64, b: i64, cc: i64, p: i64, size: i64, one: str, two: str, list: [str]) {
+    let m: [i64] = []
+    pk_int(m, c[0].slot)
+    pk_int(m, c[0].id)
+    pk_int(m, kind)
+    pk_int(m, a)
+    pk_int(m, b)
+    pk_int(m, cc)
+    pk_int(m, p)
+    pk_int(m, size)
+    pk_str(m, one)
+    pk_str(m, two)
+    pk_list(m, list)
+    pk_post(read_i64(c[0].s + SK_BACK), m)
+    call1(read_i64(c[0].s + SK_SET), read_i64(c[0].s + SK_EVENT))
+}
+
+@capabilities(all)
+fn sk_stopped(c: [Conn]) -> bool { let v = read_i64(sk_at(c[0].s, c[0].slot))  return v == c[0].id or v == -1 }
+
+@capabilities(all)
+fn sk_thread(s: i64, slot: i64) {
+    let ws = open("ws2_32.dll")
+    let k = open("kernel32.dll")
+    let jobs = read_i64(sk_at(s, slot) + 16)
+    let wake = read_i64(sk_at(s, slot) + 24)
+    let mut trust: [Trust] = []
+    loop {
+        let r = rd_new(recv(jobs))
+        let kind = rd_int(r)
+        let id = rd_int(r)
+        if kind == 9 { rd_end(r)  break }
+        // orders for a connection that has ended already
+        if kind != 1 { sk_drop_order(r, kind)  continue }
+        let url = rd_str(r)
+        let origin = rd_str(r)
+        let protocols = rd_str(r)
+        let cookie = rd_str(r)
+        let mapped = rd_str(r)
+        let reach = rd_int(r) == 1
+        rd_end(r)
+        let c = [Conn { s: s, slot: slot, id: id, tls: starts_with(url, "wss:"), fd: -1, zip: false, send_close: false, got_close: false, now: false, dead: false, failed: false, code: 1006, reason: "", closing: 0, queued: 0, written: 0, delivered: 0, op: 0, packed: false, calls: tn_calls() }]
+        let line: [Line] = []
+        let inb = sk_buf()
+        let out = sk_buf()
+        if sk_connect(c, line, trust, url, mapped, reach) {
+            if sk_shake(c, line, inb, out, url, origin, protocols, cookie) { sk_run(c, line, jobs, wake, inb, out, ws, k) }
+        }
+        if c[0].tls { if len(line) > 0 { tls_close(line) } } elif c[0].fd != -1 { call1(c[0].calls[W_CLOSE], c[0].fd) }
+        sk_free(inb)
+        sk_free(out)
+        let clean = c[0].send_close and c[0].got_close and not c[0].failed
+        let none_: [str] = []
+        sk_say(c, 4, if c[0].got_close and not c[0].failed { c[0].code } else { 1006 }, if clean { 1 } else { 0 }, if clean { 0 } else { 1 }, 0, 0, if c[0].failed { "" } else { c[0].reason }, "", none_)
+    }
+}
+@capabilities(all)
+fn sk_drop_order(r: [i64], kind: i64) {
+    if kind == 2 { let op = rd_int(r)  let p = rd_int(r)  let n = rd_int(r)  st_free(p, n) }
+    rd_end(r)
+}
+
+// --- growing raw buffers: [address, room, start, end] ------------------------------------------
+
+fn sk_buf() -> [i64] { return [0, 0, 0, 0] }
+@capabilities(all)
+fn sk_free(b: [i64]) { st_free(b[0], b[1])  b[0] = 0  b[1] = 0  b[2] = 0  b[3] = 0 }
+// Room for n more bytes behind the end; gives where they go.
+@capabilities(all)
+fn sk_room(b: [i64], n: i64) -> i64 {
+    if b[3] + n > b[1] {
+        let used = b[3] - b[2]
+        if used + n <= b[1] and b[2] > b[1] / 2 {
+            st_copy(b[0], b[0] + b[2], used)
+        } else {
+            let room = max(used + n, max(32768, b[1] * 2))
+            let p = st_alloc(room)
+            st_copy(p, b[0] + b[2], used)
+            st_free(b[0], b[1])
+            b[0] = p
+            b[1] = room
+        }
+        b[2] = 0
+        b[3] = used
+    }
+    return b[0] + b[3]
+}
+// An emptied big buffer is given back.
+@capabilities(all)
+fn sk_shrink(b: [i64]) { if b[2] == b[3] { b[2] = 0  b[3] = 0  if b[1] > 1048576 { sk_free(b) } } }
+@capabilities(all)
+fn sk_text(b: [i64], s: str) {
+    let n = len(s)
+    let p = sk_room(b, n)
+    st_copy(p, str_to_ptr(s), n)
+    b[3] = b[3] + n
+}
+
+// --- connecting --------------------------------------------------------------------------------
+
+// The addresses of host, 16 bytes each. Names under localhost are this computer.
+@capabilities(all)
+fn sk_resolve(host: str) -> [i64] {
+    let out: [i64] = []
+    if host == "localhost" or ends_with(host, ".localhost") {
+        let here = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 127, 0, 0, 1]
+        for x in here { push(out, x) }
+        return out
+    }
+    let a = alloc(256)
+    let n = kryos_net_resolve(str_to_ptr(host), len(host), a, 8)
+    let mut i = 0
+    while i < n * 16 and i < 128 { push(out, ptr_byte_at(a, i) & 255)  i = i + 1 }
+    free_bytes(a, 256)
+    return out
+}
+@capabilities(all)
+fn sk_connect(c: [Conn], line: [Line], trust: [Trust], url: str, mapped: str, reach: bool) -> bool {
+    let u = url_parse(url, "")
+    if not u.ok { return false }
+    let host = if starts_with(u.host, "[") { substr(u.host, 1, len(u.host) - 1) } else { u.host }
+    let port = if u.port >= 0 { u.port } elif c[0].tls { 443 } else { 80 }
+    let addrs = sk_resolve(if len(mapped) > 0 { mapped } else { host })
+    if len(addrs) < 16 { return false }
+    let mut private = false
+    let mut i = 0
+    while i + 16 <= len(addrs) {
+        let one: [i64] = []
+        let mut k = 0
+        while k < 16 { push(one, addrs[i + k])  k = k + 1 }
+        if hp_private_addr(one) { private = true }
+        i = i + 16
+    }
+    // an entry of net_map stands for a public site
+    if len(mapped) > 0 { private = false }
+    if private and not reach { return false }
+    if sk_stopped(c) { return false }
+    if c[0].tls {
+        if len(trust) == 0 { push(trust, nx_trust()) }
+        let usual = tls_limits()
+        let t = tls_open_limited(host, port, trust[0], [], TlsLimits { connect: usual.connect, handshake: usual.handshake, read: usual.read, stop: sk_at(c[0].s, c[0].slot), stop_id: c[0].id })
+        if not t[0].open { return false }
+        push(line, t[0])
+        c[0].fd = t[0].fd
+        return true
+    }
+    let raw = alloc(16)
+    let poll = alloc(16)
+    let until = raw_ms() + 15000
+    i = 0
+    while i + 16 <= len(addrs) and c[0].fd == -1 and not sk_stopped(c) {
+        let mut k = 0
+        while k < 16 { ptr_set_byte(raw, k, addrs[i + k])  k = k + 1 }
+        let fd = tn_start(c[0].calls, raw, 0, port)
+        i = i + 16
+        if fd == -1 { continue }
+        while raw_ms() < until and not sk_stopped(c) {
+            write_i64(poll, fd)
+            write_i64(poll + 8, 16)
+            if tn_int(call3(c[0].calls[W_POLL], poll, 1, 100)) == 0 { continue }
+            let got = (read_i64(poll + 8) >> 16) & 65535
+            if (got & 7) == 0 and (got & 16) != 0 { c[0].fd = fd }
+            break
+        }
+        if c[0].fd != fd { call1(c[0].calls[W_CLOSE], fd) }
+    }
+    free_bytes(raw, 16)
+    free_bytes(poll, 16)
+    return c[0].fd != -1
+}
+
+// --- bytes in and out --------------------------------------------------------------------------
+
+// Reads what has arrived into b: the count, 0 when nothing is there, -1 at the end.
+@capabilities(all)
+fn sk_take(c: [Conn], line: [Line], b: [i64]) -> i64 {
+    if c[0].tls {
+        let ready = tls_ready(line)
+        if ready < 0 { return -1 }
+        if ready == 0 { return 0 }
+        let n = min(ready, 65536)
+        let p = sk_room(b, n)
+        let got = tls_read_raw(line, p, n)
+        if got <= 0 { return -1 }
+        b[3] = b[3] + got
+        return got
+    }
+    let p = sk_room(b, 65536)
+    let got = tn_int(call4(c[0].calls[W_RECV], c[0].fd, p, 65536, 0))
+    if got > 0 { b[3] = b[3] + got  return got }
+    if got == 0 { return -1 }
+    return if tn_int(call0(c[0].calls[W_ERROR])) == 10035 { 0 } else { -1 }
+}
+// Writes from the front of b; 1 it moved, 0 nothing could, -1 broken.
+@capabilities(all)
+fn sk_give(c: [Conn], line: [Line], b: [i64]) -> i64 {
+    let left = b[3] - b[2]
+    if left <= 0 { return 0 }
+    if c[0].tls {
+        let n = min(left, 16384)
+        if not tls_write(line, st_bytes(b[0] + b[2], n)) { return -1 }
+        b[2] = b[2] + n
+        c[0].written = c[0].written + n
+        return 1
+    }
+    let k = tn_int(call4(c[0].calls[W_SEND], c[0].fd, b[0] + b[2], min(left, 262144), 0))
+    if k > 0 { b[2] = b[2] + k  c[0].written = c[0].written + k  return 1 }
+    return if tn_int(call0(c[0].calls[W_ERROR])) == 10035 { 0 } else { -1 }
+}
+// Sleeps until the socket has something (read), takes more (write), an order comes or ms pass.
+@capabilities(all)
+fn sk_wait(c: [Conn], wake: i64, ev: i64, ws: i64, k: i64, read: bool, write: bool, ms: i64) {
+    let mask = (if read { 33 } else { 0 }) | (if write { 2 } else { 0 })
+    call3(sym(ws, "WSAEventSelect"), c[0].fd, ev, mask)
+    let h = alloc(16)
+    write_i64(h, ev)
+    write_i64(h + 8, wake)
+    call4(sym(k, "WaitForMultipleObjects"), 2, h, 0, ms)
+    free_bytes(h, 16)
+    call1(sym(k, "ResetEvent"), ev)
+    call1(sym(k, "ResetEvent"), wake)
+}
+
+// --- the handshake -----------------------------------------------------------------------------
+
+fn sk_sha1(data: [i64]) -> [i64] {
+    let b: [i64] = []
+    for x in data { push(b, x) }
+    let bits = len(b) * 8
+    push(b, 128)
+    while len(b) % 64 != 56 { push(b, 0) }
+    let mut i = 56
+    while i >= 0 { push(b, (bits >> i) & 255)  i = i - 8 }
+    let h = [0x67452301, 0xEFCDAB89, 0x98BADCFE, 0x10325476, 0xC3D2E1F0]
+    let m = 4294967295
+    let mut at = 0
+    while at < len(b) {
+        let w: [i64] = []
+        i = 0
+        while i < 16 { push(w, (b[at + i * 4] << 24) | (b[at + i * 4 + 1] << 16) | (b[at + i * 4 + 2] << 8) | b[at + i * 4 + 3])  i = i + 1 }
+        while i < 80 { let x = w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]  push(w, ((x << 1) | (x >> 31)) & m)  i = i + 1 }
+        let mut a = h[0]
+        let mut bb = h[1]
+        let mut c = h[2]
+        let mut d = h[3]
+        let mut e = h[4]
+        i = 0
+        while i < 80 {
+            let f = if i < 20 { (bb & c) | ((bb ^ m) & d) } elif i < 40 { bb ^ c ^ d } elif i < 60 { (bb & c) | (bb & d) | (c & d) } else { bb ^ c ^ d }
+            let kk = if i < 20 { 0x5A827999 } elif i < 40 { 0x6ED9EBA1 } elif i < 60 { 0x8F1BBCDC } else { 0xCA62C1D6 }
+            let t = ((((a << 5) | (a >> 27)) & m) + f + e + kk + w[i]) & m
+            e = d
+            d = c
+            c = ((bb << 30) | (bb >> 2)) & m
+            bb = a
+            a = t
+            i = i + 1
+        }
+        h[0] = (h[0] + a) & m
+        h[1] = (h[1] + bb) & m
+        h[2] = (h[2] + c) & m
+        h[3] = (h[3] + d) & m
+        h[4] = (h[4] + e) & m
+        at = at + 64
+    }
+    let out: [i64] = []
+    for x in h { push(out, (x >> 24) & 255)  push(out, (x >> 16) & 255)  push(out, (x >> 8) & 255)  push(out, x & 255) }
+    return out
+}
+@capabilities(all)
+fn sk_accept(key: str) -> str {
+    let s = key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+    let p = str_to_ptr(s)
+    let d: [i64] = []
+    let mut i = 0
+    while i < len(s) { push(d, ptr_byte_at(p, i) & 255)  i = i + 1 }
+    return sk_base(sk_sha1(d))
+}
+// base64 with the padding the handshake wants
+fn sk_base(b: [i64]) -> str {
+    let mut s = cy_base(b)
+    while len(s) % 4 != 0 { s = s + "=" }
+    return s
+}
+@capabilities(all)
+fn sk_shake(c: [Conn], line: [Line], inb: [i64], out: [i64], url: str, origin: str, protocols: str, cookie: str) -> bool {
+    let u = url_parse(url, "")
+    let key = sk_base(net_random(16))
+    let target = url_pathname(u) + (if u.hasq { "?" + u.query } else { "" })
+    let mut pairs = ["Host", url_hostport(u), "Connection", "Upgrade", "Upgrade", "websocket", "Sec-WebSocket-Version", "13", "Sec-WebSocket-Key", key, "Origin", origin, "User-Agent", "Mozilla/" + UA_VERSION, "Accept-Language", "en-US,en;q=0.9", "Cache-Control", "no-cache", "Pragma", "no-cache", "Sec-WebSocket-Extensions", "permessage-deflate; client_no_context_takeover; server_no_context_takeover"]
+    if len(protocols) > 0 { push(pairs, "Sec-WebSocket-Protocol")  push(pairs, protocols) }
+    if len(cookie) > 0 { push(pairs, "Cookie")  push(pairs, cookie) }
+    sk_text(out, hp_request("GET", target, pairs))
+    let until = raw_ms() + SK_HANDSHAKE
+    let acc: [i64] = []
+    let mut end = -1
+    while end < 0 {
+        if sk_stopped(c) or raw_ms() >= until or len(acc) > 65536 { return false }
+        if sk_give(c, line, out) < 0 { return false }
+        let got = sk_take(c, line, inb)
+        if got > 0 {
+            let was = len(acc)
+            let mut i = was
+            while i < inb[3] - inb[2] { push(acc, read_i8(inb[0] + inb[2] + i) & 255)  i = i + 1 }
+            end = hp_head_end(acc, max(0, was - 3))
+        } elif got < 0 { return false }
+        else { sleep(2) }
+    }
+    out[2] = 0
+    out[3] = 0
+    c[0].written = 0
+    let h = hp_head(acc, end)
+    if not h.ok or h.status != 101 { return false }
+    inb[2] = inb[2] + end
+    if hp_lower(hp_get(h.names, h.values, "upgrade")) != "websocket" or not hp_token(hp_lower(hp_get(h.names, h.values, "connection")), "upgrade") { return false }
+    if hp_get(h.names, h.values, "sec-websocket-accept") != sk_accept(key) { return false }
+    let chosen = hp_get(h.names, h.values, "sec-websocket-protocol")
+    if len(protocols) > 0 {
+        let mut found = false
+        for p in split(protocols, ", ") { if p == chosen { found = true } }
+        if not found { return false }
+    } elif len(chosen) > 0 { return false }
+    let ext = hp_get(h.names, h.values, "sec-websocket-extensions")
+    if len(ext) > 0 {
+        // only what was offered: each message by itself
+        let parts = split(hp_lower(ext), ";")
+        if hp_trim(parts[0]) != "permessage-deflate" or contains(ext, ",") { return false }
+        let mut own = false
+        let mut i = 1
+        while i < len(parts) {
+            let p = hp_trim(parts[i])
+            if p == "server_no_context_takeover" { own = true }
+            elif p != "client_no_context_takeover" and not starts_with(p, "server_max_window_bits") { return false }
+            i = i + 1
+        }
+        if not own { return false }
+        c[0].zip = true
+    }
+    let cookies: [str] = []
+    let mut i = 0
+    while i < len(h.names) { if hp_lower(h.names[i]) == "set-cookie" { push(cookies, h.values[i]) }  i = i + 1 }
+    sk_say(c, 1, 0, 0, 0, 0, 0, chosen, ext, cookies)
+    return true
+}
+
+// --- frames ------------------------------------------------------------------------------------
+
+// Queues a frame with n bytes from p, masked.
+@capabilities(all)
+fn sk_frame(c: [Conn], out: [i64], op: i64, p: i64, n: i64) {
+    let q = sk_room(out, n + 14)
+    write_i8(q, 128 | op)
+    let mut at = 2
+    if n < 126 { write_i8(q + 1, 128 | n) }
+    elif n < 65536 {
+        write_i8(q + 1, 254)
+        write_i8(q + 2, n >> 8)
+        write_i8(q + 3, n & 255)
+        at = 4
+    } else {
+        write_i8(q + 1, 255)
+        let mut i = 0
+        while i < 8 { write_i8(q + 2 + i, (n >> (56 - i * 8)) & 255)  i = i + 1 }
+        at = 10
+    }
+    let r = net_random(4)
+    let mask = r[0] | (r[1] << 8) | (r[2] << 16) | (r[3] << 24)
+    let wide = mask | (mask << 32)
+    let mut i = 0
+    while i < 4 { write_i8(q + at + i, r[i])  i = i + 1 }
+    at = at + 4
+    i = 0
+    while i + 8 <= n { write_i64(q + at + i, read_i64(p + i) ^ wide)  i = i + 8 }
+    while i < n { write_i8(q + at + i, (read_i8(p + i) & 255) ^ r[i & 3])  i = i + 1 }
+    out[3] = out[3] + at + n
+}
+@capabilities(all)
+fn sk_frame_close(c: [Conn], out: [i64], code: i64, reason: str) {
+    let n = if code == 0 { 0 } else { 2 + len(reason) }
+    let p = st_alloc(n)
+    if code != 0 {
+        write_i8(p, code >> 8)
+        write_i8(p + 1, code & 255)
+        st_copy(p + 2, str_to_ptr(reason), len(reason))
+    }
+    sk_frame(c, out, 8, p, n)
+    st_free(p, n)
+    c[0].send_close = true
+}
+// The other side broke the rules: say so and be done.
+@capabilities(all)
+fn sk_fail(c: [Conn], out: [i64], code: i64) {
+    if not c[0].send_close { sk_frame_close(c, out, code, "") }
+    c[0].failed = true
+    c[0].dead = true
+}
+@capabilities(all)
+fn sk_utf8(p: i64, n: i64) -> bool {
+    let mut i = 0
+    while i < n {
+        if i + 8 <= n { if (read_i64(p + i) & -9187201950435737472) == 0 { i = i + 8  continue } }
+        let a = read_i8(p + i) & 255
+        if a < 128 { i = i + 1  continue }
+        let mut more = 0
+        let mut low = 128
+        let mut high = 191
+        if a >= 194 and a <= 223 { more = 1 }
+        elif a >= 224 and a <= 239 { more = 2  if a == 224 { low = 160 }  if a == 237 { high = 159 } }
+        elif a >= 240 and a <= 244 { more = 3  if a == 240 { low = 144 }  if a == 244 { high = 143 } }
+        else { return false }
+        if i + more >= n { return false }
+        let mut k = 1
+        while k <= more {
+            let x = read_i8(p + i + k) & 255
+            if x < low or x > high { return false }
+            low = 128
+            high = 191
+            k = k + 1
+        }
+        i = i + more + 1
+    }
+    return true
+}
+// A whole message is in `msg`: unpacked if need be, checked, and handed to the host.
+@capabilities(all)
+fn sk_message(c: [Conn], out: [i64], msg: [i64]) {
+    let mut n = msg[3]
+    let mut p = 0
+    if c[0].packed {
+        let b = st_bytes(msg[0], n)
+        let tail = [0, 0, 255, 255, 3, 0]
+        for x in tail { push(b, x) }
+        let u = hp_blow(b, 0, n * 4 + 1024, SK_MESSAGE)
+        if not u.ok { sk_fail(c, out, if u.big { 1009 } else { 1007 })  return }
+        n = len(u.data)
+        p = st_of_bytes(u.data)
+    } else {
+        p = st_alloc(n)
+        st_copy(p, msg[0], n)
+    }
+    msg[3] = 0
+    if msg[1] > 1048576 { sk_free(msg) }
+    if c[0].op == 1 and not sk_utf8(p, n) { st_free(p, n)  sk_fail(c, out, 1007)  return }
+    let none_: [str] = []
+    sk_say(c, 2, c[0].op, 0, 0, p, n, "", "", none_)
+    c[0].delivered = c[0].delivered + n
+}
+// Takes the frames that are whole out of inb.
+@capabilities(all)
+fn sk_frames(c: [Conn], inb: [i64], out: [i64], msg: [i64]) {
+    while not c[0].dead and not c[0].got_close {
+        let have = inb[3] - inb[2]
+        if have < 2 { return }
+        let q = inb[0] + inb[2]
+        let a = read_i8(q) & 255
+        let b = read_i8(q + 1) & 255
+        let op = a & 15
+        let fin = (a & 128) != 0
+        let packed = (a & 64) != 0
+        let mut n = b & 127
+        let mut at = 2
+        if (a & 48) != 0 or (b & 128) != 0 or packed and (not c[0].zip or op != 1 and op != 2) { sk_fail(c, out, 1002)  return }
+        if n == 126 {
+            if have < 4 { return }
+            n = ((read_i8(q + 2) & 255) << 8) | (read_i8(q + 3) & 255)
+            at = 4
+        } elif n == 127 {
+            if have < 10 { return }
+            n = 0
+            let mut i = 0
+            while i < 8 {
+                if n > 1099511627776 { sk_fail(c, out, 1009)  return }
+                n = (n << 8) | (read_i8(q + 2 + i) & 255)
+                i = i + 1
+            }
+            at = 10
+        }
+        if op >= 8 {
+            if not fin or n > 125 or op > 10 { sk_fail(c, out, 1002)  return }
+        } else {
+            // a message starts with 1 or 2 and goes on with 0
+            if op > 2 or op == 0 and c[0].op == 0 or op != 0 and c[0].op != 0 { sk_fail(c, out, 1002)  return }
+            if n > SK_MESSAGE or msg[3] + n > SK_MESSAGE { sk_fail(c, out, 1009)  return }
+        }
+        if have < at + n {
+            // room for all of it at once, so that it is not copied again and again
+            if n > 65536 { let x = sk_room(inb, at + n - have) }
+            return
+        }
+        let body = q + at
+        if op < 8 {
+            if op != 0 { c[0].op = op  c[0].packed = packed }
+            let to = sk_room(msg, n)
+            st_copy(to, body, n)
+            msg[3] = msg[3] + n
+            inb[2] = inb[2] + at + n
+            if fin {
+                // what comes after the close is of no use
+                if not c[0].got_close { sk_message(c, out, msg) }
+                msg[3] = 0
+                c[0].op = 0
+            }
+        } elif op == 9 {
+            if not c[0].send_close and out[3] - out[2] < 1048576 { sk_frame(c, out, 10, body, n) }
+            inb[2] = inb[2] + at + n
+        } elif op == 10 {
+            inb[2] = inb[2] + at + n
+        } else {
+            let mut code = 1005
+            let mut reason = ""
+            if n == 1 { sk_fail(c, out, 1002)  return }
+            if n >= 2 {
+                code = ((read_i8(body) & 255) << 8) | (read_i8(body + 1) & 255)
+                if code < 1000 or code >= 5000 or code == 1004 or code == 1005 or code == 1006 or code >= 1015 and code < 3000 { sk_fail(c, out, 1002)  return }
+                if not sk_utf8(body + 2, n - 2) { sk_fail(c, out, 1007)  return }
+                if n > 2 { reason = buf_to_str(body + 2, n - 2) }
+            }
+            inb[2] = inb[2] + at + n
+            c[0].got_close = true
+            c[0].code = code
+            c[0].reason = reason
+            if not c[0].send_close { sk_frame_close(c, out, if code == 1005 { 0 } else { code }, "") }
+            // the server closes first; it has a moment for that
+            c[0].closing = raw_ms() + 2000
+            return
+        }
+    }
+}
+
+// The open connection, until it is over.
+@capabilities(all)
+fn sk_run(c: [Conn], line: [Line], jobs: i64, wake: i64, inb: [i64], out: [i64], ws: i64, k: i64) {
+    let ev = call4(sym(k, "CreateEventA"), 0, 1, 0, 0)
+    let msg = sk_buf()
+    let marks: [i64] = []      // where in the stream each message of the page ends, and its size
+    let mut first = 0
+    let mut eof = false
+    loop {
+        let mut moved = false
+        while chan_try_recv(jobs) == 1 {
+            let p = chan_last_recv()
+            let r = rd_new(p)
+            let kind = rd_int(r)
+            let id = rd_int(r)
+            if kind == 9 {
+                // to be read again by the thread's own loop
+                rd_end(r)
+                let b: [i64] = []
+                pk_int(b, 9)
+                pk_int(b, 0)
+                pk_post(jobs, b)
+                c[0].dead = true
+                break
+            }
+            if id != c[0].id { sk_drop_order(r, kind)  continue }
+            if kind == 2 {
+                let op = rd_int(r)
+                let data = rd_int(r)
+                let n = rd_int(r)
+                if not c[0].send_close {
+                    sk_frame(c, out, op, data, n)
+                    c[0].queued = c[0].written + out[3] - out[2]
+                    push(marks, c[0].queued)
+                    push(marks, n)
+                }
+                st_free(data, n)
+                rd_end(r)
+            } elif kind == 3 {
+                let code = rd_int(r)
+                let reason = rd_str(r)
+                let now = rd_int(r) == 1
+                rd_end(r)
+                if not c[0].send_close { sk_frame_close(c, out, code, reason)  c[0].closing = raw_ms() + SK_CLOSING }
+                if now { c[0].now = true }
+            } else { rd_end(r) }
+            moved = true
+        }
+        let g = sk_give(c, line, out)
+        if g < 0 { eof = true }
+        if g > 0 { moved = true }
+        let mut sent = 0
+        while first < len(marks) { if c[0].written < marks[first] { break }  sent = sent + marks[first + 1]  first = first + 2 }
+        if first > 0 and first == len(marks) { while len(marks) > 0 { pop(marks) }  first = 0 }
+        if sent > 0 { let none_: [str] = []  sk_say(c, 3, sent, 0, 0, 0, 0, "", "", none_) }
+        sk_shrink(out)
+        // a page that is behind is not read for
+        let open_ = c[0].delivered - read_i64(sk_at(c[0].s, c[0].slot) + 8) <= SK_WINDOW or c[0].send_close
+        if open_ and not eof and not c[0].dead {
+            let mut got = sk_take(c, line, inb)
+            let mut turns = 0
+            while got > 0 and turns < 16 {
+                moved = true
+                sk_frames(c, inb, out, msg)
+                turns = turns + 1
+                if c[0].dead or c[0].delivered - read_i64(sk_at(c[0].s, c[0].slot) + 8) > SK_WINDOW { break }
+                got = sk_take(c, line, inb)
+            }
+            sk_frames(c, inb, out, msg)
+            if got < 0 { eof = true }
+            sk_shrink(inb)
+        }
+        if c[0].dead or c[0].now {
+            // one try for what is still to be said
+            let x = sk_give(c, line, out)
+            break
+        }
+        if sk_stopped(c) or eof { break }
+        if c[0].closing != 0 and raw_ms() >= c[0].closing { break }
+        if not moved {
+            let ms = if c[0].closing != 0 { max(1, c[0].closing - raw_ms()) } else { 10000 }
+            sk_wait(c, wake, ev, ws, k, open_, out[3] > out[2], ms)
+        }
+    }
+    sk_free(msg)
+    call1(sym(k, "CloseHandle"), ev)
+}
