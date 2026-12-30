@@ -263,7 +263,7 @@ class Web:
         for n in self.order:
             x = self.D[n].get("x", {}); e = x.get("Exposed", "Window"); e = e if isinstance(e, list) else [e]
             if not {"*", "Worker", "DedicatedWorker"} & set(e): a = x.get("LegacyWindowAlias", []); l += [n] + (a if isinstance(a, list) else [a])
-        keep = {"self", "name", "location", "navigator", "onerror", "onlanguagechange", "onoffline", "ononline", "onrejectionhandled", "onunhandledrejection"}
+        keep = {"self", "name", "location", "navigator", "onmessage", "onmessageerror", "onerror", "onlanguagechange", "onoffline", "ononline", "onrejectionhandled", "onunhandledrejection"}
         for n in ["Window"] + [i for i in self.D["Window"]["i"] if i not in ("WindowOrWorkerGlobalScope", "AnimationFrameProvider")]:
             l += [m["n"] for m in self.D[n]["m"] if m["k"] in ("attr", "op") and m.get("n") and m["n"] not in keep]
         return list(dict.fromkeys(l))
