@@ -1,11 +1,413 @@
-// Lists of plain numbers in shared memory. Stands in until the real part is there.
+// Bytes in script memory: buffers, typed arrays, views. The built-in functions are in
+// jtbuffer.kry, jtarray.kry and jtcodec.kry.
+//
+// Data block (T_RAW): [head, 1 when detached, bytes packed 8 to a word, lowest first]
+//   "d" below is the place of the first data word, so byte p is in h[d + (p >> 3)].
+// Buffer object:  JAB_DATA ref of the block or 0, JAB_LEN, JAB_MAX (-1: fixed), JAB_FLAGS
+// Typed array:    JTA_KIND, JTA_OFF, JTA_LEN (-1: follows the buffer), JTA_DATA, JTA_BUF
+//   JTA_DATA is the block of a fixed buffer. 0: the buffer can change size, so every
+//   access asks the buffer. Detaching marks the block itself, which every view sees.
+// Data view:      JDV_BUF, JDV_OFF, JDV_LEN (-1: follows the buffer)
+// Numbers in own fields are kept as n * 8.
+use std::bits::{f64_to_bits, f64_from_bits}
 use js
+use jsk
 use jval
+use jprop
+use jrun
+use jnum
+use jbig
 use jworld
-fn jt_len(h: [i64], o: i64) -> i64 { return 0 }
-fn jt_itlen(h: [i64], o: i64) -> i64 { return 0 }
-fn jt_read(h: [i64], o: i64, i: i64) -> i64 { return UNDEF }
-fn jt_write(h: [i64], w: World, o: i64, i: i64, v: i64) { return }
-fn jt_numeric(h: [i64], w: World, key: i64) -> bool { return false }
-fn jt_moves(h: [i64], o: i64) -> bool { return false }
+
+let JAB_DATA = 6
+let JAB_LEN = 7
+let JAB_MAX = 8
+let JAB_FLAGS = 9
+let JAB_SHARED = 1
+let JAB_DETACHED = 2
+let JTA_KIND = 6
+let JTA_OFF = 7
+let JTA_LEN = 8
+let JTA_DATA = 9
+let JTA_BUF = 10
+let JDV_BUF = 6
+let JDV_OFF = 7
+let JDV_LEN = 8
+
+// kinds
+let JT_I8 = 1
+let JT_U8 = 2
+let JT_U8C = 3
+let JT_I16 = 4
+let JT_U16 = 5
+let JT_I32 = 6
+let JT_U32 = 7
+let JT_F16 = 8
+let JT_F32 = 9
+let JT_F64 = 10
+let JT_I64 = 11
+let JT_U64 = 12
+// log2 of the element size of kind k in bits 4k .. 4k + 3
+let JT_SHIFTS = 900642328608768
+// largest buffer in bytes (256 MiB)
+let JT_MOST = 268435456
+// largest declared maximum of a resizable buffer
+let JT_MOSTMAX = 4294967296
+
+fn jt_shift(kind: i64) -> i64 { return (JT_SHIFTS >> (kind * 4)) & 15 }
+fn jt_name(kind: i64) -> str {
+    match kind {
+        1 => "Int8Array", 2 => "Uint8Array", 3 => "Uint8ClampedArray", 4 => "Int16Array", 5 => "Uint16Array",
+        6 => "Int32Array", 7 => "Uint32Array", 8 => "Float16Array", 9 => "Float32Array", 10 => "Float64Array",
+        11 => "BigInt64Array", 12 => "BigUint64Array", _ => "TypedArray",
+    }
+}
+
+// --- blocks ------------------------------------------------------------------
+
+// A new data block for n bytes, all zero; gives d. RangeError when too large.
+fn jt_block(h: [i64], n: i64, room: i64) -> i64 {
+    if n < 0 or n > JT_MOST { jr_range(h, "Array buffer allocation failed") }
+    let words = 2 + (max(n, min(room, JT_MOST)) + 7) / 8
+    if words + h[H_LIVE] > h[H_MOST] { jr_range(h, "Array buffer allocation failed") }
+    let mut a = 0
+    try { a = j_alloc(h, words, T_RAW) } catch e {
+        if e != "memory" { throw e }
+        jr_range(h, "Array buffer allocation failed")
+    }
+    return a + 2
+}
+fn jt_getbyte(h: [i64], d: i64, p: i64) -> i64 { return (h[d + (p >> 3)] >> ((p & 7) * 8)) & 255 }
+fn jt_putbyte(h: [i64], d: i64, p: i64, b: i64) {
+    let k = d + (p >> 3)
+    let s = (p & 7) * 8
+    h[k] = (h[k] & ~(255 << s)) | ((b & 255) << s)
+}
+// n bytes from (s, sp) to (d, dp); the two may overlap.
+fn jt_copy(h: [i64], d: i64, dp: i64, s: i64, sp: i64, n: i64) {
+    if n <= 0 or (d == s and dp == sp) { return }
+    if d == s and dp > sp and dp < sp + n {
+        let mut i = n
+        if ((dp ^ sp) & 7) == 0 {
+            while i > 0 and ((dp + i) & 7) != 0 { i = i - 1  jt_putbyte(h, d, dp + i, jt_getbyte(h, s, sp + i)) }
+            while i >= 8 { i = i - 8  h[d + ((dp + i) >> 3)] = h[s + ((sp + i) >> 3)] }
+        }
+        while i > 0 { i = i - 1  jt_putbyte(h, d, dp + i, jt_getbyte(h, s, sp + i)) }
+        return
+    }
+    let mut i = 0
+    while i < n and ((dp + i) & 7) != 0 { jt_putbyte(h, d, dp + i, jt_getbyte(h, s, sp + i))  i = i + 1 }
+    let r = ((sp + i) & 7) * 8
+    let mut to = d + ((dp + i) >> 3)
+    let mut from = s + ((sp + i) >> 3)
+    if r == 0 {
+        while i + 8 <= n { h[to] = h[from]  to = to + 1  from = from + 1  i = i + 8 }
+    } else {
+        let keep = (1 << (64 - r)) - 1
+        while i + 8 <= n {
+            h[to] = ((h[from] >> r) & keep) | (h[from + 1] << (64 - r))
+            to = to + 1
+            from = from + 1
+            i = i + 8
+        }
+    }
+    while i < n { jt_putbyte(h, d, dp + i, jt_getbyte(h, s, sp + i))  i = i + 1 }
+}
+fn jt_zero(h: [i64], d: i64, p: i64, end: i64) {
+    let mut i = p
+    while i < end and (i & 7) != 0 { jt_putbyte(h, d, i, 0)  i = i + 1 }
+    while i + 8 <= end { h[d + (i >> 3)] = 0  i = i + 8 }
+    while i < end { jt_putbyte(h, d, i, 0)  i = i + 1 }
+}
+
+// --- elements ----------------------------------------------------------------
+
+// The stored bits of the element of kind `kind` at byte p (a multiple of its size).
+fn jt_load(h: [i64], d: i64, p: i64) -> i64 { return h[d + (p >> 3)] >> ((p & 7) * 8) }
+fn jt_store(h: [i64], d: i64, kind: i64, p: i64, bits: i64) {
+    let s = jt_shift(kind)
+    let k = d + (p >> 3)
+    if s == 3 { h[k] = bits  return }
+    let m = (1 << (8 << s)) - 1
+    let at = (p & 7) * 8
+    h[k] = (h[k] & ~(m << at)) | ((bits & m) << at)
+}
+// The script value of stored bits. Big numbers are new blocks.
+fn jt_value_of(h: [i64], kind: i64, bits: i64) -> i64 {
+    match kind {
+        1 => { return j_int((bits << 56) >> 56) }
+        2 => { return j_int(bits & 255) }
+        3 => { return j_int(bits & 255) }
+        4 => { return j_int((bits << 48) >> 48) }
+        5 => { return j_int(bits & 65535) }
+        6 => { return j_int(bits) }
+        7 => { return j_numi(bits & 4294967295) }
+        8 => { return j_num(jt_from16(bits & 65535)) }
+        9 => { return j_num(jt_from32(bits & 4294967295)) }
+        10 => { return j_num(f64_from_bits(bits)) }
+        11 => { return bi_of_i64(h, bits) }
+        _ => { return bi_of_u64(h, bits) }
+    }
+    return 8
+}
+// The bits to store for a value that is already a number (big number for kinds 11, 12).
+fn jt_bits_of(h: [i64], kind: i64, v: i64) -> i64 {
+    if kind >= 11 { return bi_to_i64(h, v) }
+    if (v >> 49) == -1 and kind <= 7 {
+        let x = (v << 32) >> 32
+        if kind == 3 { return max(0, min(255, x)) }
+        return x
+    }
+    let f = j_f64(v)
+    match kind {
+        3 => { return jt_clamp(f) }
+        8 => { return jt_to16(f) }
+        9 => { return jt_to32(f) }
+        10 => { if f != f { return 9221120237041090560 }  return f64_to_bits(f) }
+        _ => { return j_wrap(f) }
+    }
+    return 0
+}
+fn jt_clamp(f: f64) -> i64 {
+    if not (f > 0.0) { return 0 }
+    if f >= 255.0 { return 255 }
+    let i = f as i64
+    let r = f - (i as f64)
+    if r > 0.5 or (r == 0.5 and (i & 1) == 1) { return i + 1 }
+    return i
+}
+fn jt_to32(f: f64) -> i64 {
+    if f != f { return 2143289344 }
+    let b = f64_to_bits(jn_fround(f))
+    let sign = if b < 0 { 2147483648 } else { 0 }
+    let a = b & 9223372036854775807
+    if a == 0 { return sign }
+    let e = (a >> 52) - 1023
+    if e >= 1024 { return sign | 2139095040 }
+    if e >= -126 { return sign | ((e + 127) << 23) | ((a & 4503599627370495) >> 29) }
+    return sign | (jn_scalbn(f64_from_bits(a), 149) as i64)
+}
+fn jt_from32(x: i64) -> f64 {
+    let e = (x >> 23) & 255
+    let m = x & 8388607
+    let mut v = 0.0
+    if e == 255 { v = if m != 0 { jn_nan() } else { jn_inf() } } elif e == 0 { v = (m as f64) * jn_pow2(-149) } else { v = f64_from_bits(((e + 896) << 52) | (m << 29)) }
+    return if (x >> 31) != 0 { v * -1.0 } else { v }
+}
+fn jt_to16(f: f64) -> i64 {
+    if f != f { return 32256 }
+    let b = f64_to_bits(jn_f16round(f))
+    let sign = if b < 0 { 32768 } else { 0 }
+    let a = b & 9223372036854775807
+    if a == 0 { return sign }
+    let e = (a >> 52) - 1023
+    if e >= 1024 { return sign | 31744 }
+    if e >= -14 { return sign | ((e + 15) << 10) | ((a & 4503599627370495) >> 42) }
+    return sign | (jn_scalbn(f64_from_bits(a), 24) as i64)
+}
+fn jt_from16(x: i64) -> f64 {
+    let e = (x >> 10) & 31
+    let m = x & 1023
+    let mut v = 0.0
+    if e == 31 { v = if m != 0 { jn_nan() } else { jn_inf() } } elif e == 0 { v = (m as f64) * jn_pow2(-24) } else { v = f64_from_bits(((e + 1008) << 52) | (m << 42)) }
+    return if (x >> 15) != 0 { v * -1.0 } else { v }
+}
+
+// ToBigInt
+fn jt_tobigint(h: [i64], w: World, v: i64) -> i64 {
+    let p = jr_prim(h, w, v, 1)
+    if j_isbig(p) { return p }
+    if p == TRUE { return big_ofint(h, 1) }
+    if p == FALSE { return big_ofint(h, 0) }
+    if j_isstr(p) {
+        let b = big_parse(h, p)
+        if b == UNDEF { jr_err(h, E_SYNTAX, "Cannot convert " + js_str(h, p) + " to a BigInt") }
+        return b
+    }
+    return jr_type(h, "Cannot convert " + jr_show(h, p) + " to a BigInt")
+}
+// ToNumber or ToBigInt, what an element of this kind takes.
+fn jt_convert(h: [i64], w: World, kind: i64, v: i64) -> i64 {
+    if kind >= 11 { if j_isbig(v) { return v }  return jt_tobigint(h, w, v) }
+    if (v >> 49) != 0 { return v }
+    return jr_num(h, w, v)
+}
+
+// --- what the rest of the engine asks ----------------------------------------
+
+// Elements the typed array o has now; -1 when its buffer is detached or too short.
+fn jt_curlen(h: [i64], o: i64) -> i64 {
+    let n = h[o + JTA_LEN] >> 3
+    let q = h[o + JTA_DATA]
+    if q != 0 { if h[(q >> 3) + 1] == 0 { return n }  return -1 }
+    let b = h[o + JTA_BUF] >> 3
+    if ((h[b + JAB_FLAGS] >> 3) & JAB_DETACHED) != 0 { return -1 }
+    let have = h[b + JAB_LEN] >> 3
+    let off = h[o + JTA_OFF] >> 3
+    if off > have { return -1 }
+    let s = jt_shift(h[o + JTA_KIND] >> 3)
+    if n < 0 { return (have - off) >> s }
+    if off + (n << s) > have { return -1 }
+    return n
+}
+// d of the buffer of typed array o, plus the view's offset is in JTA_OFF. Only when jt_curlen >= 0.
+fn jt_data(h: [i64], o: i64) -> i64 { return (h[(h[o + JTA_BUF] >> 3) + JAB_DATA] >> 3) + 2 }
+fn jt_len(h: [i64], o: i64) -> i64 { return max(0, jt_curlen(h, o)) }
+// For walking: a detached or shrunk buffer is an error.
+fn jt_itlen(h: [i64], o: i64) -> i64 {
+    let n = jt_curlen(h, o)
+    if n < 0 { jr_type(h, "Cannot perform %ArrayIteratorPrototype%.next on a detached ArrayBuffer") }
+    return n
+}
+fn jt_read(h: [i64], o: i64, i: i64) -> i64 {
+    let q = h[o + JTA_DATA]
+    if q != 0 {
+        let a = q >> 3
+        if h[a + 1] != 0 or i < 0 or i >= (h[o + JTA_LEN] >> 3) { return UNDEF }
+        let kind = h[o + JTA_KIND] >> 3
+        let p = (h[o + JTA_OFF] >> 3) + (i << jt_shift(kind))
+        return jt_value_of(h, kind, jt_load(h, a + 2, p))
+    }
+    if i < 0 or i >= jt_curlen(h, o) { return UNDEF }
+    let kind = h[o + JTA_KIND] >> 3
+    let p = (h[o + JTA_OFF] >> 3) + (i << jt_shift(kind))
+    return jt_value_of(h, kind, jt_load(h, jt_data(h, o), p))
+}
+// Stores a number that needs no conversion; ignored outside the array.
+fn jt_poke(h: [i64], o: i64, i: i64, num: i64) {
+    if i < 0 or i >= jt_curlen(h, o) { return }
+    let kind = h[o + JTA_KIND] >> 3
+    jt_store(h, jt_data(h, o), kind, (h[o + JTA_OFF] >> 3) + (i << jt_shift(kind)), jt_bits_of(h, kind, num))
+}
+// Converts v (which may run script) and stores it when position i exists then.
+fn jt_write(h: [i64], w: World, o: i64, i: i64, v: i64) {
+    let kind = h[o + JTA_KIND] >> 3
+    if (v >> 49) != 0 and kind < 11 { jt_poke(h, o, i, v)  return }
+    let sp = h[H_SP]
+    j_hold(h, o * 8 + 1)
+    let num = jt_convert(h, w, kind, v)
+    jt_poke(h, o, i, num)
+    h[H_SP] = sp
+}
+// Is this key a number written the way numbers are written ("1.5", "-0", "Infinity")?
+fn jt_numeric(h: [i64], w: World, key: i64) -> bool {
+    if (key >> 49) == -1 { return true }
+    if not j_isstr(key) { return false }
+    let n = js_len(h, key)
+    if n == 0 or n > 26 { return false }
+    let c = js_charat(h, key, 0)
+    if not ((c >= 48 and c <= 57) or c == 45 or c == 73 or c == 78) { return false }
+    if n == 2 and c == 45 and js_charat(h, key, 1) == 48 { return true }
+    let x = jn_parse(h, key)
+    let back = js_ofnum(h, x)
+    return js_same(h, back, key)
+}
+// Can the length change? Such an array cannot be made non-extensible.
+fn jt_moves(h: [i64], o: i64) -> bool {
+    let b = h[o + JTA_BUF] >> 3
+    if (h[b + JAB_MAX] >> 3) < 0 { return false }
+    return (h[o + JTA_LEN] >> 3) < 0 or ((h[b + JAB_FLAGS] >> 3) & JAB_SHARED) == 0
+}
+
+// --- making them -------------------------------------------------------------
+
+fn jt_bufobj(h: [i64], proto: i64, d: i64, n: i64, most: i64, flags: i64) -> i64 {
+    let o = jo_make(h, C_BUFFER, sh_root(h, proto), 4, 2)
+    h[o + JAB_DATA] = j_ref(d - 2)
+    h[o + JAB_LEN] = n * 8
+    h[o + JAB_MAX] = most * 8
+    h[o + JAB_FLAGS] = flags * 8
+    return o * 8 + 1
+}
+fn jt_taobj(h: [i64], proto: i64, kind: i64, buf: i64, off: i64, n: i64) -> i64 {
+    let o = jo_make(h, C_TYPED | F_ODD, sh_root(h, proto), 5, 2)
+    let b = buf >> 3
+    h[o + JTA_KIND] = kind * 8
+    h[o + JTA_OFF] = off * 8
+    h[o + JTA_LEN] = n * 8
+    h[o + JTA_BUF] = buf
+    if (h[b + JAB_MAX] >> 3) < 0 and n >= 0 and h[b + JAB_DATA] != 0 { h[o + JTA_DATA] = h[b + JAB_DATA] }
+    return o * 8 + 1
+}
+fn jt_ctorproto(h: [i64], kind: i64) -> i64 {
+    match kind {
+        1 => h[P_Int8ArrayPrototype], 2 => h[P_Uint8ArrayPrototype], 3 => h[P_Uint8ClampedArrayPrototype],
+        4 => h[P_Int16ArrayPrototype], 5 => h[P_Uint16ArrayPrototype], 6 => h[P_Int32ArrayPrototype],
+        7 => h[P_Uint32ArrayPrototype], 8 => h[P_Float16ArrayPrototype], 9 => h[P_Float32ArrayPrototype],
+        10 => h[P_Float64ArrayPrototype], 11 => h[P_BigInt64ArrayPrototype], _ => h[P_BigUint64ArrayPrototype],
+    }
+}
+// For the rest of the browser. An ArrayBuffer of n bytes (all zero).
+fn jt_newbuffer(h: [i64], n: i64) -> i64 {
+    let d = jt_block(h, n, 0)
+    return jt_bufobj(h, h[P_ArrayBufferPrototype], d, n, -1, 0)
+}
+// A typed array over an existing buffer: offset in bytes (a multiple of the element
+// size), length in elements. The caller keeps them inside the buffer.
+fn jt_newtyped(h: [i64], kind: i64, buffer: i64, offset: i64, length: i64) -> i64 {
+    return jt_taobj(h, jt_ctorproto(h, kind), kind, buffer, offset, length)
+}
+// [d, byte offset, byte length] of a buffer, typed array or data view; empty for other
+// values. Detached or out of bounds: [0, 0, 0]. Valid until script runs again.
+fn jt_bytes(h: [i64], v: i64) -> [i64] {
+    let out: [i64] = []
+    if not j_isobj(v) { return out }
+    let o = v >> 3
+    let class = (h[o + 1] >> 3) & 255
+    let mut b = o
+    let mut off = 0
+    let mut n = -1
+    if class == C_TYPED {
+        n = jt_curlen(h, o)
+        b = h[o + JTA_BUF] >> 3
+        off = h[o + JTA_OFF] >> 3
+        n = if n < 0 { -2 } else { n << jt_shift(h[o + JTA_KIND] >> 3) }
+    } elif class == C_VIEW {
+        n = jt_viewlen(h, o)
+        b = h[o + JDV_BUF] >> 3
+        off = h[o + JDV_OFF] >> 3
+        if n < 0 { n = -2 }
+    } elif class != C_BUFFER { return out }
+    if h[b + JAB_DATA] == 0 or n == -2 { push(out, 0)  push(out, 0)  push(out, 0)  return out }
+    if n == -1 { n = h[b + JAB_LEN] >> 3 }
+    push(out, (h[b + JAB_DATA] >> 3) + 2)
+    push(out, off)
+    push(out, n)
+    return out
+}
+// Bytes the data view o shows now; -1 when detached or out of bounds.
+fn jt_viewlen(h: [i64], o: i64) -> i64 {
+    let b = h[o + JDV_BUF] >> 3
+    if ((h[b + JAB_FLAGS] >> 3) & JAB_DETACHED) != 0 { return -1 }
+    let have = h[b + JAB_LEN] >> 3
+    let off = h[o + JDV_OFF] >> 3
+    let n = h[o + JDV_LEN] >> 3
+    if off > have { return -1 }
+    if n < 0 { return have - off }
+    if off + n > have { return -1 }
+    return n
+}
+fn jt_detach(h: [i64], v: i64) {
+    let b = v >> 3
+    if h[b + JAB_DATA] != 0 { h[(h[b + JAB_DATA] >> 3) + 1] = 1 }
+    h[b + JAB_DATA] = 0
+    h[b + JAB_LEN] = 0
+    h[b + JAB_FLAGS] = h[b + JAB_FLAGS] | (JAB_DETACHED * 8)
+}
+// Changes the length of a resizable buffer; new bytes are zero.
+fn jt_resize(h: [i64], b: i64, n: i64) {
+    let a = h[b + JAB_DATA] >> 3
+    let have = h[b + JAB_LEN] >> 3
+    let room = ((h[a] >> 8) - 2) * 8
+    if n <= room {
+        if n < have { jt_zero(h, a + 2, n, have) }
+    } else {
+        let d = jt_block(h, n, min(h[b + JAB_MAX] >> 3, room * 2))
+        jt_copy(h, d, 0, a + 2, 0, have)
+        h[b + JAB_DATA] = j_ref(d - 2)
+    }
+    h[b + JAB_LEN] = n * 8
+}
+
+// Stands in until the regular expression part is merged.
 fn jt_regexp(h: [i64], w: World, pat: i64, fl: i64, place: i64) -> i64 { return UNDEF }
