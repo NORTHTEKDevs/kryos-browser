@@ -36,23 +36,40 @@ let AR_SIZE = 18
 let CA_ONE = 1000000
 
 // events: 1 transitionrun 2 transitionend 3 animationstart 4 animationend
-// 5 animationiteration 6 transitioncancel 7 animationcancel
-fn ca_event(y: [i64], node: i64, kind: i64, name: i64) {
+// 5 animationiteration 6 transitioncancel 7 animationcancel 8 transitionstart
+// after: how long it has run, thousandths of a ms
+fn ca_event(y: [i64], node: i64, kind: i64, name: i64, after: i64) {
     let v = y[cs_root(y) + R_EVENTS]
     if cv_len(y, v) >= 3000 { return }
     cv_push(y, v, node)
     cv_push(y, v, kind)
     cv_push(y, v, name)
+    cv_push(y, v, max(0, after))
 }
-fn cs_event_count(y: [i64]) -> i64 { return cv_len(y, y[cs_root(y) + R_EVENTS]) / 3 }
-// part: 0 node, 1 kind, 2 name (property number or animation name text)
+fn cs_event_count(y: [i64]) -> i64 { return cv_len(y, y[cs_root(y) + R_EVENTS]) / 4 }
+// part: 0 node, 1 kind, 2 name (property number or animation name text), 3 how long it ran
 fn cs_event(y: [i64], i: i64, part: i64) -> i64 {
-    if i < 0 or i >= cs_event_count(y) or part < 0 or part > 2 { return 0 }
-    return cv_at(y, y[cs_root(y) + R_EVENTS], i * 3 + part)
+    if i < 0 or i >= cs_event_count(y) or part < 0 or part > 3 { return 0 }
+    return cv_at(y, y[cs_root(y) + R_EVENTS], i * 4 + part)
 }
 fn cs_events_clear(y: [i64]) { y[y[cs_root(y) + R_EVENTS]] = 0 }
+fn ca_ran(y: [i64], r: i64) -> i64 {
+    let at = if y[r + AR_PAUSE] != 0 { y[r + AR_PAUSE] - 1 } else { y[cs_root(y) + R_NOW] }
+    return (at - y[r + AR_START]) * 1000 - y[r + AR_DELAY]
+}
 fn cs_time(y: [i64], ms: i64) { y[cs_root(y) + R_NOW] = ms }
 fn cs_running(y: [i64]) -> i64 { return cv_len(y, y[cs_root(y) + R_ANIM]) }
+
+// The cleaner found nodes nobody can reach (bit 16 of their first word is not set): nothing here may touch them again.
+fn cs_dead(h: [i64], y: [i64]) {
+    let v = y[cs_root(y) + R_ANIM]
+    let mut i = cv_len(y, v) - 1
+    while i >= 0 { if (h[y[cv_at(y, v, i) + AR_NODE]] & 16) == 0 { ca_drop(y, i) }  i = i - 1 }
+    let t = y[cs_root(y) + R_EVENTS]
+    let n = cv_len(y, t)
+    i = 0
+    while i < n { let e = cv_at(y, t, i)  if e != 0 { if (h[e] & 16) == 0 { y[y[t + 2] + i] = 0 } }  i = i + 4 }
+}
 
 // --- timing ------------------------------------------------------------------
 fn ca_bez(a: f64, b: f64, t: f64) -> f64 {
@@ -489,7 +506,7 @@ fn ca_transitions(h: [i64], y: [i64], e: i64, old: i64, new: i64, shown: i64) {
                     rev = y[was + AR_TO]
                     back = 1
                 }
-                ca_event(y, e, 6, prop)
+                ca_event(y, e, 6, prop, ca_ran(y, was))
                 ca_drop(y, at)
             }
             let q = ca_transentry(h, y, list, prop)
@@ -512,7 +529,7 @@ fn ca_transitions(h: [i64], y: [i64], e: i64, old: i64, new: i64, shown: i64) {
                     y[r + AR_TO] = new
                     y[r + AR_REV] = rev
                     y[r + AR_SHORT] = short
-                    ca_event(y, e, 1, prop)
+                    ca_event(y, e, 1, prop, 0 - y[q + 2])
                 }
             }
         }
@@ -537,7 +554,7 @@ fn ca_cancel(y: [i64], e: i64) {
     let mut i = cv_len(y, v) - 1
     while i >= 0 {
         let r = cv_at(y, v, i)
-        if y[r + AR_NODE] == e and y[r + AR_KIND] == 0 { ca_event(y, e, 6, y[r + AR_NAME])  ca_drop(y, i) }
+        if y[r + AR_NODE] == e and y[r + AR_KIND] == 0 { ca_event(y, e, 6, y[r + AR_NAME], ca_ran(y, r))  ca_drop(y, i) }
         i = i - 1
     }
 }
@@ -560,7 +577,7 @@ fn ca_animations(h: [i64], y: [i64], w: Cw, e: i64, ps: i64, base: i64) {
             let mut still = false
             let mut k = 0
             while list != 0 and k < y[list] { if y[list + 1 + k * 9] == y[r + AR_NAME] { still = true }  k = k + 1 }
-            if not still { ca_event(y, e, 7, y[r + AR_NAME])  ca_drop(y, i) }
+            if not still { ca_event(y, e, 7, y[r + AR_NAME], ca_ran(y, r))  ca_drop(y, i) }
         }
         i = i - 1
     }
@@ -662,7 +679,8 @@ fn ca_apply(y: [i64], r: i64, now: i64, base: i64, st: [i64]) -> bool {
     let t = max(0, at - y[r + AR_START]) * 1000 - y[r + AR_DELAY]
     let dur = y[r + AR_DUR]
     if y[r + AR_KIND] == 0 {
-        if t >= dur { ca_event(y, e, 2, name)  return false }
+        if t >= 0 and (y[r + AR_FLAGS] & 1) == 0 { y[r + AR_FLAGS] = y[r + AR_FLAGS] | 1  ca_event(y, e, 8, name, 0 - y[r + AR_DELAY]) }
+        if t >= dur { ca_event(y, e, 2, name, dur)  return false }
         let p = if t <= 0 or dur == 0 { 0 } else { cn_round((t as f64) * 1000000.0 / (dur as f64)) }
         st[name] = cs_mix(y, name, y[y[r + AR_FROM] + name], y[y[r + AR_TO] + name], cs_ease(y, y[r + AR_TIMING], p))
         return true
@@ -672,8 +690,8 @@ fn ca_apply(y: [i64], r: i64, now: i64, base: i64, st: [i64]) -> bool {
     let total = (iter as f64) / 1000.0
     let ended = iter >= 0 and turns >= total
     let fill = y[r + AR_FILL]
-    if t >= 0 and (y[r + AR_FLAGS] & 1) == 0 { y[r + AR_FLAGS] = y[r + AR_FLAGS] | 1  ca_event(y, e, 3, name) }
-    if ended and (y[r + AR_FLAGS] & 2) == 0 { y[r + AR_FLAGS] = y[r + AR_FLAGS] | 2  ca_event(y, e, 4, name) }
+    if t >= 0 and (y[r + AR_FLAGS] & 1) == 0 { y[r + AR_FLAGS] = y[r + AR_FLAGS] | 1  ca_event(y, e, 3, name, 0 - y[r + AR_DELAY]) }
+    if ended and (y[r + AR_FLAGS] & 2) == 0 { y[r + AR_FLAGS] = y[r + AR_FLAGS] | 2  ca_event(y, e, 4, name, iter * dur / 1000) }
     if t < 0 and fill != V_backwards and fill != V_both { return true }
     if ended and fill != V_forwards and fill != V_both { return true }
     let mut whole = 0.0
@@ -686,7 +704,7 @@ fn ca_apply(y: [i64], r: i64, now: i64, base: i64, st: [i64]) -> bool {
         if ended and part == 0.0 and total > 0.0 { whole = whole - 1.0  part = 1.0 }
     }
     let turn = cn_round(max_f(whole, 0.0))
-    if not ended and turn > (y[r + AR_FLAGS] >> 2) and t >= 0 { y[r + AR_FLAGS] = (y[r + AR_FLAGS] & 3) | (turn << 2)  ca_event(y, e, 5, name) }
+    if not ended and turn > (y[r + AR_FLAGS] >> 2) and t >= 0 { y[r + AR_FLAGS] = (y[r + AR_FLAGS] & 3) | (turn << 2)  ca_event(y, e, 5, name, turn * dur) }
     let d = y[r + AR_DIR]
     let back = d == V_reverse or (d == V_alternate and turn % 2 == 1) or (d == V_alternate_reverse and turn % 2 == 0)
     let p = cn_round((if back { 1.0 - part } else { part }) * 1000000.0)
