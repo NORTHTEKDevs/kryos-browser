@@ -249,6 +249,22 @@ def main():
             ok = p >= (90 if name.startswith("page-") else 98 if name == "site" else 97)
             if not ok: failed += 1
             print(f"{'ok  ' if ok else 'FAIL'} {name}: {good}/{total} rectangles ({p:.1f} %), {clean}/{count} pages exact")
+        frames = [n for n in names if n.startswith("inside-")]
+        if frames:
+            f = work / "inside.txt"
+            f.write_text("".join(texts[n] for n in frames), encoding="utf8", newline="\n")
+            r = subprocess.run([str(exe), str(f)], cwd=ROOT, capture_output=True, text=True, timeout=30)
+            said, name = [], ""
+            for l in r.stdout.splitlines():
+                if l.startswith("CASE "): name = l[5:]
+                elif l.startswith("I "): said.append((name, [int(v) for v in l.split()[1:]]))
+            right = 0
+            for name, (i, *box) in said:
+                x, y, w, h = kept[name]["dump"]["nodes"][i]["r"][0]
+                right += all(abs(a - b) <= 64 for a, b in zip(box, (x + 960, y + 960, w - 1920, h - 1920)))
+            ok = right == len(frames)
+            if not ok: failed += 1
+            print(f"{'ok  ' if ok else 'FAIL'} frame insides: {right} of {len(frames)} content boxes as Edge's frames leave them")
         if not only:
             dm = big_page(kept["speed-001"]["dump"], 460)
             f = work / "speed.txt"
