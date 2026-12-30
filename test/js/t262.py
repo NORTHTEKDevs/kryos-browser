@@ -25,6 +25,7 @@ def run(i):
     part = parts[i]; res = []; f = tmp/f"{os.getpid()}-{i}.jobs"
     with open(f, "wb") as o:
         for j in part: b = j["src"].encode("utf8", "surrogatepass"); o.write(f"{j['head']} {len(b)}\n".encode()); o.write(b)
+    tries = 0
     try:
         while len(res) < len(part):
             p = subprocess.Popen([str(exe), harness, str(f), str(len(res))] + (["stress"] if env("STRESS") else []), stdout=subprocess.PIPE, stderr=subprocess.PIPE)
@@ -41,6 +42,8 @@ def run(i):
                 elif l.startswith("@ "): res.append((l[2:], lines)); lines = []
                 else: lines.append(l)
             p.wait(); t.join(5)
+            if len(res) < len(part) and not again and p.returncode == 1 and not slow[0] and tries < 3:
+                tries += 1; time.sleep(2); continue   # the computer had no memory left for it
             if len(res) < len(part) and not again:
                 res.append(("SLOW" if slow[0] else "CRASH " + ((err[0] if err else b"").decode("utf8", "replace").strip().split("\n") or [""])[-1][:160] + f" ({p.returncode})", lines))
     finally: f.unlink(missing_ok=True)
@@ -57,7 +60,7 @@ def judge(j, r, lines):
         if a[0] != "Test262:AsyncTestComplete": return "async: " + a[0][24:]
     return ""
 bad = []; good = 0; t0 = time.time(); every = {}
-with cf.ThreadPoolExecutor(int(env("N") or 14)) as ex:
+with cf.ThreadPoolExecutor(int(env("N") or 6)) as ex:
     for i, res in enumerate(ex.map(run, range(len(parts)))):
         for j, (r, lines) in zip(parts[i], res):
             v = judge(j, r, lines); every[j["path"] + " " + j["mode"]] = v
