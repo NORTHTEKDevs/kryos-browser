@@ -45,7 +45,7 @@ let NET_DOWNLOAD = 7
 // pieces: the answer may come in parts: first its head (part 1), then pieces of the body (2), then the
 // end (3) or a break (4). A whole answer that is there at once still comes as one reply (part 0).
 // cors: 1 the site is told who asks, 2 the question before a request, 3 who asks stays unknown ("null"), -1 never told for a plain GET, 0 as the kind has it.
-struct Ask { method: str, url: str, headers: [str], body: [i64], kind: i64, top: str, from: str, creds: bool, redirect: i64, cache: i64, file: str, cors: i64, pieces: bool }
+struct Ask { method: str, url: str, headers: [str], body: [i64], kind: i64, top: str, from: str, creds: bool, redirect: i64, cache: i64, file: str, cors: i64, pieces: bool, policy: i64, ref: str }
 
 // body is raw memory of `size` bytes owned by the caller (net_free).
 // status 0 means it failed; error then says why.
@@ -54,7 +54,7 @@ struct Reply { id: i64, status: i64, url: str, headers: [str], body: i64, size: 
 struct Net { s: i64, open: bool }
 
 fn net_req(url: str, kind: i64, top: str) -> Ask {
-    return Ask { method: "GET", url: url, headers: [], body: [], kind: kind, top: top, from: "", creds: true, redirect: 0, cache: 0, file: "", cors: 0, pieces: false }
+    return Ask { method: "GET", url: url, headers: [], body: [], kind: kind, top: top, from: "", creds: true, redirect: 0, cache: 0, file: "", cors: 0, pieces: false, policy: 0, ref: "" }
 }
 
 // --- the shared block --------------------------------------------------------
@@ -203,6 +203,8 @@ fn net_ask(n: [Net], q: Ask) -> i64 {
     pk_str(b, q.file)
     pk_int(b, q.cors)
     pk_int(b, if q.pieces { 1 } else { 0 })
+    pk_int(b, q.policy)
+    pk_str(b, q.ref)
     pk_post(read_i64(n[0].s + NX_CMD), b)
     return id
 }
@@ -949,7 +951,7 @@ fn nx_worker(s: i64, me: i64) {
 // --- boss --------------------------------------------------------------------
 
 // state: 0 free, 1 waiting, 2 with a worker, 3 stopped but still with a worker
-struct Req { state: i64, id: i64, seq: i64, prio: i64, method: str, url: str, frag: str, headers: [str], body: i64, bodyn: i64, kind: i64, top: str, from: str, creds: bool, redirect: i64, cache: i64, file: str, hops: i64, upgraded: bool, crossed: bool, worker: i64, sent: i64, reval: bool, origin: str, cors: i64, pieces: bool, live: bool }
+struct Req { state: i64, id: i64, seq: i64, prio: i64, method: str, url: str, frag: str, headers: [str], body: i64, bodyn: i64, kind: i64, top: str, from: str, creds: bool, redirect: i64, cache: i64, file: str, hops: i64, upgraded: bool, crossed: bool, worker: i64, sent: i64, reval: bool, origin: str, cors: i64, pieces: bool, live: bool, policy: i64, ref: str }
 
 struct Boss {
     s: i64, folder: str, jobs: [Req], seq: i64,
@@ -1208,7 +1210,7 @@ fn nx_handle(b: [Boss], m: i64) {
 
 // A request of a page's script that is made elsewhere, as far as cookies go.
 fn nx_beside(url: str, top: str) -> Req {
-    return Req { state: 0, id: 0, seq: 0, prio: 0, method: "GET", url: url, frag: "", headers: [], body: 0, bodyn: 0, kind: NET_FETCH, top: top, from: "", creds: true, redirect: 0, cache: 0, file: "", hops: 0, upgraded: false, crossed: false, worker: -1, sent: 0, reval: false, origin: "", cors: 0, pieces: false, live: false }
+    return Req { state: 0, id: 0, seq: 0, prio: 0, method: "GET", url: url, frag: "", headers: [], body: 0, bodyn: 0, kind: NET_FETCH, top: top, from: "", creds: true, redirect: 0, cache: 0, file: "", hops: 0, upgraded: false, crossed: false, worker: -1, sent: 0, reval: false, origin: "", cors: 0, pieces: false, live: false, policy: 0, ref: "" }
 }
 
 // The asker for document.cookie; host is "" when the page gets no cookies.
@@ -1247,13 +1249,15 @@ fn nx_asked(b: [Boss], r: [i64]) {
     let file = rd_str(r)
     let cors = rd_int(r)
     let pieces = rd_int(r) == 1
+    let policy = rd_int(r)
+    let ref = rd_str(r)
     rd_end(r)
     let up = to_upper(method)
     if up == "GET" or up == "HEAD" or up == "POST" or up == "PUT" or up == "DELETE" or up == "OPTIONS" or up == "PATCH" { method = up }
     let mut frag = ""
     if contains(url, "#") { frag = substr(url, len(split(url, "#")[0]), len(url)) }
     b[0].seq = b[0].seq + 1
-    let q = Req { state: 1, id: id, seq: b[0].seq, prio: nx_prio(kind), method: method, url: url, frag: frag, headers: headers, body: body, bodyn: bodyn, kind: kind, top: top, from: from, creds: creds, redirect: redirect, cache: cache, file: file, hops: 0, upgraded: false, crossed: false, worker: -1, sent: 0, reval: false, origin: "", cors: cors, pieces: pieces, live: false }
+    let q = Req { state: 1, id: id, seq: b[0].seq, prio: nx_prio(kind), method: method, url: url, frag: frag, headers: headers, body: body, bodyn: bodyn, kind: kind, top: top, from: from, creds: creds, redirect: redirect, cache: cache, file: file, hops: 0, upgraded: false, crossed: false, worker: -1, sent: 0, reval: false, origin: "", cors: cors, pieces: pieces, live: false, policy: policy, ref: ref }
     let mut slot = 0
     while slot < len(b[0].jobs) { if b[0].jobs[slot].state == 0 { break }  slot = slot + 1 }
     if slot < len(b[0].jobs) { b[0].jobs[slot] = q } else { push(b[0].jobs, q) }
@@ -1571,15 +1575,14 @@ fn nx_headers(b: [Boss], slot: i64, u: Url) -> [str] {
         same_origin = url_origin(f) == url_origin(u) and not q.crossed
         site = if same_origin { "same-origin" } elif nx_site(b, f) == nx_site(b, u) and not q.crossed { "same-site" } else { "cross-site" }
     }
-    let r = url_parse(q.from, "")
-    if r.ok and (r.scheme == "http" or r.scheme == "https") and not (r.scheme == "https" and u.scheme == "http") {
-        push(h, "Referer")
-        if url_origin(r) == url_origin(u) { push(h, url_href_no_frag(url_set(url_set(r, "username", ""), "password", ""))) }
-        else { push(h, url_origin(r) + "/") }
-    }
+    // what the request may tell of where it comes from: a matter of its own, apart from the cookie rules
+    let said = url_referrer(if q.ref != "" { q.ref } else { q.from }, url_href(u), q.policy)
+    if said != "" { push(h, "Referer")  push(h, said) }
     let unsafe_way = q.method != "GET" and q.method != "HEAD"
     if unsafe_way or q.cors > 0 or (q.kind == NET_FETCH and f.ok and not same_origin) and q.cors == 0 or q.kind == NET_FONT {
-        if f.ok { push(h, "Origin")  push(h, if q.crossed or q.cors == 3 { "null" } else { url_origin(f) }) }
+        // a policy that keeps the address back keeps the origin back too, unless the site is asked for leave
+        let hushed = unsafe_way and q.cors == 0 and f.ok and (q.policy == 1 or q.policy == 3 and not same_origin or q.policy != 4 and q.policy != 6 and q.policy != 8 and f.scheme == "https" and not secure)
+        if f.ok { push(h, "Origin")  push(h, if q.crossed or q.cors == 3 or hushed { "null" } else { url_origin(f) }) }
     }
     let who = nx_who(b, q, u)
     if len(who.host) > 0 {
@@ -1879,6 +1882,10 @@ fn nx_arrived(b: [Boss], slot: i64, u: Url, status0: i64, headers0: [str], body0
         if not next.ok or (next.scheme != "http" and next.scheme != "https") { nx_error(b, slot, "The site sends us somewhere we cannot go.")  return }
         let drop_body = ((status == 301 or status == 302) and q.method == "POST") or (status == 303 and q.method != "GET" and q.method != "HEAD")
         let same = url_origin(next) == url_origin(u)
+        let said = url_referrer(if q.ref != "" { q.ref } else { q.from }, url_href(u), q.policy)
+        b[0].jobs[slot].ref = if said == "" { "about:none" } else { said }
+        let newer = url_refheader(hp_get_first(headers, "referrer-policy"))
+        if newer > 0 { b[0].jobs[slot].policy = newer }
         let mut keep: [str] = []
         let mut i = 0
         while i + 1 < len(q.headers) {
