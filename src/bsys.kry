@@ -1,0 +1,481 @@
+// Small services of a page: navigator.permissions, storage and locks, window.scheduler,
+// performance.timing, navigation and eventCounts.
+use js
+use jsk
+use jval
+use jprop
+use jrun
+use jgen
+use jnum
+use jworld
+use jbase
+use bevent
+use bload
+use btab
+use bweb
+use bwin
+
+//web show Permissions PermissionStatus StorageManager LockManager Lock Scheduler PerformanceTiming PerformanceNavigation EventCounts
+
+let PG_EVENTCOUNTS = 116
+let PG_TIMING = 117
+let PG_NAVIGATION = 118
+let PG_PERMS = 126
+let PG_STORAGE = 127
+let PG_LOCKS = 128
+let PG_SCHEDULER = 129
+let PG_LOCKLIST = 130     // list block of the lock requests, oldest first
+let PG_SCHEDLIST = 131    // list block of the tasks that wait
+let SY_MOST = 10000       // requests and tasks of one page that wait at a time
+// a lock request: list [name, mode 1 shared 2 exclusive, callback, promise, held 0 or 8, its Lock]
+// a task: list [priority * 8, function or 0, promise, signal or undefined]
+
+// A promise, held.
+fn sy_promise(h: [i64]) -> i64 {
+    let p = jq_new(h)
+    j_hold(h, p * 8 + 1)
+    return p
+}
+fn sy_secure(h: [i64], w: World, at: i64) -> bool { return b_isSecure(h, w, at, 0) == TRUE }
+// Calls f with one argument (or none); gives [1 when it threw, what came out].
+fn sy_call(h: [i64], w: World, f: i64, arg: i64, args: i64) -> [i64] {
+    try {
+        let r = if args == 0 { jc_call0(h, w, f, UNDEF) } else { jc_call1(h, w, f, UNDEF, arg) }
+        j_hold(h, r)
+        return [0, r]
+    } catch e {
+        if e != "js" { jr_convert(h, e)  if h[H_STOPPED] != 0 { throw "stop" } }
+        let x = h[H_EXC]
+        h[H_EXC] = 0
+        j_hold(h, x)
+        return [1, x]
+    }
+}
+fn sy_signal(h: [i64], w: World, v: i64) -> i64 {
+    if v == UNDEF or v == NULL { return UNDEF }
+    if not bx_is(h, v, IF_AbortSignal, IT_AbortSignal) { return jr_type(h, "signal is not an AbortSignal") }
+    return v
+}
+fn sy_aborted(h: [i64], signal: i64) -> bool { return signal != UNDEF and h[(signal >> 3) + AS_REASON] != UNDEF }
+fn sy_obj(h: [i64]) -> i64 { return jo_new(h, h[P_ObjectPrototype]) }
+fn sy_put(h: [i64], o: i64, name: str, v: i64) { jo_add(h, o, js_atomof(h, name), v, A_ALL) }
+fn sy_native(h: [i64], id: i64) -> i64 {
+    let f = jr_native(h, id, h[H_BASE], 0, false)
+    return f * 8 + 1
+}
+// Takes item i out of a list block.
+fn sy_cut(h: [i64], l: i64, i: i64) {
+    let n = jl_len(h, l)
+    let mut k = i
+    while k + 1 < n { h[l + 2 + k] = h[l + 3 + k]  k = k + 1 }
+    h[l + 1 + n] = 0
+    h[l + 1] = (n - 1) * 8
+}
+
+// --- permissions -------------------------------------------------------------
+
+//web get Navigator.permissions
+fn b_permissions(h: [i64], w: World, at: i64, n: i64) -> i64 { return bw_single(h, PG_PERMS, IF_Permissions, 7) }
+//web field PermissionStatus state=14 name=15
+//web Permissions.query
+fn b_query(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    if not j_isobj(h[at]) { return jr_type(h, "Failed to execute 'query' on 'Permissions': parameter 1 is not of type 'object'.") }
+    let k = js_atomof(h, "name")
+    j_hold(h, k)
+    let v = jp_get(h, w, h[at], k, h[at])
+    j_hold(h, v)
+    if v == UNDEF { return jr_type(h, "Failed to read the 'name' property from 'PermissionDescriptor': Required member is undefined.") }
+    let t = jr_str(h, w, v)
+    j_hold(h, t)
+    let name = js_str(h, t)
+    // what this browser does not have is denied; a page may write the clipboard but not read it
+    let denied = split("geolocation notifications push camera microphone midi accelerometer gyroscope magnetometer ambient-light-sensor background-sync background-fetch persistent-storage screen-wake-lock nfc display-capture window-management local-fonts idle-detection storage-access top-level-storage-access periodic-background-sync payment-handler speaker-selection xr-spatial-tracking", " ")
+    let state = if name == "clipboard-write" { "granted" } elif name == "clipboard-read" { "denied" } elif contains(denied, name) { "denied" } else { "" }
+    if state == "" { return jr_type(h, "Failed to execute 'query' on 'Permissions': The provided value '{name}' is not a valid enum value of type PermissionName.") }
+    let s = bx_new(h, IF_PermissionStatus, 16)
+    h[s + 14] = js_text(h, state)
+    h[s + 15] = t
+    let p = sy_promise(h)
+    jq_fulfill(h, p, s * 8 + 1)
+    return p * 8 + 1
+}
+
+// --- storage -----------------------------------------------------------------
+
+//web get Navigator.storage
+fn b_navstorage(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    if not sy_secure(h, w, at) { return UNDEF }
+    return bw_single(h, PG_STORAGE, IF_StorageManager, 7)
+}
+//web StorageManager.persisted
+//web StorageManager.persist
+fn b_persist(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let p = sy_promise(h)
+    jq_fulfill(h, p, FALSE)
+    return p * 8 + 1
+}
+//web StorageManager.estimate
+fn b_estimate(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let o = sy_obj(h)
+    j_hold(h, o * 8 + 1)
+    // what localStorage may hold; this browser keeps nothing else for a page
+    sy_put(h, o, "quota", j_int(10485760))
+    sy_put(h, o, "usage", JZERO)
+    let p = sy_promise(h)
+    jq_fulfill(h, p, o * 8 + 1)
+    return p * 8 + 1
+}
+
+// --- locks -------------------------------------------------------------------
+
+//web get Navigator.locks
+fn b_locks(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    if not sy_secure(h, w, at) { return UNDEF }
+    return bw_single(h, PG_LOCKS, IF_LockManager, 7)
+}
+//web field Lock name=6 mode=7
+fn sy_locklist(h: [i64]) -> i64 {
+    let v = bl_pg(h, PG_LOCKLIST)
+    if v != 0 { return v >> 3 }
+    let l = jl_new(h, 8)
+    bl_put(h, PG_LOCKLIST, j_ref(l))
+    return l
+}
+// Looks over the requests in a task of its own.
+fn sy_lockslater(h: [i64]) { bl_task(h, TK_CALL, sy_native(h, NATIVE_locksgrant), 0, 0) }
+//web LockManager.request
+fn b_lockrequest(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    if n < 2 { return bx_type(h, at, "2 arguments required, but only {n} present.") }
+    let name = jr_str(h, w, h[at])
+    j_hold(h, name)
+    let options = if n > 2 { h[at + 1] } else { UNDEF }
+    let callback = if n > 2 { h[at + 2] } else { h[at + 1] }
+    if not jr_callable(h, callback) { return bx_type(h, at, "The callback is not a function.") }
+    let mut mode = 2
+    let m = bd_get(h, w, options, js_atomof(h, "mode"))
+    if m != UNDEF {
+        let t = jr_str(h, w, m)
+        j_hold(h, t)
+        let s = js_str(h, t)
+        if s == "shared" { mode = 1 }
+        elif s != "exclusive" { return bx_type(h, at, "The provided value '{s}' is not a valid enum value of type LockMode.") }
+    }
+    let ifa = bd_bool(h, w, options, js_atomof(h, "ifAvailable"), false)
+    let steal = bd_bool(h, w, options, js_atomof(h, "steal"), false)
+    let sv = bd_get(h, w, options, js_atomof(h, "signal"))
+    j_hold(h, sv)
+    let signal = sy_signal(h, w, sv)
+    if js_len(h, name) > 0 and starts_with(js_str(h, name), "-") { return bx_error(h, at, "NotSupportedError", "Names cannot start with '-'.") }
+    if steal and ifa { return bx_error(h, at, "NotSupportedError", "The 'steal' and 'ifAvailable' options cannot be used together.") }
+    if steal and mode != 2 { return bx_error(h, at, "NotSupportedError", "The 'steal' option may only be used with 'exclusive' locks.") }
+    if signal != UNDEF and (steal or ifa) { return bx_error(h, at, "NotSupportedError", "The 'signal' option cannot be used with 'steal' or 'ifAvailable'.") }
+    if sy_aborted(h, signal) { jr_throwv(h, h[(signal >> 3) + AS_REASON])  return UNDEF }
+    let mut l = sy_locklist(h)
+    if jl_len(h, l) >= SY_MOST { return bx_error(h, at, "QuotaExceededError", "Too many lock requests.") }
+    let p = sy_promise(h)
+    if steal {
+        // those who hold it lose it
+        let mut i = 0
+        while i < jl_len(h, l) {
+            let e = h[l + 2 + i] >> 3
+            if h[e + 6] != 0 and js_same(h, h[e + 2], name) {
+                jq_reject(h, w, h[e + 5] >> 3, bx_exception(h, js_text(h, "AbortError"), js_text(h, "Lock broken by another request with the 'steal' option.")))
+                sy_cut(h, l, i)
+            } else { i = i + 1 }
+        }
+    }
+    let e = jl_new(h, 8)
+    h[e + 2] = name
+    h[e + 3] = j_int(mode)
+    h[e + 4] = callback
+    h[e + 5] = p * 8 + 1
+    h[e + 6] = 0
+    h[e + 7] = signal
+    h[e + 8] = if steal { TRUE } elif ifa { FALSE } else { UNDEF }
+    h[e + 1] = 7 * 8
+    l = jl_push(h, l, j_ref(e))
+    bl_put(h, PG_LOCKLIST, j_ref(l))
+    sy_lockslater(h)
+    return p * 8 + 1
+}
+// Can request i be given now? Requests of the same name before it go first.
+fn sy_free(h: [i64], l: i64, i: i64) -> bool {
+    let e = h[l + 2 + i] >> 3
+    let mut k = 0
+    while k < jl_len(h, l) {
+        let o = h[l + 2 + k] >> 3
+        if k != i and js_same(h, h[o + 2], h[e + 2]) {
+            let together = h[o + 3] == j_int(1) and h[e + 3] == j_int(1)
+            if h[o + 6] != 0 { if not together { return false } }
+            elif k < i and not together { return false }
+        }
+        k = k + 1
+    }
+    return true
+}
+//js hidden locksgrant/0
+fn n_locksgrant(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let mut i = 0
+    // the list can change under a callback
+    while i < jl_len(h, sy_locklist(h)) {
+        let l = sy_locklist(h)
+        let e = h[l + 2 + i] >> 3
+        i = i + 1
+        if h[e + 6] != 0 { continue }
+        let p = h[e + 5] >> 3
+        if sy_aborted(h, h[e + 7]) {
+            j_hold(h, j_ref(e))
+            sy_cut(h, l, i - 1)
+            jq_reject(h, w, p, h[(h[e + 7] >> 3) + AS_REASON])
+            i = 0
+            continue
+        }
+        // a thief goes first whatever waits
+        let free = h[e + 8] == TRUE or sy_free(h, l, i - 1)
+        if not free and h[e + 8] != FALSE { continue }
+        j_hold(h, j_ref(e))
+        let mut lock = NULL
+        if free {
+            let o = bx_new(h, IF_Lock, 8)
+            h[o + 6] = h[e + 2]
+            h[o + 7] = js_text(h, if h[e + 3] == j_int(1) { "shared" } else { "exclusive" })
+            lock = o * 8 + 1
+            h[e + 6] = 8
+        } else { sy_cut(h, l, i - 1) }
+        j_hold(h, lock)
+        let got = sy_call(h, w, h[e + 4], lock, 1)
+        if not free {
+            if got[0] == 1 { jq_reject(h, w, p, got[1]) } else { jq_resolve(h, w, p, got[1]) }
+        } else {
+            let q = jq_new(h)
+            j_hold(h, q * 8 + 1)
+            if got[0] == 1 { jq_reject(h, w, q, got[1]) } else { jq_resolve(h, w, q, got[1]) }
+            jq_wait(h, q, 14, j_ref(e), 0, 0)
+        }
+        i = 0
+    }
+    return UNDEF
+}
+// What the callback gave has settled: the lock is free again.
+fn sy_released(h: [i64], w: World, entry: i64, v: i64, bad: bool) {
+    let e = entry >> 3
+    let l = sy_locklist(h)
+    let mut i = 0
+    while i < jl_len(h, l) {
+        if h[l + 2 + i] == entry {
+            sy_cut(h, l, i)
+            let p = h[e + 5] >> 3
+            if bad { jq_reject(h, w, p, v) } else { jq_resolve(h, w, p, v) }
+            sy_lockslater(h)
+            return
+        }
+        i = i + 1
+    }
+}
+//web LockManager.query
+fn b_lockquery(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let o = sy_obj(h)
+    j_hold(h, o * 8 + 1)
+    let held = ja_new(h, 0)
+    sy_put(h, o, "held", held * 8 + 1)
+    let pending = ja_new(h, 0)
+    sy_put(h, o, "pending", pending * 8 + 1)
+    let l = sy_locklist(h)
+    let mut i = 0
+    while i < jl_len(h, l) {
+        let e = h[l + 2 + i] >> 3
+        let r = sy_obj(h)
+        ja_push(h, if h[e + 6] != 0 { held } else { pending }, r * 8 + 1)
+        sy_put(h, r, "name", h[e + 2])
+        sy_put(h, r, "mode", js_text(h, if h[e + 3] == j_int(1) { "shared" } else { "exclusive" }))
+        sy_put(h, r, "clientId", js_text(h, "page"))
+        i = i + 1
+    }
+    let p = sy_promise(h)
+    jq_fulfill(h, p, o * 8 + 1)
+    return p * 8 + 1
+}
+
+// --- scheduler ---------------------------------------------------------------
+
+//web get Window.scheduler
+fn b_scheduler(h: [i64], w: World, at: i64, n: i64) -> i64 { return bw_single(h, PG_SCHEDULER, IF_Scheduler, 7) }
+fn sy_schedlist(h: [i64]) -> i64 {
+    let v = bl_pg(h, PG_SCHEDLIST)
+    if v != 0 { return v >> 3 }
+    let l = jl_new(h, 8)
+    bl_put(h, PG_SCHEDLIST, j_ref(l))
+    return l
+}
+fn sy_entry(h: [i64], at: i64, priority: i64, f: i64, p: i64, signal: i64) -> i64 {
+    if jl_len(h, sy_schedlist(h)) >= SY_MOST { return bx_error(h, at, "QuotaExceededError", "Too many tasks are waiting.") }
+    let e = jl_new(h, 4)
+    h[e + 2] = priority * 8
+    h[e + 3] = f
+    h[e + 4] = p * 8 + 1
+    h[e + 5] = signal
+    h[e + 1] = 4 * 8
+    j_hold(h, j_ref(e))
+    return e
+}
+fn sy_queue(h: [i64], e: i64) {
+    let l = jl_push(h, sy_schedlist(h), j_ref(e))
+    bl_put(h, PG_SCHEDLIST, j_ref(l))
+    bl_task(h, TK_CALL, sy_native(h, NATIVE_schedrun), 0, 0)
+}
+//web Scheduler.postTask
+fn b_postTask(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let f = h[at]
+    if not jr_callable(h, f) { return bx_type(h, at, "parameter 1 is not of type 'Function'.") }
+    let options = if n > 1 { h[at + 1] } else { UNDEF }
+    let mut priority = 1
+    let pv = bd_get(h, w, options, js_atomof(h, "priority"))
+    if pv != UNDEF {
+        let t = jr_str(h, w, pv)
+        j_hold(h, t)
+        let s = js_str(h, t)
+        if s == "user-blocking" { priority = 2 }
+        elif s == "background" { priority = 0 }
+        elif s != "user-visible" { return bx_type(h, at, "The provided value '{s}' is not a valid enum value of type TaskPriority.") }
+    }
+    let delay = bd_num(h, w, options, js_atomof(h, "delay"), 0.0)
+    if not (delay >= 0.0 and delay < 9.0e15) { return bx_type(h, at, "delay must be a non-negative number.") }
+    let sv = bd_get(h, w, options, js_atomof(h, "signal"))
+    j_hold(h, sv)
+    let signal = sy_signal(h, w, sv)
+    if sy_aborted(h, signal) { jr_throwv(h, h[(signal >> 3) + AS_REASON])  return UNDEF }
+    let p = sy_promise(h)
+    let e = sy_entry(h, at, priority, f, p, signal)
+    if delay > 0.0 {
+        let later = jr_native(h, NATIVE_schedlater, h[H_BASE], 0, false)
+        h[later + NX_A] = j_ref(e)
+        j_hold(h, later * 8 + 1)
+        let no = bl_timer(h, w, 1, later * 8 + 1, delay, UNDEF, UNDEF)
+    } else { sy_queue(h, e) }
+    return p * 8 + 1
+}
+//web Scheduler.yield
+fn b_yield(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let p = sy_promise(h)
+    let e = sy_entry(h, at, 3, 0, p, UNDEF)
+    sy_queue(h, e)
+    return p * 8 + 1
+}
+//js hidden schedlater/0
+fn n_schedlater(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    sy_queue(h, h[(h[at - 6] >> 3) + NX_A] >> 3)
+    return UNDEF
+}
+// Runs the waiting task with the highest priority, the oldest of those.
+//js hidden schedrun/0
+fn n_schedrun(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let l = sy_schedlist(h)
+    let c = jl_len(h, l)
+    if c == 0 { return UNDEF }
+    let mut best = 0
+    let mut i = 1
+    while i < c {
+        if h[(h[l + 2 + i] >> 3) + 2] > h[(h[l + 2 + best] >> 3) + 2] { best = i }
+        i = i + 1
+    }
+    let e = h[l + 2 + best] >> 3
+    j_hold(h, j_ref(e))
+    sy_cut(h, l, best)
+    let p = h[e + 4] >> 3
+    if sy_aborted(h, h[e + 5]) { jq_reject(h, w, p, h[(h[e + 5] >> 3) + AS_REASON]) }
+    elif h[e + 3] == 0 { jq_fulfill(h, p, UNDEF) }
+    else {
+        let got = sy_call(h, w, h[e + 3], UNDEF, 0)
+        if got[0] == 1 { jq_reject(h, w, p, got[1]) } else { jq_resolve(h, w, p, got[1]) }
+    }
+    return UNDEF
+}
+
+// --- performance -------------------------------------------------------------
+
+//web get Performance.timing
+fn b_timing(h: [i64], w: World, at: i64, n: i64) -> i64 { return bw_single(h, PG_TIMING, IF_PerformanceTiming, 7) }
+//web get PerformanceTiming.navigationStart #0
+//web get PerformanceTiming.unloadEventStart #1
+//web get PerformanceTiming.unloadEventEnd #1
+//web get PerformanceTiming.redirectStart #1
+//web get PerformanceTiming.redirectEnd #1
+//web get PerformanceTiming.secureConnectionStart #1
+//web get PerformanceTiming.fetchStart #0
+//web get PerformanceTiming.domainLookupStart #0
+//web get PerformanceTiming.domainLookupEnd #0
+//web get PerformanceTiming.connectStart #0
+//web get PerformanceTiming.connectEnd #0
+//web get PerformanceTiming.requestStart #0
+//web get PerformanceTiming.responseStart #0
+//web get PerformanceTiming.responseEnd #0
+//web get PerformanceTiming.domLoading #0
+//web get PerformanceTiming.domInteractive #2
+//web get PerformanceTiming.domContentLoadedEventStart #2
+//web get PerformanceTiming.domContentLoadedEventEnd #2
+//web get PerformanceTiming.domComplete #3
+//web get PerformanceTiming.loadEventStart #3
+//web get PerformanceTiming.loadEventEnd #3
+fn b_timingat(h: [i64], w: World, at: i64, n: i64) -> i64 { return sy_at(h, w, bx_k(h, at)) }
+// kind 0 the start, 1 not happening, 2 the document was read, 3 the page was loaded (0 before that)
+fn sy_at(h: [i64], w: World, k: i64) -> i64 {
+    let origin = w[WN][WN_ORIGIN] / 1000
+    if k == 0 { return j_numi(origin) }
+    if k == 1 { return JZERO }
+    let v = bl_pg(h, if k == 2 { PG_READAT } else { PG_LOADEDAT })
+    return if v == 0 { JZERO } else { j_numi(origin + (j_f64(v) as i64)) }
+}
+//web PerformanceTiming.toJSON
+fn b_timing_json(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let o = sy_obj(h)
+    j_hold(h, o * 8 + 1)
+    for name in split("navigationStart unloadEventStart unloadEventEnd redirectStart redirectEnd secureConnectionStart fetchStart domainLookupStart domainLookupEnd connectStart connectEnd requestStart responseStart responseEnd domLoading domInteractive domContentLoadedEventStart domContentLoadedEventEnd domComplete loadEventStart loadEventEnd", " ") {
+        let k = if starts_with(name, "unload") or starts_with(name, "redirect") or name == "secureConnectionStart" { 1 } elif name == "domInteractive" or starts_with(name, "domContent") { 2 } elif name == "domComplete" or starts_with(name, "loadEvent") { 3 } else { 0 }
+        sy_put(h, o, name, sy_at(h, w, k))
+    }
+    return o * 8 + 1
+}
+//web get Performance.navigation
+fn b_perfnav(h: [i64], w: World, at: i64, n: i64) -> i64 { return bw_single(h, PG_NAVIGATION, IF_PerformanceNavigation, 7) }
+//web get PerformanceNavigation.type
+//web get PerformanceNavigation.redirectCount
+fn b_navzero(h: [i64], w: World, at: i64, n: i64) -> i64 { return JZERO }
+//web PerformanceNavigation.toJSON
+fn b_nav_json(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let o = sy_obj(h)
+    j_hold(h, o * 8 + 1)
+    sy_put(h, o, "type", JZERO)
+    sy_put(h, o, "redirectCount", JZERO)
+    return o * 8 + 1
+}
+
+// The events are not counted: every known type has 0.
+fn sy_eventnames() -> [str] {
+    return split("auxclick beforeinput click compositionend compositionstart compositionupdate contextmenu dblclick dragend dragenter dragleave dragover dragstart drop input keydown keypress keyup mousedown mouseenter mouseleave mousemove mouseout mouseover mouseup pointercancel pointerdown pointerenter pointerleave pointerout pointerover pointerup touchcancel touchend touchstart", " ")
+}
+//web get Performance.eventCounts
+fn b_eventCounts(h: [i64], w: World, at: i64, n: i64) -> i64 { return bw_single(h, PG_EVENTCOUNTS, IF_EventCounts, 7) }
+//web get EventCounts.size
+fn b_ec_size(h: [i64], w: World, at: i64, n: i64) -> i64 { return j_int(len(sy_eventnames())) }
+//web EventCounts.get
+fn b_ec_get(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let t = jr_str(h, w, h[at])
+    return if contains(sy_eventnames(), js_str(h, t)) { JZERO } else { UNDEF }
+}
+//web EventCounts.has
+fn b_ec_has(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let t = jr_str(h, w, h[at])
+    return j_bool(contains(sy_eventnames(), js_str(h, t)))
+}
+//web EventCounts.forEach
+fn b_ec_each(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let f = h[at]
+    if not jr_callable(h, f) { return bx_type(h, at, "parameter 1 is not of type 'Function'.") }
+    let me = h[at - 5]
+    for name in sy_eventnames() {
+        let t = js_text(h, name)
+        j_hold(h, t)
+        let r = jc_call3(h, w, f, UNDEF, JZERO, t, me)
+    }
+    return UNDEF
+}

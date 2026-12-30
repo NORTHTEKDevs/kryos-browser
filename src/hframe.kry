@@ -23,26 +23,32 @@ use stash
 let HRULES: map<str, i64> = {}     // what counts as one site, for hn_site
 let HF_MOST = 48                   // frames with processes of their own in one tab
 
+let HWIRES: map<i64, i64> = {}     // ends of wires (bwork.kry): wire * 2 + side -> slot << 40 | number of the page that has it
+let HWAIT: [[i64]] = []            // words for ends nobody has yet: end, number of the page they are from, words ...
+
 // --- who is who ----------------------------------------------------------------
+
+// Does p belong to a page around it? A frame, or a worker.
+fn hf_part(p: i64) -> bool { return HP[p].kind == 2 or HP[p].kind == 3 }
 
 // The page around frame q, -1 when it is gone.
 fn hf_up(q: i64) -> i64 {
     let u = HP[q].up
-    if HP[q].kind != 2 or u < 0 { return -1 }
+    if not hf_part(q) or u < 0 { return -1 }
     return if HP[u].no == HP[q].upno { u } else { -1 }
 }
 // The page of the tab that p is in, itself when it is no frame.
 fn hf_top(p: i64) -> i64 {
     let mut q = p
     let mut n = 0
-    while q >= 0 and n < 60 { if HP[q].kind != 2 { return q }  q = hf_up(q)  n = n + 1 }
+    while q >= 0 and n < 60 { if not hf_part(q) { return q }  q = hf_up(q)  n = n + 1 }
     return -1
 }
 fn hf_topurl(p: i64) -> str { let t = hf_top(p)  return if t < 0 { "" } else { HP[t].url } }
-// The frame page p calls `key`.
+// The frame or worker page p calls `key`.
 fn hf_child(p: i64, key: i64) -> i64 {
     let mut q = 0
-    while q < len(HP) { if HP[q].no != 0 and HP[q].kind == 2 and HP[q].up == p and HP[q].upno == HP[p].no and HP[q].key == key and key != 0 and HP[q].state != PGS_LEAVES { return q }  q = q + 1 }
+    while q < len(HP) { if HP[q].no != 0 and hf_part(q) and HP[q].up == p and HP[q].upno == HP[p].no and HP[q].key == key and key != 0 and HP[q].state != PGS_LEAVES { return q }  q = q + 1 }
     return -1
 }
 // Frames in p that can be seen, those painted first in front.
@@ -68,7 +74,7 @@ fn hn_site(url: str) -> str {
 // Is frame p of another site than the page of its tab? Then it keeps nothing on this computer.
 @capabilities(all)
 fn hf_third(p: i64) -> bool {
-    if HP[p].kind != 2 { return false }
+    if not hf_part(p) { return false }
     let t = hf_top(p)
     if t < 0 or HP[p].origin == "null" { return true }
     return hn_site(HP[p].origin) != hn_site(HP[t].url)
@@ -77,12 +83,83 @@ fn hf_third(p: i64) -> bool {
 fn hf_target(p: i64, to: i64) -> i64 {
     if to == -1 { return hf_up(p) }
     if to == -2 { return hf_top(p) }
-    if to < 1000000000 { return hf_child(p, to) }
+    if to == -3 { return if HP[p].kind == 0 and HP[p].tab >= 0 { hf_by(HP[p].tab) } else { -1 } }
+    if to < 1000000000 {
+        let c = hf_child(p, to)
+        if c >= 0 { return c }
+        let t = hf_pop(p, to)
+        return if t >= 0 { HT[t].page } else { -1 }
+    }
     let mut q = 0
     while q < len(HP) { if HP[q].no == to - 1000000000 and HP[q].tab == HP[p].tab and HP[q].tab >= 0 and HP[q].state == PGS_RUNS { return q }  q = q + 1 }
     return -1
 }
+// The page that opened tab t from a script and stays in touch with it, -1 none.
+fn hf_by(t: i64) -> i64 {
+    let e = HT[t].by
+    let p = e >> 40
+    return if e != 0 and p < len(HP) { if HP[p].no == (e & 1099511627775) { p } else { -1 } } else { -1 }
+}
+// The tab page p opened as its number key, -1 none.
+fn hf_pop(p: i64, key: i64) -> i64 {
+    let e = hf_mark(p)
+    let mut t = 0
+    while t < len(HT) { if HT[t].no != 0 and HT[t].by == e and HT[t].bykey == key { return t }  t = t + 1 }
+    return -1
+}
+// They lose touch: each sees the other one as shut.
+@capabilities(all)
+fn hf_apart(t: i64) {
+    let p = hf_by(t)
+    if p >= 0 { ho_say(p, PM_FRAME, [HT[t].bykey, 7]) }
+    HT[t].by = 0
+    HT[t].called = ""
+}
+// A script opens a tab and keeps in touch with it.
+@capabilities(all)
+fn hf_popup(p: i64, t: i64, key: i64, text: str) {
+    let s = split(text, "\n")
+    let u = if s[0] == "" { "about:blank" } else { s[0] }
+    if not hn_mayopen(u) or key < 1 or key >= 1000000000 { ho_say(p, PM_FRAME, [key, 7])  return }
+    let n = ho_beside(t, p)
+    HT[n].by = hf_mark(p)
+    HT[n].bykey = key
+    HT[n].called = if len(s) > 1 { s[1] } else { "" }
+    ho_select(n)
+    ho_ask(n, u, 0, 0, [], "", HP[p].url)
+}
+@capabilities(all)
+fn hf_window(p: i64, key: i64, what: i64) {
+    let t = if key == -3 { let q = hf_target(p, -3)  if q < 0 { -1 } else { HP[q].tab } } else { hf_pop(p, key) }
+    if t < 0 { return }
+    if what == 0 { if key > 0 { ho_closetab(t) } } elif hf_acted(p) { ho_select(t) }
+}
+// Cross-Origin-Opener-Policy: may the page that comes into tab t stay in touch with the one that opened the tab?
+@capabilities(all)
+fn hf_coop(t: i64, url: str, rule: str) {
+    let r = trim(split(to_lower(rule) + ";", ";")[0])
+    let c = if r == "same-origin" { 1 } elif r == "same-origin-allow-popups" { 2 } elif r == "noopener-allow-popups" { 3 } else { 0 }
+    HT[t].coop = c
+    let p = hf_by(t)
+    if p < 0 { return }
+    let q = hf_top(p)
+    let o = if q < 0 { 0 } else { HP[q].coop }
+    let ok = if c == 0 { o != 1 } else { c != 3 and o == c and HP[q].origin == url_origin(url_parse(url, "")) }
+    if not ok { hf_apart(t) }
+}
+// The page that opened the tab may know the address while it is of its own origin.
+@capabilities(all)
+fn hf_where(p: i64) {
+    if HP[p].kind != 0 or HP[p].tab < 0 { return }
+    let q = hf_by(HP[p].tab)
+    if q < 0 { return }
+    let u: [i64] = [HT[HP[p].tab].bykey, 8]
+    ms_puttext(u, if HP[q].origin == HP[p].origin and HP[p].origin != "null" { HP[p].url } else { "" })
+    ho_say(q, PM_FRAME, u)
+}
 fn hf_seen(q: i64, p: i64) -> i64 {
+    if HP[p].kind == 0 and HP[p].tab >= 0 { if hf_by(HP[p].tab) == q { return HT[HP[p].tab].bykey } }
+    if HP[q].kind == 0 and HP[q].tab >= 0 { if hf_by(HP[q].tab) == p { return -3 } }
     if hf_up(q) == p { return -1 }
     if hf_up(p) == q { return HP[p].key }
     if HP[q].kind == 2 and hf_top(q) == p { return -2 }
@@ -221,7 +298,7 @@ fn hf_framable(p: i64, r: Reply, rules: [Rule], own: str) -> bool {
 fn hf_new(p: i64, key: i64, lock: i64, box: i64, words: [str], body: i64, size: i64) {
     let old = hf_child(p, key)
     let mut n = 0
-    for x in HP { if x.no != 0 and x.kind == 2 and x.tab == HP[p].tab { n = n + 1 } }
+    for x in HP { if x.no != 0 and x.kind >= 2 and x.tab == HP[p].tab { n = n + 1 } }
     let q = if n >= HF_MOST { -1 } else { ho_take() }
     if q < 0 { if old < 0 { ho_text(p, PM_LOADED, [key, 0], ["", "", ""]) }  return }
     HP[q].kind = 2
@@ -274,7 +351,12 @@ fn hf_begin(q: i64) {
 }
 // What a page needs to know to be a frame, or to be locked up: see pg_start.
 fn hf_words(p: i64) -> str {
-    if HP[p].kind != 2 { return if HP[p].box == 0 { "" } else { "0\n{HP[p].box}\n0\n0\n\n" } }
+    if HP[p].kind == 3 { return "0\n{HP[p].box}\n0\n0\n\n" + HP[p].name }
+    if HP[p].kind != 2 {
+        let t = if HP[p].kind == 0 { HP[p].tab } else { -1 }
+        let by = if t >= 0 { hf_by(t) } else { -1 }
+        return if HP[p].box == 0 and by < 0 { "" } else { (if by >= 0 { "2" } else { "0" }) + "\n{HP[p].box}\n0\n0\n\n" + (if t >= 0 { HT[t].called } else { "" }) }
+    }
     let u = hf_up(p)
     return "1\n{HP[p].box}\n{HP[p].back}\n{if u >= 0 { if HP[u].kind == 2 { 1 } else { 0 } } else { 0 }}\n" + (if len(HP[p].start) > 5 { HP[p].start[5] } else { "" }) + "\n" + HP[p].name
 }
@@ -314,9 +396,16 @@ fn hf_hidden(p: i64) -> bool {
 // The page p goes: its frames go with it. now: without a good-bye.
 @capabilities(all)
 fn hf_orphans(p: i64, now: bool) {
+    // the tabs it opened: nobody is in touch with them now
+    let e = hf_mark(p)
+    let mut t = 0
+    while t < len(HT) {
+        if HT[t].no != 0 and HT[t].by == e { HT[t].by = 0  if HT[t].page >= 0 { ho_say(HT[t].page, PM_FRAME, [-3, 7]) } }
+        t = t + 1
+    }
     let mut q = 0
     while q < len(HP) {
-        if HP[q].no != 0 and HP[q].kind == 2 and HP[q].up == p and HP[q].upno == HP[p].no and HP[q].state != PGS_LEAVES { if now { ho_drop(q) } else { ho_leave(q) } }
+        if HP[q].no != 0 and hf_part(q) and HP[q].up == p and HP[q].upno == HP[p].no and HP[q].state != PGS_LEAVES { if now { ho_drop(q) } else { ho_leave(q) } }
         q = q + 1
     }
 }
@@ -465,14 +554,29 @@ fn hf_post(p: i64, m: i64, i: i64, n: i64) {
     let u: [i64] = [hf_seen(q, p), if hf_up(p) == q and ms_at(m, i) == -1 { HP[p].key } else { 0 }, c]
     let mut j = 0
     while j < c { push(u, ms_at(m, i + 2 + j))  j = j + 1 }
+    let ends = hf_given(m, i + 2, c)
     ms_puttext(u, HP[p].origin)
     ho_say(q, PM_POSTED, u)
+    hf_wire(p, q, ends)
 }
 // Page p sends another one somewhere: a frame of its own, or what is around it.
 @capabilities(all)
 fn hf_send(p: i64, to: i64, url: str, body: [i64], type_: str) {
+    if to > 0 and to < 1000000000 and hf_child(p, to) < 0 {
+        // the tab it opened, which may still have no page
+        let t = hf_pop(p, to)
+        if t >= 0 and hn_mayopen(url) { ho_ask(t, url, 0, 0, body, type_, HP[p].url) }
+        return
+    }
     let q = hf_target(p, to)
     if q < 0 { return }
+    if to == -3 {
+        // the page that opened this tab: only when both are of one origin, or the person just did something here
+        let free = HP[p].origin == HP[q].origin and HP[p].origin != "null" or hf_acted(p)
+        if not free or not hn_mayopen(url) { return }
+        if HP[q].kind == 2 { hf_go(q, url, body, type_, p) } else { ho_ask(HP[q].tab, url, 0, 0, body, type_, HP[p].url) }
+        return
+    }
     if to != -1 and to != -2 { if HP[q].kind == 2 and hf_up(q) == p { hf_go(q, url, body, type_, p) }  return }
     if HP[q].kind == 2 {
         if pol_lets(HP[p].box, SB_TOP) { hf_go(q, url, body, type_, p) }
@@ -500,6 +604,8 @@ fn hf_wish(p: i64, m: i64, kind: i64, i: i64, n: i64) -> bool {
             let v = url_parse(s, "")
             if v.ok and url_origin(v) == HP[p].origin { HP[p].url = s }
         }
+        46 => { if pol_lets(HP[p].box, SB_POPUPS) { return false }  ho_say(p, PM_FRAME, [a, 7]) }
+        47 => { return false }
         // no windows with questions from what is only a part of the page
         10 => { ho_text(p, PM_ANSWER, [0], [""]) }
         11 => { if pol_lets(HP[p].box, SB_POPUPS) { return false } }
@@ -519,4 +625,171 @@ fn hf_wish(p: i64, m: i64, kind: i64, i: i64, n: i64) -> bool {
         _ => { return false }
     }
     return true
+}
+
+// --- workers ---------------------------------------------------------------------
+
+// Page p starts one. Numbers: how it calls it, 1 a module; text: name, policies, address, the script.
+@capabilities(all)
+fn hf_worker(p: i64, m: i64, i: i64) {
+    let key = ms_at(m, i)
+    let text = ho_units(m, i + 3, ms_at(m, i + 2))
+    let l: [str] = []
+    let mut at = 0
+    while len(l) < 3 {
+        let mut z = at
+        while z < len(text) and byte_at(text, z) != 10 { z = z + 1 }
+        push(l, substr(text, at, z))
+        at = min(len(text), z + 1)
+    }
+    let mut n = 0
+    for x in HP { if x.no != 0 and x.kind >= 2 and x.tab == HP[p].tab { n = n + 1 } }
+    let q = if HP[p].inside or n >= HF_MOST { -1 } else { ho_take() }
+    if q < 0 { ho_say(p, PM_FRAME, [key, 2])  return }
+    HP[q].kind = 3
+    HP[q].up = p
+    HP[q].upno = HP[p].no
+    HP[q].key = key
+    HP[q].tab = HP[p].tab
+    HP[q].win = HP[p].win
+    HP[q].private = HP[p].private
+    HP[q].box = HP[p].box
+    HP[q].lock = HP[p].lock
+    HP[q].name = l[0]
+    HP[q].origin = if starts_with(l[2], "data:") { "null" } else { HP[p].origin }
+    let b = wn_utf(substr(text, at, len(text)))
+    let st: [i64] = []
+    ho_begin(q, 3, l[2], if ms_at(m, i + 1) == 1 { "module" } else { "classic" }, "utf-8\n" + replace(l[1], char_from(1), "\n"), b[0], b[1], HP[p].url, 1, 0, -1, -1, st)
+    free_bytes(b[0], b[1] + 8)
+}
+// What a worker says. The rest it has no right to.
+@capabilities(all)
+fn hf_workwish(p: i64, m: i64, kind: i64, i: i64, n: i64) -> bool {
+    let u = hf_up(p)
+    if u < 0 { return true }
+    match kind {
+        1 => { return ms_at(m, i + 1) == 7 }
+        2 => { return false }
+        5 => { return false }
+        12 => { ho_say(u, PM_FRAME, [HP[p].key, 2])  hf_end(p) }
+        19 => { return false }
+        20 => { return hf_third(p) }
+        21 => { return false }
+        23 => { return false }
+        41 => { return false }
+        42 => {
+            let r: [i64] = [HP[p].key, 6, ms_at(m, i), ms_at(m, i + 1)]
+            ms_puttext(r, ho_units(m, i + 3, ms_at(m, i + 2)))
+            ho_say(u, PM_FRAME, r)
+        }
+        43 => { return false }
+        44 => { return false }
+        // a worker's sockets, and how much of an answer it has used
+        50 => { return false }
+        51 => { return false }
+        52 => { return false }
+        53 => { return false }
+        54 => { return false }
+        _ => {}
+    }
+    return true
+}
+
+// --- wires: message ports whose two ends are in different processes ------------------
+
+// The ends of wires that words made by bk_away hand over; the words are m[i] to m[i + c].
+@capabilities(all)
+fn hf_given(m: i64, i: i64, c: i64) -> [i64] {
+    let r: [i64] = []
+    if c <= 0 { return r }
+    let n = ms_at(m, i)
+    let mut at = 1
+    let mut k = 0
+    while k < n and at + 2 < c {
+        let what = ms_at(m, i + at)
+        if what != 1 {
+            // a buffer: length, most, bytes; or a picture: width, height, foreign, pixels
+            let a = ms_at(m, i + at + 1)
+            let b = ms_at(m, i + at + 2)
+            if a < 0 or a > c * 8 or what == 2 and (b < 0 or b > c * 8) { return r }
+            at = at + (if what == 2 { 4 + ((a * b * 4 + 7) >> 3) } else { 3 + ((a + 7) >> 3) })
+        } else { push(r, ms_at(m, i + at + 1) * 2 + (ms_at(m, i + at + 2) & 1))  at = at + 3 }
+        k = k + 1
+    }
+    return r
+}
+fn hf_mark(p: i64) -> i64 { return p << 40 | HP[p].no }
+// The page that has end e now, -1 none.
+fn hf_holder(e: i64) -> i64 {
+    if not contains(HWIRES, e) { return -1 }
+    let v = HWIRES[e]
+    return if HP[v >> 40].no == (v & 1099511627775) { v >> 40 } else { -1 }
+}
+// The ends went from page p to page q.
+@capabilities(all)
+fn hf_wire(p: i64, q: i64, ends: [i64]) {
+    for e in ends {
+        let has = hf_holder(e)
+        if has >= 0 and has != p { continue }
+        HWIRES[e] = hf_mark(q)
+        if not contains(HWIRES, e ^ 1) { HWIRES[e ^ 1] = hf_mark(p) }
+        let mut i = 0
+        let mut to = 0
+        while i < len(HWAIT) {
+            if HWAIT[i][0] == e {
+                let u: [i64] = [e >> 1, e & 1, len(HWAIT[i]) - 2]
+                let mut j = 2
+                while j < len(HWAIT[i]) { push(u, HWAIT[i][j])  j = j + 1 }
+                ho_say(q, PM_PORT, u)
+            } else { if to != i { let x = HWAIT[i]  HWAIT[to] = x }  to = to + 1 }
+            i = i + 1
+        }
+        while len(HWAIT) > to { pop(HWAIT) }
+    }
+}
+// Words for an end: wire, side, how many, they.
+@capabilities(all)
+fn hf_port(p: i64, m: i64, i: i64, n: i64) {
+    let c = ms_at(m, i + 2)
+    if c < 0 or c + 3 > n { return }
+    let e = ms_at(m, i) * 2 + (ms_at(m, i + 1) & 1)
+    let q = hf_holder(e)
+    if q < 0 {
+        // it is on its way, or gone for ever
+        if contains(HWIRES, e) or len(HWAIT) > 2000 { return }
+        let u: [i64] = [e, HP[p].no]
+        let mut j = 0
+        while j < c { push(u, ms_at(m, i + 3 + j))  j = j + 1 }
+        push(HWAIT, u)
+        return
+    }
+    let u: [i64] = [e >> 1, e & 1, c]
+    let mut j = 0
+    while j < c { push(u, ms_at(m, i + 3 + j))  j = j + 1 }
+    ho_say(q, PM_PORT, u)
+    hf_wire(p, q, hf_given(m, i + 3, c))
+}
+@capabilities(all)
+fn hf_portshut(p: i64, e: i64) {
+    let q = hf_holder(e)
+    if hf_holder(e ^ 1) != p { return }
+    if q >= 0 { ho_say(q, PM_PORTSHUT, [e >> 1, e & 1]) }
+    map_delete(HWIRES, e)
+    map_delete(HWIRES, e ^ 1)
+}
+// Page p is gone, and with it all ends it had.
+@capabilities(all)
+fn hf_unwire(p: i64) {
+    let mine: [i64] = []
+    for e in keys(HWIRES) { if HWIRES[e] == hf_mark(p) { push(mine, e) } }
+    for e in mine {
+        let q = hf_holder(e ^ 1)
+        if q >= 0 and q != p { ho_say(q, PM_PORTSHUT, [e >> 1, e & 1 ^ 1]) }
+        map_delete(HWIRES, e)
+        map_delete(HWIRES, e ^ 1)
+    }
+    let mut i = 0
+    let mut to = 0
+    while i < len(HWAIT) { if HWAIT[i][1] != HP[p].no { if to != i { let x = HWAIT[i]  HWAIT[to] = x }  to = to + 1 }  i = i + 1 }
+    while len(HWAIT) > to { pop(HWAIT) }
 }
