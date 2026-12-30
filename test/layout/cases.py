@@ -166,6 +166,14 @@ for css in ["width:100px;overflow:hidden;white-space:nowrap;text-overflow:ellips
     add("clamp", box(css, f"<b>{words(2)}</b> <span style='padding:0 10px'>{words(5)}</span>"))
 for css in ["font-size:40px;float:left;line-height:30px;padding-right:4px", "font-size:200%", "text-transform:uppercase"]:
     add("pseudo", box("width:250px", f"<p>{words(20)}</p>"), "p::first-letter{" + css + "}")
+for css in ["font-size:28px", "font-weight:bold;letter-spacing:2px", "font-family:Georgia", "color:red;word-spacing:8px", "line-height:40px", "font-size:11px"]:
+    add("firstline", box("width:250px", f"<p>{words(30)}</p>"), "p::first-line{" + css + "}")
+    add("firstline", box("width:200px", f"<div class=f><p>{words(12)}</p><p>{words(9)}</p></div>"), ".f::first-line{" + css + "}")
+# the size of the window inside a frame: every frame has 15 px of border and padding
+FRAME = "iframe{border:5px solid;padding:10px}"
+add("inside", '<iframe></iframe>', FRAME)
+add("inside", '<p>before <iframe style="width:120px;height:40px"></iframe> after</p>', FRAME)
+add("inside", '<div style="width:400px;margin:20px"><iframe style="width:50%;height:90px;display:block;box-sizing:border-box"></iframe></div>', FRAME)
 for c in ['"[" attr(class) "] "', '"x"', '""', 'open-quote', '"multi word content "']:
     add("pseudo", '<p class=abc>body</p><q>quoted <q>inner</q></q>', f"p::before{{content:{c}}}p::after{{content:{c};margin-left:5px}}")
     add("pseudo", '<div class=d>body</div>', f".d::before{{content:{c};display:block;height:30px}}.d::after{{content:{c};display:table;width:50px}}")

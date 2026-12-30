@@ -2,7 +2,7 @@
 # writes the facts we use to res/webidl.json, one definition per line.
 #   python tools/idl.py ~/kryos-tools/suites/wpt/interfaces
 import json, pathlib, re, sys
-FILES = """dom html cssom cssom-view uievents pointerevents touch-events url fetch xhr FileAPI encoding webcrypto hr-time
+FILES = """dom html cssom cssom-view uievents pointerevents pointerlock touch-events url fetch xhr FileAPI encoding webcrypto hr-time
 performance-timeline user-timing resource-timing navigation-timing intersection-observer resize-observer selection-api console geometry
 SVG clipboard-apis websockets requestidlecallback css-transitions css-animations streams compression css-conditional css-font-loading
 screen-orientation beacon fullscreen permissions storage input-device-capabilities svg-animations wai-aria css-pseudo css-cascade css-fonts css-animations-2

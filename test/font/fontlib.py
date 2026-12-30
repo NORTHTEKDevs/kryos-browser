@@ -8,9 +8,9 @@ tmp = pathlib.Path(tempfile.mkdtemp(prefix="kryos-font-"))
 bad = []
 def fail(name, *why):
     bad.append(name); print("FAIL", name, *[str(w)[:300] for w in why])
-def build(main, files, exe="t.exe"):
+def build(main, exe="t.exe"):
     d = tmp / exe.split(".")[0]; (d / "src").mkdir(parents=True)
-    for f in files: shutil.copy(root / "src" / f, d / "src" / f)
+    for f in kb.reach(root / "src", [here / main]): shutil.copy(root / "src" / (f + ".kry"), d / "src")
     shutil.copy(here / main, d / "src/main.kry"); shutil.copy(root / "kryos.toml", d)
     r = kb.build(d, exe)
     if not (d / exe).exists(): print(r.stdout[-6000:], r.stderr[-3000:]); print("1 FAILED"); sys.exit(1)

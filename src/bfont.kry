@@ -1,0 +1,667 @@
+// The web platform for scripts: fonts a page brings (@font-face and FontFace) and document.fonts;
+// and which fonts of Windows a page needs. Prefix fo_.
+use js
+use jsk
+use jval
+use jprop
+use jgen
+use jbase
+use jnum
+use jworld
+use jcoll
+use dom
+use font
+use woff
+use url
+use la
+use laquery
+use cshost
+use bweb
+use btab
+use bnode
+use bevent
+use bload
+use bpage
+use bstyle
+use bview
+use bbytes
+use jtyped
+use jgc
+use winfonts
+use jrealm
+use jrun
+
+//web show FontFace FontFaceSet FontFaceSetLoadEvent
+//web field FontFace family=6 style=7 weight=8 width=9 unicodeRange=10 featureSettings=11 display=12 variationSettings=13 variant=14 ascentOverride=15 descentOverride=16 lineGapOverride=17 sizeAdjust=18 loaded=20
+let FO_STATUS = 19     // number * 8: 0 unloaded 1 loading 2 loaded 3 error
+let FO_LOADED = 20     // promise
+let FO_SRC = 21        // the src text, 0: made from bytes
+let FO_BASE = 22       // address the src is relative to
+let FO_AT = 23         // number * 8: which part of src is tried
+let FO_FONT = 24       // number * 8 of the font + 8; 0 none
+let FO_KEY = 25        // text that names its rule, 0: made by a script
+let FO_WORDS = 26
+let PG_FONTS = 100     // list block: the faces of the page, those of its sheets first
+let PG_FONTSET = 101   // document.fonts; its words: 14 promise ready, 15 number * 8: 1 loading, 16 list block of what came since
+let PG_FACEGEN = 102   // number * 8: cs_face_generation when they were looked at
+let VOWN: [i64] = []   // for each font of the list: the FontFace it belongs to, 0: of the system
+
+// --- the fonts of Windows ----------------------------------------------------
+// Faces have numbers from 100000 on until their font is there.
+
+let VFILES: [str] = []           // file|number in it
+let VFILEOF: map<str, i64> = {}
+let VWANT: [i64] = []            // files somebody waits for
+let VASKED: map<i64, i64> = {}
+
+// Tells which fonts there are. Once, before the first page.
+fn fo_system() {
+    let rows = wf_rows()
+    let mut i = 0
+    while i < len(rows) {
+        let p = split(rows[i], "|")
+        i = i + 1
+        if len(p) < 6 { continue }
+        let file = p[4] + "|" + p[5]
+        if not contains(VFILEOF, file) { VFILEOF[file] = len(VFILES)  push(VFILES, file) }
+        bv_face(p[0], parse_int(p[1]), parse_int(p[2]), p[3] == "1", -100001 - VFILEOF[file])
+    }
+}
+// The next file that is needed, -1 none. Its name and number: fo_file.
+fn fo_next() -> i64 { return if len(VWANT) == 0 { -1 } else { pop(VWANT) } }
+fn fo_file(no: i64) -> str { return VFILES[no] }
+fn fo_want(no: i64) { if not contains(VASKED, no) and no < len(VFILES) { VASKED[no] = 1  push(VWANT, no) } }
+// It is there; f.ok false: it is not.
+fn fo_came(no: i64, f: Font) {
+    let k = if f.ok { bv_font(f) } else { -1000000 }
+    bv_facecame(100000 + no, k)
+}
+// Looks through the bytes of a page or a sheet for the names of fonts, so that they are there before
+// the page asks how large something is.
+@capabilities(compute)
+fn fo_scan(b: [i64]) {
+    let n = len(b)
+    let mut i = 0
+    while i + 6 < n {
+        // font: or font-family
+        if (b[i] | 32) != 102 or (b[i + 1] | 32) != 111 or (b[i + 2] | 32) != 110 or (b[i + 3] | 32) != 116 { i = i + 1  continue }
+        i = i + 4
+        if b[i] != 58 and b[i] != 45 { continue }
+        let end = min(n, i + 400)
+        let mut from = i + 1
+        let mut p = from
+        let mut quote = 0
+        while p < end {
+            let c = b[p]
+            if c == 34 or c == 39 { if quote == c { quote = 0 } elif quote == 0 { quote = c } }
+            let stop = c == 59 or c == 125 or c == 60 or c == 62 or c == 123
+            if c == 58 { from = p + 1 }
+            if c == 44 or stop or p + 1 == end { fo_named(b, from, p)  from = p + 1 }
+            if stop { break }
+            p = p + 1
+        }
+        i = p
+    }
+}
+fn fo_named(b: [i64], a0: i64, z0: i64) {
+    let mut a = a0
+    let mut z = z0
+    while a < z and (b[a] <= 32 or b[a] == 34 or b[a] == 39) { a = a + 1 }
+    while z > a and (b[z - 1] <= 32 or b[z - 1] == 34 or b[z - 1] == 39) { z = z - 1 }
+    if z - a < 3 or z - a > 60 { return }
+    // font: 12px/1.5 "Name": only what comes after the last number
+    let parts: [str] = []
+    let mut i = a
+    let mut word = 0
+    while i < z {
+        let c = b[i]
+        if c >= 128 or c < 32 { return }
+        if c == 34 or c == 39 { while len(parts) > 0 { pop(parts) } } else { push(parts, char_from(if c >= 65 and c <= 90 { c + 32 } else { c })) }
+        i = i + 1
+    }
+    let mut s = trim(join(parts, ""))
+    fo_likely(s)
+    let at = fo_lastspace(s)
+    if at > 0 { fo_likely(substr(s, at + 1, len(s))) }
+}
+fn fo_lastspace(s: str) -> i64 { let mut i = len(s) - 1  while i > 0 { if byte_at(s, i) == 32 { return i }  i = i - 1 }  return -1 }
+fn fo_likely(s: str) {
+    let name = if s == "sans-serif" { "arial" } elif s == "monospace" { "consolas" } elif s == "system-ui" { "segoe ui" } elif s == "serif" { "times new roman" } else { s }
+    bv_likely(name)
+}
+
+// --- faces of the page -------------------------------------------------------
+
+fn fo_descriptor(h: [i64], y: [i64], i: i64, name: str, other: str) -> str { let s = trim(cs_face_value(h, y, i, name))  return if s == "" { other } else { s } }
+fn fo_make(h: [i64]) -> i64 {
+    let o = bx_new(h, IF_FontFace, FO_WORDS)
+    j_hold(h, o * 8 + 1)
+    let names = ["", "normal", "normal", "normal", "U+0-10FFFF", "normal", "auto", "normal", "normal", "normal", "normal", "normal", "100%"]
+    let mut i = 0
+    while i < len(names) { h[o + 6 + i] = js_text(h, names[i])  i = i + 1 }
+    h[o + FO_LOADED] = jq_new(h) * 8 + 1
+    return o
+}
+// The rules of the sheets changed: the list of faces follows.
+fn fo_sync(h: [i64], w: World, i: i64) {
+    let y = h[373] >> 3
+    let gen = cs_face_generation(w[y])
+    if bl_pg(h, PG_FACEGEN) == gen * 8 { return }
+    bl_put(h, PG_FACEGEN, gen * 8)
+    let sp = h[H_SP]
+    let old = bl_list(h, PG_FONTS)
+    j_hold(h, j_ref(old))
+    let had = jl_len(h, old)
+    let at = h[H_SP]
+    j_hold(h, 0)
+    let mut l = jl_new(h, 8)
+    h[at] = j_ref(l)
+    let n = cs_face_count(w[y])
+    let mut k = 0
+    while k < n {
+        let src = fo_descriptor(h, w[y], k, "src", "")
+        let family = fo_unquoted(fo_descriptor(h, w[y], k, "font-family", ""))
+        let base = cs_face_base(w[y], k)
+        let me = k
+        k = k + 1
+        if src == "" or family == "" { continue }
+        let v = [family, fo_descriptor(h, w[y], me, "font-style", "normal"), fo_descriptor(h, w[y], me, "font-weight", "normal"), fo_descriptor(h, w[y], me, "font-stretch", "normal"), fo_descriptor(h, w[y], me, "unicode-range", "U+0-10FFFF"), fo_descriptor(h, w[y], me, "font-feature-settings", "normal"), fo_descriptor(h, w[y], me, "font-display", "auto"), fo_descriptor(h, w[y], me, "font-variation-settings", "normal")]
+        let key = js_text(h, join(v, "|") + "|" + src + "|" + (if j_isstr(base) { js_str(h, base) } else { "" }))
+        j_hold(h, key)
+        let mut o = 0
+        let mut q = 0
+        while q < had { let f = h[old + 2 + q] >> 3  if h[f + FO_KEY] != 0 { if js_same(h, h[f + FO_KEY], key) { o = f } }  q = q + 1 }
+        if o == 0 {
+            o = fo_make(h)
+            q = 0
+            while q < len(v) { h[o + 6 + q] = js_text(h, v[q])  q = q + 1 }
+            h[o + FO_SRC] = js_text(h, src)
+            h[o + FO_BASE] = if j_isstr(base) { base } else { h[(h[H_DOC] >> 3) + DN_URL] }
+            h[o + FO_KEY] = key
+        }
+        l = jl_push(h, h[at] >> 3, o * 8 + 1)
+        h[at] = j_ref(l)
+        h[H_SP] = at + 1
+    }
+    let mut q = 0
+    while q < had {
+        let f = h[old + 2 + q]
+        if h[(f >> 3) + FO_KEY] == 0 { l = jl_push(h, h[at] >> 3, f)  h[at] = j_ref(l) }
+        q = q + 1
+    }
+    bl_put(h, PG_FONTS, h[at])
+    h[H_SP] = sp
+    fo_register(h, w, i)
+}
+fn fo_unquoted(s0: str) -> str {
+    let s = trim(s0)
+    if len(s) < 2 { return s }
+    let c = substr(s, 0, 1)
+    return if (c == "\"" or c == "'") and ends_with(s, c) { substr(s, 1, len(s) - 1) } else { s }
+}
+// Layout hears about all faces of the page.
+fn fo_register(h: [i64], w: World, i: i64) {
+    bv_ownclear(i)
+    let l = bl_list(h, PG_FONTS)
+    let n = jl_len(h, l)
+    let mut k = 0
+    while k < n {
+        let o = h[l + 2 + k] >> 3
+        let g = fo_weights(js_str(h, h[o + 8]))
+        let style = to_lower(js_str(h, h[o + 7]))
+        let number = if h[o + FO_FONT] != 0 { (h[o + FO_FONT] >> 3) - 1 } elif h[o + FO_STATUS] == 24 { -1000000 } else { -1 - k }
+        bv_ownface(i, to_lower(js_str(h, h[o + 6])), g[0], g[1], starts_with(style, "italic") or starts_with(style, "oblique"), number, fo_ranges(js_str(h, h[o + 10])))
+        k = k + 1
+    }
+    bl_put(h, PG_SHOWN, 8)
+}
+fn fo_weights(s: str) -> [i64] {
+    let p = split(trim(to_lower(s)), " ")
+    let v: [i64] = []
+    let mut i = 0
+    while i < len(p) {
+        let k = if p[i] == "normal" { 400 } elif p[i] == "bold" { 700 } else { bv_number(p[i]) }
+        if k > 0 { push(v, min(1000, k)) }
+        i = i + 1
+    }
+    if len(v) == 0 { return [400, 400] }
+    if len(v) == 1 { return [v[0], v[0]] }
+    return [min(v[0], v[1]), max(v[0], v[1])]
+}
+// "U+0-FF, U+4??" to from, to ...; empty: everything.
+fn fo_ranges(s: str) -> [i64] {
+    let out: [i64] = []
+    let p = split(to_lower(s), ",")
+    let mut i = 0
+    while i < len(p) {
+        let t = trim(p[i])
+        i = i + 1
+        if not starts_with(t, "u+") { continue }
+        let ends = split(substr(t, 2, len(t)), "-")
+        let a = fo_hex(ends[0], 48)
+        let z = if len(ends) > 1 { fo_hex(ends[1], 102) } else { fo_hex(ends[0], 102) }
+        if a >= 0 and z >= a { push(out, a)  push(out, z) }
+    }
+    if len(out) == 2 { if out[0] == 0 and out[1] >= 1114111 { pop(out)  pop(out) } }
+    return out
+}
+// A number in hexadecimal digits; q: the digit ? stands for.
+fn fo_hex(s: str, q: i64) -> i64 {
+    let mut v = 0
+    let mut i = 0
+    if len(s) == 0 or len(s) > 6 { return -1 }
+    while i < len(s) {
+        let mut c = byte_at(s, i)
+        if c == 63 { c = q }
+        let d = if c >= 48 and c <= 57 { c - 48 } elif c >= 97 and c <= 102 { c - 87 } else { -1 }
+        if d < 0 { return -1 }
+        v = v * 16 + d
+        i = i + 1
+    }
+    return v
+}
+// What layout missed: faces of the page start to load, those of Windows are asked for.
+fn fo_wanted(h: [i64], w: World, i: i64) {
+    let l = bv_wants(i)
+    let mut k = 0
+    while k < len(l) {
+        if l[k] >= 100000 { fo_want(l[k] - 100000) } else {
+            let f = bl_list(h, PG_FONTS)
+            if l[k] < jl_len(h, f) { fo_load(h, w, h[f + 2 + l[k]] >> 3) }
+        }
+        k = k + 1
+    }
+}
+fn fo_load(h: [i64], w: World, o: i64) {
+    if h[o + FO_STATUS] != 0 { return }
+    h[o + FO_STATUS] = 8
+    fo_busy(h, w)
+    fo_try(h, w, o)
+}
+// Asks for the next place of src that can be used.
+fn fo_try(h: [i64], w: World, o: i64) {
+    let parts = fo_parts(js_str(h, h[o + FO_SRC]))
+    let mut i = h[o + FO_AT] >> 3
+    while i < len(parts) {
+        let t = parts[i]
+        i = i + 1
+        h[o + FO_AT] = i * 8
+        let low = to_lower(t)
+        if starts_with(low, "local(") {
+            let k = bv_local(to_lower(fo_unquoted(substr(t, 6, max(6, len(t) - 1)))))
+            if k >= 0 { fo_here(h, w, o, k)  return }
+            continue
+        }
+        if not starts_with(low, "url(") { continue }
+        let close = fo_close(t, 4)
+        let rest = to_lower(substr(t, min(len(t), close + 1), len(t)))
+        if contains(rest, "format(") {
+            let g = contains(rest, "woff") or contains(rest, "truetype") or contains(rest, "opentype") or contains(rest, "collection")
+            if not g or contains(rest, "embedded-opentype") { continue }
+        }
+        let v = url_parse(fo_unquoted(substr(t, 4, close)), js_str(h, h[o + FO_BASE]))
+        if not v.ok { continue }
+        let u = js_text(h, url_href(v))
+        // fonts always need the other site to agree: cross-origin, no cookies
+        bl_ask(h, w, LD_FONT, u, o * 8 + 1, 0, 0, 4)
+        return
+    }
+    fo_failed(h, w, o, "NetworkError", "A network error occurred.")
+}
+fn fo_close(t: str, from: i64) -> i64 {
+    let mut i = from
+    let mut quote = 0
+    while i < len(t) {
+        let c = byte_at(t, i)
+        if c == 92 { i = i + 2  continue }
+        if quote != 0 { if c == quote { quote = 0 } } elif c == 34 or c == 39 { quote = c } elif c == 41 { return i }
+        i = i + 1
+    }
+    return len(t)
+}
+fn fo_parts(s: str) -> [str] {
+    let out: [str] = []
+    let mut from = 0
+    let mut i = 0
+    let mut deep = 0
+    let mut quote = 0
+    while i < len(s) {
+        let c = byte_at(s, i)
+        if c == 92 { i = i + 2  continue }
+        if quote != 0 { if c == quote { quote = 0 } } elif c == 34 or c == 39 { quote = c } elif c == 40 { deep = deep + 1 } elif c == 41 { deep = deep - 1 } elif c == 44 and deep == 0 { push(out, trim(substr(s, from, i)))  from = i + 1 }
+        i = i + 1
+    }
+    push(out, trim(substr(s, from, len(s))))
+    return out
+}
+// The answer of the host.
+fn fo_answer(h: [i64], w: World, o: i64, status: i64, bytes: [i64]) {
+    if h[o + FO_STATUS] != 8 { return }
+    if status < 200 or status > 299 or len(bytes) < 12 { fo_try(h, w, o)  return }
+    if not fo_bytes(h, w, o, bytes) { fo_try(h, w, o) }
+}
+fn fo_bytes(h: [i64], w: World, o: i64, bytes: [i64]) -> bool {
+    let plain = woff_open(bytes, VDICT)
+    if len(plain) < 12 { return false }
+    let f = font_read(plain)
+    if not f.ok { return false }
+    let k = bv_font(f)
+    while len(VOWN) <= k { push(VOWN, 0) }
+    VOWN[k] = o
+    fo_here(h, w, o, k)
+    return true
+}
+fn fo_here(h: [i64], w: World, o: i64, k: i64) {
+    h[o + FO_FONT] = (k + 1) * 8
+    h[o + FO_STATUS] = 16
+    fo_place(h, w, o, k)
+    jq_fulfill(h, h[o + FO_LOADED] >> 3, o * 8 + 1)
+    fo_note(h, o)
+}
+fn fo_failed(h: [i64], w: World, o: i64, name: str, msg: str) {
+    h[o + FO_STATUS] = 24
+    fo_place(h, w, o, -1000000)
+    let e = bx_exception(h, js_text(h, name), js_text(h, msg))
+    let p = h[o + FO_LOADED] >> 3
+    // nobody has to look at it
+    h[p + PX_SEEN] = 8
+    jq_reject(h, w, p, e)
+    fo_note(h, o)
+}
+fn fo_wrong(h: [i64], msg: str) -> i64 { return bx_exception(h, js_text(h, "SyntaxError"), js_text(h, msg)) }
+fn fo_place(h: [i64], w: World, o: i64, k: i64) {
+    let l = bl_list(h, PG_FONTS)
+    let n = jl_len(h, l)
+    let mut i = 0
+    while i < n { if h[l + 2 + i] == o * 8 + 1 { bv_ownready(bv_no(h, w), i, k)  bl_put(h, PG_SHOWN, 8) }  i = i + 1 }
+}
+fn fo_note(h: [i64], o: i64) {
+    let s = bl_pg(h, PG_FONTSET) >> 3
+    if s == 0 { return }
+    let l = jl_push(h, if h[s + 16] == 0 { jl_new(h, 2) } else { h[s + 16] >> 3 }, o * 8 + 1)
+    h[s + 16] = j_ref(l)
+}
+// Fonts nobody can reach any more. Called by the cleaner.
+fn fo_dead(h: [i64]) {
+    let mut i = 0
+    while i < len(VOWN) { if VOWN[i] != 0 { if (h[VOWN[i]] & 16) == 0 { VOWN[i] = 0  bv_fontdead(i) } }  i = i + 1 }
+}
+
+// --- FontFace ----------------------------------------------------------------
+
+//web new FontFace
+fn b_newFontFace(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let o = bx_made(h, w, at, IF_FontFace, FO_WORDS)
+    j_hold(h, o * 8 + 1)
+    let names = ["", "normal", "normal", "normal", "U+0-10FFFF", "normal", "auto", "normal", "normal", "normal", "normal", "normal", "100%"]
+    let keys_ = [h[K_family], h[K_style], h[K_weight], h[K_stretch], h[K_unicodeRange], h[K_featureSettings], h[K_display], h[K_variationSettings], h[K_variant], h[K_ascentOverride], h[K_descentOverride], h[K_lineGapOverride], h[K_sizeAdjust]]
+    let mut i = 0
+    while i < len(names) {
+        h[o + 6 + i] = js_text(h, names[i])
+        if i > 0 { h[o + 6 + i] = bd_str(h, w, h[at + 2], keys_[i], h[o + 6 + i]) }
+        i = i + 1
+    }
+    h[o + 6] = h[at]
+    h[o + FO_LOADED] = jq_new(h) * 8 + 1
+    h[o + FO_BASE] = h[(h[H_DOC] >> 3) + DN_URL]
+    let p = h[o + FO_LOADED] >> 3
+    if not fo_good(js_str(h, h[o + 7]), js_str(h, h[o + 8]), js_str(h, h[o + 10])) {
+        h[o + FO_STATUS] = 24
+        h[p + PX_SEEN] = 8
+        jq_reject(h, w, p, fo_wrong(h, "The descriptors are not valid."))
+        return o * 8 + 1
+    }
+    let b = jt_bytes(h, h[at + 1])
+    if len(b) > 0 {
+        let u = by_list(h, b[0], b[1], b[2])
+        h[o + FO_STATUS] = 8
+        if not fo_bytes(h, w, o, u) { fo_failed(h, w, o, "SyntaxError", "The buffer does not hold a font.") }
+        return o * 8 + 1
+    }
+    let s = jr_str(h, w, h[at + 1])
+    h[o + FO_SRC] = s
+    let parts = fo_parts(js_str(h, s))
+    let first = to_lower(parts[0])
+    if not starts_with(first, "url(") and not starts_with(first, "local(") {
+        h[o + FO_STATUS] = 24
+        h[p + PX_SEEN] = 8
+        jq_reject(h, w, p, fo_wrong(h, "The source provided ('" + js_str(h, s) + "') could not be parsed as a value list."))
+    }
+    return o * 8 + 1
+}
+fn fo_good(style: str, weight: str, range: str) -> bool {
+    let s = to_lower(trim(style))
+    if not (s == "normal" or starts_with(s, "italic") or starts_with(s, "oblique") or s == "auto") { return false }
+    let p = split(trim(to_lower(weight)), " ")
+    let mut i = 0
+    while i < len(p) { if p[i] != "normal" and p[i] != "bold" and p[i] != "auto" and p[i] != "" and bv_number(p[i]) < 1 { return false }  i = i + 1 }
+    return starts_with(to_lower(trim(range)), "u+")
+}
+//web get FontFace.status
+fn b_ff_status(h: [i64], w: World, at: i64, n: i64) -> i64 { return match h[(h[at - 5] >> 3) + FO_STATUS] >> 3 { 0 => js_text(h, "unloaded"), 1 => js_text(h, "loading"), 2 => js_text(h, "loaded"), _ => js_text(h, "error"), } }
+//web FontFace.load
+fn b_ff_load(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let o = h[at - 5] >> 3
+    fo_load(h, w, o)
+    return h[o + FO_LOADED]
+}
+
+// --- document.fonts ----------------------------------------------------------
+// 14 promise ready, 15 number * 8: 1 while something loads, 16 list block of what came
+
+fn fo_set(h: [i64]) -> i64 {
+    let v = bl_pg(h, PG_FONTSET)
+    if v != 0 { return v >> 3 }
+    let o = bx_new(h, IF_FontFaceSet, 17)
+    bl_put(h, PG_FONTSET, o * 8 + 1)
+    h[o + 14] = jq_new(h) * 8 + 1
+    h[o + 15] = 8
+    bl_put(h, PG_SHOWN, 8)
+    return o
+}
+// Something starts to load.
+fn fo_busy(h: [i64], w: World) {
+    let s = bl_pg(h, PG_FONTSET) >> 3
+    if s == 0 { return }
+    if h[s + 15] == 8 { return }
+    h[s + 15] = 8
+    h[s + 14] = jq_new(h) * 8 + 1
+    fo_tell(h, w, s, h[K_loading], 0)
+}
+fn fo_tell(h: [i64], w: World, s: i64, kind: i64, l: i64) {
+    if not be_wanted(h, kind) { return }
+    let a = ja_new(h, 2)
+    j_hold(h, a * 8 + 1)
+    let n = if l == 0 { 0 } else { jl_len(h, l) }
+    let mut i = 0
+    while i < n { ja_push(h, a, h[l + 2 + i])  i = i + 1 }
+    let e = be_new(h, w, IF_FontFaceSetLoadEvent, kind, false, false)
+    h[e + EF_FontFaceSetLoadEvent_fontfaces] = a * 8 + 1
+    be_send(h, w, e, s)
+    be_rest(h, w)
+}
+fn fo_loading(h: [i64]) -> bool {
+    let l = bl_list(h, PG_FONTS)
+    let n = jl_len(h, l)
+    let mut i = 0
+    while i < n { if h[(h[l + 2 + i] >> 3) + FO_STATUS] == 8 { return true }  i = i + 1 }
+    return false
+}
+// After every layout: are all fonts there now?
+fn fo_settled(h: [i64], w: World) {
+    let s = bl_pg(h, PG_FONTSET) >> 3
+    if s == 0 { return }
+    if h[s + 15] != 8 or fo_loading(h) { return }
+    if not bl_bit(h, PB_READY) or bl_waits(h) { return }
+    let sp = h[H_SP]
+    h[s + 15] = 0
+    let l = h[s + 16] >> 3
+    j_hold(h, h[s + 16])
+    h[s + 16] = 0
+    jq_fulfill(h, h[s + 14] >> 3, s * 8 + 1)
+    if l != 0 {
+        fo_tell(h, w, s, h[K_loadingdone], l)
+        let mut bad = 0
+        let mut i = 0
+        while i < jl_len(h, l) { if h[(h[l + 2 + i] >> 3) + FO_STATUS] == 24 { if bad == 0 { bad = jl_new(h, 2)  j_hold(h, j_ref(bad)) }  bad = jl_push(h, bad, h[l + 2 + i])  j_hold(h, j_ref(bad)) }  i = i + 1 }
+        if bad != 0 { fo_tell(h, w, s, h[K_loadingerror], bad) }
+    }
+    h[H_SP] = sp
+    be_rest(h, w)
+}
+// Is a sheet of the page on its way?
+fn bl_waits(h: [i64]) -> bool {
+    let l = bl_pg(h, PG_LOADS) >> 3
+    if l == 0 { return false }
+    let n = jl_len(h, l)
+    let mut i = 0
+    while i < n { if (h[l + 3 + i] == LD_SHEET * 8 or h[l + 3 + i] == LD_IMPORT * 8) and h[l + 7 + i] == h[H_HERE] { return true }  i = i + 6 }
+    return false
+}
+//web get FontFaceSource.fonts
+fn b_fonts(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let d = h[at - 5] >> 3
+    if d != h[H_DOC] >> 3 { return bx_new(h, IF_FontFaceSet, 17) * 8 + 1 }
+    return fo_set(h) * 8 + 1
+}
+fn fo_faces(h: [i64], w: World) -> i64 {
+    bs_flush(h, w)
+    fo_sync(h, w, bv_no(h, w))
+    return bl_list(h, PG_FONTS)
+}
+//web get FontFaceSet.ready
+fn b_fs_ready(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let s = h[at - 5] >> 3
+    if h[s + 14] == 0 { h[s + 14] = jq_new(h) * 8 + 1  jq_fulfill(h, h[s + 14] >> 3, s * 8 + 1) }
+    return h[s + 14]
+}
+//web get FontFaceSet.status
+fn b_fs_status(h: [i64], w: World, at: i64, n: i64) -> i64 { return js_text(h, if fo_loading(h) { "loading" } else { "loaded" }) }
+//web get FontFaceSet.size
+fn b_fs_size(h: [i64], w: World, at: i64, n: i64) -> i64 { return j_int(jl_len(h, fo_faces(h, w))) }
+//web FontFaceSet.has
+fn b_fs_has(h: [i64], w: World, at: i64, n: i64) -> i64 { return j_bool(fo_find(h, fo_faces(h, w), h[at]) >= 0) }
+fn fo_find(h: [i64], l: i64, v: i64) -> i64 { let n = jl_len(h, l)  let mut i = 0  while i < n { if h[l + 2 + i] == v { return i }  i = i + 1 }  return -1 }
+//web FontFaceSet.add
+fn b_fs_add(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let l = fo_faces(h, w)
+    if fo_find(h, l, h[at]) >= 0 { return h[at - 5] }
+    if h[(h[at] >> 3) + FO_KEY] != 0 { return bx_error(h, at, "InvalidModificationError", "Cannot add a CSS-connected FontFace.") }
+    bl_put(h, PG_FONTS, j_ref(jl_push(h, l, h[at])))
+    if h[(h[at] >> 3) + FO_STATUS] == 8 { fo_busy(h, w) }
+    fo_register(h, w, bv_no(h, w))
+    return h[at - 5]
+}
+//web FontFaceSet.delete
+fn b_fs_delete(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let l = fo_faces(h, w)
+    let i = fo_find(h, l, h[at])
+    if i < 0 or h[(h[at] >> 3) + FO_KEY] != 0 { return FALSE }
+    bl_cut(h, l, i, 1)
+    fo_register(h, w, bv_no(h, w))
+    return TRUE
+}
+//web FontFaceSet.clear
+fn b_fs_clear(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let l = fo_faces(h, w)
+    let mut i = 0
+    while i < jl_len(h, l) { if h[(h[l + 2 + i] >> 3) + FO_KEY] == 0 { bl_cut(h, l, i, 1) } else { i = i + 1 } }
+    fo_register(h, w, bv_no(h, w))
+    return UNDEF
+}
+// A Set with all of them, for going through.
+fn fo_asset(h: [i64], w: World) -> i64 {
+    let l = fo_faces(h, w)
+    let o = jcl_make(h, C_SET, h[P_SetPrototype])
+    j_hold(h, o * 8 + 1)
+    let n = jl_len(h, l)
+    let mut i = 0
+    while i < n { jcl_insert(h, o, h[l + 2 + i])  i = i + 1 }
+    return o
+}
+//web FontFaceSet.values #5
+//web FontFaceSet.keys #5
+//web FontFaceSet.entries #6
+fn b_fs_values(h: [i64], w: World, at: i64, n: i64) -> i64 { return jcl_iter(h, fo_asset(h, w), bx_k(h, at), h[P_SetIteratorPrototype]) }
+//web FontFaceSet.forEach
+fn b_fs_each(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let o = fo_asset(h, w)
+    let l = bl_list(h, PG_FONTS)
+    let sp = h[H_SP]
+    j_hold(h, j_ref(l))
+    let mut i = 0
+    while i < jl_len(h, l) { let v = h[l + 2 + i]  jc_call3(h, w, h[at], h[at + 1], v, v, h[at - 5])  i = i + 1 }
+    h[H_SP] = sp
+    return UNDEF
+}
+// "italic bold 12px/1.5 Name, Other": weight, 1 slanted, families. Empty: it is not a font.
+fn fo_shorthand(s: str) -> [str] {
+    let wrong: [str] = []
+    let p = split(trim(s), " ")
+    let mut weight = 400
+    let mut slant = "0"
+    let mut i = 0
+    while i < len(p) {
+        let t = to_lower(p[i])
+        i = i + 1
+        if t == "" { continue }
+        let c = byte_at(t, 0)
+        if (c >= 48 and c <= 57) or c == 46 or starts_with(t, "calc(") {
+            let v = bv_number(t)
+            if v >= 1 and v <= 1000 and "{v}" == t { weight = v  continue }
+            break
+        }
+        if t == "bold" or t == "bolder" { weight = 700 } elif t == "lighter" { weight = 100 } elif t == "italic" or t == "oblique" { slant = "1" }
+        elif t == "normal" or t == "small-caps" or contains(t, "condensed") or contains(t, "expanded") { }
+        elif contains(t, "small") or contains(t, "large") or t == "medium" { break }
+        else { return wrong }
+    }
+    if i >= len(p) { return wrong }
+    if trim(p[i]) == "/" { i = i + 2 }
+    let rest: [str] = []
+    while i < len(p) { push(rest, p[i])  i = i + 1 }
+    let names = split(join(rest, " "), ",")
+    let out: [str] = ["{weight}", slant]
+    i = 0
+    while i < len(names) { let t = fo_unquoted(names[i])  if t == "" { return wrong }  push(out, t)  i = i + 1 }
+    return out
+}
+// The faces for a font as CSS writes it ("bold 12px Name, Other") and a text. -1: it cannot be read.
+fn fo_matching(h: [i64], w: World, font: i64, text: i64) -> i64 {
+    let s = fo_shorthand(js_str(h, font))
+    if len(s) == 0 { return -1 }
+    let l = fo_faces(h, w)
+    let mut out = jl_new(h, 4)
+    j_hold(h, j_ref(out))
+    let want = parse_int(s[0])
+    let slant = s[1] == "1"
+    let mut f = 2
+    while f < len(s) {
+        let ids = bv_matching(bv_no(h, w), to_lower(s[f]), want, slant, js_str(h, text))
+        let mut i = 0
+        while i < len(ids) { if ids[i] < jl_len(h, l) { out = jl_push(h, out, h[l + 2 + ids[i]])  j_hold(h, j_ref(out)) }  i = i + 1 }
+        f = f + 1
+    }
+    return out
+}
+//web FontFaceSet.load
+fn b_fs_load(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let l = fo_matching(h, w, h[at], h[at + 1])
+    if l < 0 { let p = jq_new(h)  j_hold(h, p * 8 + 1)  jq_reject(h, w, p, fo_wrong(h, "Could not resolve '" + js_str(h, h[at]) + "' as a font."))  return p * 8 + 1 }
+    let a = ja_new(h, 2)
+    j_hold(h, a * 8 + 1)
+    let c = jl_len(h, l)
+    let mut i = 0
+    while i < c { let o = h[l + 2 + i] >> 3  fo_load(h, w, o)  ja_push(h, a, h[o + FO_LOADED])  i = i + 1 }
+    let p = h[P_Promise]
+    return jc_call1(h, w, jp_get(h, w, p, h[K_all], p), p, a * 8 + 1)
+}
+//web FontFaceSet.check
+fn b_fs_check(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let l = fo_matching(h, w, h[at], h[at + 1])
+    if l < 0 { return bx_error(h, at, "SyntaxError", "Could not resolve '" + js_str(h, h[at]) + "' as a font.") }
+    let c = jl_len(h, l)
+    let mut i = 0
+    while i < c { if h[(h[l + 2 + i] >> 3) + FO_STATUS] != 16 { return FALSE }  i = i + 1 }
+    return TRUE
+}

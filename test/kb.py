@@ -6,3 +6,12 @@ kryos = home / "kryos-tools/kr/bin/kryos.exe"
 def build(cwd, out="t.exe", release=True):
     r = subprocess.run([str(kryos), "build", "."] + (["--release"] if release else []) + ["-o", out], cwd=cwd, capture_output=True, text=True, encoding="utf8", errors="replace")
     return r
+def reach(src, files, leave=()):
+    "All modules of src the given files need, directly or not: names without .kry."
+    import re
+    have, todo = set(), [pathlib.Path(f) for f in files]
+    while todo:
+        for n in re.findall(r"(?m)^use (\w+)", todo.pop().read_text(encoding="utf8")):
+            f = pathlib.Path(src) / (n + ".kry")
+            if n not in have and n not in leave and f.exists(): have.add(n); todo.append(f)
+    return sorted(have)

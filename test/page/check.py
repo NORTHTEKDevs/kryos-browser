@@ -2,7 +2,11 @@
 #   python test/page/check.py [folder or file ...]     default: dom
 # env: N processes at once (3), MS time per page (8000), STRESS=words cleans and checks the memory that often (lists only BROKEN pages), SHOW=1 every failure, SAVE=1 keep the result as known
 # A page counts by its tests. test/page/known.txt has the tests that fail and are known to; new ones make this fail.
-import concurrent.futures as cf, json, os, pathlib, re, subprocess, sys, time
+import concurrent.futures as cf, ctypes, json, os, pathlib, re, subprocess, sys, time
+def together():  # pages end when this script ends, however it ends
+    k = ctypes.windll.kernel32; k.CreateJobObjectW.restype = ctypes.c_void_p; k.GetCurrentProcess.restype = ctypes.c_void_p
+    j = k.CreateJobObjectW(None, None); b = (ctypes.c_ubyte * 144)(); b[16:20] = (0x2000).to_bytes(4, "little")
+    k.SetInformationJobObject(ctypes.c_void_p(j), 9, b, 144); k.AssignProcessToJobObject(ctypes.c_void_p(j), ctypes.c_void_p(k.GetCurrentProcess()))
 here = pathlib.Path(__file__).resolve().parent; root = here.parent.parent
 wpt = pathlib.Path(os.environ.get("WPT", str(pathlib.Path.home() / "kryos-tools/suites/wpt")))
 exe = pathlib.Path(os.environ.get("PAGE", str(root / "out/page/page.exe"))); gen = root / "out/page/gen"
@@ -57,7 +61,7 @@ def run(p):
     return p, tests, state, other, time.time() - t0
 def main():
     put(gen / "resources/testharnessreport.js", REPORT)
-    todo = pages([a.rstrip("/") for a in sys.argv[1:]] or ["dom"]); full = os.environ.get("SHOW"); known = here / "known.txt"
+    together(); todo = pages([a.rstrip("/") for a in sys.argv[1:]] or ["dom"]); full = os.environ.get("SHOW"); known = here / "known.txt"
     old = set(known.read_text(encoding="utf8").split("\n")) if known.exists() else set()
     good = total = 0; bad = []; lost = []; slow = []; t0 = time.time()
     with cf.ThreadPoolExecutor(N) as ex:
