@@ -1,12 +1,12 @@
 # Runs pages of web-platform-tests in the page engine without a window.
 #   python test/page/check.py [folder or file ...]     default: dom
-# env: N processes at once (3), MS time per page (8000), SHOW=1 every failure, SAVE=1 keep the result as known
+# env: N processes at once (3), MS time per page (8000), STRESS=words cleans and checks the memory that often (lists only BROKEN pages), SHOW=1 every failure, SAVE=1 keep the result as known
 # A page counts by its tests. test/page/known.txt has the tests that fail and are known to; new ones make this fail.
 import concurrent.futures as cf, json, os, pathlib, re, subprocess, sys, time
 here = pathlib.Path(__file__).resolve().parent; root = here.parent.parent
 wpt = pathlib.Path(os.environ.get("WPT", str(pathlib.Path.home() / "kryos-tools/suites/wpt")))
 exe = pathlib.Path(os.environ.get("PAGE", str(root / "out/page/page.exe"))); gen = root / "out/page/gen"
-HOST = "http://web-platform.test:8000"; MS = int(os.environ.get("MS", 8000)); N = int(os.environ.get("N", 3))
+HOST = "http://web-platform.test:8000"; MS = int(os.environ.get("MS", 8000)); N = int(os.environ.get("N", 3)); STRESS = os.environ.get("STRESS", "")
 REPORT = """add_completion_callback(function(tests, status) {
   var s = function(x) { return JSON.stringify(x === undefined || x === null ? "" : String(x)); };
   for (var i = 0; i < tests.length; i++) console.log("@T " + tests[i].status + " " + s(tests[i].name) + " " + s(tests[i].message));
@@ -44,7 +44,7 @@ def sub(t):
     return re.sub(r"\{\{(?:hosts|domains)\[(\w*)\](?:\[(\w*)\])?\}\}", lambda m: (m[2] or m[1]) + ".web-platform.test", t)
 def run(p):
     t0 = time.time()
-    try: r = subprocess.run([str(exe), f"{HOST}/{p}", str(MS), str(gen), str(wpt)], capture_output=True, timeout=MS / 1000 + 20, creationflags=0x4000)
+    try: r = subprocess.run([str(exe), f"{HOST}/{p}", str(MS) + (":" + STRESS if STRESS else ""), str(gen), str(wpt)], capture_output=True, timeout=MS / 1000 + 6, creationflags=0x4000)
     except subprocess.TimeoutExpired: return p, [], "hangs", [], time.time() - t0
     s = r.stdout.decode("utf8", "replace").replace("\r", ""); tests, state, other = [], "", []
     for l in s.split("\n"):
@@ -69,6 +69,10 @@ def main():
                 print(f"{p}: {g}/{len(tests)} {state}"); [print("   |", o[:300]) for o in other[:4]]
                 for s, n, m in tests:
                     if s: print(f"   {n[:140]!r}: {m[:220]}")
+    if STRESS:
+        hit = [(p, st, o) for p, st, o in lost if "BROKEN" in " ".join(o) or st.startswith("stopped")]
+        for p, st, o in hit: print(p, st, " ".join(o)[:600])
+        print(f"{len(todo)} pages, {len(hit)} with broken memory, {time.time() - t0:.0f} s"); return bool(hit)
     keys = {f"{p} :: {n}".replace("\n", " ")[:300] for p, n, _ in bad}
     if not full:
         for p, st, o in lost[:60]: print(f"{p}: {st}" + (f"  | {o[0][:200]}" if o else ""))

@@ -6,6 +6,7 @@ use js
 use jval
 use jworld
 use jhost
+use jrealm
 
 // tables of Map, Set and their weak kin: own fields of the object
 let MX_ITEMS = 6       // block of three words per entry: key, value, next in the chain * 8
@@ -45,7 +46,7 @@ fn gc_flow(h: [i64], todo: [i64], feeble: [i64]) {
             h[b] = q | 16
             if (q & 15) != 1 { push(todo, b) }
         }
-        if (k & 15) == 3 { let c = (h[a + 1] >> 3) & 255  if c == C_WEAKMAP or c == C_WEAKSET or c == C_WEAKREF { push(feeble, a) } }
+        if (k & 15) == 3 { let q = h[a + 1]  if (q >> 35) != 0 { jw_mark(h, todo, q >> 35, a) }  let c = (q >> 3) & 255  if c == C_WEAKMAP or c == C_WEAKSET or c == C_WEAKREF { push(feeble, a) } }
     }
 }
 fn jr_clean(h: [i64], w: World) {
@@ -53,6 +54,7 @@ fn jr_clean(h: [i64], w: World) {
     let feeble: [i64] = []
     let cur = h[H_CUR]
     if h[H_END] > cur { h[cur] = (h[H_END] - cur) * 256 }
+    if h[H_STRESS] != 0 { gc_stop("before", gc_check(h)) }
     // what is above the stack is old and may point anywhere
     let mut i = h[H_SP]
 
@@ -60,8 +62,9 @@ fn jr_clean(h: [i64], w: World) {
     let fixed = [9, 12, 16, 20, 26, 27, 28, 33, 34, 35, 39, 40, 41, 43, 44, 45, 46, 47, 321, 324, 326]
     i = 0
     while i < len(fixed) { if fixed[i] != 12 { gc_mark(h, todo, h[fixed[i]]) }  i = i + 1 }
+    // 29 to 31; 32 is a plain number
     i = 29
-    while i < 33 { gc_mark(h, todo, h[i])  i = i + 1 }
+    while i < 32 { gc_mark(h, todo, h[i])  i = i + 1 }
     i = H_BASE
     while i < h[H_SP] { gc_mark(h, todo, h[i])  i = i + 1 }
     jh_roots(h, w, todo)
@@ -106,14 +109,26 @@ fn jr_clean(h: [i64], w: World) {
         }
     }
     jh_dead(h, w)
+    jw_dead(h, w)
     gc_texts(h)
     gc_sweep(h)
     h[H_CUR] = 0
     h[H_END] = 0
     h[H_USED] = 0
     h[H_LIMIT] = max(4194304, h[H_LIVE])
-    if h[H_STRESS] != 0 { h[H_LIMIT] = h[H_STRESS] }
+    if h[H_STRESS] != 0 {
+        h[H_LIMIT] = h[H_STRESS]
+        gc_stop("after", gc_check(h))
+    }
 }
+// The block place p is in the middle of.
+fn gc_around(h: [i64], p: i64) -> str {
+    let mut at = h[H_HEAP]
+    let mut last = at
+    while at < len(h) and at <= p { last = at  at = at + (h[at] >> 8) }
+    return "{p} is word {p - last} of block {last} type {h[last] & 255} size {h[last] >> 8} words {h[last + 1]} {h[last + 2]} {h[last + 3]} {h[last + 4]} {h[last + 5]}; "
+}
+fn gc_stop(when_: str, c: str) { if c != "" { println("BROKEN " + when_ + " cleaning: " + c)  let zero = len(c) - len(c)  println("{1 / zero}") } }
 // The table of unique texts holds nothing alive, except for texts marked to be kept.
 fn gc_texts(h: [i64]) {
     let t = h[H_INTERN] >> 3
@@ -145,8 +160,10 @@ fn gc_sweep(h: [i64]) {
     let end = len(h)
     let mut at = h[H_HEAP]
     let mut last = 0
+    let mut big = 0
     let mut live = 0
     h[H_RUNS] = 0
+    h[H_BIG] = 0
     while at < end {
         let k = h[at]
         if (k & 16) != 0 {
@@ -162,7 +179,11 @@ fn gc_sweep(h: [i64]) {
             at = at + (q >> 8)
         }
         h[from] = (at - from) * 256
-        if at - from >= 8 {
+        if at - from >= 2048 {
+            if big == 0 { h[H_BIG] = from } else { h[big + 1] = from }
+            h[from + 1] = 0
+            big = from
+        } elif at - from >= 8 {
             if last == 0 { h[H_RUNS] = from } else { h[last + 1] = from }
             h[from + 1] = 0
             last = from
@@ -183,6 +204,15 @@ fn gc_check(h: [i64]) -> str {
         if (h[at] & 15) != 0 { starts[at] = 1 }
         at = at + (h[at] >> 8)
     }
+    at = 26
+    while at < h[H_SP] {
+        if at == 32 { at = 33 }
+        if at == 36 { at = 39 }
+        if at == 48 { at = H_BASE }
+        let v = h[at]
+        if (v >> 49) == 0 and (v & 7) != 0 { if (v & 7) > 5 or not contains(starts, v >> 3) { return gc_around(h, v >> 3) + "place {at} (stack from {h[H_STACK]} to {h[H_SP]}) leads nowhere: {v}" } }
+        at = at + 1
+    }
     at = h[H_HEAP]
     while at < len(h) {
         let k = h[at]
@@ -190,12 +220,11 @@ fn gc_check(h: [i64]) -> str {
             let mut i = 1
             while i < (k >> 8) {
                 let v = h[at + i]
-                if (v >> 49) == 0 and (v & 7) != 0 { if (v & 7) > 5 or not contains(starts, v >> 3) { return "block {at} type {k & 15} size {k >> 8} class {(h[at + 1] >> 3) & 255} word {i} leads nowhere: {v}; head {h[v >> 3]}, around {h[at + 1]} {h[at + 2]} {h[at + 3]} {h[at + 4]} {h[at + i - 2]} {h[at + i - 1]} {h[at + i + 1]}" } }
+                if (v >> 49) == 0 and (v & 7) != 0 { if (v & 7) > 5 or not contains(starts, v >> 3) { return gc_around(h, v >> 3) + "block {at} type {k & 15} size {k >> 8} class {(h[at + 1] >> 3) & 255} word {i} leads nowhere: {v}; head {h[v >> 3]}, around {h[at + 1]} {h[at + 2]} {h[at + 3]} {h[at + 4]} {h[at + i - 2]} {h[at + i - 1]} {h[at + i + 1]}" } }
                 i = i + 1
             }
         }
         at = at + (k >> 8)
     }
-    if h[H_END] > cur { h[cur] = 0 }
     return ""
 }

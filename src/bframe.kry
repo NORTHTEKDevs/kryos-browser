@@ -1,0 +1,683 @@
+// The web platform for scripts, part 25: frames. A frame of the same origin has its window in
+// this script memory (jrealm.kry), one of another origin is a page of its own in another process
+// and here only an object that can take messages. Which one it is the host says when it answers
+// LD_FRAME: with the bytes, or with the type "@elsewhere".
+use js
+use jsk
+use jval
+use jprop
+use jrun
+use jworld
+use jbase
+use jrealm
+use dom
+use hread
+use xread
+use encode
+use url
+use raw
+use bweb
+use btab
+use bnode
+use bevent
+use bload
+use bpage
+use bwin
+use bhtml
+use bclone
+use bparse
+
+// What a frame element remembers (EX_FRAME)
+let FZ_WIN = 1         // its window as scripts see it (C_REMOTE), the same as long as the element stays
+let FZ_STATE = 2       // number * 8: 0 the empty document every frame starts with, 1 a page here, 2 a page elsewhere
+let FZ_WAIT = 3        // 8: the page around waits with its load event
+let FZ_LOAD = 4        // number * 8 of the load that is on its way
+let FZ_WORDS = 5
+let QM_FRAMEGONE = 21  // number of a page elsewhere whose frame is gone
+let BT_FRAME = 13      // bp_task: frame element a gets the text b (srcdoc, or the result of a javascript: address)
+
+// --- whose window ------------------------------------------------------------
+
+// Block of the window a node's document is shown in, 0: none, or there is only one window.
+fn fr_ofnode(h: [i64], o: i64) -> i64 {
+    let c = (h[o + 1] >> 3) & 255
+    if c < C_DOC or c > C_ATTR { return 0 }
+    let g = h[(h[o + DN_DOC] >> 3) + DN_WINDOW] >> 3
+    return if g == 0 { 0 } else { fr_ofwindow(h, g) }
+}
+fn fr_ofwindow(h: [i64], g: i64) -> i64 { return if h[g + GW_BLOCK] == 0 { h[H_HOME] >> 3 } else { h[g + GW_BLOCK] >> 3 } }
+// Block of the window behind p, an object scripts have for one; 0 when it is elsewhere.
+fn fr_block(h: [i64], w: World, p: i64) -> i64 {
+    if h[p + 7] != 0 { return h[p + 7] >> 3 }
+    let e = h[p + 8] >> 3
+    if e == 0 { return 0 }
+    let r = bn_extra(h, e, EX_FRAME) >> 3
+    if r == 0 { return 0 }
+    if h[r + FZ_STATE] != 0 { return 0 }
+    // somebody looks at the empty document: now it is made, by the window with the element
+    let home = h[H_HERE]
+    let b = fr_ofnode(h, e)
+    if b != 0 { jw_go(h, w, b) }
+    let f = fr_make(h, w, e, r, js_text(h, "about:blank"))
+    fr_blank(h, w, f)
+    jw_to(h, w, home)
+    return f
+}
+// `this` of a function of the window: the window itself.
+fn fr_inside(h: [i64], w: World, v: i64) -> i64 {
+    let b = fr_block(h, w, v >> 3)
+    if b == 0 { return bx_fail(h, "SecurityError", "Blocked a frame with origin \"" + js_str(h, bw_origin(h)) + "\" from accessing a cross-origin frame.") }
+    return h[b + RB_WIN]
+}
+// The running native once more, in window b.
+fn fr_there(h: [i64], w: World, b: i64, at: i64, n: i64) -> i64 {
+    let home = h[H_HERE]
+    let mut r = UNDEF
+    jw_go(h, w, b)
+    try { r = n_web(h, w, at, n) } catch e { jw_to(h, w, home)  throw e }
+    jw_to(h, w, home)
+    return r
+}
+// Parent or topmost window of the running frame.
+fn fr_above(h: [i64], top: bool) -> i64 {
+    let mut b = h[H_HERE] >> 3
+    if h[b + RB_LIVE] == 0 { return NULL }
+    b = h[b + RB_UP] >> 3
+    while top and h[b + RB_UP] != 0 { b = h[b + RB_UP] >> 3 }
+    if top and h[b + RB_NO] == 0 {
+        // the first window can be a frame of a page elsewhere itself
+        let p = h[(h[b + RB_PAGE] >> 3) + PG_PARENT]
+        if p != 0 { return p }
+    }
+    return h[b + RB_PROXY]
+}
+// The address a script's own addresses are relative to: that of the window that called.
+fn fr_basehere(h: [i64]) -> i64 {
+    if h[H_FROM] == 0 or h[H_FROM] == h[H_HERE] { return bh_base(h, h[H_DOC] >> 3) }
+    let d = h[(h[H_FROM] >> 3) + RB_DOC] >> 3
+    let v = h[d + DN_BASE]
+    return if v == 0 { h[d + DN_URL] } else { v }
+}
+// document.open from another window: the document takes the address of that one.
+fn fr_named(h: [i64], d: i64) {
+    let o = h[(h[H_FROM] >> 3) + RB_DOC] >> 3
+    h[d + DN_URL] = h[o + DN_URL]
+    h[d + DN_BASE] = h[o + DN_BASE]
+}
+
+// --- its properties, from outside ----------------------------------------------
+
+fn fr_own(h: [i64], w: World, b: i64, key: i64) -> i64 {
+    let home = h[H_HERE]
+    jw_go(h, w, b)
+    let i = jk_index(key)
+    if i >= 0 {
+        let v = fr_nth(h, w, i)
+        jw_to(h, w, home)
+        if v == 0 { return 0 }
+        jp_found(h, v, A_E | A_C)
+        return 1
+    }
+    let r = jp_own(h, w, h[b + RB_WIN] >> 3, key)
+    jw_to(h, w, home)
+    return if r { 1 } else { 0 }
+}
+fn fr_set(h: [i64], w: World, b: i64, key: i64, v: i64) -> i64 {
+    if jk_index(key) >= 0 { return 2 }
+    let home = h[H_HERE]
+    let from = h[H_FROM]
+    let g = h[b + RB_WIN]
+    let mut r = false
+    jw_go(h, w, b)
+    if home != j_ref(b) { h[H_FROM] = home }
+    try { r = jp_set(h, w, g, key, v, g) } catch e { jw_to(h, w, home)  h[H_FROM] = from  throw e }
+    jw_to(h, w, home)
+    h[H_FROM] = from
+    return if r { 1 } else { 2 }
+}
+fn fr_define(h: [i64], w: World, b: i64, key: i64, mask: i64, v: i64, s: i64, on: i64) -> i64 {
+    if jk_index(key) >= 0 { return 2 }
+    let home = h[H_HERE]
+    jw_go(h, w, b)
+    let r = jp_define(h, w, h[b + RB_WIN] >> 3, key, mask, v, s, on)
+    jw_to(h, w, home)
+    return if r { 1 } else { 2 }
+}
+fn fr_delete(h: [i64], w: World, b: i64, key: i64) -> i64 {
+    let home = h[H_HERE]
+    jw_go(h, w, b)
+    let r = if jk_index(key) >= 0 { fr_nth(h, w, jk_index(key)) == 0 } else { jp_delete(h, w, h[b + RB_WIN] >> 3, key) }
+    jw_to(h, w, home)
+    return if r { 1 } else { 2 }
+}
+fn fr_keys(h: [i64], w: World, b: i64, what: i64) -> i64 {
+    let home = h[H_HERE]
+    jw_go(h, w, b)
+    let mut l = jl_new(h, 32)
+    let mut i = 0
+    while (what & 1) != 0 and fr_nth(h, w, i) != 0 { l = jl_push(h, l, j_int(i))  i = i + 1 }
+    let k = jp_keys(h, w, h[b + RB_WIN] >> 3, what)
+    let n = jl_len(h, k)
+    i = 0
+    while i < n { l = jl_push(h, l, h[k + 2 + i])  i = i + 1 }
+    jw_to(h, w, home)
+    return l
+}
+fn fr_isframe(h: [i64], e: i64) -> bool { return dm_is(h, e, h[K_iframe]) or dm_is(h, e, h[K_frame]) }
+// Window of the frame number i of this document, 0: there are not so many.
+fn fr_nth(h: [i64], w: World, i: i64) -> i64 {
+    let d = h[H_DOC] >> 3
+    if d == 0 { return 0 }
+    let mut c = 0
+    let mut e = dm_walk(h, d, d)
+    while e != 0 {
+        if fr_isframe(h, e) { if c == i { return fr_shown(h, e) }  c = c + 1 }
+        e = dm_walk(h, e, d)
+    }
+    return 0
+}
+
+// --- finding one by its name ---------------------------------------------------
+
+// The frame element whose window is called `target`, 0: none.
+fn fr_find(h: [i64], w: World, target: i64) -> i64 {
+    let mut i = 0
+    let l = h[H_REALMS] >> 3
+    let n = if l == 0 { 1 } else { jl_len(h, l) }
+    while i < n {
+        let b = if l == 0 { 0 } else { h[l + 2 + i] >> 3 }
+        i = i + 1
+        if l != 0 { if b == 0 or h[b + RB_LIVE] == 0 { continue } }
+        let d = if b == 0 { h[H_DOC] >> 3 } else { h[b + RB_DOC] >> 3 }
+        let mut e = dm_walk(h, d, d)
+        while e != 0 {
+            if fr_isframe(h, e) { let a = fr_nameof(h, e)  if a != 0 { if js_same(h, a, target) { return e } } }
+            e = dm_walk(h, e, d)
+        }
+    }
+    return 0
+}
+fn fr_nameof(h: [i64], e: i64) -> i64 {
+    let r = bn_extra(h, e, EX_FRAME) >> 3
+    if r != 0 {
+        let b = h[(h[r + FZ_WIN] >> 3) + 7] >> 3
+        if b != 0 { return if j_ref(b) == h[H_HERE] { bl_pg(h, PG_NAME) } else { h[(h[b + RB_PAGE] >> 3) + PG_NAME] } }
+    }
+    return dm_attr(h, e, h[K_name])
+}
+
+// --- making one ----------------------------------------------------------------
+
+fn fr_shown(h: [i64], e: i64) -> i64 { let r = bn_extra(h, e, EX_FRAME) >> 3  return if r == 0 { NULL } else { h[r + FZ_WIN] } }
+fn fr_record(h: [i64], e: i64) -> i64 {
+    let have = bn_extra(h, e, EX_FRAME) >> 3
+    if have != 0 { return have }
+    let r = j_alloc(h, FZ_WORDS, T_VALS)
+    let p = bw_remote(h, 0)
+    h[(p >> 3) + 8] = e * 8 + 1
+    h[r + FZ_WIN] = p
+    bn_setextra(h, e, EX_FRAME, j_ref(r))
+    return r
+}
+// Width or height of the frame until layout knows better.
+fn fr_size(h: [i64], e: i64, name: i64, other: i64) -> i64 {
+    let a = dm_attr(h, e, name)
+    if a == 0 { return other }
+    let v = parse_float("0" + trim(split(js_str(h, a), "%")[0]))
+    return if v >= 1.0 and v < 100000.0 { v as i64 } else { other }
+}
+// A new window for frame e with an empty document at url. The window with the element is running.
+fn fr_make(h: [i64], w: World, e: i64, r: i64, url: i64) -> i64 {
+    jw_first(h)
+    let p = h[r + FZ_WIN] >> 3
+    let up = h[H_HERE]
+    let base = bh_base(h, h[H_DOC] >> 3)
+    let origin = bw_origin(h)
+    let from = h[(h[H_DOC] >> 3) + DN_URL]
+    let name = dm_attr(h, e, h[K_name])
+    let old = h[p + 7] >> 3
+    let called = if old == 0 { name } else { h[(h[old + RB_PAGE] >> 3) + PG_NAME] }
+    let b = jw_new(h)
+    h[b + RB_PROXY] = p * 8 + 1
+    h[b + RB_FRAME] = e * 8 + 1
+    h[b + RB_UP] = up
+    h[b + RB_LIVE] = 8
+    h[b + 9] = raw_us() * 8
+    h[b + 10] = fr_size(h, e, h[K_width], 300) * 8
+    h[b + 11] = fr_size(h, e, h[K_height], 150) * 8
+    // places jw_load takes: what `window` is, styles, reader, changed nodes
+    h[b + 38] = p * 8 + 1
+    h[b + 39] = jw_list(w) * 8
+    h[b + 40] = jw_list(w) * 8
+    h[b + 41] = jw_list(w) * 8
+    h[p + 7] = j_ref(b)
+    h[p + 6] = 0
+    jw_go(h, w, b)
+    let g = jo_make(h, C_WEB, sh_root(h, NULL), GW_WORDS - 6, 64)
+    h[g + GW_PROXY] = p * 8 + 1
+    h[g + GW_BLOCK] = j_ref(b)
+    jb_window(h, w, g * 8 + 1)
+    bl_window(h, w, g, url)
+    h[b + RB_WIN] = g * 8 + 1
+    h[b + RB_DOC] = h[H_DOC]
+    h[b + RB_PAGE] = h[H_PAGE]
+    // its object for scripts has the prototype of this window
+    h[p + 2] = j_ref(sh_root(h, bx_proto(h, IF_Window)))
+    bl_put(h, PG_NAME, called)
+    let u = js_str(h, url)
+    if starts_with(u, "about:") {
+        bl_put(h, PG_ORIGIN, origin)
+        h[(h[H_DOC] >> 3) + DN_BASE] = base
+    }
+    if not starts_with(u, "about:blank") { bl_put(h, PG_REFERRER, js_text(h, bw_nofrag(js_str(h, from)))) }
+    jw_to(h, w, up)
+    return b
+}
+// The document of window b becomes the finished empty page.
+fn fr_blank(h: [i64], w: World, b: i64) {
+    let home = h[H_HERE]
+    jw_go(h, w, b)
+    let d = h[H_DOC] >> 3
+    let r = dm_element(h, d, h[K_html], DS_HTML)
+    let hd = dm_element(h, d, h[K_head], DS_HTML)
+    let bd = dm_element(h, d, h[K_body], DS_HTML)
+    dm_append(h, r, hd)
+    dm_append(h, r, bd)
+    dm_append(h, d, r)
+    h[d + DN_HEAD] = hd * 8 + 1
+    h[d + DN_BODY] = bd * 8 + 1
+    h[d + DN_MODE] = 8
+    h[d + DN_STATE] = 16
+    bl_setbit(h, PB_READ | PB_READY | PB_LOADED | PB_LAST)
+    jw_to(h, w, home)
+}
+
+// --- loading -------------------------------------------------------------------
+
+// The frame came into the document, or its address changed.
+fn fr_load(h: [i64], w: World, e: i64) {
+    let fresh = bn_extra(h, e, EX_FRAME) == 0
+    let r = fr_record(h, e)
+    let doc = dm_attr(h, e, h[K_srcdoc])
+    let src = dm_attr(h, e, h[K_src])
+    fr_unask(h, w, r)
+    if doc != 0 { fr_wait(h, r)  bl_task(h, TK_INTERNAL, BT_FRAME * 8, e * 8 + 1, doc)  return }
+    let mut u = "about:blank"
+    if src != 0 { if js_len(h, src) > 0 {
+        let x = url_parse(trim(js_str(h, src)), js_str(h, bh_base(h, h[H_DOC] >> 3)))
+        if x.ok { u = url_href(x) }
+    } }
+    if starts_with(u, "about:") {
+        if not fresh and h[r + FZ_STATE] != 0 { fr_end(h, w, r) }
+        be_fire(h, w, e, h[K_load], false, false)
+        return
+    }
+    if fr_inloop(h, u) { return }
+    fr_wait(h, r)
+    fr_go(h, w, e, js_text(h, u))
+}
+// A page cannot be in itself over and over.
+fn fr_inloop(h: [i64], u: str) -> bool {
+    let mut b = h[H_HERE] >> 3
+    let plain = bw_nofrag(u)
+    if b == 0 { return bw_nofrag(js_str(h, h[(h[H_DOC] >> 3) + DN_URL])) == plain }
+    while b != 0 {
+        if bw_nofrag(js_str(h, h[(h[b + RB_DOC] >> 3) + DN_URL])) == plain { return true }
+        b = h[b + RB_UP] >> 3
+    }
+    return false
+}
+fn fr_wait(h: [i64], r: i64) { if h[r + FZ_WAIT] == 0 { h[r + FZ_WAIT] = 8  bl_hold(h, 1) } }
+fn fr_unwait(h: [i64], r: i64) { if h[r + FZ_WAIT] != 0 { h[r + FZ_WAIT] = 0  bl_hold(h, -1) } }
+fn fr_unask(h: [i64], w: World, r: i64) {
+    let no = h[r + FZ_LOAD] >> 3
+    if no == 0 { return }
+    h[r + FZ_LOAD] = 0
+    let l = bl_pg(h, PG_LOADS) >> 3
+    if l == 0 { return }
+    let n = jl_len(h, l)
+    let mut i = 0
+    while i < n { if h[l + 2 + i] == no * 8 { bl_cut(h, l, i, 6)  bq_say(h, w, QM_CANCEL, [no], 0)  return }  i = i + 6 }
+}
+// Frame e goes to a whole address.
+fn fr_go(h: [i64], w: World, e: i64, url: i64) {
+    let home = h[H_HERE]
+    let b = fr_ofnode(h, e)
+    let here = if b == 0 { 0 } else { j_ref(b) }
+    if b != 0 { jw_go(h, w, b) }
+    let r = fr_record(h, e)
+    let u = js_str(h, url)
+    if starts_with(u, "javascript:") {
+        // the script runs in the window the frame has now; a text it gives becomes the page
+        let f = fr_block(h, w, h[r + FZ_WIN] >> 3)
+        if f != 0 { jw_go(h, w, f)  bl_task(h, TK_INTERNAL, BT_CODE * 8, js_text(h, url_unpercent(substr(u, 11, len(u)))), 0) }
+        jw_to(h, w, here)
+        if h[r + FZ_WAIT] != 0 { bl_fire(h, e, h[K_load])  fr_unwait(h, r) }
+        jw_to(h, w, home)
+        return
+    }
+    let have = h[(h[r + FZ_WIN] >> 3) + 7] >> 3
+    if have != 0 and contains(u, "#") and h[r + FZ_STATE] == 8 {
+        // only another place in the page that is there
+        let old = js_str(h, h[(h[have + RB_DOC] >> 3) + DN_URL])
+        if bw_nofrag(u) == bw_nofrag(old) { jw_go(h, w, have)  bw_fragment(h, w, url, 1)  jw_to(h, w, here)  if h[r + FZ_WAIT] != 0 { fr_unwait(h, r) }  jw_to(h, w, home)  return }
+    }
+    fr_unask(h, w, r)
+    if starts_with(u, "about:") {
+        fr_end(h, w, r)
+        bl_fire(h, e, h[K_load])
+        fr_unwait(h, r)
+        jw_to(h, w, home)
+        return
+    }
+    h[r + FZ_LOAD] = bl_ask(h, w, LD_FRAME, url, e * 8 + 1, j_ref(r), 0, 1) * 8
+    jw_to(h, w, home)
+}
+fn fr_goself(h: [i64], w: World, url: i64) { let b = h[H_HERE] >> 3  if h[b + RB_LIVE] != 0 { fr_go(h, w, h[b + RB_FRAME] >> 3, url) } }
+// target _parent or _top
+fn fr_goabove(h: [i64], w: World, url: i64, top: bool, how: i64) {
+    let home = h[H_HERE]
+    let mut b = h[(home >> 3) + RB_UP] >> 3
+    while top and h[b + RB_UP] != 0 { b = h[b + RB_UP] >> 3 }
+    jw_go(h, w, b)
+    bw_go(h, w, url, h[H_BASE], how)
+    jw_to(h, w, home)
+}
+// The host answers. The window with the element is running.
+fn fr_answer(h: [i64], w: World, e: i64, r: i64, status: i64, type_: str, charset: str, url: str, bytes: [i64]) {
+    if bn_extra(h, e, EX_FRAME) != j_ref(r) { return }
+    let no = h[r + FZ_LOAD]
+    h[r + FZ_LOAD] = 0
+    // nothing to show: what is there stays
+    if status == 204 or status == 205 { fr_unwait(h, r)  return }
+    fr_end(h, w, r)
+    if type_ == "@elsewhere" or status == 0 {
+        let p = h[r + FZ_WIN] >> 3
+        h[r + FZ_STATE] = 16
+        h[p + 6] = no
+        h[p + 2] = j_ref(sh_root(h, NULL))
+        bl_fire(h, e, h[K_load])
+        fr_unwait(h, r)
+        return
+    }
+    let up = h[H_HERE]
+    h[r + FZ_STATE] = 8
+    let b = fr_make(h, w, e, r, js_text(h, url))
+    jw_go(h, w, b)
+    bl_page(h, w, type_, charset, bytes)
+    jw_to(h, w, up)
+}
+// The page of frame e is this text (srcdoc).
+fn fr_text(h: [i64], w: World, e: i64, text: i64) {
+    let r = bn_extra(h, e, EX_FRAME) >> 3
+    if r == 0 { return }
+    let up = h[H_HERE]
+    fr_end(h, w, r)
+    h[r + FZ_STATE] = 8
+    let b = fr_make(h, w, e, r, js_text(h, "about:srcdoc"))
+    jw_go(h, w, b)
+    let u: [i64] = []
+    bn_addtext(h, u, text)
+    bl_start(h, w)
+    bl_feed(h, w, u, true)
+    jw_to(h, w, up)
+}
+// The load event of the running window is over: its element hears of it.
+fn fr_loaded(h: [i64], w: World) {
+    let home = h[H_HERE]
+    let b = home >> 3
+    if h[b + RB_LIVE] == 0 { return }
+    let e = h[b + RB_FRAME] >> 3
+    let sp = h[H_SP]
+    j_hold(h, home)
+    jw_to(h, w, h[b + RB_UP])
+    let r = bn_extra(h, e, EX_FRAME) >> 3
+    be_fire(h, w, e, h[K_load], false, false)
+    be_rest(h, w)
+    if r != 0 { fr_unwait(h, r) }
+    jw_to(h, w, home)
+    h[H_SP] = sp
+}
+
+// --- the end of one --------------------------------------------------------------
+
+// The page in the frame goes; the empty document stands there until another one comes.
+fn fr_end(h: [i64], w: World, r: i64) {
+    let p = h[r + FZ_WIN] >> 3
+    let b = h[p + 7] >> 3
+    if b != 0 { fr_shut(h, w, b) } elif h[r + FZ_STATE] == 16 { bq_say(h, w, QM_FRAMEGONE, [h[p + 6] >> 3], 0) }
+    h[p + 7] = 0
+    h[p + 6] = 0
+    h[r + FZ_STATE] = 0
+}
+// The element left the document. Scripts that still have its window see it closed.
+fn fr_gone(h: [i64], w: World, e: i64) {
+    let r = bn_extra(h, e, EX_FRAME) >> 3
+    if r == 0 { return }
+    let sp = h[H_SP]
+    j_hold(h, j_ref(r))
+    bn_setextra(h, e, EX_FRAME, 0)
+    fr_unask(h, w, r)
+    let p = h[r + FZ_WIN] >> 3
+    let b = h[p + 7] >> 3
+    if b != 0 { fr_shut(h, w, b) } elif h[r + FZ_STATE] == 16 { bq_say(h, w, QM_FRAMEGONE, [h[p + 6] >> 3], 0) }
+    fr_unwait(h, r)
+    h[H_SP] = sp
+}
+fn fr_shut(h: [i64], w: World, b: i64) {
+    if h[b + RB_LIVE] == 0 { return }
+    let home = h[H_HERE]
+    jw_go(h, w, b)
+    if be_wanted(h, h[K_pagehide]) {
+        let e = be_new(h, w, IF_PageTransitionEvent, h[K_pagehide], false, false)
+        h[e + EF_PageTransitionEvent_persisted] = FALSE
+        be_send(h, w, e, h[H_GLOBAL] >> 3)
+    }
+    if be_wanted(h, h[K_unload]) { be_fire(h, w, h[H_GLOBAL] >> 3, h[K_unload], false, false) }
+    // frames in it
+    let l = h[H_REALMS] >> 3
+    let mut i = 1
+    while i < jl_len(h, l) { let c = h[l + 2 + i] >> 3  if c != 0 { if h[c + RB_UP] == j_ref(b) and h[c + RB_LIVE] != 0 { fr_shut(h, w, c) } }  i = i + 1 }
+    jw_to(h, w, home)
+    h[b + RB_LIVE] = 0
+    // its timers and loads
+    let t = bl_pg(h, PG_TIMERS) >> 3
+    i = 0
+    if t != 0 { while i < jl_len(h, t) { if h[t + 9 + i] == j_ref(b) { bl_cut(h, t, i, 8) } else { i = i + 8 } } }
+    let q = bl_pg(h, PG_LOADS) >> 3
+    i = 0
+    if q != 0 { while i < jl_len(h, q) { if h[q + 7 + i] == j_ref(b) { bq_say(h, w, QM_CANCEL, [h[q + 2 + i] >> 3], 0)  bl_cut(h, q, i, 6) } else { i = i + 6 } } }
+}
+
+// --- for all of them ---------------------------------------------------------------
+
+// Lets every frame read on; true when one did something.
+fn fr_read(h: [i64], w: World) -> bool {
+    let mut any = false
+    let mut i = 1
+    while i < jl_len(h, h[H_REALMS] >> 3) {
+        let b = h[(h[H_REALMS] >> 3) + 2 + i] >> 3
+        i = i + 1
+        if b == 0 { continue }
+        if h[b + RB_LIVE] == 0 { continue }
+        // nothing to read and all events sent
+        if (h[(h[b + RB_PAGE] >> 3) + PG_BITS] & (PB_LOADED * 8)) != 0 { continue }
+        let sp = h[H_SP]
+        j_hold(h, j_ref(b))
+        jw_go(h, w, b)
+        if bl_read(h, w) { any = true }
+        be_rest(h, w)
+        jw_to(h, w, 0)
+        h[H_SP] = sp
+    }
+    return any
+}
+fn fr_framed(h: [i64], w: World) {
+    let mut i = 1
+    while i < jl_len(h, h[H_REALMS] >> 3) {
+        let b = h[(h[H_REALMS] >> 3) + 2 + i] >> 3
+        i = i + 1
+        if b == 0 { continue }
+        if h[b + RB_LIVE] == 0 or h[(h[b + RB_PAGE] >> 3) + PG_FRAMES] == 0 { continue }
+        let sp = h[H_SP]
+        j_hold(h, j_ref(b))
+        jw_go(h, w, b)
+        bl_framed(h, w)
+        jw_to(h, w, 0)
+        h[H_SP] = sp
+    }
+}
+// How many pictures callbacks and answers of the host are waited for.
+fn bl_waiting(h: [i64]) -> i64 {
+    let mut n = bl_count(h, PG_LOADS) + bl_count(h, PG_FRAMES) + bl_count(h, PG_IDLE)
+    let l = h[H_REALMS] >> 3
+    let mut i = 1
+    while l != 0 and i < jl_len(h, l) {
+        let b = h[l + 2 + i] >> 3
+        i = i + 1
+        if b == 0 { continue }
+        if h[b + RB_LIVE] == 0 { continue }
+        let p = h[b + RB_PAGE] >> 3
+        if h[p + PG_FRAMES] != 0 { n = n + 1 }
+        if h[p + PG_IDLE] != 0 { n = n + 1 }
+    }
+    return n
+}
+// A storage area changed: the other windows get an event.
+fn fr_stored(h: [i64], w: World, o: i64, name: i64, old: i64, v: i64) {
+    let home = h[H_HERE]
+    let k = h[o + 8] >> 3
+    let url = h[(h[H_DOC] >> 3) + DN_URL]
+    let origin = js_str(h, bw_origin(h))
+    let l = h[H_REALMS] >> 3
+    let mut i = 0
+    while i < jl_len(h, l) {
+        let b = h[l + 2 + i] >> 3
+        i = i + 1
+        if b == 0 or j_ref(b) == home { continue }
+        if h[b + RB_LIVE] == 0 { continue }
+        jw_go(h, w, b)
+        if js_str(h, bw_origin(h)) == origin and be_wanted(h, h[K_storage]) {
+            let e = be_new(h, w, IF_StorageEvent, h[K_storage], false, false)
+            h[e + EF_StorageEvent_key] = if name == 0 { NULL } else { name }
+            h[e + EF_StorageEvent_oldValue] = if old == 0 { NULL } else { old }
+            h[e + EF_StorageEvent_newValue] = if v == 0 { NULL } else { v }
+            h[e + EF_StorageEvent_url] = url
+            h[e + EF_StorageEvent_storageArea] = bw_store(h, k) * 8 + 1
+            bl_task(h, TK_INTERNAL, BT_SEND * 8, e * 8 + 1, h[H_GLOBAL])
+        }
+        jw_to(h, w, home)
+    }
+}
+
+// --- a whole page from its bytes ---------------------------------------------------
+
+// The document of the running window from what the network gave.
+fn bl_page(h: [i64], w: World, type0: str, charset: str, bytes: [i64]) {
+    let d = h[H_DOC] >> 3
+    let type_ = if type0 == "" { "text/html" } else { type0 }
+    h[d + DN_TYPE] = js_text(h, type_)
+    let xml = type_ == "text/xml" or type_ == "application/xml" or ends_with(type_, "+xml")
+    if xml { bl_xmlpage(h, w, type_, charset, bytes)  return }
+    let u: [i64] = []
+    if starts_with(type_, "image/") {
+        let e = js_text(h, "<!DOCTYPE html><html><head><meta name=viewport content=\"width=device-width\"></head><body style=\"margin:0\"><img src=\"" + url_quoted(js_str(h, h[d + DN_URL])) + "\"></body></html>")
+        bn_addtext(h, u, e)
+        bl_start(h, w)
+        bl_feed(h, w, u, true)
+        return
+    }
+    let s = en_sniff(bytes, charset)
+    h[d + DN_CHARSET] = js_text(h, en_name(s[0]))
+    let plain = type_ != "text/html"
+    if plain { bn_addtext(h, u, js_text(h, "<!DOCTYPE html><html><head></head><body><pre style=\"word-wrap: break-word; white-space: pre-wrap;\">\n")) }
+    let t = en_decode_all(w[WE], s[0], bytes, s[1])
+    let mut i = 0
+    if plain {
+        while i < len(t) {
+            let c = t[i]
+            if c == 60 { bn_addtext(h, u, js_text(h, "&lt;")) } elif c == 38 { bn_addtext(h, u, js_text(h, "&amp;")) } else { push(u, c) }
+            i = i + 1
+        }
+    }
+    bl_start(h, w)
+    if plain { bl_feed(h, w, u, true) } else { bl_feed(h, w, t, true) }
+}
+fn url_quoted(s: str) -> str { return replace(replace(s, "&", "&amp;"), "\"", "&quot;") }
+fn bl_xmlpage(h: [i64], w: World, type_: str, charset: str, bytes: [i64]) {
+    let d = h[H_DOC] >> 3
+    let s = en_sniff_xml(bytes, charset)
+    h[d + DN_CHARSET] = js_text(h, en_name(s[0]))
+    let t = en_decode_all(w[WE], s[0], bytes, s[1])
+    h[d + DN_KIND] = if type_ == "application/xhtml+xml" { 16 } else { 8 }
+    h[d + 1] = (h[d + 1] & 524287) | (IF_XMLDocument << 19)
+    bn_reproto(h, d)
+    let kind = h[d + DN_KIND]
+    let news = h[H_NEWS]
+    h[H_NEWS] = 0
+    let good = xr_parse(h, d, t)
+    h[H_NEWS] = news
+    h[d + DN_KIND] = kind
+    // sheets, pictures and frames at once, scripts one after the other
+    let mut l = jl_new(h, 8)
+    let mut later = jl_new(h, 16)
+    let mut e = dm_walk(h, d, d)
+    while e != 0 {
+        if dm_iselement(h, e) {
+            dm_setbit(h, e, DB_PARSED)
+            let q = h[e + DN_ATTRS] >> 3
+            let k = (h[e + 1] >> 19) & 65535
+            if k == IF_HTMLScriptElement or (k == IF_SVGElement and h[e + DN_NAME] == h[K_script]) { l = jl_push(h, l, e * 8 + 1) } elif bp_wants(h, e) { later = jl_push(h, later, e * 8 + 1) }
+            if q != 0 {
+                let n = jl_len(h, q)
+                let mut i = 0
+                while i + 1 < n { let a = js_str(h, h[q + 2 + i])  if starts_with(a, "on") { be_attr(h, e, h[q + 2 + i], h[q + 3 + i]) }  i = i + 2 }
+            }
+        }
+        e = dm_walk(h, e, d)
+    }
+    bl_put(h, PG_XSCRIPTS, j_ref(l))
+    j_hold(h, j_ref(later))
+    let mut i = 0
+    while i < jl_len(h, later) { bp_inserted(h, w, h[later + 2 + i] >> 3)  i = i + 1 }
+}
+fn bl_readxml(h: [i64], w: World) -> bool {
+    let l = bl_pg(h, PG_XSCRIPTS) >> 3
+    if jl_len(h, l) == 0 {
+        bl_put(h, PG_XSCRIPTS, 0)
+        bl_setbit(h, PB_READ)
+        bl_ready(h, w, 1)
+        return true
+    }
+    let e = h[l + 2] >> 3
+    bl_cut(h, l, 0, 1)
+    bl_parserscript(h, w, e)
+    return true
+}
+
+// --- for scripts -------------------------------------------------------------------
+
+//web get HTMLIFrameElement.contentWindow
+//web get HTMLFrameElement.contentWindow
+//web get HTMLObjectElement.contentWindow
+fn b_contentWindow(h: [i64], w: World, at: i64, n: i64) -> i64 { return fr_shown(h, h[at - 5] >> 3) }
+//web get HTMLIFrameElement.contentDocument
+//web get HTMLFrameElement.contentDocument
+//web get HTMLObjectElement.contentDocument
+//web HTMLIFrameElement.getSVGDocument
+fn b_contentDocument(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let p = fr_shown(h, h[at - 5] >> 3)
+    if p == NULL { return NULL }
+    let b = fr_block(h, w, p >> 3)
+    return if b == 0 { NULL } else { h[b + RB_DOC] }
+}
+// The object for the window of page `no` elsewhere.
+fn bm_framewindow(h: [i64], no: i64) -> i64 {
+    let d = h[H_DOC] >> 3
+    let mut e = dm_walk(h, d, d)
+    while e != 0 {
+        if fr_isframe(h, e) { let p = fr_shown(h, e)  if p != NULL { if h[(p >> 3) + 6] == no * 8 and no != 0 { return p } } }
+        e = dm_walk(h, e, d)
+    }
+    return NULL
+}

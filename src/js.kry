@@ -32,7 +32,8 @@ let T_OBJ = 3
 // --- fixed places in h -------------------------------------------------------
 let H_CUR = 1        // next free word of the run we allocate from
 let H_END = 2        // end of that run
-let H_RUNS = 3       // first of the other free runs, linked by their second word
+let H_RUNS = 3       // first of the gaps under 2048 words, linked by their second word
+let H_BIG = 63       // the same for the bigger ones
 let H_USED = 4       // words given out since the last cleaning
 let H_LIMIT = 5      // clean when more than this were given out
 let H_STACK = 6      // first word of the register stack
@@ -195,64 +196,85 @@ fn j_alloc(h: [i64], n: i64, sort: i64) -> i64 {
     return at
 }
 
-// The run is used up: close it and take a piece of the next one that is large enough, or
-// grow. Large blocks get their own place and leave the run alone.
+// The run is used up: close it and take the next gap, else a piece of a big one, else grow.
 fn j_alloc_slow(h: [i64], n: i64, sort: i64) -> i64 {
-    let large = n >= 2048
-    if not large {
-        let left = h[H_END] - h[H_CUR]
-        if left > 0 { h[h[H_CUR]] = left * 256 }
-        h[H_CUR] = 0
-        h[H_END] = 0
-    }
-    let mut before = 0
+    if n >= 2048 { return j_alloc_large(h, n, sort) }
+    let left = h[H_END] - h[H_CUR]
+    if left > 0 { h[h[H_CUR]] = left * 256 }
     let mut run = h[H_RUNS]
-    let mut tries = 0
-    let most = if large { 4000 } else { 200 }
-    while run != 0 and tries < most {
-        let size = h[run] >> 8
-        if size >= n {
-            let next = h[run + 1]
-            let take = if large { n } else { min(size, 32768) }
-            let rest = size - take
-            let mut after = next
-            if rest >= 8 {
-                after = run + take
-                h[after] = rest * 256
-                h[after + 1] = next
-            } elif rest > 0 { h[run + take] = rest * 256 }
-            if before == 0 { h[H_RUNS] = after } else { h[before + 1] = after }
-            let mut i = run
-            while i < run + take { h[i] = 0  i = i + 1 }
-            if large {
-                h[4] = h[4] + n
-                h[run] = n * 256 + sort
-                return run
-            }
-            h[H_CUR] = run
-            h[H_END] = run + take
-            return j_alloc(h, n, sort)
+    let mut size = 0
+    if n <= 64 {
+        // a gap that is too small stays empty until the next cleaning: so each is looked at once
+        while run != 0 { size = h[run] >> 8  if size >= n { break }  run = h[run + 1] }
+        h[H_RUNS] = if run == 0 { 0 } else { h[run + 1] }
+    } else {
+        let mut before = 0
+        let mut tries = 0
+        while run != 0 and tries < 8 {
+            size = h[run] >> 8
+            if size >= n { if before == 0 { h[H_RUNS] = h[run + 1] } else { h[before + 1] = h[run + 1] }  break }
+            before = run
+            run = h[run + 1]
+            tries = tries + 1
         }
+        if tries == 8 { run = 0 }
+    }
+    if run == 0 {
+        run = h[H_BIG]
+        if run == 0 { run = j_grow(h, n) }
+        size = h[run] >> 8
+        h[H_BIG] = h[run + 1]
+        if size >= 34816 {
+            j_gap(h, run + 32768, size - 32768)
+            size = 32768
+        }
+    }
+    let mut i = run
+    while i < run + size { h[i] = 0  i = i + 1 }
+    h[H_CUR] = run
+    h[H_END] = run + size
+    return j_alloc(h, n, sort)
+}
+// Large blocks get a place of their own and leave the run alone.
+fn j_alloc_large(h: [i64], n: i64, sort: i64) -> i64 {
+    let mut before = 0
+    let mut run = h[H_BIG]
+    let mut tries = 0
+    while run != 0 and tries < 4000 {
+        if (h[run] >> 8) >= n { break }
         before = run
         run = h[run + 1]
         tries = tries + 1
     }
+    if tries == 4000 { run = 0 }
+    if run == 0 { run = j_grow(h, n)  before = 0 }
+    let size = h[run] >> 8
+    if before == 0 { h[H_BIG] = h[run + 1] } else { h[before + 1] = h[run + 1] }
+    j_gap(h, run + n, size - n)
+    let mut i = run
+    while i < run + n { h[i] = 0  i = i + 1 }
+    h[4] = h[4] + n
+    h[run] = n * 256 + sort
+    return run
+}
+// Free words at `at`, for later.
+fn j_gap(h: [i64], at: i64, size: i64) {
+    if size <= 0 { return }
+    h[at] = size * 256
+    if size < 8 { return }
+    let list = if size >= 2048 { H_BIG } else { H_RUNS }
+    h[at + 1] = h[list]
+    h[list] = at
+}
+// More memory: a big gap at the front of the list.
+fn j_grow(h: [i64], n: i64) -> i64 {
     let start = len(h)
-    let grow = max(if large { n + 8 } else { n }, max(262144, min(4194304, start / 4)))
+    let grow = max(n, max(262144, min(4194304, start / 4)))
     if start + grow > h[H_MOST] { throw "memory" }
     let mut i = 0
     while i < grow { push(h, 0)  i = i + 1 }
-    if large {
-        h[start + n] = (grow - n) * 256
-        h[start + n + 1] = h[H_RUNS]
-        h[H_RUNS] = start + n
-        h[4] = h[4] + n
-        h[start] = n * 256 + sort
-        return start
-    }
-    h[H_CUR] = start
-    h[H_END] = start + grow
-    return j_alloc(h, n, sort)
+    j_gap(h, start, grow)
+    return start
 }
 
 fn j_ref(a: i64) -> i64 { return a * 8 + 5 }

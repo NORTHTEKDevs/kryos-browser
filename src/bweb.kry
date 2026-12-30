@@ -24,6 +24,8 @@ use bcustom
 use bpage
 use dom
 use url
+use bframe
+use jrealm
 
 // Fixed places (330 to 359 are kept free for the page by tools/names.py).
 let H_WEB = 330        // block: per interface BI_SIZE words
@@ -122,13 +124,23 @@ fn bx_is(h: [i64], v: i64, lo: i64, hi: i64) -> bool {
     return k >= lo and k <= hi
 }
 
-// Once per page, after jb_start. global: the window object, made by the host with ET_WORDS own words or more.
+// Words of a window object behind those of every EventTarget.
+let GW_PROXY = 14      // what scripts see instead of it, 0: itself
+let GW_BLOCK = 15      // its block (jrealm.kry), 0: the first window
+let GW_WORDS = 16
+let H_WIFACES = 377    // block: the interfaces as numbers
+
+// For every window, after jb_start or jb_window. The window object was made by the host with GW_WORDS own words.
 fn bx_start(h: [i64], w: World) {
-    let names = bx_names(h)
-    h[H_WOPS] = j_ref(bx_numbers(h, bt_ops(), names))
-    h[H_WENUMS] = j_ref(bx_numbers(h, bt_enums(), names))
+    let first = h[H_WOPS] == 0
+    if first {
+        let names = bx_names(h)
+        h[H_WOPS] = j_ref(bx_numbers(h, bt_ops(), names))
+        h[H_WENUMS] = j_ref(bx_numbers(h, bt_enums(), names))
+        h[H_WIFACES] = j_ref(bx_numbers(h, bt_ifaces(), names))
+    }
     h[H_WEB] = j_ref(j_alloc(h, (IF_COUNT + IF_SPACES) * 6 + 1, T_VALS))
-    let t = bx_numbers(h, bt_ifaces(), names)
+    let t = h[H_WIFACES] >> 3
     let end = t + (h[t] >> 8)
     let ops = (h[H_WOPS] >> 3) + 1
     let mut p = t + 1
@@ -174,9 +186,9 @@ fn bx_start(h: [i64], w: World) {
         p = last
         k = k + 1
     }
-    let low = j_alloc(h, IF_COUNT + IF_SPACES + 1, T_VALS)
-    h[H_WLAST] = j_ref(low)
-    k = IF_COUNT + IF_SPACES
+    let low = if first { j_alloc(h, IF_COUNT + IF_SPACES + 1, T_VALS) } else { 0 }
+    if first { h[H_WLAST] = j_ref(low) }
+    k = if first { IF_COUNT + IF_SPACES } else { 0 }
     while k > 0 {
         // numbers of those below come right after it
         if h[low + k] == 0 { h[low + k] = k * 8 }
@@ -246,14 +258,13 @@ fn bx_member(h: [i64], w: World, own: i64, proto: i64, ctor: i64, kind: i64, nam
         while k < 4 {
             let nm = if k == 0 { h[K_entries] } elif k == 1 { h[K_keys] } elif k == 2 { h[K_values] } else { h[K_forEach] }
             let f = jr_native(h, NATIVE_webpairs, nm, if k == 3 { 1 } else { 0 }, false)
-            h[f + NX_A] = (a >> 3) * 8
-            h[f + NX_A + 1] = k * 8
+            // where it finds what to do and which way, and the prototype of its iterators
+            h[f + NX_A] = ((a >> 3) * 4 + k) * 8
+            h[f + NX_A + 1] = l * 8 + 1
             jo_add(h, proto, nm, f * 8 + 1, 7)
             if k == 0 { jo_add(h, proto, h[Y_iterator], f * 8 + 1, A_W | A_C) }
             k = k + 1
         }
-        // the iterator's prototype is found through the op
-        h[(h[H_WOPS] >> 3) + 1 + (a >> 3) + OP_NEED] = l * 8 + 1
         return
     }
     if kind == 7 {
@@ -284,7 +295,7 @@ fn bx_new(h: [i64], k: i64, words: i64) -> i64 { return bx_newas(h, k, C_WEB, wo
 fn bx_newas(h: [i64], k: i64, class: i64, words: i64) -> i64 {
     let e = bx_if(h, k)
     if h[e + BI_FORM] == 0 { h[e + BI_FORM] = j_ref(sh_root(h, h[e])) }
-    return jo_make(h, class | (k << 16), h[e + BI_FORM] >> 3, words - 6, 0)
+    return jo_make(h, class | (k << 16) | (h[H_REALM] >> 3), h[e + BI_FORM] >> 3, words - 6, 0)
 }
 // In a constructor: the same, with the prototype of new.target.
 fn bx_made(h: [i64], w: World, at: i64, k: i64, words: i64) -> i64 {
@@ -330,8 +341,21 @@ fn n_web(h: [i64], w: World, at: i64, n: i64) -> i64 {
     let op = (h[H_WOPS] >> 3) + 1 + (h[(h[at - 6] >> 3) + NX_A] >> 3)
     let fl = h[op + 4] >> 3
     if (fl & 1) != 0 { return bx_promised(h, w, at, n, op, fl) }
-    return bx_run(h, w, at, n, op, fl)
+    if h[H_HERE] == 0 { return bx_run(h, w, at, n, op, fl) }
+    let r = bx_run(h, w, at, n, op, fl)
+    // the window of a frame is never shown itself
+    if (r & -562949953421305) == 1 { if ((h[(r >> 3) + 1] >> 19) & 65535) == IF_Window { return bx_shown(h, r) } }
+    return r
 }
+fn bx_shown(h: [i64], v: i64) -> i64 {
+    let o = v >> 3
+    if ((h[o + 1] >> 3) & 255) != C_WEB { return v }
+    return if h[o + GW_PROXY] == 0 { v } else { h[o + GW_PROXY] }
+}
+// The window of a frame or of another page (bframe.kry): 6 number * 8 of the page elsewhere,
+// 7 block of the window here or 0, 8 the frame element or 0
+let C_REMOTE = 51
+
 fn bx_promised(h: [i64], w: World, at: i64, n: i64, op: i64, fl: i64) -> i64 {
     let sp = h[H_SP]
     try { return bx_run(h, w, at, n, op, fl) } catch e {
@@ -356,6 +380,7 @@ fn bx_run(h: [i64], w: World, at: i64, n: i64, op: i64, fl: i64) -> i64 {
             let mut t = h[at - 5]
             if (fl & 8) != 0 and (t == UNDEF or t == NULL) { t = h[H_GLOBAL]  h[at - 5] = t }
             if (t & -562949953421305) != 1 { return jr_type(h, "Illegal invocation") }
+            if (h[(t >> 3) + 1] & 2040) == C_REMOTE * 8 { t = fr_inside(h, w, t)  h[at - 5] = t }
             let k = (h[(t >> 3) + 1] >> 19) & 65535
             if k < lo or k > (h[op + 3] >> 3) { return jr_type(h, "Illegal invocation") }
         }
@@ -760,15 +785,15 @@ fn bx_low(h: [i64], v: i64) -> i64 {
 //js hidden webpairs/0
 fn n_webpairs(h: [i64], w: World, at: i64, n: i64) -> i64 {
     let f = h[at - 6] >> 3
-    let op = (h[H_WOPS] >> 3) + 1 + (h[f + NX_A] >> 3)
-    let k = h[f + NX_A + 1] >> 3
+    let op = (h[H_WOPS] >> 3) + 1 + (h[f + NX_A] >> 5)
+    let k = (h[f + NX_A] >> 3) & 3
     let t = h[at - 5]
     if not bx_is(h, t, h[op + 2] >> 3, h[op + 3] >> 3) { return jr_type(h, "Illegal invocation") }
     if k < 3 {
-        let o = jo_make(h, C_WEB, sh_root(h, h[op + OP_NEED]), 4, 0)
+        let o = jo_make(h, C_WEB, sh_root(h, h[f + NX_A + 1]), 4, 0)
         h[o + 6] = t
         h[o + 8] = k * 8
-        h[o + 9] = (h[f + NX_A] >> 3) * 8
+        h[o + 9] = (h[f + NX_A] >> 5) * 8
         return o * 8 + 1
     }
     let g = h[at]

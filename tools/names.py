@@ -25,7 +25,7 @@ if vals:
     for i, n in enumerate(vals): out.append(f"let V_{n} = {i + 1}"); at += 1
     out.append(f"let V_COUNT = {len(vals)}")
 assert at < 6144, at
-odd = {"usestrict":"use_strict","newtarget":"new.target","ownfunction":"%fn","hashconstructor":"#constructor","defaultname":"*default*"}
+odd = {"usestrict":"use_strict","newtarget":"new.target","ownfunction":"%fn","hashconstructor":"#constructor","defaultname":"*default*","star":"*"}
 # K_http_equiv is "http-equiv"; __proto__ and CAPITALS keep their lines
 conv = lambda n: odd[n] if n in odd else n if n.startswith("__") or n.upper() == n else n.replace("_", "-")
 out += ["", "fn jk_init(h: [i64]) {", f"    let mut at = {first}"]

@@ -22,10 +22,11 @@ use bload
 use bpage
 use bclone
 use bhtml
+use bframe
+use jrealm
 
 let C_NAMED = 49       // the object behind Window.prototype whose properties are named elements
 let C_STORE = 50       // Storage: 6 its texts (an object without prototype), 7 number * 8: size in letters, 8 number * 8: 1 local 2 session
-let C_REMOTE = 51      // the window of another page: 6 its number * 8
 
 let WN_HISTLEN = 10
 let WN_HISTAT = 11
@@ -36,7 +37,8 @@ let WN_USER = 15       // how often the person did something in this page
 let WN_LINE = 16       // not 0: there is a host to wait for
 let PG_PARENT = 28     // window of the page this one is a frame of
 let PG_OPENER = 29
-let PG_COOKIE = 30     // the cookies scripts may see, as a text
+let PG_COOKIE = 86     // the cookies scripts may see, as a text
+let PG_STORES = 89     // and 90: what localStorage and sessionStorage hold, a block: object, size * 8
 let PG_BARS = 31
 let PG_MARKS = 32      // performance entries
 let PG_VIEW = 33
@@ -47,14 +49,16 @@ let PG_EXTRA = 36      // more single objects, see bw_single
 // Global object g gets its place in the chain Window.prototype, named elements, EventTarget.prototype.
 fn bw_window(h: [i64], w: World, g: i64) {
     let wp = bx_proto(h, IF_Window) >> 3
-    let named = jo_make(h, C_NAMED | F_ODD, sh_root(h, bx_proto(h, IF_EventTarget)), 0, 2)
+    let named = jo_make(h, C_NAMED | F_ODD | (h[H_REALM] >> 3), sh_root(h, bx_proto(h, IF_EventTarget)), 0, 2)
     jo_add(h, named, h[Y_toStringTag], js_text(h, "WindowProperties"), A_C)
     jp_setproto(h, w, wp, named * 8 + 1)
     jp_setproto(h, w, g, wp * 8 + 1)
 }
 // An element (or frame) called `key` as property of the window. 0 when there is none.
 fn bw_named(h: [i64], w: World, key: i64) -> i64 {
-    if not j_isstr(key) or h[H_DOC] == 0 { return 0 }
+    if h[H_DOC] == 0 { return 0 }
+    if jk_index(key) >= 0 { return fr_nth(h, w, jk_index(key)) }
+    if not j_isstr(key) { return 0 }
     if js_len(h, key) == 0 { return 0 }
     let d = h[H_DOC] >> 3
     // kept: the answer stays right while the tree and the attributes are the same
@@ -64,7 +68,7 @@ fn bw_named(h: [i64], w: World, key: i64) -> i64 {
     let n = jl_len(h, t)
     if n == 0 { return if e == 0 { 0 } else { e * 8 + 1 } }
     let f = h[t + 2] >> 3
-    if dm_is(h, f, h[K_iframe]) { let r = bm_frame(h, w, f)  if r != 0 and r != NULL { return r } }
+    if dm_is(h, f, h[K_iframe]) { let r = fr_shown(h, f)  if r != NULL { return r } }
     if n == 1 { return f * 8 + 1 }
     return l * 8 + 1
 }
@@ -78,6 +82,7 @@ fn b_window(h: [i64], w: World, at: i64, n: i64) -> i64 { return h[H_GLOBAL] }
 //web get Window.parent
 //web get Window.top #1
 fn b_parent(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    if jw_isframe(h) { return fr_above(h, bx_k(h, at) == 1) }
     let p = bl_pg(h, PG_PARENT)
     return if p == 0 { h[H_GLOBAL] } else { p }
 }
@@ -100,11 +105,16 @@ fn b_window_length(h: [i64], w: World, at: i64, n: i64) -> i64 {
     return j_int(c)
 }
 //web get Window.closed
+fn b_closed(h: [i64], w: World, at: i64, n: i64) -> i64 { return j_bool(h[H_HERE] != 0 and h[(h[H_HERE] >> 3) + RB_LIVE] == 0) }
 //web get Window.crossOriginIsolated
 //web get Window.originAgentCluster
 fn b_no(h: [i64], w: World, at: i64, n: i64) -> i64 { return FALSE }
 //web get Window.frameElement
-fn b_nothing(h: [i64], w: World, at: i64, n: i64) -> i64 { return NULL }
+fn b_nothing(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    if not jw_isframe(h) { return NULL }
+    let b = h[H_HERE] >> 3
+    return if h[b + RB_LIVE] == 0 { NULL } else { h[b + RB_FRAME] }
+}
 //web get Window.opener
 fn b_opener(h: [i64], w: World, at: i64, n: i64) -> i64 { let v = bl_pg(h, PG_OPENER)  return if v == 0 { NULL } else { v } }
 //web set Window.opener
@@ -140,7 +150,8 @@ fn bw_open(h: [i64], w: World, url: i64, target: i64) -> i64 {
         full = js_text(h, url_href(u))
     }
     let t = if target == UNDEF { "_blank" } else { js_str(h, bx_low(h, target)) }
-    if t == "_self" or t == "_top" or t == "_parent" { bw_go(h, w, full, h[H_BASE], 0)  return h[H_GLOBAL] }
+    if t == "_self" or t == "_top" or t == "_parent" { bw_go(h, w, full, js_text(h, t), 0)  return if t == "_self" or not jw_isframe(h) { h[H_GLOBAL] } else { fr_above(h, t == "_top") } }
+    if target != UNDEF { let f = fr_find(h, w, target)  if f != 0 { if js_len(h, full) > 0 { fr_go(h, w, f, full) }  return fr_shown(h, f) } }
     // windows nobody asked for are not opened
     if w[WN][WN_LINE] != 0 and w[WN][WN_USER] == 0 { return NULL }
     bq_say(h, w, QM_OPEN, [], full)
@@ -155,8 +166,10 @@ fn bw_go(h: [i64], w: World, url: i64, target: i64, how: i64) {
         bl_task(h, TK_INTERNAL, BT_CODE * 8, code, 0)
         return
     }
+    if (t == "_top" or t == "_parent") and jw_isframe(h) { fr_goabove(h, w, url, t == "_top", how)  return }
     if t != "" and t != "_self" and t != "_top" and t != "_parent" {
-        if bw_frameto(h, w, target, url) { return }
+        let f = fr_find(h, w, target)
+        if f != 0 { fr_go(h, w, f, url)  return }
         bq_say(h, w, QM_OPEN, [], url)
         return
     }
@@ -164,6 +177,7 @@ fn bw_go(h: [i64], w: World, url: i64, target: i64, how: i64) {
     let old = js_str(h, h[d + DN_URL])
     let cut = str_find(u, "#")
     if cut >= 0 { if substr(u, 0, cut) == bw_nofrag(old) { bw_fragment(h, w, url, how)  return } }
+    if jw_isframe(h) { fr_goself(h, w, url)  return }
     bq_say(h, w, QM_GO, [how], url)
 }
 let BT_CODE = 3        // bp_task: a javascript: address
@@ -174,15 +188,6 @@ fn bw_nofrag(u: str) -> str { let c = str_find(u, "#")  return if c < 0 { u } el
 fn str_find(s: str, t: str) -> i64 {
     let p = split(s, t)
     return if len(p) < 2 { -1 } else { len(p[0]) }
-}
-fn bw_frameto(h: [i64], w: World, target: i64, url: i64) -> bool {
-    let d = h[H_DOC] >> 3
-    let mut e = dm_walk(h, d, d)
-    while e != 0 {
-        if dm_is(h, e, h[K_iframe]) { let a = dm_attr(h, e, h[K_name])  if a != 0 { if js_same(h, a, target) { bh_setattr(h, w, e, h[K_src], url)  return true } } }
-        e = dm_walk(h, e, d)
-    }
-    return false
 }
 // Another place in the same page.
 fn bw_fragment(h: [i64], w: World, url: i64, how: i64) {
@@ -199,6 +204,7 @@ fn bw_fragment(h: [i64], w: World, url: i64, how: i64) {
 fn bw_entry(h: [i64], w: World, url: i64, how: i64, state: i64) {
     if how == 0 { w[WN][WN_HISTAT] = w[WN][WN_HISTAT] + 1  w[WN][WN_HISTLEN] = min(w[WN][WN_HISTAT] + 1, 50) }
     bl_put(h, PG_STATE, state)
+    if jw_isframe(h) { return }
     let u = bk_write(h, w, state, 0)
     let k: [i64] = [how, len(u)]
     let mut i = 0
@@ -490,10 +496,15 @@ fn b_dialog(h: [i64], w: World, at: i64, n: i64) -> i64 {
 }
 //web get Window.origin
 fn b_origin(h: [i64], w: World, at: i64, n: i64) -> i64 { return bw_origin(h) }
-fn bw_origin(h: [i64]) -> i64 { return js_text(h, url_origin(url_parse(js_str(h, h[(h[H_DOC] >> 3) + DN_URL]), ""))) }
+fn bw_origin(h: [i64]) -> i64 {
+    let o = bl_pg(h, PG_ORIGIN)
+    if o != 0 { return o }
+    return js_text(h, url_origin(url_parse(js_str(h, h[(h[H_DOC] >> 3) + DN_URL]), "")))
+}
+let PG_ORIGIN = 63      // the origin as a text, where the address does not tell it (about:blank in a frame)
 //web get Window.isSecureContext
 fn b_isSecure(h: [i64], w: World, at: i64, n: i64) -> i64 {
-    let u = url_parse(js_str(h, h[(h[H_DOC] >> 3) + DN_URL]), "")
+    let u = url_parse(js_str(h, if bl_pg(h, PG_ORIGIN) != 0 { bl_pg(h, PG_ORIGIN) } else { h[(h[H_DOC] >> 3) + DN_URL] }), "")
     return j_bool(u.scheme == "https" or u.scheme == "file" or u.host == "localhost" or u.host == "127.0.0.1" or u.host == "[::1]" or ends_with(u.host, ".localhost"))
 }
 
@@ -657,13 +668,15 @@ fn bw_early(h: [i64]) -> i64 { return if bl_bit(h, PB_LOADED) { 0 } else { 1 } }
 //web Location.assign #0
 //web Location.replace #1
 fn b_loc_assign(h: [i64], w: World, at: i64, n: i64) -> i64 {
-    let u = url_parse(js_str(h, h[at]), js_str(h, bh_base(h, h[H_DOC] >> 3)))
+    let u = url_parse(js_str(h, h[at]), js_str(h, fr_basehere(h)))
     if not u.ok { bx_error(h, at, "SyntaxError", "'" + js_str(h, h[at]) + "' is not a valid URL.") }
     bw_go(h, w, js_text(h, url_href(u)), h[H_BASE], if bx_k(h, at) == 1 { 1 } else { bw_early(h) })
     return UNDEF
 }
 //web Location.reload
-fn b_reload(h: [i64], w: World, at: i64, n: i64) -> i64 { bq_say(h, w, QM_GO, [2], h[(h[H_DOC] >> 3) + DN_URL])  return UNDEF }
+fn b_reload(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    if jw_isframe(h) { fr_goself(h, w, h[(h[H_DOC] >> 3) + DN_URL])  return UNDEF }
+    bq_say(h, w, QM_GO, [2], h[(h[H_DOC] >> 3) + DN_URL])  return UNDEF }
 //web get Location.ancestorOrigins
 fn b_ancestors(h: [i64], w: World, at: i64, n: i64) -> i64 { return bn_strings(h, jl_new(h, 1)) }
 
@@ -689,7 +702,7 @@ fn b_hist_state(h: [i64], w: World, at: i64, n: i64) -> i64 { let v = bl_pg(h, P
 fn b_hist_go(h: [i64], w: World, at: i64, n: i64) -> i64 {
     let k = bx_k(h, at)
     let d = if k == 1 { -1 } elif k == 2 { 1 } elif h[at] == UNDEF { 0 } else { j_toint(h[at]) }
-    if d == 0 { bq_say(h, w, QM_GO, [2], h[(h[H_DOC] >> 3) + DN_URL]) } else { bq_say(h, w, QM_HISTORY, [d], 0) }
+    if d == 0 and jw_isframe(h) { fr_goself(h, w, h[(h[H_DOC] >> 3) + DN_URL]) } elif d == 0 { bq_say(h, w, QM_GO, [2], h[(h[H_DOC] >> 3) + DN_URL]) } else { bq_say(h, w, QM_HISTORY, [d], 0) }
     return UNDEF
 }
 //web History.pushState #0
@@ -875,7 +888,7 @@ fn b_perfobs_types(h: [i64], w: World, at: i64, n: i64) -> i64 {
 //web get Window.sessionStorage #2
 fn b_storage(h: [i64], w: World, at: i64, n: i64) -> i64 {
     let k = bx_k(h, at)
-    let u = url_origin(url_parse(js_str(h, h[(h[H_DOC] >> 3) + DN_URL]), ""))
+    let u = js_str(h, bw_origin(h))
     if u == "null" { return bx_fail(h, "SecurityError", "Failed to read the '" + (if k == 1 { "localStorage" } else { "sessionStorage" }) + "' property from 'Window': Access is denied for this document.") }
     return bw_store(h, k) * 8 + 1
 }
@@ -885,11 +898,13 @@ fn bw_store(h: [i64], k: i64) -> i64 {
     if h[p] == 0 {
         let o = bx_newas(h, IF_Storage, C_STORE | F_ODD, 9)
         h[p] = o * 8 + 1
-        h[o + 6] = jo_new(h, NULL) * 8 + 1
+        if bl_pg(h, PG_STORES - 1 + k) == 0 { let s = j_alloc(h, 3, T_VALS)  h[s + 1] = jo_new(h, NULL) * 8 + 1  bl_put(h, PG_STORES - 1 + k, j_ref(s)) }
+        h[o + 6] = bl_pg(h, PG_STORES - 1 + k)
         h[o + 8] = k * 8
     }
     return h[p] >> 3
 }
+fn bw_held(h: [i64], o: i64) -> i64 { return h[(h[o + 6] >> 3) + 1] >> 3 }
 // What the host knows from before.
 fn bw_storefill(h: [i64], w: World, k: i64, key: str, v: str) {
     let o = bw_store(h, k)
@@ -898,27 +913,30 @@ fn bw_storefill(h: [i64], w: World, k: i64, key: str, v: str) {
     bw_storeput(h, w, o, a, b, true)
 }
 fn bw_storeget(h: [i64], o: i64, key: i64) -> i64 {
-    if jp_plainown(h, h[o + 6] >> 3, key) { return h[H_DV] }
+    if jp_plainown(h, bw_held(h, o), key) { return h[H_DV] }
     return 0
 }
 fn bw_storeput(h: [i64], w: World, o: i64, name: i64, v: i64, quiet: bool) {
     let key = jk_str(h, name)
     let old = bw_storeget(h, o, key)
     if old != 0 { if js_same(h, old, v) { return } }
-    let size = (h[o + 7] >> 3) + js_len(h, v) + (if old == 0 { js_len(h, name) } else { 0 - js_len(h, old) })
+    let s = h[o + 6] >> 3
+    let size = (h[s + 2] >> 3) + js_len(h, v) + (if old == 0 { js_len(h, name) } else { 0 - js_len(h, old) })
     if size > 5242880 { bx_fail(h, "QuotaExceededError", "Failed to execute 'setItem' on 'Storage': Setting the value of '" + js_str(h, name) + "' exceeded the quota.") }
-    h[o + 7] = size * 8
+    h[s + 2] = size * 8
     let keep = js_keep(h, v)
-    jp_plain(h, w, h[o + 6] >> 3, key, jk_index(key), 23, keep, 0, A_ALL)
-    if not quiet { bw_storesay(h, w, o, 1, name, v) }
+    jp_plain(h, w, h[s + 1] >> 3, key, jk_index(key), 23, keep, 0, A_ALL)
+    if not quiet { bw_storesay(h, w, o, 1, name, v)  if h[H_HERE] != 0 { fr_stored(h, w, o, name, old, v) } }
 }
 fn bw_storedel(h: [i64], w: World, o: i64, name: i64) {
     let key = jk_str(h, name)
     let old = bw_storeget(h, o, key)
     if old == 0 { return }
-    h[o + 7] = h[o + 7] - (js_len(h, old) + js_len(h, name)) * 8
-    jp_plaindelete(h, h[o + 6] >> 3, key)
+    let s = h[o + 6] >> 3
+    h[s + 2] = h[s + 2] - (js_len(h, old) + js_len(h, name)) * 8
+    jp_plaindelete(h, h[s + 1] >> 3, key)
     bw_storesay(h, w, o, 2, name, 0)
+    if h[H_HERE] != 0 { fr_stored(h, w, o, name, old, 0) }
 }
 let QM_STORE = 18      // which (1 local 2 session), what (1 set, 2 gone, 3 all gone), length of the name, name ..., text
 fn bw_storesay(h: [i64], w: World, o: i64, what: i64, name: i64, v: i64) {
@@ -930,7 +948,7 @@ fn bw_storesay(h: [i64], w: World, o: i64, what: i64, name: i64, v: i64) {
     }
     bq_say(h, w, QM_STORE, k, v)
 }
-fn bw_storekeys(h: [i64], w: World, o: i64) -> i64 { return jp_keys(h, w, h[o + 6] >> 3, 1) }
+fn bw_storekeys(h: [i64], w: World, o: i64) -> i64 { return jp_keys(h, w, bw_held(h, o), 1) }
 //web get Storage.length
 fn b_store_length(h: [i64], w: World, at: i64, n: i64) -> i64 { let l = bw_storekeys(h, w, h[at - 5] >> 3)  return j_int(jl_len(h, l)) }
 //web Storage.key
@@ -948,17 +966,19 @@ fn b_store_remove(h: [i64], w: World, at: i64, n: i64) -> i64 { bw_storedel(h, w
 //web Storage.clear
 fn b_store_clear(h: [i64], w: World, at: i64, n: i64) -> i64 {
     let o = h[at - 5] >> 3
-    if h[o + 7] == 0 { return UNDEF }
-    h[o + 6] = jo_new(h, NULL) * 8 + 1
-    h[o + 7] = 0
+    let s = h[o + 6] >> 3
+    if h[s + 2] == 0 { return UNDEF }
+    h[s + 1] = jo_new(h, NULL) * 8 + 1
+    h[s + 2] = 0
     bw_storesay(h, w, o, 3, 0, 0)
+    if h[H_HERE] != 0 { fr_stored(h, w, o, 0, 0, 0) }
     return UNDEF
 }
 // Its texts as properties (see bn_own and the others for the answers).
 fn bw_storeown(h: [i64], o: i64, key: i64) -> i64 {
     if j_issym(key) { return 0 }
     if bn_protohas(h, o, key) { return 0 }
-    if jp_plainown(h, h[o + 6] >> 3, key) { h[H_DA] = A_ALL * 8  return 1 }
+    if jp_plainown(h, bw_held(h, o), key) { h[H_DA] = A_ALL * 8  return 1 }
     return 0
 }
 
@@ -966,7 +986,7 @@ fn bw_storeown(h: [i64], o: i64, key: i64) -> i64 {
 
 // The window of page `no` (0 the page around this one, else a load number of a frame here).
 fn bw_remote(h: [i64], no: i64) -> i64 {
-    let o = jo_make(h, C_REMOTE | F_ODD, sh_root(h, NULL), 1, 2)
+    let o = jo_make(h, C_REMOTE | F_ODD | (IF_Window << 16), sh_root(h, NULL), 3, 2)
     h[o + 6] = no * 8
     return o * 8 + 1
 }
@@ -974,6 +994,8 @@ fn bw_remote(h: [i64], no: i64) -> i64 {
 fn bw_remotego(h: [i64], w: World, o: i64, url: i64) { bq_say(h, w, QM_FRAMEGO, [h[o + 6] >> 3], js_text(h, url_href(url_parse(js_str(h, url), js_str(h, bh_base(h, h[H_DOC] >> 3)))))) }
 let QM_FRAMEGO = 22         // page number, text: the address it goes to
 fn bw_remoteown(h: [i64], w: World, o: i64, key: i64) -> i64 {
+    let b = fr_block(h, w, o)
+    if b != 0 { return fr_own(h, w, b, key) }
     if key == h[K_postMessage] or key == h[K_close] or key == h[K_focus] or key == h[K_blur] {
         let f = jr_native(h, NATIVE_remotefn, key, if key == h[K_postMessage] { 1 } else { 0 }, false)
         h[f + NX_A] = o * 8 + 1
@@ -1031,7 +1053,8 @@ fn b_postMessage(h: [i64], w: World, at: i64, n: i64) -> i64 {
     let g = bw_target(h, o)
     if js_str(h, g) != "*" and not js_same(h, g, bw_origin(h)) { return UNDEF }
     let v = bk_read(h, w, u)
-    bw_message(h, w, v, bw_origin(h), h[H_GLOBAL])
+    // the sender is the window whose script called
+    bw_message(h, w, v, bw_origin(h), if h[H_FROM] != 0 { h[(h[H_FROM] >> 3) + RB_PROXY] } else { h[H_THIS] })
     return UNDEF
 }
 // A message for this window: the event is sent as a task of its own.
@@ -1050,6 +1073,6 @@ fn bw_posted(h: [i64], w: World, u: [i64], origin: str, from: i64) {
     let sp = h[H_SP]
     let v = bk_read(h, w, u)
     j_hold(h, v)
-    bw_message(h, w, v, js_text(h, origin), if from == 0 { b_parent(h, w, 0, 0) } else { bm_framewindow(h, from) })
+    bw_message(h, w, v, js_text(h, origin), if from != 0 { bm_framewindow(h, from) } elif bl_pg(h, PG_PARENT) == 0 { h[H_GLOBAL] } else { bl_pg(h, PG_PARENT) })
     h[H_SP] = sp
 }
