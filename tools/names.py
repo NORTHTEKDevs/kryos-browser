@@ -13,6 +13,7 @@ vals = sorted(set(re.findall(r"\bV_([a-z0-9][A-Za-z0-9_]*)\b", text)))
 syms = sorted(set(re.findall(r"\bY_([A-Za-z]+)\b", text)) | nat.syms)
 at = 400; out = ["// Made by tools/names.py from the names used in the other files. Do not edit.", "use js", ""]
 for n in protos: out.append(f"let P_{n} = {at}"); at += 1
+out.append(f"let PROTOS = {len(protos)}")
 for n in syms: out.append(f"let Y_{n} = {at}"); at += 1
 first = at
 words = {w: 300 + i for i, w in enumerate("break case catch class const continue debugger default delete do else export extends finally for function if import in instanceof new return super switch this throw try typeof var void while with null true false enum".split())}
