@@ -13,6 +13,7 @@ use cscomp
 use csinit
 use csval
 use std::math::{sqrt, sin, cos, tan, atan2, floor}
+use jsk
 
 let AR_NODE = 0
 let AR_KIND = 1      // 0 transition, 1 animation
@@ -33,7 +34,10 @@ let AR_FLAGS = 15    // 1 start event sent, 2 ended; above: the iteration told
 let AR_REV = 16      // the style a change back to is a reversal
 let AR_SHORT = 17    // millionths of the duration a reversal gets
 let AR_SIZE = 18
+// kind 2: an animation a script made (banim.kry). AR_NAME is its number, AR_ITER how far it is (millionths,
+// CA_OFF not in effect), AR_FRAMES holds four per frame: offset, style, declarations, easing.
 let CA_ONE = 1000000
+let CA_OFF = -4611686018427387904
 
 // events: 1 transitionrun 2 transitionend 3 animationstart 4 animationend
 // 5 animationiteration 6 transitioncancel 7 animationcancel 8 transitionstart
@@ -437,6 +441,7 @@ fn cs_mix(y: [i64], prop: i64, a: i64, b: i64, p: i64) -> i64 {
 fn ca_drop(y: [i64], i: i64) {
     let v = y[cs_root(y) + R_ANIM]
     let r = cv_at(y, v, i)
+    if y[r + AR_KIND] == 2 { ca_unframe(y, r) }
     if y[r + AR_FRAMES] != 0 { cv_free(y, y[r + AR_FRAMES]) }
     cs_free(y, r)
     cv_remove(y, v, i)
@@ -635,11 +640,126 @@ fn ca_declares(y: [i64], decls: i64, prop: i64) -> bool {
     }
     return false
 }
+// --- what a script animates --------------------------------------------------
+fn ca_unframe(y: [i64], r: i64) {
+    let f = y[r + AR_FRAMES]
+    if f == 0 { return }
+    let mut i = 0
+    while i < cv_len(y, f) {
+        cs_declfree(y, cv_at(y, f, i + 2))
+        if cv_at(y, f, i + 3) != 0 { cs_free(y, cv_at(y, f, i + 3)) }
+        i = i + 4
+    }
+    y[f] = 0
+}
+// A timing function as cs_ease reads it, from [kind, numbers ...]; 0 for linear.
+fn ca_timing(y: [i64], t: [i64]) -> i64 {
+    if len(t) == 0 { return 0 }
+    let q = cs_alloc(y, len(t))
+    let mut i = 0
+    while i < len(t) { y[q + i] = t[i]  i = i + 1 }
+    return q
+}
+fn ca_script_has(y: [i64], e: i64, id: i64) -> bool { return ca_find(y, e, 2, id) >= 0 }
+// Makes or replaces the record of script animation `id` on e. offs: thousandths of a percent,
+// decls: declaration blocks the record now owns, eases: blocks from ca_timing.
+fn ca_script_set(y: [i64], e: i64, id: i64, offs: [i64], decls: [i64], eases: [i64]) {
+    let at = ca_find(y, e, 2, id)
+    let r = if at >= 0 { cv_at(y, y[cs_root(y) + R_ANIM], at) } else { ca_new(y, e, 2, id) }
+    if at < 0 { y[r + AR_ITER] = CA_OFF }
+    ca_unframe(y, r)
+    if y[r + AR_FRAMES] == 0 { let v = cv_new(y)  y[r + AR_FRAMES] = v }
+    let f = y[r + AR_FRAMES]
+    let mut i = 0
+    while i < len(offs) {
+        cv_push(y, f, offs[i])
+        cv_push(y, f, 0)
+        cv_push(y, f, decls[i])
+        cv_push(y, f, eases[i])
+        i = i + 1
+    }
+}
+fn ca_script_drop(y: [i64], e: i64, id: i64) {
+    let at = ca_find(y, e, 2, id)
+    if at >= 0 { ca_drop(y, at) }
+}
+// True when this moved it.
+fn ca_script_at(y: [i64], e: i64, id: i64, p: i64) -> bool {
+    let at = ca_find(y, e, 2, id)
+    if at < 0 { return false }
+    let r = cv_at(y, y[cs_root(y) + R_ANIM], at)
+    if y[r + AR_ITER] == p { return false }
+    y[r + AR_ITER] = p
+    return true
+}
+fn ca_scripted(y: [i64], e: i64) -> bool {
+    let v = y[cs_root(y) + R_ANIM]
+    let mut i = 0
+    while i < cv_len(y, v) {
+        let r = cv_at(y, v, i)
+        if y[r + AR_NODE] == e and y[r + AR_KIND] == 2 { return true }
+        i = i + 1
+    }
+    return false
+}
+// The styles of the frames of e's script animations, under the parent style of now.
+fn ca_scripts(h: [i64], y: [i64], w: [Cw], e: i64, ps: i64) {
+    let v = y[cs_root(y) + R_ANIM]
+    let mut i = 0
+    while i < cv_len(y, v) {
+        let r = cv_at(y, v, i)
+        i = i + 1
+        if y[r + AR_NODE] != e or y[r + AR_KIND] != 2 { continue }
+        let f = y[r + AR_FRAMES]
+        let mut k = 0
+        while k < cv_len(y, f) {
+            let decls = cv_at(y, f, k + 2)
+            let s = if decls == 0 { 0 } else { ca_framestyle(h, y, w, e, ps, decls) }
+            y[y[f + 2] + k + 1] = s
+            k = k + 4
+        }
+    }
+}
+// What a style sheet has running on e (e 0: on every element): [kind, node, name, how far in us,
+// duration in us, delay in us, iterations * 1000, direction, fill, paused] for each.
+fn ca_sheets(y: [i64], e: i64, out: [i64]) {
+    let v = y[cs_root(y) + R_ANIM]
+    let mut i = 0
+    while i < cv_len(y, v) and len(out) < 40000 {
+        let r = cv_at(y, v, i)
+        i = i + 1
+        if y[r + AR_KIND] > 1 or (e != 0 and y[r + AR_NODE] != e) or y[r + AR_STATE] == 2 { continue }
+        push(out, y[r + AR_KIND])
+        push(out, y[r + AR_NODE])
+        push(out, y[r + AR_NAME])
+        push(out, ca_ran(y, r) + y[r + AR_DELAY])
+        push(out, y[r + AR_DUR])
+        push(out, y[r + AR_DELAY])
+        push(out, y[r + AR_ITER])
+        push(out, y[r + AR_DIR])
+        push(out, y[r + AR_FILL])
+        push(out, if y[r + AR_PAUSE] != 0 { 1 } else { 0 })
+    }
+}
+// A script took hold of a sheet's animation: how far it is in ms, and whether it stands.
+// what: 0 set, 1 cancel.
+fn ca_sheet_set(y: [i64], e: i64, kind: i64, name: i64, ran: i64, paused: bool, what: i64) {
+    let at = ca_find(y, e, kind, name)
+    if at < 0 { return }
+    let r = cv_at(y, y[cs_root(y) + R_ANIM], at)
+    if what == 1 { y[r + AR_STATE] = 2  return }
+    let now = y[cs_root(y) + R_NOW]
+    y[r + AR_START] = now - ran
+    y[r + AR_PAUSE] = if paused { now + 1 } else { 0 }
+}
+
 // Puts the values of one animation at p (millionths, one turn) into st.
 fn ca_frames(y: [i64], r: i64, base: i64, p: i64, st: [i64]) {
     let f = y[r + AR_FRAMES]
     if f == 0 { return }
     let n = cv_len(y, f)
+    let script = y[r + AR_KIND] == 2
+    let step = if script { 4 } else { 3 }
     let mut prop = 1
     while prop < SP_SIZE {
         let mut lo = -1
@@ -647,16 +767,25 @@ fn ca_frames(y: [i64], r: i64, base: i64, p: i64, st: [i64]) {
         let mut a = y[base + prop]
         let mut b = a
         let mut found = false
+        let mut ease = y[r + AR_TIMING]
+        if script { ease = 0 }
         let mut i = 0
         while i < n {
             let off = cv_at(y, f, i)
-            if ca_declares(y, cv_at(y, f, i + 2), prop) {
+            let decls = cv_at(y, f, i + 2)
+            let style = cv_at(y, f, i + 1)
+            if decls != 0 and style != 0 and ca_declares(y, decls, prop) {
                 found = true
-                let v = y[cv_at(y, f, i + 1) + prop]
-                if off * 10 <= p and off >= lo { lo = off  a = v }
-                if off * 10 > p and off <= hi { hi = off  b = v }
+                let v = y[style + prop]
+                if off * 10 <= p and off >= lo {
+                    lo = off
+                    a = v
+                    if script { ease = cv_at(y, f, i + 3) }
+                }
+                // a script may have several frames at one offset: the last of the first ones counts at the end
+                if off * 10 > p and (off < hi or (off == hi and not script)) { hi = off  b = v }
             }
-            i = i + 3
+            i = i + step
         }
         if found {
             // the ends nobody wrote are the element's own values
@@ -666,13 +795,18 @@ fn ca_frames(y: [i64], r: i64, base: i64, p: i64, st: [i64]) {
             if hi > 100000 { b = if lo == 100000 { a } else { y[base + prop] } }
             let span = (to - from) * 10
             let at = if span <= 0 { CA_ONE } else { max(0, min(CA_ONE, (p - from * 10) * CA_ONE / span)) }
-            st[prop] = cs_mix(y, prop, a, b, cs_ease(y, y[r + AR_TIMING], at))
+            st[prop] = cs_mix(y, prop, a, b, cs_ease(y, ease, at))
         }
         prop = prop + 1
     }
 }
 // Applies one record at time now; gives false when it can be forgotten.
 fn ca_apply(y: [i64], r: i64, now: i64, base: i64, st: [i64]) -> bool {
+    if y[r + AR_STATE] == 2 { return true }
+    if y[r + AR_KIND] == 2 {
+        if y[r + AR_ITER] != CA_OFF { ca_frames(y, r, base, y[r + AR_ITER], st) }
+        return true
+    }
     let e = y[r + AR_NODE]
     let name = y[r + AR_NAME]
     let at = if y[r + AR_PAUSE] != 0 { y[r + AR_PAUSE] - 1 } else { now }
@@ -723,8 +857,9 @@ fn ca_compose(y: [i64], e: i64, base: i64) -> i64 {
     let mut i = 0
     while i < SP_SIZE { push(st, y[base + i])  i = i + 1 }
     let mut any = false
-    let mut kind = 1
-    while kind >= 0 {
+    // a sheet's animations, then a script's, transitions above all
+    let order: [i64] = [1, 2, 0]
+    for kind in order {
         i = 0
         while i < cv_len(y, v) {
             let r = cv_at(y, v, i)
@@ -734,7 +869,6 @@ fn ca_compose(y: [i64], e: i64, base: i64) -> i64 {
             }
             i = i + 1
         }
-        kind = kind - 1
     }
     if not any { return base }
     return ci_make(y, y[root + R_DEFCUSTOM], st)
@@ -746,12 +880,14 @@ fn ca_update(h: [i64], y: [i64], w: [Cw], e: i64, ps: i64, old: i64, base: i64) 
     if rec == 0 { return base }
     let was = y[rec + ER_BASE]
     let running = was != 0
-    if y[base + SP_animation] == 0 and y[base + SP_transition] == 0 and not running { return base }
+    let scripted = cs_running(y) != 0 and ca_scripted(y, e)
+    if y[base + SP_animation] == 0 and y[base + SP_transition] == 0 and not running and not scripted { return base }
     let from = if running { was } else { old }
     // nothing moves in what is not rendered, or comes into view just now
     if ca_hidden(h, y, e, base) { ca_cancel(y, e) }
     elif from != 0 and from != base and y[from + SP_display] != V_none { ca_transitions(h, y, e, from, base, old) }
     if y[base + SP_animation] != 0 or running { ca_animations(h, y, w, e, ps, base) }
+    if scripted { ca_scripts(h, y, w, e, ps) }
     // remember the style underneath while there is something to come back from
     y[rec + ER_BASE] = base
     return ca_compose(y, e, base)
@@ -764,13 +900,16 @@ fn ca_mark(h: [i64], y: [i64]) {
         let r = cv_at(y, v, i)
         if not dm_bit(h, y[r + AR_NODE], DB_IN) { ca_drop(y, i) }
         else {
-            cm_mark(y, y[r + AR_TIMING])
-            cm_mark(y, y[r + AR_FROM])
-            cm_mark(y, y[r + AR_TO])
-            cm_mark(y, y[r + AR_REV])
+            let script = y[r + AR_KIND] == 2
+            if not script {
+                cm_mark(y, y[r + AR_TIMING])
+                cm_mark(y, y[r + AR_FROM])
+                cm_mark(y, y[r + AR_TO])
+                cm_mark(y, y[r + AR_REV])
+            }
             let f = y[r + AR_FRAMES]
             let mut k = 0
-            while k < cv_len(y, f) { cm_mark(y, cv_at(y, f, k + 1))  k = k + 3 }
+            while k < cv_len(y, f) { cm_mark(y, cv_at(y, f, k + 1))  k = k + (if script { 4 } else { 3 }) }
         }
         i = i - 1
     }

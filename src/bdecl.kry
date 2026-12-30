@@ -1,0 +1,297 @@
+// setHTMLUnsafe, getHTML, parseHTMLUnsafe, moveBefore, declarative shadow DOM, invoker buttons,
+// Element.part and dialog closedBy.
+use js
+use jsk
+use jval
+use jprop
+use jrun
+use jgen
+use jnum
+use jworld
+use jbase
+use dom
+use bevent
+use bload
+use bnode
+use bhtml
+use bparse
+use bview
+use btab
+use bweb
+use bwin
+use hwrite
+use csmem
+
+//web show CommandEvent
+use battr
+
+let DC_DECL = 64        // SR_BITS: the shadow root was declared in markup
+let DC_DEPTH = 200      // shadow trees within shadow trees that getHTML writes
+
+// --- declarative shadow roots ------------------------------------------------
+
+// A <template shadowrootmode> whose parent can take a shadow root becomes that root: what is in the
+// template (now or still to be read) is in the shadow tree, the template element goes.
+fn dc_declare(h: [i64], w: World, e: i64) {
+    let a = dm_attr(h, e, js_atomof(h, "shadowrootmode"))
+    if a == 0 { return }
+    let mode = to_lower(js_str(h, a))
+    if mode != "open" and mode != "closed" { return }
+    if h[e + DN_SHADOW] == 0 { return }
+    let host = dm_parent(h, e)
+    if host == 0 or not dm_iselement(h, host) { return }
+    if h[host + DN_SHADOW] != 0 or not bn_mayhost(h, host) { return }
+    let mut bits = DC_DECL
+    if mode == "closed" { bits = bits | 1 }
+    if dm_hasattr(h, e, js_atomof(h, "shadowrootdelegatesfocus")) { bits = bits | 2 }
+    let sa = dm_attr(h, e, js_atomof(h, "shadowrootslotassignment"))
+    if sa != 0 { if to_lower(js_str(h, sa)) == "manual" { bits = bits | 32 | 4 } }
+    if dm_hasattr(h, e, js_atomof(h, "shadowrootclonable")) { bits = bits | 8 }
+    if dm_hasattr(h, e, js_atomof(h, "shadowrootserializable")) { bits = bits | 16 }
+    j_hold(h, e * 8 + 1)
+    let content = h[e + DN_SHADOW] >> 3
+    let s = bn_attach(h, host, bits)
+    j_hold(h, s * 8 + 1)
+    dm_moveall(h, content, s)
+    bn_adopt(h, w, s, h[host + DN_DOC] >> 3)
+    bn_out(h, w, e, true)
+    // what the reader still puts in the template goes into the shadow tree
+    h[e + DN_SHADOW] = s * 8 + 1
+}
+// All templates below root, also in templates and shadow trees.
+fn dc_declareall(h: [i64], w: World, root: i64) {
+    let found: [i64] = []
+    let todo: [i64] = [root]
+    while len(todo) > 0 and len(found) < 100000 {
+        let top = pop(todo)
+        let mut n = dm_walk(h, top, top)
+        while n != 0 {
+            if dm_iselement(h, n) {
+                if dm_is(h, n, h[K_template]) and h[n + DN_SHADOW] != 0 {
+                    push(found, n)
+                    push(todo, h[n + DN_SHADOW] >> 3)
+                }
+            }
+            n = dm_walk(h, n, top)
+        }
+    }
+    // the outer ones first
+    for e in found { dc_declare(h, w, e) }
+}
+
+// --- setting and getting markup ----------------------------------------------
+
+//web Element.setHTMLUnsafe
+//web ShadowRoot.setHTMLUnsafe
+fn b_setHTMLUnsafe(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let e = h[at - 5] >> 3
+    let text = jr_str(h, w, h[at])
+    j_hold(h, text)
+    let ctx = if bn_isshadow(h, e) { h[e + SR_HOST] >> 3 } else { e }
+    let f = bn_parse(h, w, at, ctx, text)
+    dc_declareall(h, w, f)
+    let c = if dm_is(h, e, h[K_template]) and h[e + DN_SHADOW] != 0 { h[e + DN_SHADOW] >> 3 } else { e }
+    bn_replaceall(h, w, c, f)
+    return UNDEF
+}
+//web static Document.parseHTMLUnsafe
+fn b_parseHTMLUnsafe(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let s = jr_str(h, w, h[at])
+    j_hold(h, s)
+    let d = bz_parse(h, w, s, "text/html", "about:blank")
+    j_hold(h, d * 8 + 1)
+    dc_declareall(h, w, d)
+    return d * 8 + 1
+}
+fn dc_attrtext(out: [str], h: [i64], s: i64) {
+    let bits = h[s + SR_BITS] >> 3
+    push(out, if (bits & 1) != 0 { "<template shadowrootmode=\"closed\"" } else { "<template shadowrootmode=\"open\"" })
+    if (bits & 2) != 0 { push(out, " shadowrootdelegatesfocus=\"\"") }
+    if (bits & 16) != 0 { push(out, " shadowrootserializable=\"\"") }
+    if (bits & 32) != 0 { push(out, " shadowrootslotassignment=\"manual\"") }
+    if (bits & 8) != 0 { push(out, " shadowrootclonable=\"\"") }
+    push(out, ">")
+}
+//web Element.getHTML
+//web ShadowRoot.getHTML
+fn b_getHTML(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let e = h[at - 5] >> 3
+    let options = if n > 0 { h[at] } else { UNDEF }
+    let all = bd_bool(h, w, options, js_atomof(h, "serializableShadowRoots"), false)
+    let asked: map<i64, i64> = {}
+    let lv = bd_get(h, w, options, js_atomof(h, "shadowRoots"))
+    if lv != UNDEF {
+        j_hold(h, lv)
+        let p = ji_start(h, w, lv)
+        let mut k = 0
+        while ji_step(h, w, p) {
+            let x = h[p + 3]
+            if not bx_is(h, x, IF_ShadowRoot, IT_ShadowRoot) { return bx_type(h, at, "shadowRoots holds something that is not a ShadowRoot.") }
+            asked[x >> 3] = 1
+            k = k + 1
+            if k > 10000 { return jr_range(h, "Too many shadow roots.") }
+        }
+        h[H_SP] = p
+    }
+    // the hosts whose shadow tree is written, with the tag that opens it
+    let tags: map<i64, str> = {}
+    let todo: [i64] = [e]
+    let depth: [i64] = [0]
+    while len(todo) > 0 {
+        let top = pop(todo)
+        let level = pop(depth)
+        let mut m = top
+        while m != 0 {
+            if dm_iselement(h, m) and h[m + DN_SHADOW] != 0 {
+                let s = h[m + DN_SHADOW] >> 3
+                if dm_is(h, m, h[K_template]) {
+                    push(todo, s)
+                    push(depth, level)
+                } elif bn_isshadow(h, s) and level < DC_DEPTH and (contains(asked, s) or (all and (h[s + SR_BITS] & (16 * 8)) != 0)) {
+                    let out: [str] = []
+                    dc_attrtext(out, h, s)
+                    tags[m] = join(out, "")
+                    push(todo, s)
+                    push(depth, level + 1)
+                }
+            }
+            m = dm_walk(h, m, top)
+        }
+    }
+    let u: [i64] = []
+    hw_shadows(h, e, tags, u)
+    return js_from(h, u, 0, len(u))
+}
+
+// --- moveBefore --------------------------------------------------------------
+
+//web Element.moveBefore
+//web Document.moveBefore
+//web DocumentFragment.moveBefore
+fn b_moveBefore(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    if n < 2 { return bx_type(h, at, "2 arguments required, but only {n} present.") }
+    let p = h[at - 5] >> 3
+    if not bx_is(h, h[at], IF_Node, IT_Node) { return bx_type(h, at, "parameter 1 is not of type 'Node'.") }
+    if h[at + 1] != NULL and not bx_is(h, h[at + 1], IF_Node, IT_Node) { return bx_type(h, at, "parameter 2 is not of type 'Node'.") }
+    let node = h[at] >> 3
+    let mut before = if h[at + 1] == NULL { 0 } else { h[at + 1] >> 3 }
+    if bn_root(h, p, true) != bn_root(h, node, true) { return bx_error(h, at, "HierarchyRequestError", "The node and the new parent are not in the same tree.") }
+    let kind = bn_type(h, node)
+    if kind != 1 and kind != 3 and kind != 4 and kind != 7 and kind != 8 { return bx_error(h, at, "HierarchyRequestError", "Only elements and character data can be moved.") }
+    bn_check(h, at, p, node, before, 0)
+    if before == node { before = dm_next(h, node) }
+    let focus = bl_pg(h, PG_FOCUS)
+    j_hold(h, focus)
+    bn_put(h, w, p, node, before)
+    // what had the focus keeps it
+    if focus != 0 and bl_pg(h, PG_FOCUS) != focus { if bm_canfocus(h, w, focus >> 3) { bm_setfocus(h, w, focus >> 3) } }
+    return UNDEF
+}
+
+// --- Element.part ------------------------------------------------------------
+
+//web get Element.part
+fn b_part(h: [i64], w: World, at: i64, n: i64) -> i64 { return bh_tokens(h, h[at - 5] >> 3, js_atomof(h, "part")) }
+//web set Element.part
+fn b_setpart(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let t = jr_str(h, w, h[at])
+    j_hold(h, t)
+    bh_setattr(h, w, h[at - 5] >> 3, js_atomof(h, "part"), t)
+    return UNDEF
+}
+
+// --- buttons that open and close ---------------------------------------------
+
+// What a click on button e does to another element: commandfor/command or popovertarget. True when
+// the button has one of the two.
+fn dc_invoke(h: [i64], w: World, e: i64) -> bool {
+    let command = dm_hasattr(h, e, h[K_commandfor])
+    let pop_ = dm_hasattr(h, e, js_atomof(h, "popovertarget"))
+    let button = dm_is(h, e, h[K_button])
+    if not (pop_ or (command and button)) {
+        // an element given by script has no attribute value but there is one
+        if not dm_hasattr(h, e, h[K_commandfor]) { return false }
+    }
+    j_hold(h, e * 8 + 1)
+    let key = js_atomof(h, if command { "commandForElement" } else { "popoverTargetElement" })
+    j_hold(h, key)
+    let v = jp_getv(h, w, e * 8 + 1, key)
+    if not bx_is(h, v, IF_Element, IT_Element) { return true }
+    j_hold(h, v)
+    let t = v >> 3
+    if command {
+        let a = dm_attr(h, e, h[K_command])
+        if a == 0 { return true }
+        let cmd = bi_command(js_str(h, a))
+        if cmd == "" { return true }
+        let ev = be_new(h, w, IF_CommandEvent, h[K_command], false, true)
+        h[ev + EF_CommandEvent_source] = e * 8 + 1
+        h[ev + EF_CommandEvent_command] = js_text(h, cmd)
+        if be_send(h, w, ev, t) { dc_do(h, w, t, cmd, e) }
+    } else {
+        let a = dm_attr(h, e, js_atomof(h, "popovertargetaction"))
+        let s = if a == 0 { "toggle" } else { to_lower(js_str(h, a)) }
+        dc_do(h, w, t, if s == "show" { "show-popover" } elif s == "hide" { "hide-popover" } else { "toggle-popover" }, e)
+    }
+    return true
+}
+fn dc_do(h: [i64], w: World, t: i64, cmd: str, source: i64) {
+    if dm_hasattr(h, t, h[K_popover]) and dm_bit(h, t, DB_IN) {
+        let open = bn_extra(h, t, EX_POPOVER) != 0
+        if cmd == "toggle-popover" { bm_popover(h, w, t, not open)  return }
+        if cmd == "show-popover" { if not open { bm_popover(h, w, t, true) }  return }
+        if cmd == "hide-popover" { if open { bm_popover(h, w, t, false) }  return }
+    }
+    if not dm_is(h, t, h[K_dialog]) { return }
+    if cmd == "close" or cmd == "request-close" {
+        if not dm_hasattr(h, t, h[K_open]) { return }
+        let a = dm_attr(h, source, h[K_value])
+        let value = if a == 0 { UNDEF } else { a }
+        if cmd == "close" { bm_closedialog(h, w, t, value) } else { bm_requestclose(h, w, t, value) }
+    } elif cmd == "show-modal" {
+        if dm_hasattr(h, t, h[K_open]) or not dm_bit(h, t, DB_IN) { return }
+        let key = js_atomof(h, "showModal")
+        j_hold(h, key)
+        let f = jp_getv(h, w, t * 8 + 1, key)
+        if jr_callable(h, f) { j_hold(h, f)  let r = jc_call0(h, w, f, t * 8 + 1) }
+    }
+}
+
+// --- dialog closedBy ---------------------------------------------------------
+
+// 0 none, 1 a close request, 2 any way
+fn dc_closedby(h: [i64], e: i64) -> i64 {
+    let a = dm_attr(h, e, js_atomof(h, "closedby"))
+    let s = if a == 0 { "" } else { to_lower(js_str(h, a)) }
+    if s == "any" { return 2 }
+    if s == "closerequest" { return 1 }
+    if s == "none" { return 0 }
+    return if bn_extra(h, e, EX_MODAL) != 0 { 1 } else { 0 }
+}
+//web get HTMLDialogElement.closedBy
+fn b_closedBy(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let k = dc_closedby(h, h[at - 5] >> 3)
+    return js_text(h, if k == 2 { "any" } elif k == 1 { "closerequest" } else { "none" })
+}
+//web set HTMLDialogElement.closedBy
+fn b_setclosedBy(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let t = jr_str(h, w, h[at])
+    j_hold(h, t)
+    bh_setattr(h, w, h[at - 5] >> 3, js_atomof(h, "closedby"), t)
+    return UNDEF
+}
+// A click outside of an open dialog that closes that way.
+fn dc_dialogclick(h: [i64], w: World, e: i64, x: i64, y: i64) {
+    let l = bl_pg(h, PG_TOPS) >> 3
+    if l == 0 or jl_len(h, l) == 0 { return }
+    let d = h[l + 1 + jl_len(h, l)] >> 3
+    if not dm_is(h, d, h[K_dialog]) or dc_closedby(h, d) != 2 { return }
+    if e != d and bm_within(h, e, d) { return }
+    if e == d {
+        // the dialog itself or its backdrop
+        let q: [i64] = []
+        if not bv_bounds(h, w, d, q) { return }
+        if x >= q[0] and x < q[0] + q[2] and y >= q[1] and y < q[1] + q[3] { return }
+    }
+    bm_requestclose(h, w, d, UNDEF)
+}

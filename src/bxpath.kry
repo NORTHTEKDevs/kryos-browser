@@ -1,0 +1,869 @@
+// document.evaluate, XPathEvaluator, XPathExpression, XPathResult: XPath 1.0 over the DOM.
+// An item of a node-set is node * 4096 + a, where a is 0 for the node and else the place of one of
+// its attributes + 1. The expression is read by xpcore.kry.
+use js
+use jsk
+use jval
+use jprop
+use jrun
+use jgen
+use jnum
+use jworld
+use jbase
+use dom
+use bevent
+use bload
+use bnode
+use btab
+use bweb
+use bwin
+use xpcore
+use std::math::{floor}
+
+//web show XPathEvaluator XPathExpression XPathResult
+
+let XV_NUM = 1
+let XV_STR = 2
+let XV_BOOL = 3
+let XV_SET = 4
+let XP_WORK = 3000000      // steps one evaluation may take
+let XP_MOSTTEXT = 8000000  // bytes of string values one evaluation may put together
+
+struct XpValue {
+    t: i64,
+    s: str,
+    n: f64,
+    set: [i64],
+}
+fn xp_num(n: f64) -> XpValue { return XpValue { t: XV_NUM, s: "", n: n, set: [] } }
+fn xp_str(s: str) -> XpValue { return XpValue { t: XV_STR, s: s, n: 0.0, set: [] } }
+fn xp_bool(b: bool) -> XpValue { return XpValue { t: XV_BOOL, s: "", n: if b { 1.0 } else { 0.0 }, set: [] } }
+fn xp_set(set: [i64]) -> XpValue { return XpValue { t: XV_SET, s: "", n: 0.0, set: set } }
+
+// work[0] steps left, work[1] text left
+fn xp_spend(work: [i64], k: i64) {
+    work[0] = work[0] - k
+    if work[0] < 0 { throw "The expression takes too long." }
+}
+
+fn xp_node(item: i64) -> i64 { return item / 4096 }
+fn xp_attr(item: i64) -> i64 { return item % 4096 }
+fn xp_attrat(h: [i64], e: i64, a: i64, k: i64) -> i64 { let l = h[e + DN_ATTRS] >> 3  return h[l + 2 + (a - 1) * 2 + k] }
+fn xp_attrcount(h: [i64], n: i64) -> i64 {
+    if dm_class(h, n) != C_ELEMENT { return 0 }
+    let l = h[n + DN_ATTRS] >> 3
+    return if l == 0 { 0 } else { min(jl_len(h, l) / 2, 4000) }
+}
+fn xp_isns(h: [i64], e: i64, a: i64) -> bool {
+    let name = js_str(h, xp_attrat(h, e, a, 0))
+    return name == "xmlns" or starts_with(name, "xmlns:")
+}
+fn xp_root(h: [i64], n: i64) -> i64 {
+    let mut p = n
+    while dm_parent(h, p) != 0 { p = dm_parent(h, p) }
+    return p
+}
+fn xp_up(h: [i64], item: i64) -> i64 {
+    if xp_attr(item) != 0 { return xp_node(item) * 4096 }
+    return dm_parent(h, xp_node(item)) * 4096
+}
+fn xp_child(h: [i64], n: i64) -> i64 {
+    let k = dm_class(h, n)
+    if k != C_ELEMENT and k != C_DOC and k != C_FRAGMENT { return 0 }
+    let mut c = dm_first(h, n)
+    while c != 0 and dm_class(h, c) == C_DOCTYPE { c = dm_next(h, c) }
+    return c
+}
+fn xp_sibling(h: [i64], n: i64, back: bool) -> i64 {
+    let mut c = if back { dm_prev(h, n) } else { dm_next(h, n) }
+    while c != 0 and dm_class(h, c) == C_DOCTYPE { c = if back { dm_prev(h, c) } else { dm_next(h, c) } }
+    return c
+}
+
+// --- values ------------------------------------------------------------------------
+
+fn xp_textof(h: [i64], work: [i64], item: i64) -> str {
+    let n = xp_node(item)
+    let a = xp_attr(item)
+    let mut v = 0
+    if a != 0 { v = xp_attrat(h, n, a, 1) }
+    else {
+        let k = dm_class(h, n)
+        if k != C_ELEMENT and k != C_DOC and k != C_FRAGMENT { v = h[n + DN_DATA] }
+        else {
+            let parts: [str] = []
+            let mut m = dm_walk(h, n, n)
+            while m != 0 {
+                xp_spend(work, 1)
+                let c = dm_class(h, m)
+                if c == C_TEXT or c == C_CDATA {
+                    let s = js_str(h, h[m + DN_DATA])
+                    work[1] = work[1] - len(s)
+                    if work[1] < 0 { throw "The text is too long." }
+                    push(parts, s)
+                }
+                m = dm_walk(h, m, n)
+            }
+            return join(parts, "")
+        }
+    }
+    if v == 0 { return "" }
+    let s = js_str(h, v)
+    work[1] = work[1] - len(s)
+    if work[1] < 0 { throw "The text is too long." }
+    return s
+}
+fn xp_nan() -> f64 { let z = 0.0  return z / z }
+fn xp_tonumber(s: str) -> f64 {
+    let t = trim(s)
+    if len(t) == 0 or len(t) > 400 { return xp_nan() }
+    let mut digits = 0
+    let mut dots = 0
+    let mut i = 0
+    for c in split(t, "") {
+        if c == "" { continue }
+        if contains("0123456789", c) { digits = digits + 1 }
+        elif c == "." { dots = dots + 1 }
+        elif not (c == "-" and i == 0) { return xp_nan() }
+        i = i + 1
+    }
+    if digits == 0 or dots > 1 { return xp_nan() }
+    return parse_float(t)
+}
+fn xp_numtext(h: [i64], w: World, x: f64) -> str {
+    if x == 0.0 { return "0" }
+    let t = jr_str(h, w, j_num(x))
+    return js_str(h, t)
+}
+fn xp_string(h: [i64], w: World, work: [i64], v: XpValue) -> str {
+    if v.t == XV_STR { return v.s }
+    if v.t == XV_NUM { return xp_numtext(h, w, v.n) }
+    if v.t == XV_BOOL { return if v.n != 0.0 { "true" } else { "false" } }
+    let set = v.set
+    return if len(set) == 0 { "" } else { xp_textof(h, work, set[0]) }
+}
+fn xp_number(h: [i64], w: World, work: [i64], v: XpValue) -> f64 {
+    if v.t == XV_NUM or v.t == XV_BOOL { return v.n }
+    return xp_tonumber(xp_string(h, w, work, v))
+}
+fn xp_truth(v: XpValue) -> bool {
+    if v.t == XV_BOOL { return v.n != 0.0 }
+    if v.t == XV_NUM { return v.n == v.n and v.n != 0.0 }
+    if v.t == XV_STR { return len(v.s) > 0 }
+    return len(v.set) > 0
+}
+fn xp_relate(op: i64, a: f64, b: f64) -> bool {
+    if op == XP_EQ { return a == b }
+    if op == XP_NE { return a != b }
+    if op == XP_LT { return a < b }
+    if op == XP_LE { return a <= b }
+    if op == XP_GT { return a > b }
+    return a >= b
+}
+fn xp_compare(h: [i64], w: World, work: [i64], op: i64, a: XpValue, b: XpValue) -> bool {
+    let equal = op == XP_EQ or op == XP_NE
+    if a.t == XV_SET and b.t == XV_SET {
+        let right: [str] = []
+        for item in b.set { push(right, xp_textof(h, work, item)) }
+        for item in a.set {
+            let s = xp_textof(h, work, item)
+            for r in right {
+                xp_spend(work, 1)
+                if equal { if (s == r) == (op == XP_EQ) { return true } }
+                elif xp_relate(op, xp_tonumber(s), xp_tonumber(r)) { return true }
+            }
+        }
+        return false
+    }
+    if a.t == XV_SET or b.t == XV_SET {
+        let left = a.t == XV_SET
+        let set = if left { a.set } else { b.set }
+        let other = if left { b } else { a }
+        if other.t == XV_BOOL {
+            let x = if len(set) > 0 { 1.0 } else { 0.0 }
+            return if left { xp_relate(op, x, other.n) } else { xp_relate(op, other.n, x) }
+        }
+        for item in set {
+            xp_spend(work, 1)
+            let s = xp_textof(h, work, item)
+            if equal and other.t == XV_STR { if (s == other.s) == (op == XP_EQ) { return true } }
+            else {
+                let x = xp_tonumber(s)
+                let y = xp_number(h, w, work, other)
+                if (if left { xp_relate(op, x, y) } else { xp_relate(op, y, x) }) { return true }
+            }
+        }
+        return false
+    }
+    if equal {
+        if a.t == XV_BOOL or b.t == XV_BOOL { return (xp_truth(a) == xp_truth(b)) == (op == XP_EQ) }
+        if a.t == XV_STR and b.t == XV_STR { return (a.s == b.s) == (op == XP_EQ) }
+    }
+    return xp_relate(op, xp_number(h, w, work, a), xp_number(h, w, work, b))
+}
+
+// --- order ---------------------------------------------------------------------------
+
+// Places of all nodes of the tree n is in, made once.
+fn xp_place(h: [i64], work: [i64], order: map<i64, i64>, n: i64) -> i64 {
+    if contains(order, n) { return order[n] }
+    let root = xp_root(h, n)
+    let base = len(keys(order))
+    order[root] = base
+    let mut k = base + 1
+    let mut m = dm_walk(h, root, root)
+    while m != 0 {
+        xp_spend(work, 1)
+        order[m] = k
+        k = k + 1
+        m = dm_walk(h, m, root)
+    }
+    return if contains(order, n) { order[n] } else { k }
+}
+// Document order, no item twice.
+fn xp_sorted(h: [i64], work: [i64], order: map<i64, i64>, set: [i64]) -> [i64] {
+    let n = len(set)
+    if n < 2 { return set }
+    let mut key: [i64] = []
+    let mut val: [i64] = []
+    for item in set {
+        xp_spend(work, 1)
+        push(key, xp_place(h, work, order, xp_node(item)) * 4096 + xp_attr(item))
+        push(val, item)
+    }
+    let mut up = true
+    let mut i = 1
+    while i < n { if key[i] <= key[i - 1] { up = false }  i = i + 1 }
+    if up { return set }
+    // merge sort
+    let mut width = 1
+    while width < n {
+        let key2: [i64] = []
+        let val2: [i64] = []
+        let mut lo = 0
+        while lo < n {
+            let mid = min(lo + width, n)
+            let hi = min(lo + 2 * width, n)
+            let mut a = lo
+            let mut b = mid
+            while a < mid or b < hi {
+                xp_spend(work, 1)
+                if b >= hi or (a < mid and key[a] <= key[b]) { push(key2, key[a])  push(val2, val[a])  a = a + 1 }
+                else { push(key2, key[b])  push(val2, val[b])  b = b + 1 }
+            }
+            lo = hi
+        }
+        key = key2
+        val = val2
+        width = width * 2
+    }
+    let out: [i64] = []
+    i = 0
+    while i < n {
+        if i == 0 or key[i] != key[i - 1] { push(out, val[i]) }
+        i = i + 1
+    }
+    return out
+}
+
+// --- node tests and axes ----------------------------------------------------------
+
+// Does the item pass the test of a step? attr: the axis is the attribute axis.
+fn xp_passes(h: [i64], names: map<str, str>, item: i64, test: i64, name: str, attr: bool) -> bool {
+    let n = xp_node(item)
+    let a = xp_attr(item)
+    if test == XT_NODE { return true }
+    let k = if a != 0 { C_ATTR } else { dm_class(h, n) }
+    if test == XT_TEXT { return k == C_TEXT or k == C_CDATA }
+    if test == XT_COMMENT { return k == C_COMMENT }
+    if test == XT_PI { return k == C_PI and (name == "" or js_str(h, h[n + DN_TARGET]) == name) }
+    if attr { if a == 0 { return false } } elif k != C_ELEMENT { return false }
+    if test == XT_ANY { return true }
+    let mut uri = ""
+    let mut local = name
+    let colon = index_of(name, ":")
+    let prefix = if test == XT_NSANY { name } elif colon >= 0 { substr(name, 0, colon) } else { "" }
+    if colon >= 0 { local = substr(name, colon + 1, len(name)) }
+    if prefix != "" { uri = if contains(names, prefix) { names[prefix] } else { "" } }
+    let mut has = ""
+    let mut own = ""
+    if attr {
+        let q = xp_attrat(h, n, a, 0)
+        let v = bn_attrns(h, n, q)
+        if v != NULL { has = js_str(h, v) }
+        let l = bn_attrlocal(h, n, q)
+        own = js_str(h, l)
+    } else {
+        let v = bn_spaceurl(h, n)
+        if v != NULL { has = js_str(h, v) }
+        own = js_str(h, h[n + DN_NAME])
+    }
+    if test == XT_NSANY { return has == uri }
+    let html = not attr and h[n + DN_SPACE] == 0 and h[dm_doc(h, n) + DN_KIND] == 0
+    if prefix != "" { return has == uri and own == local }
+    if html { return own == to_lower(local) }
+    if attr and h[n + DN_SPACE] == 0 and h[dm_doc(h, n) + DN_KIND] == 0 { return has == "" and own == to_lower(local) }
+    return has == "" and own == local
+}
+fn xp_add(h: [i64], work: [i64], names: map<str, str>, out: [i64], item: i64, test: i64, name: str, attr: bool) {
+    xp_spend(work, 1)
+    if xp_passes(h, names, item, test, name, attr) { push(out, item) }
+}
+// n and all below it, in order.
+fn xp_below(h: [i64], work: [i64], names: map<str, str>, out: [i64], n: i64, self_: bool, test: i64, name: str) {
+    if self_ { xp_add(h, work, names, out, n * 4096, test, name, false) }
+    let mut m = xp_child(h, n)
+    while m != 0 {
+        xp_add(h, work, names, out, m * 4096, test, name, false)
+        let c = xp_child(h, m)
+        if c != 0 { m = c  continue }
+        while m != n and xp_sibling(h, m, false) == 0 { m = dm_parent(h, m)  xp_spend(work, 1) }
+        if m == n { break }
+        m = xp_sibling(h, m, false)
+    }
+}
+// The nodes of one axis from item, nearest first on the backward axes.
+fn xp_axis(h: [i64], work: [i64], names: map<str, str>, item: i64, axis: i64, test: i64, name: str) -> [i64] {
+    let out: [i64] = []
+    let n = xp_node(item)
+    let a = xp_attr(item)
+    if axis == XA_SELF { xp_add(h, work, names, out, item, test, name, false) }
+    elif axis == XA_CHILD {
+        if a != 0 { return out }
+        let mut c = xp_child(h, n)
+        while c != 0 { xp_add(h, work, names, out, c * 4096, test, name, false)  c = xp_sibling(h, c, false) }
+    } elif axis == XA_DESC or axis == XA_DOS {
+        if a != 0 { if axis == XA_DOS { xp_add(h, work, names, out, item, test, name, false) } }
+        else { xp_below(h, work, names, out, n, axis == XA_DOS, test, name) }
+    } elif axis == XA_PARENT {
+        let p = xp_up(h, item)
+        if p != 0 { xp_add(h, work, names, out, p, test, name, false) }
+    } elif axis == XA_ANC or axis == XA_AOS {
+        let mut p = if axis == XA_AOS { item } else { xp_up(h, item) }
+        while p != 0 { xp_add(h, work, names, out, p, test, name, false)  p = xp_up(h, p) }
+    } elif axis == XA_FSIB or axis == XA_PSIB {
+        if a != 0 { return out }
+        let back = axis == XA_PSIB
+        let mut c = xp_sibling(h, n, back)
+        while c != 0 { xp_add(h, work, names, out, c * 4096, test, name, false)  c = xp_sibling(h, c, back) }
+    } elif axis == XA_FOLLOWING {
+        // an attribute is followed by what is inside its element too
+        if a != 0 { xp_below(h, work, names, out, n, false, test, name) }
+        let mut m = n
+        while m != 0 {
+            let mut s = xp_sibling(h, m, false)
+            while s != 0 { xp_below(h, work, names, out, s, true, test, name)  s = xp_sibling(h, s, false) }
+            m = dm_parent(h, m)
+        }
+    } elif axis == XA_PRECEDING {
+        let mut m = n
+        while m != 0 {
+            let mut s = xp_sibling(h, m, true)
+            while s != 0 {
+                let part: [i64] = []
+                xp_below(h, work, names, part, s, true, test, name)
+                let mut i = len(part) - 1
+                while i >= 0 { push(out, part[i])  i = i - 1 }
+                s = xp_sibling(h, s, true)
+            }
+            m = dm_parent(h, m)
+        }
+    } elif axis == XA_ATTR {
+        if a != 0 { return out }
+        let c = xp_attrcount(h, n)
+        let mut i = 1
+        while i <= c {
+            if not xp_isns(h, n, i) { xp_add(h, work, names, out, n * 4096 + i, test, name, true) }
+            i = i + 1
+        }
+    }
+    return out
+}
+
+// --- evaluating ----------------------------------------------------------------------
+
+// What stays the same during one evaluation.
+struct XpRun {
+    items: [[i64]],
+    strs: [str],
+    nums: [f64],
+}
+
+fn xp_filter(h: [i64], w: World, run: XpRun, work: [i64], names: map<str, str>, order: map<i64, i64>, set: [i64], pred: i64, depth: i64) -> [i64] {
+    let out: [i64] = []
+    let size = len(set)
+    let mut i = 0
+    while i < size {
+        let v = xp_eval(h, w, run, work, names, order, pred, set[i], i + 1, size, depth + 1)
+        let keep = if v.t == XV_NUM { v.n == ((i + 1) as f64) } else { xp_truth(v) }
+        if keep { push(out, set[i]) }
+        i = i + 1
+    }
+    return out
+}
+fn xp_eval(h: [i64], w: World, run: XpRun, work: [i64], names: map<str, str>, order: map<i64, i64>, e: i64, ctx: i64, pos: i64, size: i64, depth: i64) -> XpValue {
+    xp_spend(work, 1)
+    if depth > 250 { throw "The expression is nested too deeply." }
+    let all = run.items
+    let it = all[e]
+    let kind = it[0]
+    if kind == XP_NUM { let nums = run.nums  return xp_num(nums[it[2]]) }
+    if kind == XP_STR { let strs = run.strs  return xp_str(strs[it[1]]) }
+    if kind == XP_VAR { throw "Variables are not defined." }
+    if kind == XP_OR or kind == XP_AND {
+        let a = xp_truth(xp_eval(h, w, run, work, names, order, it[3], ctx, pos, size, depth + 1))
+        if a == (kind == XP_OR) { return xp_bool(a) }
+        return xp_bool(xp_truth(xp_eval(h, w, run, work, names, order, it[4], ctx, pos, size, depth + 1)))
+    }
+    if kind == XP_NEG { return xp_num(0.0 - xp_number(h, w, work, xp_eval(h, w, run, work, names, order, it[3], ctx, pos, size, depth + 1))) }
+    if kind >= XP_EQ and kind <= XP_MOD {
+        let a = xp_eval(h, w, run, work, names, order, it[3], ctx, pos, size, depth + 1)
+        let b = xp_eval(h, w, run, work, names, order, it[4], ctx, pos, size, depth + 1)
+        if kind <= XP_GE { return xp_bool(xp_compare(h, w, work, kind, a, b)) }
+        let x = xp_number(h, w, work, a)
+        let y = xp_number(h, w, work, b)
+        if kind == XP_ADD { return xp_num(x + y) }
+        if kind == XP_SUB { return xp_num(x - y) }
+        if kind == XP_MUL { return xp_num(x * y) }
+        if kind == XP_DIV { return xp_num(x / y) }
+        // the sign of the left side
+        if y == 0.0 or x != x or y != y or x - x != 0.0 { return xp_num(xp_nan()) }
+        if y - y != 0.0 { return xp_num(x) }
+        let q = x / y
+        let t = if q < 0.0 { 0.0 - floor(0.0 - q) } else { floor(q) }
+        return xp_num(x - y * t)
+    }
+    if kind == XP_UNION {
+        let a = xp_eval(h, w, run, work, names, order, it[3], ctx, pos, size, depth + 1)
+        let b = xp_eval(h, w, run, work, names, order, it[4], ctx, pos, size, depth + 1)
+        if a.t != XV_SET or b.t != XV_SET { throw "Both sides of | must be node-sets." }
+        let both: [i64] = []
+        for x in a.set { push(both, x) }
+        for x in b.set { push(both, x) }
+        return xp_set(xp_sorted(h, work, order, both))
+    }
+    if kind == XP_FILTER {
+        let v = xp_eval(h, w, run, work, names, order, it[3], ctx, pos, size, depth + 1)
+        if v.t != XV_SET { throw "Only a node-set can be filtered." }
+        let mut set = v.set
+        let mut i = 4
+        while i < len(it) { set = xp_filter(h, w, run, work, names, order, set, it[i], depth)  i = i + 1 }
+        return xp_set(set)
+    }
+    if kind == XP_PATH {
+        let nums = run.nums
+        let mut set: [i64] = []
+        let start = it[3]
+        if start >= 0 {
+            let v = xp_eval(h, w, run, work, names, order, start, ctx, pos, size, depth + 1)
+            if v.t != XV_SET { throw "A path can only go on from a node-set." }
+            set = v.set
+        } elif nums[it[2]] != 0.0 { push(set, xp_root(h, xp_node(ctx)) * 4096) }
+        else { push(set, ctx) }
+        let mut i = 4
+        while i < len(it) {
+            let step = all[it[i]]
+            let code = nums[step[2]] as i64
+            let strs = run.strs
+            let name = strs[step[1]]
+            let axis = code / 16
+            let next: [i64] = []
+            for item in set {
+                let mut found = xp_axis(h, work, names, item, axis, code % 16, name)
+                let mut p = 3
+                while p < len(step) { found = xp_filter(h, w, run, work, names, order, found, step[p], depth)  p = p + 1 }
+                let back = axis == XA_ANC or axis == XA_AOS or axis == XA_PSIB or axis == XA_PRECEDING
+                if back {
+                    let mut k = len(found) - 1
+                    while k >= 0 { push(next, found[k])  k = k - 1 }
+                } else { for f in found { push(next, f) } }
+                if len(next) > 200000 { throw "The node-set is too large." }
+            }
+            set = if len(set) > 1 { xp_sorted(h, work, order, next) } else { next }
+            i = i + 1
+        }
+        return xp_set(set)
+    }
+    // a function
+    let strs = run.strs
+    let name = strs[it[1]]
+    let args: [XpValue] = []
+    let mut i = 3
+    while i < len(it) { push(args, xp_eval(h, w, run, work, names, order, it[i], ctx, pos, size, depth + 1))  i = i + 1 }
+    return xp_call(h, w, work, order, name, args, ctx, pos, size)
+}
+fn xp_oneset(v: XpValue) -> [i64] {
+    if v.t != XV_SET { throw "A node-set is needed." }
+    return v.set
+}
+fn xp_join(chars: [str], from: i64, to: i64) -> str {
+    let out: [str] = []
+    let mut i = from
+    while i < to { push(out, chars[i])  i = i + 1 }
+    return join(out, "")
+}
+fn xp_words(s: str) -> [str] {
+    let out: [str] = []
+    let word: [str] = []
+    for c in split(s, "") {
+        if c == "" { continue }
+        if c == " " or c == "\t" or c == "\n" or c == "\r" {
+            if len(word) > 0 { push(out, join(word, ""))  while len(word) > 0 { pop(word) } }
+        } else { push(word, c) }
+    }
+    if len(word) > 0 { push(out, join(word, "")) }
+    return out
+}
+fn xp_round(x: f64) -> f64 { return if x != x or x - x != 0.0 { x } else { floor(x + 0.5) } }
+fn xp_call(h: [i64], w: World, work: [i64], order: map<i64, i64>, name: str, args: [XpValue], ctx: i64, pos: i64, size: i64) -> XpValue {
+    let count = len(args)
+    if name == "last" { return xp_num(size as f64) }
+    if name == "position" { return xp_num(pos as f64) }
+    if name == "true" { return xp_bool(true) }
+    if name == "false" { return xp_bool(false) }
+    // those that take the context node when nothing is given
+    let first = if count > 0 { args[0] } else { xp_set([ctx]) }
+    if name == "count" { let s = xp_oneset(first)  return xp_num(len(s) as f64) }
+    if name == "string" { return xp_str(xp_string(h, w, work, first)) }
+    if name == "number" { return xp_num(xp_number(h, w, work, first)) }
+    if name == "boolean" { return xp_bool(xp_truth(first)) }
+    if name == "not" { return xp_bool(not xp_truth(first)) }
+    if name == "local-name" or name == "name" or name == "namespace-uri" {
+        let set = xp_oneset(first)
+        if len(set) == 0 { return xp_str("") }
+        let n = xp_node(set[0])
+        let a = xp_attr(set[0])
+        let k = if a != 0 { C_ATTR } else { dm_class(h, n) }
+        if k == C_PI { return xp_str(if name == "namespace-uri" { "" } else { js_str(h, h[n + DN_TARGET]) }) }
+        if k != C_ELEMENT and k != C_ATTR { return xp_str("") }
+        if name == "namespace-uri" {
+            let v = if a != 0 { bn_attrns(h, n, xp_attrat(h, n, a, 0)) } else { bn_spaceurl(h, n) }
+            return xp_str(if v == NULL { "" } else { js_str(h, v) })
+        }
+        if a != 0 {
+            let q = xp_attrat(h, n, a, 0)
+            if name == "name" { return xp_str(js_str(h, q)) }
+            let l = bn_attrlocal(h, n, q)
+            return xp_str(js_str(h, l))
+        }
+        let local = js_str(h, h[n + DN_NAME])
+        if name == "name" and h[n + DN_PREFIX] != 0 { return xp_str(js_str(h, h[n + DN_PREFIX]) + ":" + local) }
+        return xp_str(local)
+    }
+    if name == "sum" {
+        let mut t = 0.0
+        for item in xp_oneset(first) { xp_spend(work, 1)  t = t + xp_tonumber(xp_textof(h, work, item)) }
+        return xp_num(t)
+    }
+    if name == "floor" { let x = xp_number(h, w, work, first)  return xp_num(if x != x or x - x != 0.0 { x } else { floor(x) }) }
+    if name == "ceiling" { let x = xp_number(h, w, work, first)  return xp_num(if x != x or x - x != 0.0 { x } else { 0.0 - floor(0.0 - x) }) }
+    if name == "round" { return xp_num(xp_round(xp_number(h, w, work, first))) }
+    if name == "id" {
+        let wanted: map<str, i64> = {}
+        if first.t == XV_SET {
+            for item in first.set { for t in xp_words(xp_textof(h, work, item)) { wanted[t] = 1 } }
+        } else { for t in xp_words(xp_string(h, w, work, first)) { wanted[t] = 1 } }
+        let out: [i64] = []
+        let root = xp_root(h, xp_node(ctx))
+        let mut m = dm_walk(h, root, root)
+        while m != 0 {
+            xp_spend(work, 1)
+            if dm_class(h, m) == C_ELEMENT and h[m + DN_ID] != 0 {
+                let id = js_str(h, h[m + DN_ID])
+                if contains(wanted, id) { push(out, m * 4096)  wanted[id] = 0 - 1 }
+            }
+            m = dm_walk(h, m, root)
+        }
+        return xp_set(out)
+    }
+    let s = xp_string(h, w, work, first)
+    if name == "string-length" { let c = xp_chars(s)  return xp_num(len(c) as f64) }
+    if name == "normalize-space" { return xp_str(join(xp_words(s), " ")) }
+    if name == "lang" {
+        let want = to_lower(s)
+        let mut p = ctx
+        while p != 0 {
+            let n = xp_node(p)
+            if dm_class(h, n) == C_ELEMENT {
+                let c = xp_attrcount(h, n)
+                let mut i = 1
+                while i <= c {
+                    let q = js_str(h, xp_attrat(h, n, i, 0))
+                    if q == "xml:lang" or q == "lang" {
+                        let have = to_lower(js_str(h, xp_attrat(h, n, i, 1)))
+                        return xp_bool(have == want or starts_with(have, want + "-"))
+                    }
+                    i = i + 1
+                }
+            }
+            p = xp_up(h, p)
+        }
+        return xp_bool(false)
+    }
+    if name == "concat" {
+        let out: [str] = []
+        let mut total = 0
+        for a in args {
+            let t = xp_string(h, w, work, a)
+            total = total + len(t)
+            if total > XP_MOSTTEXT { throw "The text is too long." }
+            push(out, t)
+        }
+        return xp_str(join(out, ""))
+    }
+    let t = xp_string(h, w, work, args[1 % max(1, count)])
+    if name == "starts-with" { return xp_bool(starts_with(s, t)) }
+    if name == "contains" { return xp_bool(contains(s, t)) }
+    if name == "substring-before" { let k = index_of(s, t)  return xp_str(if k < 0 { "" } else { substr(s, 0, k) }) }
+    if name == "substring-after" { let k = index_of(s, t)  return xp_str(if k < 0 { "" } else { substr(s, k + len(t), len(s)) }) }
+    let chars = xp_chars(s)
+    let n = len(chars)
+    if name == "substring" {
+        let from = xp_round(xp_number(h, w, work, args[1]))
+        let to = if count > 2 { from + xp_round(xp_number(h, w, work, args[2])) } else { 1.0e300 }
+        // characters p with from <= p < to, the first being 1
+        if from != from or to != to { return xp_str("") }
+        let a = if from < 1.0 { 0 } elif from > (n as f64) + 1.0 { n } else { (from as i64) - 1 }
+        let b = if to < 1.0 { 0 } elif to > (n as f64) + 1.0 { n } else { (to as i64) - 1 }
+        return xp_str(if b > a { xp_join(chars, a, b) } else { "" })
+    }
+    // translate
+    xp_spend(work, n)
+    let from = xp_chars(t)
+    let third = xp_string(h, w, work, args[2])
+    let to = xp_chars(third)
+    let swap: map<str, str> = {}
+    let mut i = 0
+    while i < len(from) {
+        if not contains(swap, from[i]) { swap[from[i]] = if i < len(to) { to[i] } else { "" } }
+        i = i + 1
+    }
+    let out: [str] = []
+    for c in chars { push(out, if contains(swap, c) { swap[c] } else { c }) }
+    return xp_str(join(out, ""))
+}
+
+// --- the interfaces -------------------------------------------------------------------
+
+fn xp_fail(h: [i64], name: str, msg: str) -> i64 { return bx_fail(h, name, msg) }
+// The prefixes the expression uses, looked up with the resolver: names[prefix] = address.
+fn xp_resolve(h: [i64], w: World, items: [[i64]], strs: [str], nums: [f64], resolver: i64, names: map<str, str>) {
+    for it in items {
+        if it[0] != XP_STEP { continue }
+        let name = strs[it[1]]
+        let code = nums[it[2]] as i64
+        let colon = index_of(name, ":")
+        let prefix = if code % 16 == XT_NSANY { name } elif code % 16 == XT_NAME and colon >= 0 { substr(name, 0, colon) } else { "" }
+        if prefix == "" or contains(names, prefix) { continue }
+        if prefix == "xml" { names[prefix] = "http://www.w3.org/XML/1998/namespace"  continue }
+        let mut got = NULL
+        if resolver != NULL and resolver != UNDEF {
+            let t = js_text(h, prefix)
+            j_hold(h, t)
+            if jr_callable(h, resolver) { got = jc_call1(h, w, resolver, UNDEF, t) }
+            else {
+                let k = js_atomof(h, "lookupNamespaceURI")
+                j_hold(h, k)
+                let f = jp_get(h, w, resolver, k, resolver)
+                if jr_callable(h, f) { j_hold(h, f)  got = jc_call1(h, w, f, resolver, t) }
+            }
+        }
+        let mut uri = ""
+        if got != NULL and got != UNDEF { let v = jr_str(h, w, got)  j_hold(h, v)  uri = js_str(h, v) }
+        if uri == "" { xp_fail(h, "NamespaceError", "The prefix '" + prefix + "' is not bound to a namespace.") }
+        names[prefix] = uri
+    }
+}
+// Reads the expression; a wrong one is a SyntaxError.
+fn xp_read(h: [i64], src: str, items: [[i64]], strs: [str], nums: [f64]) -> i64 {
+    let mut root = 0
+    let mut why = ""
+    try { root = xp_parse(src, items, strs, nums) } catch e { why = e }
+    if why != "" { xp_fail(h, "SyntaxError", "The string '" + substr(src, 0, min(200, len(src))) + "' is not a valid XPath expression. " + why) }
+    return root
+}
+fn xp_contextitem(h: [i64], v: i64) -> i64 {
+    if not bx_is(h, v, IF_Node, IT_Node) { return jr_type(h, "The context is not a Node.") }
+    let n = v >> 3
+    let k = bn_type(h, n)
+    if k == 2 {
+        let o = h[n + AT_OWNER]
+        if o == 0 { return xp_fail(h, "NotSupportedError", "An attribute without an element cannot be the context.") }
+        let e = o >> 3
+        let c = xp_attrcount(h, e)
+        let mut i = 1
+        while i <= c { if xp_attrat(h, e, i, 0) == h[n + AT_NAME] { return e * 4096 + i }  i = i + 1 }
+        return xp_fail(h, "NotSupportedError", "The attribute is not on its element.")
+    }
+    if k == 10 or k == 11 { return xp_fail(h, "NotSupportedError", "This kind of node cannot be the context.") }
+    return n * 4096
+}
+fn xp_value(h: [i64], item: i64) -> i64 {
+    let n = xp_node(item)
+    let a = xp_attr(item)
+    if a == 0 { return n * 8 + 1 }
+    let name = xp_attrat(h, n, a, 0)
+    return bn_attrnode(h, n, name) * 8 + 1
+}
+// The result object of expression e on the context.
+fn xp_result(h: [i64], w: World, src: str, pairs: map<str, str>, context: i64, type_: i64, old: i64) -> i64 {
+    let items: [[i64]] = []
+    let strs: [str] = []
+    let nums: [f64] = []
+    let root = xp_read(h, src, items, strs, nums)
+    let ctx = xp_contextitem(h, context)
+    let run = XpRun { items: items, strs: strs, nums: nums }
+    let work: [i64] = [XP_WORK, XP_MOSTTEXT]
+    let order: map<i64, i64> = {}
+    let mut v = xp_bool(false)
+    let mut why = ""
+    try { v = xp_eval(h, w, run, work, pairs, order, root, ctx, 1, 1, 0) } catch e {
+        if e == "js" or e == "stop" { throw e }
+        why = e
+    }
+    if why != "" { xp_fail(h, "SyntaxError", why) }
+    let mut t = type_
+    if t == 0 { t = if v.t == XV_SET { 4 } else { v.t } }
+    if t >= 4 and v.t != XV_SET { return jr_type(h, "The expression does not give a node-set.") }
+    let o = if old != 0 { old } else { bx_new(h, IF_XPathResult, 10) }
+    j_hold(h, o * 8 + 1)
+    h[o + 6] = j_int(t)
+    h[o + 9] = 0
+    h[o + 8] = 0
+    if t == 1 { h[o + 7] = j_num(xp_number(h, w, work, v)) }
+    elif t == 2 { let s = xp_string(h, w, work, v)  h[o + 7] = js_text(h, s) }
+    elif t == 3 { h[o + 7] = j_bool(xp_truth(v)) }
+    else {
+        let set = v.set
+        let n = if t >= 8 { min(1, len(set)) } else { len(set) }
+        let l = jl_new(h, n + 1)
+        h[o + 8] = j_ref(l)
+        h[o + 7] = UNDEF
+        let mut i = 0
+        while i < n {
+            h[l + 2 + i] = xp_value(h, set[i])
+            h[l + 1] = (i + 1) * 8
+            i = i + 1
+        }
+    }
+    return o * 8 + 1
+}
+
+//web new XPathEvaluator
+fn b_newXPathEvaluator(h: [i64], w: World, at: i64, n: i64) -> i64 { return bx_made(h, w, at, IF_XPathEvaluator, 6) * 8 + 1 }
+//web Document.createNSResolver
+//web XPathEvaluator.createNSResolver
+fn b_createNSResolver(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    if not bx_is(h, h[at], IF_Node, IT_Node) { return bx_type(h, at, "parameter 1 is not of type 'Node'.") }
+    return h[at]
+}
+fn xp_typearg(h: [i64], w: World, v: i64) -> i64 {
+    if v == UNDEF { return 0 }
+    let x = jr_f64(h, w, v)
+    let t = if x != x or x - x != 0.0 { 0 } else { (x as i64) % 65536 }
+    if t > 9 or t < 0 { return xp_fail(h, "NotSupportedError", "The result type is not known.") }
+    return t
+}
+fn xp_oldarg(h: [i64], v: i64) -> i64 {
+    if v == NULL or v == UNDEF or not bx_is(h, v, IF_XPathResult, IT_XPathResult) { return 0 }
+    return v >> 3
+}
+//web Document.evaluate
+//web XPathEvaluator.evaluate
+fn b_evaluate(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    if n < 2 { return bx_type(h, at, "2 arguments required, but only {n} present.") }
+    let t = jr_str(h, w, h[at])
+    j_hold(h, t)
+    let src = js_str(h, t)
+    let resolver = if n > 2 { h[at + 2] } else { NULL }
+    let type_ = xp_typearg(h, w, if n > 3 { h[at + 3] } else { UNDEF })
+    let items: [[i64]] = []
+    let strs: [str] = []
+    let nums: [f64] = []
+    let root = xp_read(h, src, items, strs, nums)
+    let names: map<str, str> = {}
+    xp_resolve(h, w, items, strs, nums, resolver, names)
+    return xp_result(h, w, src, names, h[at + 1], type_, xp_oldarg(h, if n > 4 { h[at + 4] } else { NULL }))
+}
+// XPathExpression: 6 the text, 7 the prefixes and their addresses (list block)
+//web Document.createExpression
+//web XPathEvaluator.createExpression
+fn b_createExpression(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let t = jr_str(h, w, h[at])
+    j_hold(h, t)
+    let items: [[i64]] = []
+    let strs: [str] = []
+    let nums: [f64] = []
+    let root = xp_read(h, js_str(h, t), items, strs, nums)
+    let names: map<str, str> = {}
+    xp_resolve(h, w, items, strs, nums, if n > 1 { h[at + 1] } else { NULL }, names)
+    let o = bx_new(h, IF_XPathExpression, 8)
+    j_hold(h, o * 8 + 1)
+    h[o + 6] = t
+    let mut l = jl_new(h, 4)
+    h[o + 7] = j_ref(l)
+    for k in keys(names) {
+        let a = js_text(h, k)
+        l = jl_push(h, l, a)
+        h[o + 7] = j_ref(l)
+        let b = js_text(h, names[k])
+        l = jl_push(h, l, b)
+        h[o + 7] = j_ref(l)
+    }
+    return o * 8 + 1
+}
+//web XPathExpression.evaluate
+fn b_exprevaluate(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    if n < 1 { return bx_type(h, at, "1 argument required, but only 0 present.") }
+    let o = h[at - 5] >> 3
+    let type_ = xp_typearg(h, w, if n > 1 { h[at + 1] } else { UNDEF })
+    let names: map<str, str> = {}
+    let l = h[o + 7] >> 3
+    let mut i = 0
+    while i + 1 < jl_len(h, l) { names[js_str(h, h[l + 2 + i])] = js_str(h, h[l + 3 + i])  i = i + 2 }
+    return xp_result(h, w, js_str(h, h[o + 6]), names, h[at], type_, xp_oldarg(h, if n > 2 { h[at + 2] } else { NULL }))
+}
+fn xp_this(h: [i64], at: i64) -> i64 { return h[at - 5] >> 3 }
+//web get XPathResult.resultType
+fn b_xr_type(h: [i64], w: World, at: i64, n: i64) -> i64 { return h[xp_this(h, at) + 6] }
+//web get XPathResult.numberValue #1
+//web get XPathResult.stringValue #2
+//web get XPathResult.booleanValue #3
+fn b_xr_value(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let o = xp_this(h, at)
+    if h[o + 6] != j_int(bx_k(h, at)) { return bx_type(h, at, "The result type is another one.") }
+    return h[o + 7]
+}
+//web get XPathResult.singleNodeValue
+fn b_xr_single(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let o = xp_this(h, at)
+    if h[o + 6] != j_int(8) and h[o + 6] != j_int(9) { return bx_type(h, at, "The result type is not a single node.") }
+    let l = h[o + 8] >> 3
+    return if jl_len(h, l) == 0 { NULL } else { h[l + 2] }
+}
+//web get XPathResult.invalidIteratorState
+fn b_xr_invalid(h: [i64], w: World, at: i64, n: i64) -> i64 { return FALSE }
+//web get XPathResult.snapshotLength
+fn b_xr_length(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let o = xp_this(h, at)
+    if h[o + 6] != j_int(6) and h[o + 6] != j_int(7) { return bx_type(h, at, "The result type is not a snapshot.") }
+    return j_int(jl_len(h, h[o + 8] >> 3))
+}
+//web XPathResult.snapshotItem
+fn b_xr_item(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let o = xp_this(h, at)
+    if h[o + 6] != j_int(6) and h[o + 6] != j_int(7) { return bx_type(h, at, "The result type is not a snapshot.") }
+    let l = h[o + 8] >> 3
+    let i = j_toint(h[at])
+    return if i >= 0 and i < jl_len(h, l) { h[l + 2 + i] } else { NULL }
+}
+//web XPathResult.iterateNext
+fn b_xr_next(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let o = xp_this(h, at)
+    if h[o + 6] != j_int(4) and h[o + 6] != j_int(5) { return bx_type(h, at, "The result type is not an iterator.") }
+    let l = h[o + 8] >> 3
+    let i = h[o + 9] >> 3
+    if i >= jl_len(h, l) { return NULL }
+    h[o + 9] = (i + 1) * 8
+    return h[l + 2 + i]
+}

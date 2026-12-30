@@ -1,0 +1,1620 @@
+// Web Animations: element.animate(), KeyframeEffect, Animation, document.timeline, getAnimations().
+// The timing of an animation lives here; the values are computed by the style side (csanim.kry),
+// which gets one record per animating element with the frames and how far it is.
+use js
+use jsk
+use jval
+use jprop
+use jrun
+use jgen
+use jnum
+use jworld
+use jbase
+use dom
+use style
+use cstab
+use cscomp
+use cscssom
+use cshost
+use csanim
+use bevent
+use bload
+use bnode
+use bstyle
+use bview
+use btab
+use bweb
+use bwin
+use std::math::{floor}
+use csmem
+
+//web show Animation AnimationEffect KeyframeEffect AnimationTimeline DocumentTimeline AnimationPlaybackEvent CSSAnimation CSSTransition
+
+let PG_ANIMS = 120       // list block: the animations that may show something or still have to say something
+let PG_ATIME = 121       // the timeline's time, the same until the next task or picture
+let PG_ATIMELINE = 122   // document.timeline
+let PG_AEVENTS = 123     // list block: event, target ...
+let PG_ASEQ = 119        // how many were made * 8
+
+// Animation: 14 effect, 15 timeline, 16 start, 17 hold, 18 rate, 19 flags, 20 ready, 21 finished, 22 id,
+// 23 its number, 24 the rate to come, 25 the time of the last look, 26 kind, 27 node, 28 name
+let AM_EFFECT = 14
+let AM_TIMELINE = 15
+let AM_START = 16
+let AM_HOLD = 17
+let AM_RATE = 18
+let AM_FLAGS = 19
+let AM_READY = 20
+let AM_FINISHED = 21
+let AM_ID = 22
+let AM_SEQ = 23
+let AM_NEXT = 24
+let AM_PREV = 25
+let AM_KIND = 26
+let AM_NODE = 27
+let AM_NAME = 28
+let AM_WORDS = 29
+let AF_PLAY = 1          // a play waits for the next picture
+let AF_PAUSE = 2
+let AF_TOLD = 4          // the finish is told
+let AF_REMOVED = 8       // replaced by a later one
+let AF_PERSIST = 16
+let AF_LISTED = 32
+
+// KeyframeEffect: 6 target, 7 delay, 8 end delay, 9 iteration start, 10 iterations, 11 duration (a number or
+// "auto"), 12 direction, 13 fill, 14 easing, 15 composite, 16 the frames, 17 pseudo, 18 its animation, 19 stale
+let KE_TARGET = 6
+let KE_DELAY = 7
+let KE_ENDDELAY = 8
+let KE_ISTART = 9
+let KE_ITER = 10
+let KE_DUR = 11
+let KE_DIR = 12
+let KE_FILL = 13
+let KE_EASE = 14
+let KE_COMP = 15
+let KE_FRAMES = 16
+let KE_PSEUDO = 17
+let KE_ANIM = 18
+let KE_STALE = 19
+let KE_WORDS = 20
+
+let AM_NONE = -1.0e300   // no time: unresolved
+let AM_INF = 1.0e308
+let AM_MOST = 4000       // animations of one page kept at a time
+
+// --- time -----------------------------------------------------------------------
+
+fn am_now(h: [i64], w: World) -> f64 {
+    let t = bl_pg(h, PG_ATIME)
+    if t != 0 { return j_f64(t) }
+    let v = j_num(be_now(w))
+    bl_put(h, PG_ATIME, v)
+    return j_f64(v)
+}
+// A new task or picture: time moves on.
+fn am_moved(h: [i64]) { if h[H_PAGE] != 0 { bl_put(h, PG_ATIME, 0) } }
+
+fn am_get(h: [i64], o: i64, at: i64) -> f64 { let v = h[o + at]  return if v == NULL { AM_NONE } else { j_f64(v) } }
+fn am_set(h: [i64], o: i64, at: i64, x: f64) { h[o + at] = if x == AM_NONE { NULL } else { j_num(x) } }
+fn am_has(x: f64) -> bool { return x != AM_NONE }
+fn am_flags(h: [i64], o: i64) -> i64 { return h[o + AM_FLAGS] >> 3 }
+fn am_on(h: [i64], o: i64, f: i64) -> bool { return ((h[o + AM_FLAGS] >> 3) & f) != 0 }
+fn am_mark(h: [i64], o: i64, f: i64, yes: bool) { let x = h[o + AM_FLAGS] >> 3  h[o + AM_FLAGS] = (if yes { x | f } else { x & (f ^ -1) }) * 8 }
+fn am_pending(h: [i64], o: i64) -> bool { return am_on(h, o, AF_PLAY | AF_PAUSE) }
+fn am_timed(h: [i64], o: i64) -> bool { return h[o + AM_TIMELINE] != NULL }
+// The time of the animation's timeline, unresolved without one.
+fn am_time(h: [i64], w: World, o: i64) -> f64 {
+    if not am_timed(h, o) { return AM_NONE }
+    let t = h[o + AM_TIMELINE] >> 3
+    return am_now(h, w) - j_f64(h[t + 6])
+}
+fn am_rate(h: [i64], o: i64) -> f64 { return j_f64(h[o + AM_RATE]) }
+fn am_coming(h: [i64], o: i64) -> f64 { return if h[o + AM_NEXT] == NULL { am_rate(h, o) } else { j_f64(h[o + AM_NEXT]) } }
+fn am_apply_rate(h: [i64], o: i64) { if h[o + AM_NEXT] != NULL { h[o + AM_RATE] = h[o + AM_NEXT]  h[o + AM_NEXT] = NULL } }
+
+// --- the timing of an effect ------------------------------------------------------
+
+fn am_dur(h: [i64], e: i64) -> f64 { let v = h[e + KE_DUR]  return if j_isstr(v) { 0.0 } else { j_f64(v) } }
+fn am_active(h: [i64], e: i64) -> f64 {
+    let d = am_dur(h, e)
+    let n = j_f64(h[e + KE_ITER])
+    if d == 0.0 or n == 0.0 { return 0.0 }
+    return d * n
+}
+fn am_end(h: [i64], e: i64) -> f64 {
+    if e == 0 { return 0.0 }
+    let x = j_f64(h[e + KE_DELAY]) + am_active(h, e) + j_f64(h[e + KE_ENDDELAY])
+    return if x > 0.0 { x } else { 0.0 }
+}
+fn am_effect(h: [i64], o: i64) -> i64 { let v = h[o + AM_EFFECT]  return if v == NULL { 0 } else { v >> 3 } }
+
+fn am_current(h: [i64], w: World, o: i64) -> f64 {
+    let hold = am_get(h, o, AM_HOLD)
+    if am_has(hold) { return hold }
+    let start = am_get(h, o, AM_START)
+    let t = am_time(h, w, o)
+    if not am_has(start) or not am_has(t) { return AM_NONE }
+    return (t - start) * am_rate(h, o)
+}
+// 0 idle, 1 running, 2 paused, 3 finished
+fn am_state(h: [i64], w: World, o: i64) -> i64 {
+    let c = am_current(h, w, o)
+    let start = am_get(h, o, AM_START)
+    if not am_has(c) and not am_has(start) and not am_pending(h, o) { return 0 }
+    if am_on(h, o, AF_PAUSE) or (not am_has(start) and not am_on(h, o, AF_PLAY)) { return 2 }
+    let r = am_coming(h, o)
+    if am_has(c) and ((r > 0.0 and c >= am_end(h, am_effect(h, o))) or (r < 0.0 and c <= 0.0)) { return 3 }
+    return 1
+}
+fn am_statename(s: i64) -> str { return if s == 0 { "idle" } elif s == 1 { "running" } elif s == 2 { "paused" } else { "finished" } }
+
+// --- promises and events ------------------------------------------------------------
+
+fn am_promise(h: [i64], o: i64, at: i64) -> i64 {
+    if h[o + at] == 0 { let p = jq_new(h)  h[o + at] = p * 8 + 1 }
+    return h[o + at]
+}
+// The promise, if a script has it: resolved.
+fn am_keep(h: [i64], o: i64, at: i64) { if h[o + at] != 0 { jq_fulfill(h, h[o + at] >> 3, o * 8 + 1) } }
+// The promise is refused with AbortError without that counting as not caught, and a new one comes.
+fn am_refuse(h: [i64], w: World, o: i64, at: i64) {
+    if h[o + at] == 0 { return }
+    let p = h[o + at] >> 3
+    if h[p + PX_STATE] == 0 {
+        h[p + PX_SEEN] = 8
+        jq_reject(h, w, p, bx_exception(h, js_text(h, "AbortError"), js_text(h, "The user aborted a request.")))
+    }
+}
+fn am_event(h: [i64], w: World, o: i64, name: i64, current: f64) {
+    let ev = be_new(h, w, IF_AnimationPlaybackEvent, name, false, false)
+    let t = am_time(h, w, o)
+    h[ev + EF_AnimationPlaybackEvent_currentTime] = if am_has(current) { j_num(current) } else { NULL }
+    h[ev + EF_AnimationPlaybackEvent_timelineTime] = if am_has(t) { j_num(t) } else { NULL }
+    let mut l = if bl_pg(h, PG_AEVENTS) == 0 { jl_new(h, 8) } else { bl_pg(h, PG_AEVENTS) >> 3 }
+    if jl_len(h, l) > 20000 { return }
+    l = jl_push(h, l, ev * 8 + 1)
+    l = jl_push(h, l, o * 8 + 1)
+    bl_put(h, PG_AEVENTS, j_ref(l))
+}
+// The finished state after anything changed (Web Animations 4.4.14).
+fn am_update(h: [i64], w: World, o: i64, seek: bool) {
+    let start = am_get(h, o, AM_START)
+    let t = am_time(h, w, o)
+    let rate = am_rate(h, o)
+    let free = if seek { am_current(h, w, o) } elif am_has(start) and am_has(t) { (t - start) * rate } else { AM_NONE }
+    if am_has(free) and am_has(start) and not am_pending(h, o) {
+        let end = am_end(h, am_effect(h, o))
+        let prev = am_get(h, o, AM_PREV)
+        if rate > 0.0 and free >= end {
+            am_set(h, o, AM_HOLD, if seek { free } elif am_has(prev) and prev > end { prev } else { end })
+        } elif rate < 0.0 and free <= 0.0 {
+            am_set(h, o, AM_HOLD, if seek { free } elif am_has(prev) and prev < 0.0 { prev } else { 0.0 })
+        } elif rate != 0.0 {
+            let hold = am_get(h, o, AM_HOLD)
+            if seek and am_has(hold) { am_set(h, o, AM_START, t - hold / rate) }
+            am_set(h, o, AM_HOLD, AM_NONE)
+        }
+    }
+    am_set(h, o, AM_PREV, am_current(h, w, o))
+    let done = am_state(h, w, o) == 3
+    if done and not am_on(h, o, AF_TOLD) {
+        am_mark(h, o, AF_TOLD, true)
+        am_keep(h, o, AM_FINISHED)
+        am_event(h, w, o, h[K_finish], am_current(h, w, o))
+    } elif not done and am_on(h, o, AF_TOLD) {
+        am_mark(h, o, AF_TOLD, false)
+        h[o + AM_FINISHED] = 0
+    }
+}
+
+// --- the list and what it shows ------------------------------------------------------
+
+fn am_list(h: [i64]) -> i64 { return if bl_pg(h, PG_ANIMS) == 0 { 0 } else { bl_pg(h, PG_ANIMS) >> 3 } }
+fn am_at(h: [i64], i: i64) -> i64 { return h[(bl_pg(h, PG_ANIMS) >> 3) + 2 + i] >> 3 }
+fn am_count(h: [i64]) -> i64 { let l = am_list(h)  return if l == 0 { 0 } else { jl_len(h, l) } }
+fn am_add(h: [i64], w: World, o: i64) {
+    am_mark(h, o, AF_REMOVED, false)
+    if am_on(h, o, AF_LISTED) { return }
+    let mut l = if bl_pg(h, PG_ANIMS) == 0 { jl_new(h, 8) } else { bl_pg(h, PG_ANIMS) >> 3 }
+    if jl_len(h, l) >= AM_MOST {
+        // the oldest one goes
+        let old = h[l + 2] >> 3
+        am_undraw(h, w, old)
+        am_mark(h, old, AF_LISTED, false)
+        let n = jl_len(h, l)
+        let mut i = 0
+        while i + 1 < n { h[l + 2 + i] = h[l + 3 + i]  i = i + 1 }
+        h[l + 1 + n] = 0
+        h[l + 1] = (n - 1) * 8
+    }
+    l = jl_push(h, l, o * 8 + 1)
+    bl_put(h, PG_ANIMS, j_ref(l))
+    am_mark(h, o, AF_LISTED, true)
+}
+fn am_target(h: [i64], e: i64) -> i64 {
+    if e == 0 { return 0 }
+    let v = h[e + KE_TARGET]
+    return if v == NULL or h[e + KE_PSEUDO] != NULL { 0 } else { v >> 3 }
+}
+// The record of animation number seq on element t goes.
+fn am_drop(h: [i64], w: World, t: i64, seq: i64) {
+    let y = h[373] >> 3
+    if ca_script_has(w[y], t, seq) { ca_script_drop(w[y], t, seq)  dm_restyle(h, t) }
+}
+// Takes what this animation shows away.
+fn am_undraw(h: [i64], w: World, o: i64) {
+    let t = am_target(h, am_effect(h, o))
+    if t != 0 and h[o + AM_KIND] == JZERO { am_drop(h, w, t, h[o + AM_SEQ] >> 3) }
+}
+
+// --- easing -------------------------------------------------------------------------
+
+fn am_numbers(s: str) -> [i64] {
+    let out: [i64] = []
+    for part in split(s, ",") {
+        let t = trim(part)
+        if not am_isnumber(t) { return [] }
+        push(out, (parse_float(t) * 1000000.0) as i64)
+    }
+    return out
+}
+fn am_isnumber(t: str) -> bool {
+    if len(t) == 0 or len(t) > 40 { return false }
+    let mut digits = 0
+    let mut dots = 0
+    let mut i = 0
+    for c in split(t, "") {
+        if c == "" { continue }
+        if contains("0123456789", c) { digits = digits + 1 }
+        elif c == "." { dots = dots + 1 }
+        elif not ((c == "-" or c == "+") and i == 0) { return false }
+        i = i + 1
+    }
+    return digits > 0 and digits < 32 and dots <= 1
+}
+// A timing function as cs_ease reads it; [] linear, [-1] not one.
+fn am_easing(text: str) -> [i64] {
+    let s = to_lower(trim(text))
+    let no: [i64] = [-1]
+    if len(s) > 2000 { return no }
+    if s == "linear" { return [] }
+    if s == "ease" { return [1, 250000, 100000, 250000, 1000000] }
+    if s == "ease-in" { return [1, 420000, 0, 1000000, 1000000] }
+    if s == "ease-out" { return [1, 0, 0, 580000, 1000000] }
+    if s == "ease-in-out" { return [1, 420000, 0, 580000, 1000000] }
+    if s == "step-start" { return [2, 1, V_jump_start] }
+    if s == "step-end" { return [2, 1, V_jump_end] }
+    let open = index_of(s, "(")
+    if open < 0 or not ends_with(s, ")") { return no }
+    let name = substr(s, 0, open)
+    let inner = substr(s, open + 1, len(s) - 1)
+    if name == "cubic-bezier" {
+        let n = am_numbers(inner)
+        if len(n) != 4 or n[0] < 0 or n[0] > 1000000 or n[2] < 0 or n[2] > 1000000 { return no }
+        return [1, n[0], n[1], n[2], n[3]]
+    }
+    if name == "steps" {
+        let p = split(inner, ",")
+        if len(p) < 1 or len(p) > 2 { return no }
+        let n = am_numbers(p[0])
+        if len(n) != 1 or n[0] < 1000000 or n[0] % 1000000 != 0 { return no }
+        let how = if len(p) == 1 { "end" } else { trim(p[1]) }
+        let k = if how == "end" or how == "jump-end" { V_jump_end } elif how == "start" or how == "jump-start" { V_jump_start } elif how == "jump-none" { V_jump_none } elif how == "jump-both" { V_jump_both } else { 0 }
+        if k == 0 or (k == V_jump_none and n[0] < 2000000) { return no }
+        return [2, min(n[0] / 1000000, 1000000), k]
+    }
+    if name == "linear" {
+        let points: [i64] = []
+        let stops = split(inner, ",")
+        if len(stops) < 2 or len(stops) > 200 { return no }
+        let outs: [i64] = []
+        let ins: [i64] = []
+        for stop in stops {
+            let words: [str] = []
+            for x in split(trim(stop), " ") { if x != "" { push(words, x) } }
+            if len(words) < 1 or len(words) > 3 or not am_isnumber(words[0]) { return no }
+            let v = (parse_float(words[0]) * 1000000.0) as i64
+            if len(words) == 1 { push(outs, v)  push(ins, -9999999999) }
+            else {
+                let mut k = 1
+                while k < len(words) {
+                    let w = words[k]
+                    if not ends_with(w, "%") or not am_isnumber(substr(w, 0, len(w) - 1)) { return no }
+                    push(outs, v)
+                    push(ins, (parse_float(substr(w, 0, len(w) - 1)) * 10000.0) as i64)
+                    k = k + 1
+                }
+            }
+        }
+        // inputs not given are spread between the given ones
+        let n = len(outs)
+        if ins[0] == -9999999999 { ins[0] = 0 }
+        if ins[n - 1] == -9999999999 { ins[n - 1] = 1000000 }
+        let mut i = 1
+        let mut top = ins[0]
+        while i < n {
+            if ins[i] != -9999999999 { if ins[i] < top { ins[i] = top }  top = ins[i] }
+            else {
+                let mut j = i
+                while j < n - 1 and ins[j] == -9999999999 { j = j + 1 }
+                let to = if ins[j] < top { top } else { ins[j] }
+                ins[i] = top + (to - top) / (j - i + 1)
+                top = ins[i]
+            }
+            i = i + 1
+        }
+        let out: [i64] = [3, n]
+        i = 0
+        while i < n { push(out, outs[i])  push(out, ins[i])  i = i + 1 }
+        return out
+    }
+    return no
+}
+
+// --- where an animation is ----------------------------------------------------------
+
+// [1 when the effect shows anything, progress in millionths before the frames, the round]
+fn am_progress(h: [i64], w: World, o: i64) -> [f64] {
+    let none_: [f64] = [0.0, 0.0, 0.0]
+    let e = am_effect(h, o)
+    if e == 0 { return none_ }
+    let local = am_current(h, w, o)
+    if not am_has(local) { return none_ }
+    let delay = j_f64(h[e + KE_DELAY])
+    let active = am_active(h, e)
+    let end = am_end(h, e)
+    let back = am_coming(h, o) < 0.0
+    let fill = js_str(h, h[e + KE_FILL])
+    let lo = if delay < end { delay } else { end }
+    let hi = if delay + active < end { delay + active } else { end }
+    let first = if lo > 0.0 { lo } else { 0.0 }
+    let last = if hi > 0.0 { hi } else { 0.0 }
+    let phase = if local < first or (back and local == first) { 0 } elif local > last or (not back and local == last) { 2 } else { 1 }
+    let mut at = 0.0
+    if phase == 0 {
+        if fill != "backwards" and fill != "both" { return none_ }
+        at = if local - delay > 0.0 { local - delay } else { 0.0 }
+    } elif phase == 2 {
+        if fill != "forwards" and fill != "both" { return none_ }
+        let x = if local - delay < active { local - delay } else { active }
+        at = if x > 0.0 { x } else { 0.0 }
+    } else { at = local - delay }
+    let dur = am_dur(h, e)
+    let n = j_f64(h[e + KE_ITER])
+    let istart = j_f64(h[e + KE_ISTART])
+    let overall = istart + (if dur == 0.0 { if phase == 0 { 0.0 } else { n } } else { at / dur })
+    let mut simple = 0.0
+    if overall >= AM_INF { simple = istart - floor(istart) } else { simple = overall - floor(overall) }
+    if simple == 0.0 and phase != 0 and at == active and n != 0.0 { simple = 1.0 }
+    let mut round_ = 0.0
+    if phase == 2 and n >= AM_INF { round_ = AM_INF } elif simple == 1.0 { round_ = floor(overall) - 1.0 } else { round_ = floor(overall) }
+    let dir = js_str(h, h[e + KE_DIR])
+    let mut forwards = dir != "reverse"
+    if dir == "alternate" or dir == "alternate-reverse" {
+        let mut d = round_
+        if dir == "alternate-reverse" { d = d + 1.0 }
+        forwards = d >= AM_INF or d - floor(d / 2.0) * 2.0 == 0.0
+    }
+    let directed = if forwards { simple } else { 1.0 - simple }
+    let mut p = (directed * 1000000.0 + 0.5) as i64
+    let t = am_easing(js_str(h, h[e + KE_EASE]))
+    if len(t) > 1 {
+        let y = h[373] >> 3
+        let q = ca_timing(w[y], t)
+        p = cs_ease(w[y], q, p)
+        cs_free(w[y], q)
+    }
+    return [1.0, p as f64, round_]
+}
+
+// --- keyframes ------------------------------------------------------------------------
+
+// The CSS name a keyframe member stands for; "" for offset, easing and composite.
+fn am_cssname(s: str) -> str {
+    if s == "offset" or s == "easing" or s == "composite" or s == "computedOffset" or len(s) > 80 { return "" }
+    if starts_with(s, "--") { return s }
+    if s == "cssFloat" { return "float" }
+    if s == "cssOffset" { return "offset" }
+    if contains(s, "-") { return "" }
+    let out: [str] = []
+    if starts_with(s, "webkit") { push(out, "-") }
+    for c in split(s, "") {
+        if c == "" { continue }
+        let k = char_code(c)
+        if k >= 65 and k <= 90 { push(out, "-")  push(out, to_lower(c)) } else { push(out, c) }
+    }
+    return join(out, "")
+}
+// The members of object o that name CSS properties, in the order of their names: [member name value ...]
+fn am_members(h: [i64], w: World, o: i64) -> i64 {
+    let keys = jp_keys(h, w, o >> 3, 1)
+    j_hold(h, j_ref(keys))
+    let names = jl_new(h, 8)
+    let mut out = names
+    let slot = h[H_SP]
+    j_hold(h, j_ref(out))
+    let n = min(jl_len(h, keys), 2000)
+    let mut i = 0
+    while i < n {
+        let k = h[keys + 2 + i]
+        i = i + 1
+        if not j_isstr(k) or js_len(h, k) > 80 { continue }
+        let y = h[373] >> 3
+        let css = am_cssname(js_str(h, k))
+        if css == "" or (not starts_with(css, "--") and not cs_decl_valid(h, w[y], css, "inherit")) { continue }
+        out = jl_push(h, out, k)
+        h[slot] = j_ref(out)
+        let mut j = jl_len(h, out) - 1
+        while j > 0 and js_order(h, h[out + 2 + j - 1], k) > 0 { h[out + 2 + j] = h[out + 1 + j]  j = j - 1 }
+        h[out + 2 + j] = k
+    }
+    return out
+}
+fn am_offset(h: [i64], w: World, v: i64) -> i64 {
+    if v == UNDEF or v == NULL { return NULL }
+    let x = jr_f64(h, w, v)
+    if not (x >= 0.0 and x <= 1.0) { return jr_type(h, "Offsets must be null or in the range [0,1].") }
+    return j_num(x)
+}
+fn am_easetext(h: [i64], w: World, v: i64) -> i64 {
+    if v == UNDEF { return js_text(h, "linear") }
+    let t = jr_str(h, w, v)
+    j_hold(h, t)
+    let s = js_str(h, t)
+    let got = am_easing(s)
+    if len(got) == 1 and got[0] == -1 { jr_type(h, "'{s}' is not a valid value for easing") }
+    return t
+}
+fn am_compop(h: [i64], w: World, v: i64) -> i64 {
+    if v == UNDEF or v == NULL { return NULL }
+    let t = jr_str(h, w, v)
+    j_hold(h, t)
+    let s = js_str(h, t)
+    if s == "auto" { return NULL }
+    if s != "replace" and s != "add" and s != "accumulate" { jr_type(h, "The provided value '{s}' is not a valid enum value of type CompositeOperation.") }
+    return t
+}
+// A keyframe: list [offset, easing, composite, name, value ...]
+fn am_frame3(h: [i64], offset: i64, easing: i64, comp: i64) -> i64 {
+    let l = jl_new(h, 8)
+    h[l + 2] = offset
+    h[l + 3] = easing
+    h[l + 4] = comp
+    h[l + 1] = 3 * 8
+    return l
+}
+// Reads the keyframes argument into a list of keyframes (held).
+fn am_keyframes(h: [i64], w: World, v: i64) -> i64 {
+    let slot = h[H_SP]
+    j_hold(h, j_ref(jl_new(h, 8)))
+    if v == UNDEF or v == NULL { return h[slot] >> 3 }
+    if not j_isobj(v) { jr_type(h, "Keyframes must be null or an object") }
+    let method = jp_get(h, w, v, h[Y_iterator], v)
+    if method != UNDEF and method != NULL {
+        let p = ji_start(h, w, v)
+        while ji_step(h, w, p) {
+            let item = h[p + 3]
+            if jl_len(h, h[slot] >> 3) >= 2000 { jr_range(h, "Too many keyframes.") }
+            if item != UNDEF and item != NULL and not j_isobj(item) { jr_type(h, "Keyframes must be objects.") }
+            let sp = h[H_SP]
+            j_hold(h, item)
+            let obj = j_isobj(item)
+            let cv = if obj { jp_get(h, w, item, js_atomof(h, "composite"), item) } else { UNDEF }
+            let comp = am_compop(h, w, cv)
+            let ev = if obj { jp_get(h, w, item, js_atomof(h, "easing"), item) } else { UNDEF }
+            let easing = am_easetext(h, w, ev)
+            let ov = if obj { jp_get(h, w, item, js_atomof(h, "offset"), item) } else { UNDEF }
+            let offset = am_offset(h, w, ov)
+            let mut f = am_frame3(h, offset, easing, comp)
+            let at = h[H_SP]
+            j_hold(h, j_ref(f))
+            if obj {
+                let names = am_members(h, w, item)
+                let mut i = 0
+                while i < jl_len(h, names) {
+                    let k = h[names + 2 + i]
+                    let value = jp_get(h, w, item, js_atom(h, k), item)
+                    let t = jr_str(h, w, value)
+                    f = jl_push(h, f, k)
+                    h[at] = j_ref(f)
+                    f = jl_push(h, f, t)
+                    h[at] = j_ref(f)
+                    i = i + 1
+                }
+            }
+            h[slot] = j_ref(jl_push(h, h[slot] >> 3, j_ref(f)))
+            h[H_SP] = sp
+        }
+        h[H_SP] = p
+    } else { am_indexed(h, w, v, slot) }
+    // offsets rise
+    let frames = h[slot] >> 3
+    let mut last = -1.0
+    let mut i = 0
+    while i < jl_len(h, frames) {
+        let f = h[frames + 2 + i] >> 3
+        if h[f + 2] != NULL {
+            let x = j_f64(h[f + 2])
+            if x < last { jr_type(h, "Offsets must be monotonically non-decreasing.") }
+            last = x
+        }
+        i = i + 1
+    }
+    return frames
+}
+// A value or a list of values, as a held list.
+fn am_values(h: [i64], w: World, v: i64) -> i64 {
+    let slot = h[H_SP]
+    j_hold(h, j_ref(jl_new(h, 4)))
+    let many = j_isobj(v) and jp_get(h, w, v, h[Y_iterator], v) != UNDEF
+    if many {
+        let p = ji_start(h, w, v)
+        while ji_step(h, w, p) {
+            if jl_len(h, h[slot] >> 3) >= 2000 { jr_range(h, "Too many keyframes.") }
+            let x = h[p + 3]
+            h[slot] = j_ref(jl_push(h, h[slot] >> 3, x))
+        }
+        h[H_SP] = p
+    } else { h[slot] = j_ref(jl_push(h, h[slot] >> 3, v)) }
+    return h[slot] >> 3
+}
+// {opacity: [0, 1], offset: [..], easing: [..]}
+fn am_indexed(h: [i64], w: World, v: i64, slot: i64) {
+    let cv = jp_get(h, w, v, js_atomof(h, "composite"), v)
+    j_hold(h, cv)
+    let comps = if cv == UNDEF { 0 } else { am_values(h, w, cv) }
+    let ev = jp_get(h, w, v, js_atomof(h, "easing"), v)
+    j_hold(h, ev)
+    let eases = if ev == UNDEF { 0 } else { am_values(h, w, ev) }
+    let ov = jp_get(h, w, v, js_atomof(h, "offset"), v)
+    j_hold(h, ov)
+    let offs = if ov == UNDEF { 0 } else { am_values(h, w, ov) }
+    let names = am_members(h, w, v)
+    // [offset in 10^-12, list] in the order of offsets, one frame for each offset
+    let keys: [i64] = []
+    let mut i = 0
+    let mut total = 0
+    while i < jl_len(h, names) {
+        let k = h[names + 2 + i]
+        i = i + 1
+        let value = jp_get(h, w, v, js_atom(h, k), v)
+        j_hold(h, value)
+        let values = am_values(h, w, value)
+        let n = jl_len(h, values)
+        total = total + n
+        if total > 4000 { jr_range(h, "Too many keyframes.") }
+        let mut j = 0
+        while j < n {
+            let t = jr_str(h, w, h[values + 2 + j])
+            j_hold(h, t)
+            let off = if n == 1 { 1.0 } else { (j as f64) / ((n - 1) as f64) }
+            let key = (off * 1000000000000.0) as i64
+            let mut at = 0
+            while at < len(keys) and keys[at] < key { at = at + 1 }
+            let frames = h[slot] >> 3
+            if at >= len(keys) or keys[at] != key {
+                let f = am_frame3(h, j_num(off), js_text(h, "linear"), NULL)
+                h[slot] = j_ref(jl_push(h, frames, j_ref(f)))
+                let now = h[slot] >> 3
+                let mut m = len(keys)
+                push(keys, 0)
+                while m > at { keys[m] = keys[m - 1]  h[now + 2 + m] = h[now + 1 + m]  m = m - 1 }
+                keys[at] = key
+                h[now + 2 + at] = j_ref(f)
+            }
+            let list = h[slot] >> 3
+            let mut f = h[list + 2 + at] >> 3
+            f = jl_push(h, f, k)
+            f = jl_push(h, f, t)
+            h[list + 2 + at] = j_ref(f)
+            j = j + 1
+        }
+    }
+    // offsets, easings and composites are given out in turn
+    let frames = h[slot] >> 3
+    let n = jl_len(h, frames)
+    let mut given = 0
+    if offs != 0 { given = jl_len(h, offs) }
+    i = 0
+    while i < n {
+        let f = h[frames + 2 + i] >> 3
+        h[f + 2] = if i < given { am_offset(h, w, h[offs + 2 + i]) } else { NULL }
+        i = i + 1
+    }
+    // every easing given is checked, also those left over
+    if eases != 0 {
+        let m = jl_len(h, eases)
+        let texts = jl_new(h, m)
+        j_hold(h, j_ref(texts))
+        i = 0
+        while i < m { h[texts + 2 + i] = am_easetext(h, w, h[eases + 2 + i])  h[texts + 1] = (i + 1) * 8  i = i + 1 }
+        i = 0
+        while m > 0 and i < n { h[(h[frames + 2 + i] >> 3) + 3] = h[texts + 2 + i % m]  i = i + 1 }
+    }
+    if comps != 0 {
+        let m = jl_len(h, comps)
+        i = 0
+        while m > 0 and i < n { let c = am_compop(h, w, h[comps + 2 + i % m])  h[(h[frames + 2 + i] >> 3) + 4] = c  i = i + 1 }
+    }
+}
+// The offset of every frame, the missing ones spread between their neighbours.
+fn am_offsets(h: [i64], frames: i64) -> [f64] {
+    let out: [f64] = []
+    let n = jl_len(h, frames)
+    let mut i = 0
+    while i < n {
+        let f = h[frames + 2 + i] >> 3
+        push(out, if h[f + 2] == NULL { -1.0 } else { j_f64(h[f + 2]) })
+        i = i + 1
+    }
+    if n == 0 { return out }
+    if out[n - 1] < 0.0 { out[n - 1] = 1.0 }
+    if n > 1 and out[0] < 0.0 { out[0] = 0.0 }
+    let mut at = 1
+    while at < n {
+        if out[at] < 0.0 {
+            let mut to = at
+            while out[to] < 0.0 { to = to + 1 }
+            let from = out[at - 1]
+            let step = (out[to] - from) / ((to - at + 1) as f64)
+            let mut k = at
+            while k < to { out[k] = from + step * ((k - at + 1) as f64)  k = k + 1 }
+            at = to
+        }
+        at = at + 1
+    }
+    return out
+}
+// Makes the style record of animation o on its element.
+fn am_record(h: [i64], w: World, o: i64, t: i64) {
+    let e = am_effect(h, o)
+    let frames = h[e + KE_FRAMES] >> 3
+    let offs = am_offsets(h, frames)
+    let y = h[373] >> 3
+    let at: [i64] = []
+    let decls: [i64] = []
+    let eases: [i64] = []
+    let mut i = 0
+    while i < len(offs) {
+        let f = h[frames + 2 + i] >> 3
+        let css: [str] = []
+        let mut k = 3
+        while k + 1 < jl_len(h, f) {
+            let name = am_cssname(js_str(h, h[f + 2 + k]))
+            let value = js_str(h, h[f + 3 + k])
+            k = k + 2
+            if len(value) < 4000 and not contains(value, ";") and not contains(value, "\}") and cs_decl_valid(h, w[y], name, value) { push(css, name + ":" + value) }
+        }
+        push(at, (offs[i] * 100000.0 + 0.5) as i64)
+        push(decls, if len(css) == 0 { 0 } else { cs_parse_inline(h, w[y], js_text(h, join(css, ";"))) })
+        let timing = am_easing(js_str(h, h[f + 3]))
+        push(eases, ca_timing(w[y], timing))
+        i = i + 1
+    }
+    ca_script_set(w[y], t, h[o + AM_SEQ] >> 3, at, decls, eases)
+}
+// Brings the style records up to what the animations show now.
+fn am_sync(h: [i64], w: World) {
+    let n = am_count(h)
+    if n == 0 { return }
+    let y = h[373] >> 3
+    let mut i = 0
+    while i < n {
+        let o = am_at(h, i)
+        i = i + 1
+        if h[o + AM_KIND] != JZERO or am_on(h, o, AF_REMOVED) { continue }
+        let e = am_effect(h, o)
+        let t = am_target(h, e)
+        if t == 0 or not dm_bit(h, t, DB_IN) { continue }
+        let seq = h[o + AM_SEQ] >> 3
+        let got = am_progress(h, w, o)
+        let p = if got[0] == 0.0 { CA_OFF } else { max(0, min(1000000, got[1] as i64)) }
+        if h[e + KE_STALE] != JZERO or not ca_script_has(w[y], t, seq) {
+            if p == CA_OFF and not ca_script_has(w[y], t, seq) { continue }
+            am_record(h, w, o, t)
+            h[e + KE_STALE] = JZERO
+            dm_restyle(h, t)
+        }
+        if ca_script_at(w[y], t, seq, p) { dm_restyle(h, t) }
+    }
+}
+// How many animations want the next picture.
+fn am_busy(h: [i64], w: World) -> i64 {
+    let mut k = if bl_pg(h, PG_AEVENTS) != 0 { 1 } else { 0 }
+    let n = am_count(h)
+    let mut i = 0
+    while i < n {
+        let o = am_at(h, i)
+        i = i + 1
+        let s = am_state(h, w, o)
+        // and an end that has not been told yet wants one more
+        if am_pending(h, o) or (s == 1 and am_has(am_time(h, w, o))) or (s == 3 and not am_on(h, o, AF_TOLD)) { k = k + 1 }
+    }
+    return k
+}
+
+// --- what sheets animate, as Animation objects ----------------------------------------
+
+fn am_new_effect(h: [i64], k: i64) -> i64 {
+    let e = bx_new(h, k, KE_WORDS)
+    h[e + KE_TARGET] = NULL
+    h[e + KE_DELAY] = JZERO
+    h[e + KE_ENDDELAY] = JZERO
+    h[e + KE_ISTART] = JZERO
+    h[e + KE_ITER] = j_int(1)
+    h[e + KE_DUR] = js_text(h, "auto")
+    h[e + KE_DIR] = js_text(h, "normal")
+    h[e + KE_FILL] = js_text(h, "auto")
+    h[e + KE_EASE] = js_text(h, "linear")
+    h[e + KE_COMP] = js_text(h, "replace")
+    h[e + KE_FRAMES] = j_ref(jl_new(h, 1))
+    h[e + KE_PSEUDO] = NULL
+    h[e + KE_ANIM] = 0
+    h[e + KE_STALE] = JZERO
+    return e
+}
+fn am_timeline(h: [i64]) -> i64 {
+    if bl_pg(h, PG_ATIMELINE) != 0 { return bl_pg(h, PG_ATIMELINE) }
+    let t = bx_new(h, IF_DocumentTimeline, 7) * 8 + 1
+    h[(t >> 3) + 6] = JZERO
+    bl_put(h, PG_ATIMELINE, t)
+    return t
+}
+fn am_new(h: [i64], k: i64, effect: i64, timeline: i64) -> i64 {
+    let o = bx_new(h, k, AM_WORDS)
+    let seq = (bl_pg(h, PG_ASEQ) >> 3) + 1
+    bl_put(h, PG_ASEQ, seq * 8)
+    h[o + AM_EFFECT] = effect
+    h[o + AM_TIMELINE] = timeline
+    h[o + AM_START] = NULL
+    h[o + AM_HOLD] = NULL
+    h[o + AM_RATE] = j_int(1)
+    h[o + AM_FLAGS] = 0
+    h[o + AM_ID] = h[H_BASE]
+    h[o + AM_SEQ] = seq * 8
+    h[o + AM_NEXT] = NULL
+    h[o + AM_PREV] = NULL
+    h[o + AM_KIND] = JZERO
+    h[o + AM_NODE] = 0
+    h[o + AM_NAME] = 0
+    if effect != NULL { h[(effect >> 3) + KE_ANIM] = o * 8 + 1 }
+    return o
+}
+// The object of one running animation of a sheet: one of ca_sheets, at `at` of row.
+fn am_sheetobj(h: [i64], w: World, row: [i64], at: i64) -> i64 {
+    let kind = if row[at] == 1 { 1 } else { 2 }
+    let node = row[at + 1]
+    let y = h[373] >> 3
+    let name = if kind == 1 { row[at + 2] } else { cp_name(w[y], row[at + 2]) }
+    let n = am_count(h)
+    let mut i = 0
+    while i < n {
+        let o = am_at(h, i)
+        i = i + 1
+        if h[o + AM_KIND] == j_int(kind) and h[o + AM_NODE] == node * 8 + 1 and js_same(h, h[o + AM_NAME], name) and am_state(h, w, o) != 0 { return o }
+    }
+    let e = am_new_effect(h, IF_KeyframeEffect)
+    h[e + KE_TARGET] = node * 8 + 1
+    h[e + KE_DUR] = j_num((row[at + 4] as f64) / 1000.0)
+    h[e + KE_DELAY] = j_num((row[at + 5] as f64) / 1000.0)
+    h[e + KE_ITER] = j_num(if row[at + 6] < 0 { AM_INF * 10.0 } else { (row[at + 6] as f64) / 1000.0 })
+    let d = row[at + 7]
+    if kind == 1 {
+        h[e + KE_DIR] = js_text(h, if d == V_reverse { "reverse" } elif d == V_alternate { "alternate" } elif d == V_alternate_reverse { "alternate-reverse" } else { "normal" })
+        let f = row[at + 8]
+        h[e + KE_FILL] = js_text(h, if f == V_forwards { "forwards" } elif f == V_backwards { "backwards" } elif f == V_both { "both" } else { "none" })
+    } else { h[e + KE_FILL] = js_text(h, "backwards") }
+    let o = am_new(h, if kind == 1 { IF_CSSAnimation } else { IF_CSSTransition }, e * 8 + 1, am_timeline(h))
+    h[o + AM_KIND] = j_int(kind)
+    h[o + AM_NODE] = node * 8 + 1
+    h[o + AM_NAME] = name
+    am_follow(h, w, o, row[at + 3], row[at + 9] == 1)
+    am_add(h, w, o)
+    return o
+}
+// Sets the object to where the sheet's animation is.
+fn am_follow(h: [i64], w: World, o: i64, ran: i64, paused: bool) {
+    let c = (ran as f64) / 1000.0
+    let t = am_time(h, w, o)
+    if paused { am_set(h, o, AM_HOLD, c)  am_set(h, o, AM_START, AM_NONE) }
+    else { am_set(h, o, AM_HOLD, AM_NONE)  am_set(h, o, AM_START, t - c / am_rate(h, o)) }
+}
+// Sheet objects whose animation is gone before its end are cancelled.
+fn am_sheets_check(h: [i64], w: World) {
+    let n = am_count(h)
+    if n == 0 { return }
+    let y = h[373] >> 3
+    let rows: [i64] = []
+    let mut have = false
+    let mut i = 0
+    while i < n {
+        let o = am_at(h, i)
+        i = i + 1
+        if h[o + AM_KIND] == JZERO or am_state(h, w, o) == 0 { continue }
+        if not have { ca_sheets(w[y], 0, rows)  have = true }
+        let kind = if h[o + AM_KIND] == j_int(1) { 1 } else { 0 }
+        let node = h[o + AM_NODE] >> 3
+        let mut found = false
+        let mut at = 0
+        while at + 9 < len(rows) {
+            if rows[at] == kind and rows[at + 1] == node {
+                let name = if kind == 1 { rows[at + 2] } else { cp_name(w[y], rows[at + 2]) }
+                if js_same(h, h[o + AM_NAME], name) { found = true  break }
+            }
+            at = at + 10
+        }
+        if not found and am_state(h, w, o) != 3 { am_cancel(h, w, o) }
+    }
+}
+// The script did something with a sheet's animation: the style side follows.
+fn am_tell(h: [i64], w: World, o: i64) {
+    if h[o + AM_KIND] == JZERO { return }
+    let y = h[373] >> 3
+    let kind = if h[o + AM_KIND] == j_int(1) { 1 } else { 0 }
+    let node = h[o + AM_NODE] >> 3
+    let rows: [i64] = []
+    ca_sheets(w[y], node, rows)
+    let mut at = 0
+    while at + 9 < len(rows) {
+        if rows[at] == kind {
+            let name = if kind == 1 { rows[at + 2] } else { cp_name(w[y], rows[at + 2]) }
+            if js_same(h, h[o + AM_NAME], name) {
+                let c = am_current(h, w, o)
+                let state = am_state(h, w, o)
+                ca_sheet_set(w[y], node, kind, rows[at + 2], if am_has(c) { max(0, min(1000000000, c as i64)) } else { 0 }, state == 2, if state == 0 { 1 } else { 0 })
+                dm_restyle(h, node)
+                return
+            }
+        }
+        at = at + 10
+    }
+}
+
+// --- the procedures of an animation -----------------------------------------------
+
+// A waiting play or pause happens (the picture is drawn, or a setter brings it forward).
+fn am_ready(h: [i64], w: World, o: i64) {
+    let t = am_time(h, w, o)
+    if not am_pending(h, o) or not am_has(t) { return }
+    if am_on(h, o, AF_PLAY) {
+        let hold = am_get(h, o, AM_HOLD)
+        if am_has(hold) {
+            am_apply_rate(h, o)
+            let r = am_rate(h, o)
+            am_set(h, o, AM_START, if r == 0.0 { t } else { t - hold / r })
+            if r != 0.0 { am_set(h, o, AM_HOLD, AM_NONE) }
+        } else {
+            let start = am_get(h, o, AM_START)
+            if am_has(start) and h[o + AM_NEXT] != NULL {
+                let c = (t - start) * am_rate(h, o)
+                am_apply_rate(h, o)
+                let r = am_rate(h, o)
+                if r == 0.0 { am_set(h, o, AM_HOLD, c)  am_set(h, o, AM_START, t) } else { am_set(h, o, AM_START, t - c / r) }
+            }
+        }
+    } else {
+        let start = am_get(h, o, AM_START)
+        if am_has(start) and not am_has(am_get(h, o, AM_HOLD)) { am_set(h, o, AM_HOLD, (t - start) * am_rate(h, o)) }
+        am_apply_rate(h, o)
+        am_set(h, o, AM_START, AM_NONE)
+    }
+    am_mark(h, o, AF_PLAY | AF_PAUSE, false)
+    am_keep(h, o, AM_READY)
+    am_update(h, w, o, false)
+}
+fn am_cancel_pending(h: [i64], o: i64) {
+    am_mark(h, o, AF_PLAY | AF_PAUSE, false)
+}
+fn am_newready(h: [i64], o: i64) { h[o + AM_READY] = 0 }
+fn am_state_error(h: [i64], why: str) -> i64 { return bx_fail(h, "InvalidStateError", why) }
+fn am_play(h: [i64], w: World, o: i64, rewind: bool) {
+    let aborted = am_on(h, o, AF_PAUSE)
+    let cur = am_current(h, w, o)
+    let r = am_coming(h, o)
+    let end = am_end(h, am_effect(h, o))
+    let mut seek = AM_NONE
+    if rewind {
+        if r >= 0.0 and (not am_has(cur) or cur < 0.0 or cur >= end) { seek = 0.0 }
+        elif r < 0.0 and (not am_has(cur) or cur <= 0.0 or cur > end) {
+            if end >= AM_INF { am_state_error(h, "Cannot play reversed Animation with infinite target effect end.") }
+            seek = end
+        }
+    }
+    if not am_has(seek) and not am_has(am_get(h, o, AM_START)) and not am_has(cur) { seek = 0.0 }
+    if am_has(seek) { am_set(h, o, AM_HOLD, seek) }
+    let hold = am_get(h, o, AM_HOLD)
+    if am_has(hold) { am_set(h, o, AM_START, AM_NONE) }
+    let had = am_pending(h, o)
+    am_cancel_pending(h, o)
+    if not am_has(hold) and not am_has(seek) and not aborted and h[o + AM_NEXT] == NULL { return }
+    if not had { am_newready(h, o) }
+    am_mark(h, o, AF_PLAY, true)
+    am_add(h, w, o)
+    am_update(h, w, o, false)
+}
+fn am_pause(h: [i64], w: World, o: i64) {
+    if am_on(h, o, AF_PAUSE) or am_state(h, w, o) == 2 { return }
+    let cur = am_current(h, w, o)
+    if not am_has(cur) {
+        if am_coming(h, o) >= 0.0 { am_set(h, o, AM_HOLD, 0.0) }
+        else {
+            let end = am_end(h, am_effect(h, o))
+            if end >= AM_INF { am_state_error(h, "Cannot pause, Animation has infinite target effect end.") }
+            am_set(h, o, AM_HOLD, end)
+        }
+    }
+    if am_on(h, o, AF_PLAY) { am_mark(h, o, AF_PLAY, false) } else { am_newready(h, o) }
+    am_mark(h, o, AF_PAUSE, true)
+    am_add(h, w, o)
+    am_update(h, w, o, false)
+}
+fn am_cancel(h: [i64], w: World, o: i64) {
+    if am_state(h, w, o) != 0 {
+        if am_pending(h, o) {
+            am_cancel_pending(h, o)
+            am_apply_rate(h, o)
+            am_refuse(h, w, o, AM_READY)
+            h[o + AM_READY] = 0
+        }
+        am_refuse(h, w, o, AM_FINISHED)
+        h[o + AM_FINISHED] = 0
+        am_event(h, w, o, h[K_cancel], AM_NONE)
+    }
+    am_set(h, o, AM_HOLD, AM_NONE)
+    am_set(h, o, AM_START, AM_NONE)
+    am_mark(h, o, AF_TOLD, false)
+    am_undraw(h, w, o)
+}
+fn am_finish(h: [i64], w: World, o: i64) {
+    let r = am_coming(h, o)
+    let end = am_end(h, am_effect(h, o))
+    if r == 0.0 { am_state_error(h, "Cannot finish Animation with a playbackRate of 0.") }
+    if r > 0.0 and end >= AM_INF { am_state_error(h, "Cannot finish Animation with an infinite target effect end.") }
+    am_apply_rate(h, o)
+    let limit = if r > 0.0 { end } else { 0.0 }
+    am_silent(h, w, o, limit)
+    let t = am_time(h, w, o)
+    if not am_has(am_get(h, o, AM_START)) and am_has(t) { am_set(h, o, AM_START, t - limit / am_rate(h, o)) }
+    if am_pending(h, o) and am_has(am_get(h, o, AM_START)) {
+        if am_on(h, o, AF_PAUSE) { am_set(h, o, AM_HOLD, AM_NONE) }
+        am_cancel_pending(h, o)
+        am_keep(h, o, AM_READY)
+    }
+    am_add(h, w, o)
+    am_update(h, w, o, true)
+}
+// "silently set the current time"
+fn am_silent(h: [i64], w: World, o: i64, x: f64) {
+    let t = am_time(h, w, o)
+    let r = am_rate(h, o)
+    if am_has(am_get(h, o, AM_HOLD)) or not am_has(am_get(h, o, AM_START)) or not am_has(t) or r == 0.0 { am_set(h, o, AM_HOLD, x) }
+    else { am_set(h, o, AM_START, t - x / r) }
+    if not am_has(t) { am_set(h, o, AM_START, AM_NONE) }
+    am_set(h, o, AM_PREV, AM_NONE)
+}
+fn am_seek(h: [i64], w: World, o: i64, x: f64) {
+    am_silent(h, w, o, x)
+    if am_on(h, o, AF_PAUSE) {
+        am_set(h, o, AM_HOLD, x)
+        am_apply_rate(h, o)
+        am_set(h, o, AM_START, AM_NONE)
+        am_cancel_pending(h, o)
+        am_keep(h, o, AM_READY)
+    }
+    am_add(h, w, o)
+    am_update(h, w, o, true)
+}
+fn am_setrate(h: [i64], w: World, o: i64, r: f64) {
+    h[o + AM_NEXT] = NULL
+    let prev = am_current(h, w, o)
+    h[o + AM_RATE] = j_num(r)
+    if am_has(prev) and am_has(am_time(h, w, o)) { am_silent(h, w, o, prev) }
+    am_update(h, w, o, false)
+}
+fn am_updaterate(h: [i64], w: World, o: i64, r: f64) {
+    let was = am_state(h, w, o)
+    h[o + AM_NEXT] = j_num(r)
+    if am_pending(h, o) { return }
+    if was == 0 or was == 2 { am_apply_rate(h, o) }
+    elif was == 3 {
+        let t = am_time(h, w, o)
+        let start = am_get(h, o, AM_START)
+        let free = if am_has(t) and am_has(start) { (t - start) * am_rate(h, o) } else { AM_NONE }
+        am_set(h, o, AM_START, if not am_has(t) { AM_NONE } elif r == 0.0 or not am_has(free) { t } else { t - free / r })
+        am_apply_rate(h, o)
+        am_update(h, w, o, false)
+    } else { am_play(h, w, o, false) }
+}
+
+// --- each picture ----------------------------------------------------------------
+
+// Waiting plays and pauses happen, ends are told, what is over leaves the list, and the events go out.
+fn am_picture(h: [i64], w: World) {
+    am_moved(h)
+    am_sheets_check(h, w)
+    let n = am_count(h)
+    let mut i = 0
+    while i < n {
+        let o = am_at(h, i)
+        i = i + 1
+        am_ready(h, w, o)
+        am_update(h, w, o, false)
+    }
+    am_replace(h, w)
+    am_prune(h, w)
+    let l = bl_pg(h, PG_AEVENTS) >> 3
+    if l == 0 { return }
+    let sp = h[H_SP]
+    j_hold(h, j_ref(l))
+    bl_put(h, PG_AEVENTS, 0)
+    i = 0
+    while i + 1 < jl_len(h, l) {
+        be_send(h, w, h[l + 2 + i] >> 3, h[l + 3 + i] >> 3)
+        be_rest(h, w)
+        i = i + 2
+    }
+    h[H_SP] = sp
+}
+// The CSS names the frames of an effect move.
+fn am_moves(h: [i64], e: i64, out: map<str, i64>) {
+    let frames = h[e + KE_FRAMES] >> 3
+    let mut i = 0
+    while i < jl_len(h, frames) {
+        let f = h[frames + 2 + i] >> 3
+        let mut k = 3
+        while k + 1 < jl_len(h, f) { out[am_cssname(js_str(h, h[f + 2 + k]))] = 1  k = k + 2 }
+        i = i + 1
+    }
+}
+// A finished animation that fills, hidden under later ones that do, is removed.
+fn am_replace(h: [i64], w: World) {
+    let n = am_count(h)
+    if n < 2 { return }
+    let over: map<i64, i64> = {}
+    let covered: map<str, i64> = {}
+    let mut i = n - 1
+    while i >= 0 {
+        let o = am_at(h, i)
+        i = i - 1
+        if h[o + AM_KIND] != JZERO or am_on(h, o, AF_REMOVED) or am_state(h, w, o) != 3 { continue }
+        let e = am_effect(h, o)
+        let t = am_target(h, e)
+        if t == 0 or am_progress(h, w, o)[0] == 0.0 { continue }
+        let moves: map<str, i64> = {}
+        am_moves(h, e, moves)
+        let mut all = contains(over, t)
+        let mut any = false
+        for name in keys(moves) {
+            any = true
+            if not contains(covered, "{t} {name}") { all = false }
+        }
+        if all and any and not am_on(h, o, AF_PERSIST) {
+            am_undraw(h, w, o)
+            am_mark(h, o, AF_REMOVED, true)
+            am_event(h, w, o, h[K_remove], am_current(h, w, o))
+        } else {
+            over[t] = 1
+            for name in keys(moves) { covered["{t} {name}"] = 1 }
+        }
+    }
+}
+fn am_prune(h: [i64], w: World) {
+    let l = am_list(h)
+    if l == 0 { return }
+    let n = jl_len(h, l)
+    let mut kept = 0
+    let mut i = 0
+    while i < n {
+        let o = h[l + 2 + i] >> 3
+        i = i + 1
+        let s = am_state(h, w, o)
+        let gone = am_on(h, o, AF_REMOVED) or (not am_pending(h, o) and (s == 0 or (s == 3 and am_progress(h, w, o)[0] == 0.0)))
+        if gone {
+            am_undraw(h, w, o)
+            am_mark(h, o, AF_LISTED, false)
+        } else {
+            h[l + 2 + kept] = o * 8 + 1
+            kept = kept + 1
+        }
+    }
+    i = kept
+    while i < n { h[l + 2 + i] = 0  i = i + 1 }
+    h[l + 1] = kept * 8
+}
+
+// --- timing given by a script ---------------------------------------------------------
+
+fn am_member(h: [i64], w: World, o: i64, name: str) -> i64 {
+    let k = js_atomof(h, name)
+    j_hold(h, k)
+    let v = jp_get(h, w, o, k, o)
+    j_hold(h, v)
+    return v
+}
+// Puts the members of an options object (or the number for the duration) into effect e; all are
+// checked before any is taken over.
+fn am_timing(h: [i64], w: World, e: i64, options: i64) {
+    if options == UNDEF or options == NULL { return }
+    if not j_isobj(options) {
+        let d = jr_f64(h, w, options)
+        if not (d >= 0.0) { jr_type(h, "duration must be non-negative.") }
+        h[e + KE_DUR] = j_num(d)
+        h[e + KE_STALE] = j_int(1)
+        return
+    }
+    let names = ["delay", "direction", "duration", "easing", "endDelay", "fill", "iterationStart", "iterations"]
+    let got: [i64] = [UNDEF, UNDEF, UNDEF, UNDEF, UNDEF, UNDEF, UNDEF, UNDEF]
+    let mut i = 0
+    while i < 8 {
+        let v = am_member(h, w, options, names[i])
+        if v != UNDEF {
+            if i == 0 or i == 4 {
+                let x = jr_f64(h, w, v)
+                if not (x > -AM_INF and x < AM_INF) { jr_type(h, "{names[i]} must be a finite number.") }
+                got[i] = j_num(x)
+            } elif i == 2 {
+                let mut ok = false
+                if j_isnum(v) { let x = j_f64(v)  if x >= 0.0 { got[i] = v  ok = true } }
+                else {
+                    let t = jr_str(h, w, v)
+                    if js_str(h, t) == "auto" { got[i] = js_text(h, "auto")  j_hold(h, got[i])  ok = true }
+                }
+                if not ok { jr_type(h, "duration must be non-negative or 'auto'.") }
+            } elif i == 3 { got[i] = am_easetext(h, w, v) }
+            elif i == 1 or i == 5 {
+                let t = jr_str(h, w, v)
+                j_hold(h, t)
+                let s = js_str(h, t)
+                let ok = if i == 1 { s == "normal" or s == "reverse" or s == "alternate" or s == "alternate-reverse" } else { s == "none" or s == "forwards" or s == "backwards" or s == "both" or s == "auto" }
+                if not ok { jr_type(h, "The provided value '{s}' is not a valid enum value.") }
+                got[i] = t
+            } else {
+                let x = jr_f64(h, w, v)
+                if not (x >= 0.0) or (i == 6 and x >= AM_INF * 1.5) { jr_type(h, "{names[i]} must be non-negative.") }
+                got[i] = j_num(x)
+            }
+        }
+        i = i + 1
+    }
+    let places: [i64] = [KE_DELAY, KE_DIR, KE_DUR, KE_EASE, KE_ENDDELAY, KE_FILL, KE_ISTART, KE_ITER]
+    i = 0
+    while i < 8 { if got[i] != UNDEF { h[e + places[i]] = got[i] }  i = i + 1 }
+    h[e + KE_STALE] = j_int(1)
+}
+fn am_composite_of(h: [i64], w: World, e: i64, options: i64) {
+    if not j_isobj(options) { return }
+    let p = am_member(h, w, options, "pseudoElement")
+    if p != UNDEF and p != NULL { h[e + KE_PSEUDO] = jr_str(h, w, p) }
+    let c = am_member(h, w, options, "composite")
+    if c != UNDEF {
+        let got = am_compop(h, w, c)
+        h[e + KE_COMP] = if got == NULL { js_text(h, "replace") } else { got }
+    }
+}
+fn am_effect_of(h: [i64], w: World, k: i64, target: i64, frames: i64, options: i64) -> i64 {
+    let e = am_new_effect(h, k)
+    j_hold(h, e * 8 + 1)
+    h[e + KE_TARGET] = target
+    am_timing(h, w, e, options)
+    am_composite_of(h, w, e, options)
+    let list = am_keyframes(h, w, frames)
+    h[e + KE_FRAMES] = j_ref(list)
+    h[e + KE_STALE] = j_int(1)
+    return e
+}
+
+// --- the interfaces -------------------------------------------------------------------
+
+fn am_this(h: [i64], at: i64) -> i64 { return h[at - 5] >> 3 }
+//web new KeyframeEffect
+fn b_newKeyframeEffect(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let first = h[at]
+    if bx_is(h, first, IF_KeyframeEffect, IT_KeyframeEffect) {
+        let from = first >> 3
+        let e = am_new_effect(h, IF_KeyframeEffect)
+        let mut i = KE_TARGET
+        while i <= KE_PSEUDO { h[e + i] = h[from + i]  i = i + 1 }
+        bn_newproto(h, w, at, e)
+        return e * 8 + 1
+    }
+    if n < 2 { return bx_type(h, at, "2 arguments required, but only {n} present.") }
+    if first != NULL and first != UNDEF and not bx_is(h, first, IF_Element, IT_Element) { return bx_type(h, at, "parameter 1 is not of type 'Element'.") }
+    let e = am_effect_of(h, w, IF_KeyframeEffect, if first == UNDEF { NULL } else { first }, h[at + 1], if n > 2 { h[at + 2] } else { UNDEF })
+    bn_newproto(h, w, at, e)
+    return e * 8 + 1
+}
+//web get KeyframeEffect.target
+fn b_ke_target(h: [i64], w: World, at: i64, n: i64) -> i64 { return h[am_this(h, at) + KE_TARGET] }
+fn am_changed(h: [i64], w: World, e: i64) {
+    let a = h[e + KE_ANIM]
+    h[e + KE_STALE] = j_int(1)
+    if a == 0 { return }
+    let o = a >> 3
+    am_update(h, w, o, false)
+    if am_state(h, w, o) != 0 { am_add(h, w, o) }
+    am_tell(h, w, o)
+}
+//web set KeyframeEffect.target
+fn b_ke_settarget(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let e = am_this(h, at)
+    if h[e + KE_ANIM] != 0 { am_undraw(h, w, h[e + KE_ANIM] >> 3) }
+    h[e + KE_TARGET] = h[at]
+    am_changed(h, w, e)
+    return UNDEF
+}
+//web get KeyframeEffect.pseudoElement
+fn b_ke_pseudo(h: [i64], w: World, at: i64, n: i64) -> i64 { return h[am_this(h, at) + KE_PSEUDO] }
+//web set KeyframeEffect.pseudoElement
+fn b_ke_setpseudo(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let e = am_this(h, at)
+    if h[e + KE_ANIM] != 0 { am_undraw(h, w, h[e + KE_ANIM] >> 3) }
+    h[e + KE_PSEUDO] = h[at]
+    am_changed(h, w, e)
+    return UNDEF
+}
+//web get KeyframeEffect.composite
+fn b_ke_composite(h: [i64], w: World, at: i64, n: i64) -> i64 { return h[am_this(h, at) + KE_COMP] }
+//web set KeyframeEffect.composite
+fn b_ke_setcomposite(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let s = js_str(h, h[at])
+    if s == "replace" or s == "add" or s == "accumulate" { h[am_this(h, at) + KE_COMP] = h[at] }
+    return UNDEF
+}
+fn am_obj(h: [i64]) -> i64 { return jo_new(h, h[P_ObjectPrototype]) }
+fn am_put(h: [i64], o: i64, name: str, v: i64) { jo_add(h, o, js_atomof(h, name), v, A_ALL) }
+//web KeyframeEffect.getKeyframes
+fn b_ke_keyframes(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let e = am_this(h, at)
+    let frames = h[e + KE_FRAMES] >> 3
+    let offs = am_offsets(h, frames)
+    let out = ja_new(h, len(offs))
+    let mut i = 0
+    while i < len(offs) {
+        let f = h[frames + 2 + i] >> 3
+        let o = am_obj(h)
+        am_put(h, o, "offset", h[f + 2])
+        am_put(h, o, "easing", h[f + 3])
+        am_put(h, o, "composite", if h[f + 4] == NULL { js_text(h, "auto") } else { h[f + 4] })
+        let mut k = 3
+        while k + 1 < jl_len(h, f) { jo_add(h, o, js_atom(h, h[f + 2 + k]), h[f + 3 + k], A_ALL)  k = k + 2 }
+        am_put(h, o, "computedOffset", j_num(offs[i]))
+        ja_push(h, out, o * 8 + 1)
+        i = i + 1
+    }
+    return out * 8 + 1
+}
+//web KeyframeEffect.setKeyframes
+fn b_ke_setkeyframes(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let e = am_this(h, at)
+    let list = am_keyframes(h, w, h[at])
+    h[e + KE_FRAMES] = j_ref(list)
+    am_changed(h, w, e)
+    return UNDEF
+}
+fn am_timingobj(h: [i64], e: i64) -> i64 {
+    let o = am_obj(h)
+    am_put(h, o, "delay", h[e + KE_DELAY])
+    am_put(h, o, "direction", h[e + KE_DIR])
+    am_put(h, o, "duration", h[e + KE_DUR])
+    am_put(h, o, "easing", h[e + KE_EASE])
+    am_put(h, o, "endDelay", h[e + KE_ENDDELAY])
+    am_put(h, o, "fill", h[e + KE_FILL])
+    am_put(h, o, "iterationStart", h[e + KE_ISTART])
+    am_put(h, o, "iterations", h[e + KE_ITER])
+    return o
+}
+//web AnimationEffect.getTiming
+fn b_ef_timing(h: [i64], w: World, at: i64, n: i64) -> i64 { return am_timingobj(h, am_this(h, at)) * 8 + 1 }
+//web AnimationEffect.getComputedTiming
+fn b_ef_computed(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let e = am_this(h, at)
+    let o = am_timingobj(h, e)
+    if j_isstr(h[e + KE_DUR]) { jp_set(h, w, o * 8 + 1, js_atomof(h, "duration"), JZERO, o * 8 + 1) }
+    if js_str(h, h[e + KE_FILL]) == "auto" { jp_set(h, w, o * 8 + 1, js_atomof(h, "fill"), js_text(h, "none"), o * 8 + 1) }
+    let mut local = AM_NONE
+    let mut progress = NULL
+    let mut round_ = NULL
+    let a = h[e + KE_ANIM]
+    if a != 0 {
+        local = am_current(h, w, a >> 3)
+        let got = am_progress(h, w, a >> 3)
+        if got[0] != 0.0 { progress = j_num(got[1] / 1000000.0)  round_ = j_num(got[2]) }
+    }
+    am_put(h, o, "activeDuration", j_num(am_active(h, e)))
+    am_put(h, o, "endTime", j_num(am_end(h, e)))
+    am_put(h, o, "localTime", if am_has(local) { j_num(local) } else { NULL })
+    am_put(h, o, "progress", progress)
+    am_put(h, o, "currentIteration", round_)
+    return o * 8 + 1
+}
+//web AnimationEffect.updateTiming
+fn b_ef_update(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let e = am_this(h, at)
+    am_timing(h, w, e, h[at])
+    am_changed(h, w, e)
+    return UNDEF
+}
+
+//web new DocumentTimeline
+fn b_newDocumentTimeline(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let origin = bd_num(h, w, h[at], js_atomof(h, "originTime"), 0.0)
+    let t = bx_made(h, w, at, IF_DocumentTimeline, 7)
+    h[t + 6] = j_num(origin)
+    return t * 8 + 1
+}
+//web get AnimationTimeline.currentTime
+fn b_tl_current(h: [i64], w: World, at: i64, n: i64) -> i64 { return j_num(am_now(h, w) - j_f64(h[am_this(h, at) + 6])) }
+//web get AnimationTimeline.duration
+fn b_tl_duration(h: [i64], w: World, at: i64, n: i64) -> i64 { return NULL }
+//web get Document.timeline
+fn b_doc_timeline(h: [i64], w: World, at: i64, n: i64) -> i64 { return am_timeline(h) }
+
+//web new Animation
+fn b_newAnimation(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let effect = if h[at] == UNDEF { NULL } else { h[at] }
+    let timeline = if n < 2 or h[at + 1] == UNDEF { am_timeline(h) } else { h[at + 1] }
+    let o = am_new(h, IF_Animation, NULL, timeline)
+    bn_newproto(h, w, at, o)
+    am_seteffect(h, w, o, effect)
+    return o * 8 + 1
+}
+fn am_seteffect(h: [i64], w: World, o: i64, effect: i64) {
+    let old = h[o + AM_EFFECT]
+    if old == effect { return }
+    am_undraw(h, w, o)
+    if old != NULL { h[(old >> 3) + KE_ANIM] = 0 }
+    if effect != NULL {
+        let other = h[(effect >> 3) + KE_ANIM]
+        if other != 0 { am_seteffect(h, w, other >> 3, NULL) }
+        h[(effect >> 3) + KE_ANIM] = o * 8 + 1
+        h[(effect >> 3) + KE_STALE] = j_int(1)
+    }
+    h[o + AM_EFFECT] = effect
+    am_update(h, w, o, false)
+    if am_state(h, w, o) != 0 { am_add(h, w, o) }
+}
+//web get Animation.effect
+fn b_an_effect(h: [i64], w: World, at: i64, n: i64) -> i64 { return h[am_this(h, at) + AM_EFFECT] }
+//web set Animation.effect
+fn b_an_seteffect(h: [i64], w: World, at: i64, n: i64) -> i64 { am_seteffect(h, w, am_this(h, at), h[at])  return UNDEF }
+//web get Animation.timeline
+fn b_an_timeline(h: [i64], w: World, at: i64, n: i64) -> i64 { return h[am_this(h, at) + AM_TIMELINE] }
+//web set Animation.timeline
+fn b_an_settimeline(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let o = am_this(h, at)
+    let cur = am_current(h, w, o)
+    h[o + AM_TIMELINE] = h[at]
+    if h[at] == NULL and am_has(cur) { am_set(h, o, AM_HOLD, cur)  am_set(h, o, AM_START, AM_NONE) }
+    elif h[at] != NULL and am_has(am_get(h, o, AM_START)) { am_set(h, o, AM_HOLD, AM_NONE) }
+    am_update(h, w, o, false)
+    if am_state(h, w, o) != 0 { am_add(h, w, o) }
+    return UNDEF
+}
+//web get Animation.id
+fn b_an_id(h: [i64], w: World, at: i64, n: i64) -> i64 { return h[am_this(h, at) + AM_ID] }
+//web set Animation.id
+fn b_an_setid(h: [i64], w: World, at: i64, n: i64) -> i64 { h[am_this(h, at) + AM_ID] = h[at]  return UNDEF }
+// A time a script gives: a finite number, or AM_NONE for null.
+fn am_given(h: [i64], w: World, v: i64) -> f64 {
+    if v == NULL or v == UNDEF { return AM_NONE }
+    let x = jr_f64(h, w, v)
+    if not (x > -AM_INF and x < AM_INF) { jr_type(h, "The provided time is not finite.") }
+    return x
+}
+//web get Animation.startTime
+fn b_an_start(h: [i64], w: World, at: i64, n: i64) -> i64 { return h[am_this(h, at) + AM_START] }
+//web set Animation.startTime
+fn b_an_setstart(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let o = am_this(h, at)
+    let x = am_given(h, w, h[at])
+    let t = am_time(h, w, o)
+    if not am_has(t) and am_has(x) { am_set(h, o, AM_HOLD, AM_NONE) }
+    let prev = am_current(h, w, o)
+    am_apply_rate(h, o)
+    am_set(h, o, AM_START, x)
+    if am_has(x) { if am_rate(h, o) != 0.0 { am_set(h, o, AM_HOLD, AM_NONE) } }
+    else { am_set(h, o, AM_HOLD, prev) }
+    if am_pending(h, o) { am_cancel_pending(h, o)  am_keep(h, o, AM_READY) }
+    am_update(h, w, o, true)
+    if am_state(h, w, o) != 0 { am_add(h, w, o) }
+    am_tell(h, w, o)
+    return UNDEF
+}
+//web get Animation.currentTime
+fn b_an_current(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let c = am_current(h, w, am_this(h, at))
+    return if am_has(c) { j_num(c) } else { NULL }
+}
+//web set Animation.currentTime
+fn b_an_setcurrent(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let o = am_this(h, at)
+    let x = am_given(h, w, h[at])
+    if not am_has(x) {
+        if am_has(am_current(h, w, o)) { return jr_type(h, "Cannot set currentTime to null.") }
+        return UNDEF
+    }
+    am_seek(h, w, o, x)
+    am_tell(h, w, o)
+    return UNDEF
+}
+//web get Animation.playbackRate
+fn b_an_rate(h: [i64], w: World, at: i64, n: i64) -> i64 { return h[am_this(h, at) + AM_RATE] }
+//web set Animation.playbackRate
+fn b_an_setrate(h: [i64], w: World, at: i64, n: i64) -> i64 { am_setrate(h, w, am_this(h, at), j_f64(h[at]))  am_add(h, w, am_this(h, at))  return UNDEF }
+//web Animation.updatePlaybackRate
+fn b_an_updaterate(h: [i64], w: World, at: i64, n: i64) -> i64 { am_updaterate(h, w, am_this(h, at), j_f64(h[at]))  return UNDEF }
+//web get Animation.playState
+fn b_an_state(h: [i64], w: World, at: i64, n: i64) -> i64 { return js_text(h, am_statename(am_state(h, w, am_this(h, at)))) }
+//web get Animation.replaceState
+fn b_an_replace(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let o = am_this(h, at)
+    return js_text(h, if am_on(h, o, AF_REMOVED) { "removed" } elif am_on(h, o, AF_PERSIST) { "persisted" } else { "active" })
+}
+//web get Animation.pending
+fn b_an_pending(h: [i64], w: World, at: i64, n: i64) -> i64 { return j_bool(am_pending(h, am_this(h, at))) }
+//web get Animation.ready
+fn b_an_ready(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let o = am_this(h, at)
+    let p = am_promise(h, o, AM_READY)
+    if not am_pending(h, o) { jq_fulfill(h, p >> 3, o * 8 + 1) }
+    return p
+}
+//web get Animation.finished
+fn b_an_finished(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let o = am_this(h, at)
+    let p = am_promise(h, o, AM_FINISHED)
+    if am_on(h, o, AF_TOLD) { jq_fulfill(h, p >> 3, o * 8 + 1) }
+    return p
+}
+//web Animation.play #0
+//web Animation.pause #1
+//web Animation.cancel #2
+//web Animation.finish #3
+//web Animation.reverse #4
+//web Animation.persist #5
+fn b_an_do(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let o = am_this(h, at)
+    let k = bx_k(h, at)
+    if k == 0 { am_play(h, w, o, true) }
+    elif k == 1 { am_pause(h, w, o) }
+    elif k == 2 { am_cancel(h, w, o) }
+    elif k == 3 { am_finish(h, w, o) }
+    elif k == 4 {
+        if not am_has(am_time(h, w, o)) { return bx_error(h, at, "InvalidStateError", "Cannot reverse an animation with no active timeline.") }
+        let was = h[o + AM_NEXT]
+        let r = am_coming(h, o)
+        h[o + AM_NEXT] = j_num(if r == 0.0 { 0.0 } else { 0.0 - r })
+        let sp = h[H_SP]
+        try { am_play(h, w, o, true) } catch e {
+            if e != "js" { throw e }
+            h[o + AM_NEXT] = was
+            throw e
+        }
+    } else { am_mark(h, o, AF_PERSIST, true)  am_mark(h, o, AF_REMOVED, false)  am_add(h, w, o) }
+    if k < 5 { am_tell(h, w, o) }
+    return UNDEF
+}
+//web get CSSAnimation.animationName
+//web get CSSTransition.transitionProperty
+fn b_an_sheetname(h: [i64], w: World, at: i64, n: i64) -> i64 { return h[am_this(h, at) + AM_NAME] }
+//web Animation.commitStyles
+fn b_an_commit(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let o = am_this(h, at)
+    let e = am_effect(h, o)
+    if e == 0 or h[e + KE_TARGET] == NULL { return UNDEF }
+    if h[e + KE_PSEUDO] != NULL { return bx_error(h, at, "NoModificationAllowedError", "Cannot commit styles of a pseudo element.") }
+    let t = h[e + KE_TARGET] >> 3
+    if not dm_bit(h, t, DB_IN) { return bx_error(h, at, "InvalidStateError", "Target element is not rendered.") }
+    am_sync(h, w)
+    bs_flush(h, w)
+    let y = h[373] >> 3
+    let style = cs_style(h, w[y], t)
+    let moves: map<str, i64> = {}
+    am_moves(h, e, moves)
+    let d = cs_inline(h, t)
+    for name in keys(moves) {
+        let used: [i64] = []
+        let value = cs_value(h, w[y], style, t, name, used)
+        if value != "" { cs_decl_set(h, w[y], d, name, value, "") }
+    }
+    bh_setattr(h, w, t, h[K_style], js_text(h, cs_decl_text(d)))
+    return UNDEF
+}
+
+// --- elements and documents -----------------------------------------------------------
+
+//web Element.animate
+fn b_animate(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let target = h[at - 5]
+    let options = if n > 1 { h[at + 1] } else { UNDEF }
+    let e = am_effect_of(h, w, IF_KeyframeEffect, target, h[at], options)
+    let mut timeline = am_timeline(h)
+    let mut id = h[H_BASE]
+    if j_isobj(options) {
+        let v = am_member(h, w, options, "id")
+        if v != UNDEF { id = jr_str(h, w, v)  j_hold(h, id) }
+        let tl = am_member(h, w, options, "timeline")
+        if tl == NULL or bx_is(h, tl, IF_AnimationTimeline, IT_AnimationTimeline) { timeline = tl }
+    }
+    let o = am_new(h, IF_Animation, e * 8 + 1, timeline)
+    h[o + AM_ID] = id
+    j_hold(h, o * 8 + 1)
+    am_play(h, w, o, true)
+    return o * 8 + 1
+}
+fn am_below(h: [i64], t: i64, root: i64) -> bool {
+    let mut u = t
+    let mut k = 0
+    while u != 0 and k < 5000 {
+        if u == root { return true }
+        u = dm_parent(h, u)
+        k = k + 1
+    }
+    return false
+}
+// Those on `root` (subtree: and below it), 0 for all of the document: transitions, sheet animations, then
+// the script's in the order they were made.
+fn am_getall(h: [i64], w: World, root: i64, subtree: bool) -> i64 {
+    bs_flush(h, w)
+    am_sheets_check(h, w)
+    let y = h[373] >> 3
+    let rows: [i64] = []
+    ca_sheets(w[y], if subtree { 0 } else { root }, rows)
+    let out = ja_new(h, 8)
+    j_hold(h, out * 8 + 1)
+    let mut kind = 0
+    while kind < 2 {
+        let mut at = 0
+        while at + 9 < len(rows) {
+            if rows[at] == kind and (root == 0 or not subtree or am_below(h, rows[at + 1], root)) and dm_bit(h, rows[at + 1], DB_IN) {
+                let o = am_sheetobj(h, w, rows, at)
+                if am_state(h, w, o) != 0 and am_progress_relevant(h, w, o) { ja_push(h, out, o * 8 + 1) }
+            }
+            at = at + 10
+        }
+        kind = kind + 1
+    }
+    let n = am_count(h)
+    let found: [i64] = []
+    let seqs: [i64] = []
+    let mut i = 0
+    while i < n {
+        let o = am_at(h, i)
+        i = i + 1
+        if h[o + AM_KIND] != JZERO or am_on(h, o, AF_REMOVED) or not am_progress_relevant(h, w, o) { continue }
+        let t = am_target(h, am_effect(h, o))
+        if t == 0 or not dm_bit(h, t, DB_IN) { continue }
+        if root != 0 and t != root and not (subtree and am_below(h, t, root)) { continue }
+        let seq = h[o + AM_SEQ]
+        let mut k = len(found)
+        push(found, o)
+        push(seqs, seq)
+        while k > 0 and seqs[k - 1] > seq { found[k] = found[k - 1]  seqs[k] = seqs[k - 1]  k = k - 1 }
+        found[k] = o
+        seqs[k] = seq
+    }
+    for o in found { ja_push(h, out, o * 8 + 1) }
+    return out * 8 + 1
+}
+// Relevant: going to show something, or showing it now.
+fn am_progress_relevant(h: [i64], w: World, o: i64) -> bool {
+    let e = am_effect(h, o)
+    if e == 0 { return false }
+    let c = am_current(h, w, o)
+    if am_has(c) {
+        let r = am_coming(h, o)
+        if (r > 0.0 and c < am_end(h, e)) or (r < 0.0 and c > 0.0) or r == 0.0 { return true }
+    } elif am_pending(h, o) { return true }
+    return am_progress(h, w, o)[0] != 0.0
+}
+//web Animatable.getAnimations
+fn b_getAnimations(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let deep = bd_bool(h, w, h[at], js_atomof(h, "subtree"), false)
+    return am_getall(h, w, h[at - 5] >> 3, deep)
+}
+//web DocumentOrShadowRoot.getAnimations
+fn b_docAnimations(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let me = h[at - 5] >> 3
+    return am_getall(h, w, if me == (h[H_DOC] >> 3) { 0 } else { me }, true)
+}
