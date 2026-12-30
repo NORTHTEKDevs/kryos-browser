@@ -1,0 +1,959 @@
+// The script language: String and everything on String.prototype.
+// Texts are read word by word (four letters) wherever that is possible.
+use js
+use jsk
+use jval
+use jprop
+use jrun
+use jgen
+use jbase
+use jworld
+use juni
+use jintl
+use jtab
+use jregexp
+
+// --- a text under construction ------------------------------------------------
+// b[0] is the number of letters, the words follow. It lives outside the script
+// memory, so nothing in it has to be held.
+
+fn jst_new() -> [i64] { let b: [i64] = [0]  return b }
+fn jst_put(b: [i64], c: i64) {
+    let n = b[0]
+    if (n & 3) == 0 { push(b, c) } else { let w = 1 + (n >> 2)  b[w] = b[w] | (c << ((n & 3) * 16)) }
+    b[0] = n + 1
+}
+// letters a..z of the flat text f
+fn jst_add(h: [i64], b: [i64], f: i64, a: i64, z: i64) {
+    let mut i = a
+    while i < z and (b[0] & 3) != 0 { jst_put(b, js_get(h, f, i))  i = i + 1 }
+    let s = (i & 3) * 16
+    let mut n = b[0]
+    while i + 4 <= z {
+        let p = f + 3 + (i >> 2)
+        let x = if s == 0 { h[p] } else { ((h[p] >> s) & ((1 << (64 - s)) - 1)) | (h[p + 1] << (64 - s)) }
+        push(b, x)
+        n = n + 4
+        i = i + 4
+    }
+    b[0] = n
+    if n > 268435456 { jr_range(h, "Invalid string length") }
+    while i < z { jst_put(b, js_get(h, f, i))  i = i + 1 }
+}
+fn jst_addv(h: [i64], b: [i64], v: i64) {
+    let n = js_len(h, v)
+    if n == 0 { return }
+    let f = js_flat(h, v)
+    jst_add(h, b, f, 0, n)
+}
+fn jst_lit(b: [i64], s: str) {
+    let u: [i64] = []
+    js_units(s, u)
+    let mut i = 0
+    while i < len(u) { jst_put(b, u[i])  i = i + 1 }
+}
+fn jst_done(h: [i64], b: [i64]) -> i64 {
+    let n = b[0]
+    if n == 0 { return h[H_BASE] }
+    if n > 268435456 { jr_range(h, "Invalid string length") }
+    if n == 1 { return js_letter(h, b[1] & 65535) }
+    let o = js_blank(h, n)
+    let words = (n + 3) >> 2
+    let mut i = 0
+    while i < words { h[o + 3 + i] = b[1 + i]  i = i + 1 }
+    return o * 8 + 2
+}
+
+// n letters of flat text "from" at a into the blank flat text "to" at b
+fn jst_copy(h: [i64], from: i64, a: i64, to: i64, b: i64, n: i64) {
+    let mut i = 0
+    while i < n and ((b + i) & 3) != 0 { js_put(h, to, b + i, js_get(h, from, a + i))  i = i + 1 }
+    let s = ((a + i) & 3) * 16
+    let mut q = to + 3 + ((b + i) >> 2)
+    let mut p = from + 3 + ((a + i) >> 2)
+    if s == 0 {
+        while i + 4 <= n { h[q] = h[p]  p = p + 1  q = q + 1  i = i + 4 }
+    } else {
+        let mask = (1 << (64 - s)) - 1
+        while i + 4 <= n { h[q] = ((h[p] >> s) & mask) | (h[p + 1] << (64 - s))  p = p + 1  q = q + 1  i = i + 4 }
+    }
+    while i < n { js_put(h, to, b + i, js_get(h, from, a + i))  i = i + 1 }
+}
+// letters a..z of the flat text f as a text
+fn jst_part(h: [i64], f: i64, a: i64, z: i64) -> i64 {
+    let n = z - a
+    if n <= 0 { return h[H_BASE] }
+    if n == 1 { return jst_one(h, js_get(h, f, a)) }
+    if a == 0 and n == (h[f + 1] >> 8) { return f * 8 + 2 }
+    let o = js_blank(h, n)
+    jst_copy(h, f, a, o, 0, n)
+    return o * 8 + 2
+}
+// a text of one letter: the low ones are kept, the others are not worth it
+fn jst_one(h: [i64], c: i64) -> i64 {
+    if c < 256 { return js_letter(h, c) }
+    let o = js_blank(h, 1)
+    h[o + 3] = c
+    return o * 8 + 2
+}
+
+// --- searching ----------------------------------------------------------------
+
+// the first place of letter c at or after "from", or -1
+fn jst_find(h: [i64], f: i64, n: i64, c: i64, from: i64) -> i64 {
+    let mut i = from
+    while i < n and (i & 3) != 0 {
+        if ((h[f + 3 + (i >> 2)] >> ((i & 3) * 16)) & 65535) == c { return i }
+        i = i + 1
+    }
+    let pat = wrapping_mul(c, 281479271743489)
+    let low = 9223231297218904063
+    while i + 4 <= n {
+        let x = h[f + 3 + (i >> 2)] ^ pat
+        // a lane of y keeps its top bit only where x has a zero lane
+        let y = ~(wrapping_add(x & low, low) | x | low)
+        if y != 0 {
+            if (y & 32768) != 0 { return i }
+            if (y & 2147483648) != 0 { return i + 1 }
+            if (y & 140737488355328) != 0 { return i + 2 }
+            return i + 3
+        }
+        i = i + 4
+    }
+    while i < n {
+        if ((h[f + 3 + (i >> 2)] >> ((i & 3) * 16)) & 65535) == c { return i }
+        i = i + 1
+    }
+    return -1
+}
+// The first place of the flat text g (m letters) in f (n letters) at or after
+// "from", or -1. Repetitive texts that would take n * m steps go over to the
+// table method, which takes n + m.
+fn jst_search(h: [i64], f: i64, n: i64, g: i64, m: i64, from: i64) -> i64 {
+    if m == 0 { return if from <= n { from } else { -1 } }
+    if from + m > n { return -1 }
+    let c = js_get(h, g, 0)
+    if m == 1 { return jst_find(h, f, n, c, from) }
+    let mut i = from
+    let mut work = 0
+    let most = (n - from) * 2 + 1000
+    let last = n - m + 1
+    while i < last {
+        i = jst_find(h, f, last, c, i)
+        if i < 0 { return -1 }
+        let mut k = 1
+        while k < m and js_get(h, f, i + k) == js_get(h, g, k) { k = k + 1 }
+        if k == m { return i }
+        work = work + k
+        if work > most { return jst_kmp(h, f, n, g, m, i + 1) }
+        i = i + 1
+    }
+    return -1
+}
+fn jst_kmp(h: [i64], f: i64, n: i64, g: i64, m: i64, from: i64) -> i64 {
+    if m > 4194304 { jr_range(h, "Invalid string length") }
+    let t: [i64] = [0]
+    let mut k = 0
+    let mut i = 1
+    while i < m {
+        let c = js_get(h, g, i)
+        while k > 0 and js_get(h, g, k) != c { k = t[k - 1] }
+        if js_get(h, g, k) == c { k = k + 1 }
+        push(t, k)
+        i = i + 1
+    }
+    k = 0
+    i = from
+    while i < n {
+        let c = js_get(h, f, i)
+        while k > 0 and js_get(h, g, k) != c { k = t[k - 1] }
+        if js_get(h, g, k) == c { k = k + 1 }
+        if k == m { return i - m + 1 }
+        i = i + 1
+    }
+    return -1
+}
+// does g (m letters) stand in f at i? The caller has checked i + m.
+fn jst_at(h: [i64], f: i64, i: i64, g: i64, m: i64) -> bool {
+    let mut k = 0
+    while k < m {
+        if js_get(h, f, i + k) != js_get(h, g, k) { return false }
+        k = k + 1
+    }
+    return true
+}
+
+// --- this and arguments ---------------------------------------------------------
+
+fn jst_this(h: [i64], w: World, at: i64, name: str) -> i64 {
+    let v = h[at - 5]
+    if (v & -562949953421305) == 2 { return v }
+    if v == UNDEF or v == NULL { return jr_type(h, "String.prototype." + name + " called on null or undefined") }
+    let s = jr_str(h, w, v)
+    j_hold(h, s)
+    return s
+}
+fn jst_arg(h: [i64], w: World, v: i64) -> i64 {
+    if (v & -562949953421305) == 2 { return v }
+    let s = jr_str(h, w, v)
+    j_hold(h, s)
+    return s
+}
+
+// --- the constructor ----------------------------------------------------------
+
+//js class String/1
+fn n_String(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let t = h[at - 2]
+    let mut s = h[H_BASE]
+    if n > 0 {
+        let v = h[at]
+        if t == UNDEF and j_issym(v) { return jst_symbol(h, v) }
+        s = jst_arg(h, w, v)
+    }
+    if t == UNDEF { return s }
+    let p = jr_protofrom(h, w, t, h[P_StringPrototype])
+    return jr_wrap(h, C_STRING, p, s)
+}
+fn jst_symbol(h: [i64], v: i64) -> i64 {
+    let d = h[(v >> 3) + 1]
+    let b = jst_new()
+    jst_lit(b, "Symbol(")
+    if d != UNDEF { jst_addv(h, b, d) }
+    jst_put(b, 41)
+    return jst_done(h, b)
+}
+
+//js String.fromCharCode/1
+fn n_String_fromCharCode(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    if n == 1 {
+        let c = jr_int32(h, w, h[at]) & 65535
+        return jst_one(h, c)
+    }
+    let b = jst_new()
+    let mut i = 0
+    while i < n {
+        jst_put(b, jr_int32(h, w, h[at + i]) & 65535)
+        i = i + 1
+    }
+    return jst_done(h, b)
+}
+//js String.fromCodePoint/1
+fn n_String_fromCodePoint(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let b = jst_new()
+    let mut i = 0
+    while i < n {
+        let v = jr_num(h, w, h[at + i])
+        let f = j_f64(v)
+        if not (f >= 0.0 and f <= 1114111.0) or (f as i64) as f64 != f {
+            let shown = js_str(h, jr_str(h, w, v))
+            return jr_range(h, "Invalid code point " + shown)
+        }
+        jst_point(b, f as i64)
+        i = i + 1
+    }
+    return jst_done(h, b)
+}
+fn jst_point(b: [i64], c: i64) {
+    if c < 65536 { jst_put(b, c)  return }
+    jst_put(b, 55296 + ((c - 65536) >> 10))
+    jst_put(b, 56320 + ((c - 65536) & 1023))
+}
+//js String.raw/1
+fn n_String_raw(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let cooked = jb_obj(h, h[at])
+    let rv = jp_get(h, w, cooked, h[K_raw], cooked)
+    j_hold(h, rv)
+    let lit = jb_obj(h, rv)
+    let count = jr_length(h, w, jp_get(h, w, lit, h[K_length], lit))
+    let b = jst_new()
+    let mut i = 0
+    let sp = h[H_SP]
+    while i < count {
+        let x = jp_geti(h, w, lit, i)
+        j_hold(h, x)
+        let s = jst_arg(h, w, x)
+        jst_addv(h, b, s)
+        h[H_SP] = sp
+        if i + 1 == count { break }
+        if i + 1 < n {
+            let y = jst_arg(h, w, h[at + i + 1])
+            jst_addv(h, b, y)
+            h[H_SP] = sp
+        }
+        i = i + 1
+        h[H_TICKS] = h[H_TICKS] - 1
+        if h[H_TICKS] <= 0 { jr_pause(h, w) }
+    }
+    return jst_done(h, b)
+}
+
+// --- letters ------------------------------------------------------------------
+
+//js String.prototype.charCodeAt/1
+fn n_String_charCodeAt(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let s = jst_this(h, w, at, "charCodeAt")
+    let p = h[at]
+    let i = if (p >> 49) == -1 { (p << 32) >> 32 } else { jr_whole(h, w, p) }
+    if i < 0 or i >= (h[(s >> 3) + 1] >> 8) { return JNAN }
+    let f = js_flat(h, s)
+    return -562949953421312 | ((h[f + 3 + (i >> 2)] >> ((i & 3) * 16)) & 65535)
+}
+//js String.prototype.charAt/1
+fn n_String_charAt(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let s = jst_this(h, w, at, "charAt")
+    let i = jr_whole(h, w, h[at])
+    if i < 0 or i >= js_len(h, s) { return h[H_BASE] }
+    return jst_one(h, js_charat(h, s, i))
+}
+//js String.prototype.at/1
+fn n_String_at(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let s = jst_this(h, w, at, "at")
+    let len1 = js_len(h, s)
+    let mut i = jr_whole(h, w, h[at])
+    if i < 0 { i = i + len1 }
+    if i < 0 or i >= len1 { return UNDEF }
+    return jst_one(h, js_charat(h, s, i))
+}
+// the code point at i of a flat text of n letters
+fn jst_cp(h: [i64], f: i64, n: i64, i: i64) -> i64 {
+    let c = js_get(h, f, i)
+    if c >= 55296 and c < 56320 and i + 1 < n {
+        let d = js_get(h, f, i + 1)
+        if d >= 56320 and d < 57344 { return 65536 + ((c - 55296) << 10) + d - 56320 }
+    }
+    return c
+}
+//js String.prototype.codePointAt/1
+fn n_String_codePointAt(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let s = jst_this(h, w, at, "codePointAt")
+    let i = jr_whole(h, w, h[at])
+    let len1 = js_len(h, s)
+    if i < 0 or i >= len1 { return UNDEF }
+    let f = js_flat(h, s)
+    return j_int(jst_cp(h, f, len1, i))
+}
+// where the next lone half of a pair is, or -1
+fn jst_lone(h: [i64], f: i64, n: i64, from: i64) -> i64 {
+    let mut i = from
+    while i < n {
+        if (i & 3) == 0 and i + 4 <= n and (h[f + 3 + (i >> 2)] & -9223231297218904064) == 0 { i = i + 4  continue }
+        let c = js_get(h, f, i)
+        if c >= 55296 and c < 57344 {
+            if c < 56320 and i + 1 < n {
+                let d = js_get(h, f, i + 1)
+                if d >= 56320 and d < 57344 { i = i + 2  continue }
+            }
+            return i
+        }
+        i = i + 1
+    }
+    return -1
+}
+//js String.prototype.isWellFormed/0
+fn n_String_isWellFormed(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let s = jst_this(h, w, at, "isWellFormed")
+    let f = js_flat(h, s)
+    return j_bool(jst_lone(h, f, js_len(h, s), 0) < 0)
+}
+//js String.prototype.toWellFormed/0
+fn n_String_toWellFormed(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let s = jst_this(h, w, at, "toWellFormed")
+    let f = js_flat(h, s)
+    let len1 = js_len(h, s)
+    let mut i = jst_lone(h, f, len1, 0)
+    if i < 0 { return s }
+    let o = js_blank(h, len1)
+    jst_copy(h, f, 0, o, 0, len1)
+    while i >= 0 {
+        js_put(h, o, i, 65533)
+        i = jst_lone(h, f, len1, i + 1)
+    }
+    return o * 8 + 2
+}
+
+// --- parts --------------------------------------------------------------------
+
+//js String.prototype.concat/1
+fn n_String_concat(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let mut s = jst_this(h, w, at, "concat")
+    let mut i = 0
+    let sp = h[H_SP]
+    while i < n {
+        let t = jst_arg(h, w, h[at + i])
+        if js_len(h, s) + js_len(h, t) > 268435456 { return jr_range(h, "Invalid string length") }
+        s = js_join(h, s, t)
+        h[H_SP] = sp
+        j_hold(h, s)
+        i = i + 1
+    }
+    return s
+}
+//js String.prototype.slice/2
+fn n_String_slice(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let s = jst_this(h, w, at, "slice")
+    let len1 = js_len(h, s)
+    let a = jr_within(h, w, h[at], len1, 0)
+    let z = jr_within(h, w, h[at + 1], len1, len1)
+    if z <= a { return h[H_BASE] }
+    if a == 0 and z == len1 { return s }
+    let f = js_flat(h, s)
+    return jst_part(h, f, a, z)
+}
+//js String.prototype.substring/2
+fn n_String_substring(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let s = jst_this(h, w, at, "substring")
+    let len1 = js_len(h, s)
+    let x = max(0, min(jr_whole(h, w, h[at]), len1))
+    let y = if h[at + 1] == UNDEF { len1 } else { max(0, min(jr_whole(h, w, h[at + 1]), len1)) }
+    let a = min(x, y)
+    let z = max(x, y)
+    if a == 0 and z == len1 { return s }
+    let f = js_flat(h, s)
+    return jst_part(h, f, a, z)
+}
+//js String.prototype.substr/2
+fn n_String_substr(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let s = jst_this(h, w, at, "substr")
+    let len1 = js_len(h, s)
+    let mut a = jr_whole(h, w, h[at])
+    if a < 0 { a = max(0, len1 + a) }
+    a = min(a, len1)
+    let k = if h[at + 1] == UNDEF { len1 } else { max(0, min(jr_whole(h, w, h[at + 1]), len1)) }
+    let z = min(len1, a + k)
+    if a == 0 and z == len1 { return s }
+    let f = js_flat(h, s)
+    return jst_part(h, f, a, z)
+}
+
+// --- looking for texts ----------------------------------------------------------
+
+//js String.prototype.indexOf/1
+fn n_String_indexOf(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let s = jst_this(h, w, at, "indexOf")
+    let t = jst_arg(h, w, h[at])
+    let len1 = js_len(h, s)
+    let p = h[at + 1]
+    let from = if p == UNDEF { 0 } else { max(0, min(jr_whole(h, w, p), len1)) }
+    let f = js_flat(h, s)
+    let g = js_flat(h, t)
+    return j_int(jst_search(h, f, len1, g, js_len(h, t), from))
+}
+//js String.prototype.lastIndexOf/1
+fn n_String_lastIndexOf(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let s = jst_this(h, w, at, "lastIndexOf")
+    let t = jst_arg(h, w, h[at])
+    let q = jr_num(h, w, h[at + 1])
+    let len1 = js_len(h, s)
+    let m = js_len(h, t)
+    let x = j_f64(q)
+    let mut i = if x != x { len1 } elif x <= 0.0 { 0 } elif x >= len1 as f64 { len1 } else { x as i64 }
+    i = min(i, len1 - m)
+    if i < 0 { return j_int(-1) }
+    if m == 0 { return j_int(i) }
+    let f = js_flat(h, s)
+    let g = js_flat(h, t)
+    let c = js_get(h, g, 0)
+    let mut work = 0
+    while i >= 0 {
+        if js_get(h, f, i) == c {
+            let mut k = 1
+            while k < m and js_get(h, f, i + k) == js_get(h, g, k) { k = k + 1 }
+            if k == m { return j_int(i) }
+            work = work + k
+            if work > 20000000 {
+                work = 0
+                h[H_TICKS] = h[H_TICKS] - 10000
+                if h[H_TICKS] <= 0 { jr_pause(h, w) }
+            }
+        }
+        i = i - 1
+    }
+    return j_int(-1)
+}
+// the search text of startsWith, endsWith, includes: never a regular expression
+fn jst_plain(h: [i64], w: World, v: i64, name: str) -> i64 {
+    if j_isstr(v) { return v }
+    if j_isobj(v) and jrx_isregexp(h, w, v) { return jr_type(h, "First argument to String.prototype." + name + " must not be a regular expression") }
+    return jst_arg(h, w, v)
+}
+//js String.prototype.includes/1
+fn n_String_includes(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let s = jst_this(h, w, at, "includes")
+    let t = jst_plain(h, w, h[at], "includes")
+    let len1 = js_len(h, s)
+    let p = h[at + 1]
+    let from = if p == UNDEF { 0 } else { max(0, min(jr_whole(h, w, p), len1)) }
+    let f = js_flat(h, s)
+    let g = js_flat(h, t)
+    return j_bool(jst_search(h, f, len1, g, js_len(h, t), from) >= 0)
+}
+//js String.prototype.startsWith/1
+fn n_String_startsWith(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let s = jst_this(h, w, at, "startsWith")
+    let t = jst_plain(h, w, h[at], "startsWith")
+    let len1 = js_len(h, s)
+    let p = h[at + 1]
+    let from = if p == UNDEF { 0 } else { max(0, min(jr_whole(h, w, p), len1)) }
+    let m = js_len(h, t)
+    if from + m > len1 { return FALSE }
+    let f = js_flat(h, s)
+    let g = js_flat(h, t)
+    return j_bool(jst_at(h, f, from, g, m))
+}
+//js String.prototype.endsWith/1
+fn n_String_endsWith(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let s = jst_this(h, w, at, "endsWith")
+    let t = jst_plain(h, w, h[at], "endsWith")
+    let len1 = js_len(h, s)
+    let p = h[at + 1]
+    let end = if p == UNDEF { len1 } else { max(0, min(jr_whole(h, w, p), len1)) }
+    let m = js_len(h, t)
+    if m > end { return FALSE }
+    let f = js_flat(h, s)
+    let g = js_flat(h, t)
+    return j_bool(jst_at(h, f, end - m, g, m))
+}
+//js String.prototype.localeCompare/1
+fn n_String_localeCompare(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let s = jst_this(h, w, at, "localeCompare")
+    let t = jst_arg(h, w, h[at])
+    let mut sens = 3
+    let mut numeric = false
+    let mut punct = false
+    let o = h[at + 2]
+    if j_isobj(o) {
+        let x = jp_get(h, w, o, js_atomof(h, "sensitivity"), o)
+        if x != UNDEF {
+            let k = js_str(h, jr_str(h, w, x))
+            sens = if k == "base" { 0 } elif k == "accent" { 1 } elif k == "case" { 2 } else { 3 }
+        }
+        numeric = jr_bool(h, jp_get(h, w, o, js_atomof(h, "numeric"), o))
+        punct = jr_bool(h, jp_get(h, w, o, js_atomof(h, "ignorePunctuation"), o))
+    }
+    return j_int(il_compare(h, s, t, sens, numeric, punct))
+}
+
+// --- making longer and shorter --------------------------------------------------
+
+//js String.prototype.repeat/1
+fn n_String_repeat(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let s = jst_this(h, w, at, "repeat")
+    let v = jr_num(h, w, h[at])
+    let x = j_f64(v)
+    if x <= -1.0 or x - x != 0.0 and x == x {
+        let shown = js_str(h, jr_str(h, w, v))
+        return jr_range(h, "Invalid count value: " + shown)
+    }
+    let m = js_len(h, s)
+    if m == 0 or x != x or x < 1.0 { return h[H_BASE] }
+    if x >= 268435457.0 { return jr_range(h, "Invalid string length") }
+    let k = x as i64
+    if k > 268435456 / m { return jr_range(h, "Invalid string length") }
+    if k == 1 { return s }
+    let total = k * m
+    let f = js_flat(h, s)
+    let o = js_blank(h, total)
+    jst_copy(h, f, 0, o, 0, m)
+    jst_fill(h, o, 0, m, total)
+    return o * 8 + 2
+}
+// the m letters at "from" of o are copied after themselves up to "end"
+fn jst_fill(h: [i64], o: i64, from: i64, m: i64, end: i64) {
+    let mut done = m
+    while from + done < end {
+        let k = min(done, end - from - done)
+        jst_copy(h, o, from, o, from + done, k)
+        done = done + k
+    }
+}
+//js String.prototype.padStart/1
+fn n_String_padStart(h: [i64], w: World, at: i64, n: i64) -> i64 { return jst_pad(h, w, at, true) }
+//js String.prototype.padEnd/1
+fn n_String_padEnd(h: [i64], w: World, at: i64, n: i64) -> i64 { return jst_pad(h, w, at, false) }
+fn jst_pad(h: [i64], w: World, at: i64, start: bool) -> i64 {
+    let s = jst_this(h, w, at, if start { "padStart" } else { "padEnd" })
+    let want = jr_length(h, w, h[at])
+    let m = js_len(h, s)
+    if want <= m { return s }
+    let t = if h[at + 1] == UNDEF { js_letter(h, 32) } else { jst_arg(h, w, h[at + 1]) }
+    let k = js_len(h, t)
+    if k == 0 { return s }
+    if want > 268435456 { return jr_range(h, "Invalid string length") }
+    let fill = want - m
+    let f = js_flat(h, s)
+    let g = js_flat(h, t)
+    let o = js_blank(h, want)
+    let a = if start { 0 } else { m }
+    jst_copy(h, f, 0, o, if start { fill } else { 0 }, m)
+    jst_copy(h, g, 0, o, a, min(k, fill))
+    if fill > k { jst_fill(h, o, a, k, a + fill) }
+    return o * 8 + 2
+}
+//js String.prototype.trim/0
+fn n_String_trim(h: [i64], w: World, at: i64, n: i64) -> i64 { let s = jst_this(h, w, at, "trim")  return jst_trim(h, s, true, true) }
+//js String.prototype.trimStart/0
+fn n_String_trimStart(h: [i64], w: World, at: i64, n: i64) -> i64 { let s = jst_this(h, w, at, "trimStart")  return jst_trim(h, s, true, false) }
+//js String.prototype.trimEnd/0
+fn n_String_trimEnd(h: [i64], w: World, at: i64, n: i64) -> i64 { let s = jst_this(h, w, at, "trimEnd")  return jst_trim(h, s, false, true) }
+//js alias String.prototype.trimLeft = String.prototype.trimStart
+//js alias String.prototype.trimRight = String.prototype.trimEnd
+fn jst_trim(h: [i64], s: i64, left: bool, right: bool) -> i64 {
+    let n = js_len(h, s)
+    if n == 0 { return s }
+    let f = js_flat(h, s)
+    let mut a = 0
+    let mut z = n
+    if left { while a < z { let c = js_get(h, f, a)  if c > 32 and c < 160 or not uni_white(c) { break }  a = a + 1 } }
+    if right { while z > a { let c = js_get(h, f, z - 1)  if c > 32 and c < 160 or not uni_white(c) { break }  z = z - 1 } }
+    if a == 0 and z == n { return s }
+    return jst_part(h, f, a, z)
+}
+
+// --- case and normal forms --------------------------------------------------------
+
+//js String.prototype.toLowerCase/0
+fn n_String_toLowerCase(h: [i64], w: World, at: i64, n: i64) -> i64 { let s = jst_this(h, w, at, "toLowerCase")  return js_lower(h, s) }
+//js String.prototype.toUpperCase/0
+fn n_String_toUpperCase(h: [i64], w: World, at: i64, n: i64) -> i64 { let s = jst_this(h, w, at, "toUpperCase")  return js_upper(h, s) }
+//js String.prototype.toLocaleLowerCase/0
+fn n_String_toLocaleLowerCase(h: [i64], w: World, at: i64, n: i64) -> i64 { let s = jst_this(h, w, at, "toLocaleLowerCase")  return js_lower(h, s) }
+//js String.prototype.toLocaleUpperCase/0
+fn n_String_toLocaleUpperCase(h: [i64], w: World, at: i64, n: i64) -> i64 { let s = jst_this(h, w, at, "toLocaleUpperCase")  return js_upper(h, s) }
+//js String.prototype.normalize/0
+fn n_String_normalize(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let s = jst_this(h, w, at, "normalize")
+    let mut form = 0
+    if h[at] != UNDEF {
+        let t = jst_arg(h, w, h[at])
+        let k = if js_len(h, t) <= 4 { js_str(h, t) } else { "" }
+        form = if k == "NFC" { 0 } elif k == "NFD" { 1 } elif k == "NFKC" { 2 } elif k == "NFKD" { 3 } else { -1 }
+        if form < 0 { return jr_range(h, "The normalization form should be one of NFC, NFD, NFKC, NFKD.") }
+    }
+    return uni_normalize(h, s, form)
+}
+
+//js String.prototype.toString/0
+fn n_String_toString(h: [i64], w: World, at: i64, n: i64) -> i64 { return jst_value(h, h[at - 5], "String.prototype.toString") }
+//js String.prototype.valueOf/0
+fn n_String_valueOf(h: [i64], w: World, at: i64, n: i64) -> i64 { return jst_value(h, h[at - 5], "String.prototype.valueOf") }
+fn jst_value(h: [i64], v: i64, what: str) -> i64 {
+    if j_isstr(v) { return v }
+    if j_isobj(v) and jo_class(h, v >> 3) == C_STRING { return h[(v >> 3) + O_X] }
+    return jr_type(h, what + " requires that 'this' be a String")
+}
+
+// --- the Annex B pieces of HTML ---------------------------------------------------
+
+//js String.prototype.anchor/1 #0
+//js String.prototype.big/0 #1
+//js String.prototype.blink/0 #2
+//js String.prototype.bold/0 #3
+//js String.prototype.fixed/0 #4
+//js String.prototype.fontcolor/1 #5
+//js String.prototype.fontsize/1 #6
+//js String.prototype.italics/0 #7
+//js String.prototype.link/1 #8
+//js String.prototype.small/0 #9
+//js String.prototype.strike/0 #10
+//js String.prototype.sub/0 #11
+//js String.prototype.sup/0 #12
+fn n_String_html(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let k = h[(h[at - 6] >> 3) + NX_A] >> 3
+    let names = ["anchor", "big", "blink", "bold", "fixed", "fontcolor", "fontsize", "italics", "link", "small", "strike", "sub", "sup"]
+    let tags = ["a", "big", "blink", "b", "tt", "font", "font", "i", "a", "small", "strike", "sub", "sup"]
+    let s = jst_this(h, w, at, names[k])
+    let b = jst_new()
+    jst_put(b, 60)
+    jst_lit(b, tags[k])
+    let attr = match k { 0 => " name"  5 => " color"  6 => " size"  8 => " href"  _ => "" }
+    if len(attr) > 0 {
+        let v = jst_arg(h, w, h[at])
+        jst_lit(b, attr)
+        jst_lit(b, "=\"")
+        let m = js_len(h, v)
+        let f = js_flat(h, v)
+        let mut i = 0
+        while i < m {
+            let c = js_get(h, f, i)
+            if c == 34 { jst_lit(b, "&quot;") } else { jst_put(b, c) }
+            i = i + 1
+        }
+        jst_put(b, 34)
+    }
+    jst_put(b, 62)
+    jst_addv(h, b, s)
+    jst_lit(b, "</")
+    jst_lit(b, tags[k])
+    jst_put(b, 62)
+    return jst_done(h, b)
+}
+
+// --- the iterator -----------------------------------------------------------------
+
+//js proto StringIteratorPrototype : IteratorPrototype "String Iterator"
+//js String.prototype[@@iterator]/0
+fn n_String_iterator(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let s = jst_this(h, w, at, "[Symbol.iterator]")
+    let o = jo_make(h, C_ITER, sh_root(h, h[P_StringIteratorPrototype]), 3, 0)
+    h[o + 6] = s
+    h[o + 7] = 0
+    return o * 8 + 1
+}
+//js StringIteratorPrototype.next/0
+fn n_StringIterator_next(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let v = h[at - 5]
+    let mut ok = j_isobj(v)
+    if ok { ok = ((h[(v >> 3) + 1] >> 3) & 255) == C_ITER and h[(h[(v >> 3) + 2] >> 3) + S_PROTO] == h[P_StringIteratorPrototype] and (h[v >> 3] >> 8) >= 9 }
+    if ok { let t = h[(v >> 3) + O_X]  ok = t == UNDEF or j_isstr(t) }
+    if not ok { return jr_type(h, "String Iterator.prototype.next method called on incompatible receiver " + jr_show(h, v)) }
+    let o = v >> 3
+    let s = h[o + 6]
+    if s == UNDEF { return ji_result(h, UNDEF, true) }
+    let i = h[o + 7] >> 3
+    let m = js_len(h, s)
+    if i < 0 or i >= m {
+        h[o + 6] = UNDEF
+        return ji_result(h, UNDEF, true)
+    }
+    let f = js_flat(h, s)
+    let c = jst_cp(h, f, m, i)
+    let k = if c > 65535 { 2 } else { 1 }
+    h[o + 7] = (i + k) * 8
+    let x = if k == 1 { jst_one(h, c) } else { jst_part(h, f, i, i + 2) }
+    return ji_result(h, x, false)
+}
+
+// --- the methods that take regular expressions ------------------------------------
+
+// GetMethod(v, symbol): UNDEF when there is none
+fn jst_method(h: [i64], w: World, v: i64, key: i64) -> i64 {
+    let m = jp_getv(h, w, v, key)
+    if m == UNDEF or m == NULL { return UNDEF }
+    if not jr_callable(h, m) { jr_notfunction(h, m) }
+    j_hold(h, m)
+    return m
+}
+fn jst_need(h: [i64], at: i64, name: str) -> i64 {
+    let v = h[at - 5]
+    if v == UNDEF or v == NULL { jr_type(h, "String.prototype." + name + " called on null or undefined") }
+    return v
+}
+//js String.prototype.match/1
+fn n_String_match(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let o = jst_need(h, at, "match")
+    let r = h[at]
+    if j_isobj(r) {
+        if jrx_same(h, r, 10) { let s = jst_arg(h, w, o)  return jrx_match(h, w, r, s) }
+        let m = jst_method(h, w, r, h[Y_match])
+        if m != UNDEF { return jc_call1(h, w, m, r, o) }
+    }
+    let s = jst_arg(h, w, o)
+    let x = jrx_create(h, w, r, h[H_BASE])
+    return jrx_invoke(h, w, x, h[Y_match], s)
+}
+//js String.prototype.search/1
+fn n_String_search(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let o = jst_need(h, at, "search")
+    let r = h[at]
+    if j_isobj(r) {
+        if jrx_same(h, r, 12) { let s = jst_arg(h, w, o)  return jrx_find(h, w, r, s) }
+        let m = jst_method(h, w, r, h[Y_search])
+        if m != UNDEF { return jc_call1(h, w, m, r, o) }
+    }
+    let s = jst_arg(h, w, o)
+    let x = jrx_create(h, w, r, h[H_BASE])
+    return jrx_invoke(h, w, x, h[Y_search], s)
+}
+//js String.prototype.matchAll/1
+fn n_String_matchAll(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let o = jst_need(h, at, "matchAll")
+    let r = h[at]
+    if j_isobj(r) {
+        if jrx_isregexp(h, w, r) {
+            let fl = jp_get(h, w, r, h[K_flags], r)
+            jst_global(h, w, fl, "String.prototype.matchAll called with a non-global RegExp argument")
+        }
+        let m = jst_method(h, w, r, h[Y_matchAll])
+        if m != UNDEF { return jc_call1(h, w, m, r, o) }
+    }
+    let s = jst_arg(h, w, o)
+    let x = jrx_create(h, w, r, js_letter(h, 103))
+    return jrx_invoke(h, w, x, h[Y_matchAll], s)
+}
+// flags of a search value of replaceAll or matchAll: there, and with g
+fn jst_global(h: [i64], w: World, fl: i64, what: str) {
+    if fl == UNDEF or fl == NULL { jr_type(h, what) }
+    let f = jst_arg(h, w, fl)
+    if jst_find(h, js_flat(h, f), js_len(h, f), 103, 0) < 0 { jr_type(h, what) }
+}
+
+//js String.prototype.split/2
+fn n_String_split(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let o = jst_need(h, at, "split")
+    let sep = h[at]
+    let lim = h[at + 1]
+    if j_isobj(sep) {
+        if jrx_same(h, sep, 13) {
+            let s = jst_arg(h, w, o)
+            let r = jrx_split(h, w, sep, s, lim)
+            if r != 0 { return r }
+        }
+        let m = jst_method(h, w, sep, h[Y_split])
+        if m != UNDEF { return jc_call2(h, w, m, sep, o, lim) }
+    }
+    let s = jst_arg(h, w, o)
+    let most = if lim == UNDEF { 4294967295 } else { jr_int32(h, w, lim) & 4294967295 }
+    let t = jst_arg(h, w, sep)
+    if most == 0 { return ja_new(h, 0) * 8 + 1 }
+    if sep == UNDEF { let a = ja_new(h, 1)  ja_push(h, a, s)  return a * 8 + 1 }
+    let len1 = js_len(h, s)
+    let m = js_len(h, t)
+    if len1 == 0 {
+        let a = ja_new(h, 1)
+        if m != 0 { ja_push(h, a, s) }
+        return a * 8 + 1
+    }
+    let f = js_flat(h, s)
+    if m == 0 {
+        let k = min(len1, most)
+        if k > 33554432 { return jr_range(h, "Invalid array length") }
+        let a = ja_new(h, k)
+        let mut i = 0
+        while i < k { ja_push(h, a, jst_one(h, js_get(h, f, i)))  i = i + 1 }
+        return a * 8 + 1
+    }
+    let g = js_flat(h, t)
+    // the places first, then a list of the right size
+    let ends: [i64] = []
+    let mut p = 0
+    let mut q = jst_search(h, f, len1, g, m, 0)
+    while q >= 0 and len(ends) < most {
+        push(ends, q)
+        p = q + m
+        q = jst_search(h, f, len1, g, m, p)
+    }
+    let k = if len(ends) < most { len(ends) + 1 } else { most }
+    if k > 33554432 { return jr_range(h, "Invalid array length") }
+    let a = ja_new(h, k)
+    let mut i = 0
+    p = 0
+    while i < len(ends) { ja_push(h, a, jst_part(h, f, p, ends[i]))  p = ends[i] + m  i = i + 1 }
+    if len(ends) < most { ja_push(h, a, jst_part(h, f, p, len1)) }
+    return a * 8 + 1
+}
+
+//js String.prototype.replace/2
+fn n_String_replace(h: [i64], w: World, at: i64, n: i64) -> i64 { return jst_replace(h, w, at, false) }
+//js String.prototype.replaceAll/2
+fn n_String_replaceAll(h: [i64], w: World, at: i64, n: i64) -> i64 { return jst_replace(h, w, at, true) }
+fn jst_replace(h: [i64], w: World, at: i64, all: bool) -> i64 {
+    let o = jst_need(h, at, if all { "replaceAll" } else { "replace" })
+    let sv = h[at]
+    let rv = h[at + 1]
+    if j_isobj(sv) {
+        if not all and jrx_same(h, sv, 11) {
+            let s = jst_arg(h, w, o)
+            return jrx_replace(h, w, sv, s, rv)
+        }
+        if all and jrx_isregexp(h, w, sv) {
+            let fl = jp_get(h, w, sv, h[K_flags], sv)
+            jst_global(h, w, fl, "replaceAll must be called with a global RegExp")
+        }
+        let m = jst_method(h, w, sv, h[Y_replace])
+        if m != UNDEF { return jc_call2(h, w, m, sv, o, rv) }
+    }
+    let s = jst_arg(h, w, o)
+    let t = jst_arg(h, w, sv)
+    let fun = jr_callable(h, rv)
+    let tmpl = if fun { h[H_BASE] } else { jst_arg(h, w, rv) }
+    let len1 = js_len(h, s)
+    let m = js_len(h, t)
+    let f = js_flat(h, s)
+    let g = js_flat(h, t)
+    let mut q = jst_search(h, f, len1, g, m, 0)
+    if q < 0 { return s }
+    let tn = js_len(h, tmpl)
+    let tf = js_flat(h, tmpl)
+    let dollar = not fun and jst_find(h, tf, tn, 36, 0) >= 0
+    let b = jst_new()
+    let nil: [i64] = []
+    let mut p = 0
+    let sp = h[H_SP]
+    while q >= 0 {
+        jst_add(h, b, f, p, q)
+        if fun {
+            let x = jc_call3(h, w, rv, UNDEF, t, j_int(q), s)
+            j_hold(h, x)
+            let y = jst_arg(h, w, x)
+            jst_addv(h, b, y)
+            h[H_SP] = sp
+        } elif dollar {
+            jst_subst(h, w, b, tf, tn, f, len1, q, q + m, 0, nil, nil, UNDEF)
+        } else {
+            jst_add(h, b, tf, 0, tn)
+        }
+        p = q + m
+        if not all { break }
+        h[H_TICKS] = h[H_TICKS] - 1
+        if h[H_TICKS] <= 0 { jr_pause(h, w) }
+        q = if m == 0 { if p >= len1 { -1 } else { p + 1 } } else { jst_search(h, f, len1, g, m, p) }
+    }
+    jst_add(h, b, f, p, len1)
+    return jst_done(h, b)
+}
+
+// GetSubstitution. The match is a..z of the source (flat, n letters). Capture i
+// (from 0) is letters ca[i*2] .. ca[i*2+1] of the flat text ct[i], or of the
+// source when ct is empty; a place of -1 means it took no part. named: the
+// object of the named groups or UNDEF.
+fn jst_subst(h: [i64], w: World, b: [i64], t: i64, tn: i64, src: i64, n: i64, a: i64, z: i64, ncap: i64, ct: [i64], ca: [i64], named: i64) {
+    let mut p = 0
+    while p < tn {
+        let q = jst_find(h, t, tn, 36, p)
+        if q < 0 or q + 1 >= tn { jst_add(h, b, t, p, tn)  return }
+        jst_add(h, b, t, p, q)
+        let c = js_get(h, t, q + 1)
+        p = q + 2
+        if c == 36 { jst_put(b, 36) }
+        elif c == 38 { jst_add(h, b, src, a, z) }
+        elif c == 96 { jst_add(h, b, src, 0, a) }
+        elif c == 39 { if z < n { jst_add(h, b, src, z, n) } }
+        elif c >= 48 and c <= 57 {
+            let mut k = c - 48
+            let mut used = 2
+            if q + 2 < tn {
+                let d = js_get(h, t, q + 2)
+                if d >= 48 and d <= 57 {
+                    let two = k * 10 + d - 48
+                    if two >= 1 and two <= ncap { k = two  used = 3 }
+                }
+            }
+            if k >= 1 and k <= ncap {
+                let x = ca[k * 2 - 2]
+                if x >= 0 { jst_add(h, b, if len(ct) == 0 { src } else { ct[k - 1] }, x, ca[k * 2 - 1]) }
+                p = q + used
+            } else {
+                jst_put(b, 36)
+                p = q + 1
+            }
+        }
+        elif c == 60 and named != UNDEF {
+            let e = jst_find(h, t, tn, 62, q + 2)
+            if e < 0 { jst_lit(b, "$<") }
+            else {
+                let sp = h[H_SP]
+                let name = jst_part(h, t, q + 2, e)
+                j_hold(h, name)
+                let key = jk_str(h, name)
+                j_hold(h, key)
+                let x = jp_getv(h, w, named, key)
+                j_hold(h, x)
+                if x != UNDEF { let y = jst_arg(h, w, x)  jst_addv(h, b, y) }
+                h[H_SP] = sp
+                p = e + 1
+            }
+        }
+        else { jst_put(b, 36)  p = q + 1 }
+    }
+}
