@@ -1,0 +1,1436 @@
+// The browser: windows, tabs, page processes and what goes between them. Nothing of a page runs
+// here. Whatever a page process says is only a wish, checked before anything is done. Prefix ho_.
+use std::ffi::{call1, call2, call3, call4, read_i32, read_i64, write_i32, write_i64}
+use raw
+use prc
+use wnd
+use pgproc
+use bload
+use bmouse
+use bedit
+use bwin
+use bpage
+use bform
+use bfetch
+use bhtml
+use bclone
+use bframe
+use bkey
+use bown
+use url
+use net
+use hnet
+use hstore
+use hui
+use hpages
+use hblock
+
+// A page and the process it runs in. kind: 0 in a tab, 1 the bar of a window.
+struct Pg { no: i64, kind: i64, tab: i64, win: i64, state: i64, proc: Proc, view: i64, url: str, origin: str, inside: bool, private: i64, w: i64, h: i64, scale: i64, bmp: i64, map: i64, pics: i64, born: i64, left: i64, sx: i64, sy: i64, dw: i64, dh: i64, canvas: i64, flags: i64, jar: str, keep: bool, typing: bool, doc: i64, heard: i64, asked: i64 }
+let PGS_NEW = 1        // state: it starts, waits for its page
+let PGS_RUNS = 2
+let PGS_LEAVES = 3
+
+// One entry of a tab's history. doc: entries with the same number are the same page.
+struct Step { url: str, title: str, doc: i64, state: [i64], sx: i64, sy: i64, post: bool }
+struct Tab { no: i64, win: i64, page: i64, next: i64, since: i64, wish: i64, way: i64, goal: i64, going: str, steps: [Step], at: i64, title: str, icon: str, iconof: str, busy: i64, zoom: i64, link: str, hint: str, cursor: i64, secure: i64, private: i64, find: str, found: i64, foundat: i64, error: str, owner: i64, pinned: bool, seen: i64, typed: str, waits: i64, menu: str }
+// A window. page: its bar.
+struct Win { slot: i64, page: i64, tab: i64, order: [i64], private: i64, ready: bool, rects: [i64], names: [str], x: i64, y: i64, w: i64, h: i64, focus: i64, grab: i64, dirty: [i64], over: i64, stale: bool, mx: i64, my: i64, title: str, drag: i64, dragx: i64, dragged: bool, seed: str }
+
+let HP: [Pg] = []
+let HR: [[Wire]] = []          // the wire of each page
+let HT: [Tab] = []
+let HW: [Win] = []             // by window slot, slot -1: none
+let HX: [i64] = []             // numbers of the browser, HX_...
+let HS: [str] = []             // folder of the program, folder of the person, the program itself
+let HKEYS: map<i64, i64> = {}  // keys that went to a page: number -> code, mods
+let HFONTS: map<str, i64> = {} // font files that are open: handle and size in HFONTV
+let HFONTV: [i64] = []
+let HCLOSED: [str] = []        // tabs closed last: address, title
+let HX_WAKE = 0                // the event all pages use to call us
+let HX_SEEN = 1                // 1: windows are on the screen
+let HX_IN = 2                  // inside ho_tick
+let HX_NO = 3                  // numbers for pages, tabs, documents
+let HX_KEY = 4                 // numbers for keys
+let HX_END = 5                 // 1: all windows are closed
+let HX_DARK = 6
+let HX_CALM = 7
+let HX_SPARE = 8               // a process that waits for a page, -1 none
+let HX_LAST = 9                // when something last came from anywhere
+let HX_SAVE = 10               // when to write down which tabs are open, 0 no need
+let HX_OPEN = 11               // 1 page processes without the lock (looking for faults only)
+let HX_CORES = 12
+let HX_SPAREAT = 13
+let HX_LOG = 14                // the pages tell of every step that takes so many ms; 0 not
+let HX_SIZE = 32
+
+fn ho_no() -> i64 { HX[HX_NO] = HX[HX_NO] + 1  return HX[HX_NO] }
+
+// --- processes ---------------------------------------------------------------
+
+fn ho_noproc() -> Proc { return Proc { process: 0, pid: 0, job: 0, map: 0, wake: 0 } }
+fn ho_nopage() -> Pg { return Pg { no: 0, kind: 0, tab: -1, win: -1, state: 0, proc: ho_noproc(), view: 0, url: "", origin: "", inside: false, private: 0, w: 0, h: 0, scale: 1000, bmp: 0, map: 0, pics: 0, born: 0, left: 0, sx: 0, sy: 0, dw: 0, dh: 0, canvas: 16777215, flags: 0, jar: "", keep: false, typing: false, doc: 0, heard: 0, asked: 0 } }
+// Starts a process that waits for a page. -1: it does not work.
+@capabilities(all)
+fn ho_process() -> i64 {
+    let mut s = 0
+    while s < len(HP) { if HP[s].no == 0 { break }  s = s + 1 }
+    if s == len(HP) { push(HP, ho_nopage())  let none_: [Wire] = []  push(HR, none_) }
+    let map = pr_memory(WR_ALL, true)
+    let ev = pr_event(true)
+    let view = pr_view(map)
+    let mut words = "--page {map} {ev} {HX[HX_WAKE]} \"{HS[0]}\""
+    if HX[HX_OPEN] == 1 or HX[HX_LOG] > 0 { words = words + (if HX[HX_OPEN] == 1 { " open" } else { " shut" }) }
+    if HX[HX_LOG] > 0 { words = words + " {HX[HX_LOG]}" }
+    let p = pr_start(HS[2], words, map, [map, ev, HX[HX_WAKE]], ev, 0, HX[HX_OPEN] == 1)
+    if p.process == 0 { call1(wn_k("UnmapViewOfFile"), view)  wn_close(map)  wn_close(ev)  return -1 }
+    let fresh = ho_nopage()
+    HP[s] = fresh
+    HP[s].no = ho_no()
+    HP[s].proc = p
+    HP[s].view = view
+    HP[s].state = PGS_NEW
+    HP[s].born = raw_ms()
+    let r = wr_new(view, ev, HX[HX_WAKE], false)
+    HR[s] = r
+    return s
+}
+@capabilities(all)
+fn ho_take() -> i64 {
+    let s = HX[HX_SPARE]
+    HX[HX_SPARE] = -1
+    HX[HX_SPAREAT] = raw_ms() + 400
+    if s >= 0 { if HP[s].no != 0 and pr_alive(HP[s].proc) { return s }  ho_drop(s) }
+    return ho_process()
+}
+@capabilities(all)
+fn ho_drop(p: i64) {
+    if p < 0 { return }
+    if HP[p].no == 0 { return }
+    hn_gone(p)
+    pr_kill(HP[p].proc)
+    wr_end(HR[p])
+    if HP[p].bmp != 0 { call1(raw_gdi("DeleteObject"), HP[p].bmp) }
+    wn_close(HP[p].map)
+    let e = ho_nopage()
+    HP[p] = e
+}
+// The page is not needed any more. It may say good-bye.
+@capabilities(all)
+fn ho_leave(p: i64) {
+    if p < 0 { return }
+    if HP[p].no == 0 { return }
+    if HP[p].state != PGS_RUNS or HP[p].inside { ho_drop(p)  return }
+    HP[p].state = PGS_LEAVES
+    HP[p].left = raw_ms() + 300
+    HP[p].tab = -1
+    ho_say(p, PM_LEAVE, [])
+}
+@capabilities(all)
+fn ho_say(p: i64, kind: i64, words: [i64]) { if p >= 0 { if HP[p].no != 0 { wr_say(HR[p], kind, words) } } }
+@capabilities(all)
+fn ho_text(p: i64, kind: i64, nums: [i64], texts: [str]) {
+    let u: [i64] = []
+    for n in nums { push(u, n) }
+    for t in texts { ms_puttext(u, t) }
+    ho_say(p, kind, u)
+}
+// The memory for the picture of page p. Gives the handle as the page knows it.
+@capabilities(all)
+fn ho_canvas(p: i64, w: i64, h: i64) -> i64 {
+    HP[p].w = w
+    HP[p].h = h
+    HP[p].pics = 0
+    let old = HP[p].bmp
+    let was = HP[p].map
+    HP[p].bmp = 0
+    HP[p].map = 0
+    if old != 0 { call1(raw_gdi("DeleteObject"), old) }
+    wn_close(was)
+    if w <= 0 or h <= 0 { return 0 }
+    let m = pr_memory(w * h * 4, false)
+    let out = [0]
+    HP[p].map = m
+    HP[p].bmp = wd_bitmap(w, h, m, out)
+    return pr_give(HP[p].proc, m)
+}
+// Does the page paint into its window at x, y? Its flags as it knows them.
+fn ho_flags(p: i64) -> i64 {
+    let k = HP[p].win
+    let mut f = (if HX[HX_DARK] == 1 { 4 } else { 0 }) | (if HX[HX_CALM] == 1 { 8 } else { 0 })
+    if k < 0 { return f | 3 }
+    if wd_get(k, WV_MIN) == 1 { f = f | 1 }
+    if HP[p].kind == 0 {
+        if HW[k].tab != HP[p].tab { f = f | 3 }
+        if HW[k].focus != 0 { f = f | 2 }
+    } elif HW[k].focus != 1 { f = f | 2 }
+    if wd_get(k, WV_ACTIVE) == 0 { f = f | 2 }
+    return f
+}
+@capabilities(all)
+fn ho_tellflags(p: i64) {
+    if HP[p].no == 0 or HP[p].state != PGS_RUNS { return }
+    let f = ho_flags(p)
+    if f == HP[p].flags { return }
+    HP[p].flags = f
+    ho_say(p, PM_FLAGS, [f])
+}
+@capabilities(all)
+fn ho_allflags() { let mut p = 0  while p < len(HP) { ho_tellflags(p)  p = p + 1 } }
+
+// Gives a page to a process. mode: 0 a page of the web, 1 one of ours, 2 the bar.
+@capabilities(all)
+fn ho_begin(p: i64, mode: i64, url: str, type_: str, charset: str, body: i64, size: i64, referrer: str, count: i64, at: i64, sx: i64, sy: i64, state: [i64]) {
+    let k = HP[p].win
+    let scale = HP[p].scale
+    let w = if mode == 2 { wd_get(k, WV_W) } else { HW[k].w }
+    let h = if mode == 2 { wd_get(k, WV_H) } else { HW[k].h }
+    let map = ho_canvas(p, w, h)
+    let sc = wd_screen(k)
+    HP[p].url = url
+    HP[p].inside = mode != 0
+    HP[p].state = PGS_RUNS
+    HP[p].flags = ho_flags(p)
+    let v = url_parse(url, "")
+    HP[p].origin = if mode != 0 or not v.ok { "null" } else { url_origin(v) }
+    HP[p].jar = if mode == 0 { hn_jar(p) } else { "" }
+    HP[p].heard = raw_ms()
+    let u: [i64] = [max(1, w * 1000 / scale), max(1, h * 1000 / scale), scale, HP[p].flags, count, at, sc[0] * 1000 / wd_get(k, WV_SCALE), sc[1] * 1000 / wd_get(k, WV_SCALE), HX[HX_CORES], w, h, map, sx, sy, mode, len(state)]
+    for x in state { push(u, x) }
+    ms_puttext(u, url)
+    ms_puttext(u, type_)
+    ms_puttext(u, charset)
+    ms_puttext(u, referrer)
+    ms_puttext(u, HP[p].jar)
+    if mode == 0 { hs_pairs(u, p, 1)  hs_pairs(u, p, 2) } else { push(u, 0)  push(u, 0) }
+    wr_send(HR[p], ms_new(PM_START, u, body, size))
+}
+
+// --- tabs --------------------------------------------------------------------
+
+fn ho_nostep() -> Step { let s: [i64] = []  return Step { url: "", title: "", doc: 0, state: s, sx: -1, sy: -1, post: false } }
+fn ho_notab() -> Tab {
+    let s: [Step] = []
+    return Tab { no: 0, win: -1, page: -1, next: -1, since: 0, wish: 0, way: 0, goal: 0, going: "", steps: s, at: -1, title: "", icon: "", iconof: "", busy: 0, zoom: 100, link: "", hint: "", cursor: 0, secure: 0, private: 0, find: "", found: 0, foundat: 0, error: "", owner: -1, pinned: false, seen: 0, typed: "", waits: 0, menu: "" }
+}
+fn ho_url(t: i64) -> str { return if HT[t].at >= 0 and HT[t].at < len(HT[t].steps) { HT[t].steps[HT[t].at].url } else { "" } }
+// A new tab in window k. place: where in the row, -1 at the end.
+fn ho_tab(k: i64, place: i64) -> i64 {
+    let mut t = 0
+    while t < len(HT) { if HT[t].no == 0 { break }  t = t + 1 }
+    let fresh = ho_notab()
+    if t == len(HT) { push(HT, fresh) } else { HT[t] = fresh }
+    HT[t].no = ho_no()
+    HT[t].win = k
+    HT[t].private = HW[k].private
+    push(HW[k].order, t)
+    if place >= 0 { ho_shift(k, len(HW[k].order) - 1, place) }
+    HW[k].stale = true
+    ho_changed()
+    return t
+}
+// Moves a tab in the row from place a to place z.
+fn ho_shift(k: i64, a: i64, z0: i64) {
+    let n = len(HW[k].order)
+    let z = max(0, min(z0, n - 1))
+    if a < 0 or a >= n or a == z { return }
+    let t = HW[k].order[a]
+    let mut i = a
+    while i < z { HW[k].order[i] = HW[k].order[i + 1]  i = i + 1 }
+    while i > z { HW[k].order[i] = HW[k].order[i - 1]  i = i - 1 }
+    HW[k].order[z] = t
+    HW[k].stale = true
+    ho_changed()
+}
+fn ho_placeof(k: i64, t: i64) -> i64 { let mut i = 0  while i < len(HW[k].order) { if HW[k].order[i] == t { return i }  i = i + 1 }  return -1 }
+fn ho_changed() { if HX[HX_SAVE] == 0 { HX[HX_SAVE] = raw_ms() + 1500 } }
+// Tab t is the one to be seen in its window.
+@capabilities(all)
+fn ho_select(t: i64) {
+    let k = HT[t].win
+    if HW[k].tab == t { return }
+    let old = HW[k].tab
+    HW[k].tab = t
+    HT[t].seen = ho_no()
+    HW[k].stale = true
+    HW[k].grab = -1
+    ho_changed()
+    if old >= 0 { if HT[old].no != 0 { hu_left(k, old) } }
+    // one that was only remembered loads now
+    if HT[t].page < 0 and HT[t].wish == 0 and HT[t].next < 0 and HT[t].at >= 0 { ho_load(t, 3, HT[t].at) }
+    if HT[t].page >= 0 { ho_fit(HT[t].page) }
+    ho_allflags()
+    ho_dirtyall(k)
+    hu_tabshown(k, t)
+    ho_showcursor(k)
+    wd_title(k, ho_name(t))
+}
+fn ho_name(t: i64) -> str { return (if HT[t].title != "" { HT[t].title } elif ho_url(t) != "" { ho_url(t) } else { "New tab" }) + " - Kryos Browser" }
+@capabilities(all)
+fn ho_closetab(t: i64) {
+    let k = HT[t].win
+    let i = ho_placeof(k, t)
+    let a = ho_url(t)
+    if a != "" and HT[t].private == 0 and not starts_with(a, "kryos:") { push(HCLOSED, a)  push(HCLOSED, HT[t].title)  push(HCLOSED, "{k}")  push(HCLOSED, "{i}") }
+    hn_tabgone(t)
+    ho_leave(HT[t].page)
+    ho_drop(HT[t].next)
+    // take it out of the row
+    let rest: [i64] = []
+    for x in HW[k].order { if x != t { push(rest, x) } }
+    HW[k].order = rest
+    let owner = HT[t].owner
+    let empty = ho_notab()
+    HT[t] = empty
+    HW[k].stale = true
+    ho_changed()
+    if len(rest) == 0 { ho_closewindow(k)  return }
+    if HW[k].tab == t {
+        HW[k].tab = -1
+        // back to where it was opened from, else the next one
+        let near = if i < len(rest) { rest[i] } else { rest[len(rest) - 1] }
+        let back = if owner >= 0 and owner < len(HT) { HT[owner].no != 0 and HT[owner].win == k } else { false }
+        ho_select(if back { owner } else { near })
+    }
+}
+@capabilities(all)
+fn ho_reopen(k: i64) {
+    if len(HCLOSED) < 4 { return }
+    let place = parse_int(pop(HCLOSED))
+    let win = parse_int(pop(HCLOSED))
+    let title = pop(HCLOSED)
+    let a = pop(HCLOSED)
+    let t = ho_tab(k, place)
+    HT[t].title = title
+    ho_select(t)
+    ho_go(t, a, 0)
+}
+
+// --- windows -----------------------------------------------------------------
+
+fn ho_nowin() -> Win { return Win { slot: -1, page: -1, tab: -1, order: [], private: 0, ready: false, rects: [], names: [], x: 0, y: 0, w: 0, h: 0, focus: 0, grab: -1, dirty: [], over: 0, stale: true, mx: -1, my: -1, title: "", drag: -1, dragx: 0, dragged: false, seed: "" } }
+// Opens a window. place: x, y, w, h, full size; empty: anywhere.
+@capabilities(all)
+fn ho_window(private: i64, place: [i64]) -> i64 {
+    let seen = HX[HX_SEEN] == 1
+    let back = hu_back(private)
+    let k = if len(place) >= 5 { wd_new(seen, place[0], place[1], place[2], place[3], if len(place) > 5 { place[5] } else { 1000 }, back) } else { wd_new(seen, 0, 0, if seen { 0 } else { 1280 }, if seen { 0 } else { 800 }, 1000, back) }
+    if k < 0 { return -1 }
+    while len(HW) <= k { push(HW, ho_nowin()) }
+    let fresh = ho_nowin()
+    HW[k] = fresh
+    HW[k].slot = k
+    HW[k].private = private
+    wd_dark(k, HX[HX_DARK] == 1 or private == 1)
+    ho_guess(k)
+    while len(HU) <= k { let e = hu_none()  push(HU, e) }
+    HU[k].again = 0
+    if not ho_bar(k) { wd_end(k)  HW[k].slot = -1  return -1 }
+    if seen { wd_appear(k, if len(place) >= 5 and place[4] == 1 { 1 } else { 0 }) }
+    return k
+}
+// The bar of window k gets its page. Again when its process broke.
+@capabilities(all)
+fn ho_bar(k: i64) -> bool {
+    let p = ho_take()
+    if p < 0 { return false }
+    HP[p].kind = 1
+    HP[p].win = k
+    HP[p].scale = wd_get(k, WV_SCALE)
+    HW[k].page = p
+    hu_begin(k)
+    let html = hu_page(HW[k].private)
+    let b = wn_utf(html)
+    ho_begin(p, 2, "kryos:bar", "text/html", "utf-8", b[0], b[1], "", 1, 0, -1, -1, [])
+    free_bytes(b[0], b[1] + 8)
+    return true
+}
+// Tab t goes to window to, -1: to a new one at place.
+@capabilities(all)
+fn ho_movetab(t: i64, to: i64, place: [i64]) {
+    let k = HT[t].win
+    let z = if to >= 0 { to } else { ho_window(HT[t].private, place) }
+    if z < 0 or z == k { return }
+    hu_left(k, t)
+    let rest: [i64] = []
+    for x in HW[k].order { if x != t { push(rest, x) } }
+    let at = ho_placeof(k, t)
+    HW[k].order = rest
+    HW[k].stale = true
+    push(HW[z].order, t)
+    HT[t].win = z
+    HT[t].owner = -1
+    if HT[t].page >= 0 { HP[HT[t].page].win = z }
+    if HT[t].next >= 0 { HP[HT[t].next].win = z }
+    if HW[k].grab == HT[t].page { HW[k].grab = -1 }
+    if HW[k].tab == t { HW[k].tab = -1  if len(rest) > 0 { ho_select(rest[min(at, len(rest) - 1)]) } }
+    ho_select(t)
+    ho_changed()
+    if len(rest) == 0 { ho_closewindow(k) }
+}
+// Text as bytes in memory: where, how many (one 8 larger was taken).
+@capabilities(all)
+fn wn_utf(s: str) -> [i64] { let n = len(s)  let p = alloc(n + 8)  wn_copy(p, str_to_ptr(s), n)  return [p, n] }
+// Where the page will be before the bar has said it.
+fn ho_guess(k: i64) {
+    let s = wd_get(k, WV_SCALE)
+    let top = if wd_get(k, WV_FULL) == 1 { 0 } else { HU_TOP * s / 1000 }
+    HW[k].x = 0
+    HW[k].y = top
+    HW[k].w = wd_get(k, WV_W)
+    HW[k].h = max(1, wd_get(k, WV_H) - top)
+}
+@capabilities(all)
+fn ho_closewindow(k: i64) {
+    if HW[k].slot < 0 { return }
+    let mut others = 0
+    for w in HW { if w.slot >= 0 and w.slot != k and w.private == 0 { others = others + 1 } }
+    // the last one: what is open now comes back next time
+    if others == 0 and HW[k].private == 0 { hs_session() }
+    let l: [i64] = []
+    for t in HW[k].order { push(l, t) }
+    for t in l { hn_tabgone(t)  ho_leave(HT[t].page)  ho_drop(HT[t].next)  let e = ho_notab()  HT[t] = e }
+    ho_drop(HW[k].page)
+    HW[k].slot = -1
+    HW[k].page = -1
+    HW[k].tab = -1
+    wd_end(k)
+    let mut some = false
+    let mut hidden = false
+    for w in HW { if w.slot >= 0 { some = true  if w.private == 1 { hidden = true } } }
+    if HW[k].private == 1 and not hidden { hn_forget() }
+    if not some { HX[HX_END] = 1 }
+}
+
+// --- going somewhere ---------------------------------------------------------
+
+// way: 0 a new entry, 1 in place of this one, 2 again, 3 to an entry that is there already.
+@capabilities(all)
+fn ho_go(t: i64, url: str, way: i64) {
+    if way == 0 or way == 1 {
+        // the same page, another place of it
+        let p = HT[t].page
+        let cut = split(url, "#")
+        if p >= 0 and len(cut) > 1 { if HP[p].state == PGS_RUNS and not HP[p].inside and split(HP[p].url, "#")[0] == cut[0] { ho_text(p, PM_FRAGMENT, [], [url])  return } }
+    }
+    ho_ask(t, url, way, 0, [], "", "")
+}
+@capabilities(all)
+fn ho_load(t: i64, way: i64, goal: i64) {
+    let u = HT[t].steps[goal].url
+    ho_ask(t, u, way, goal, [], "", "")
+}
+@capabilities(all)
+fn ho_reload(t: i64, fresh: bool) {
+    if HT[t].at < 0 { return }
+    HT[t].iconof = ""
+    ho_ask(t, if HT[t].error != "" and HT[t].going != "" { HT[t].going } else { ho_url(t) }, 2, if fresh { 1 } else { 0 }, [], "", "")
+}
+// Asks for a page. body, type_: a form that is sent.
+@capabilities(all)
+fn ho_ask(t: i64, url: str, way: i64, goal: i64, body: [i64], type_: str, from: str) {
+    ho_stop(t, true)
+    HT[t].way = way
+    HT[t].goal = goal
+    HT[t].going = url
+    HT[t].busy = 1
+    HT[t].typed = ""
+    HW[HT[t].win].stale = true
+    let v = url_parse(url, "")
+    if not v.ok { ho_failed(t, url, "address")  return }
+    if v.scheme == "kryos" or v.scheme == "about" { ho_inside(t, url)  return }
+    if v.scheme == "file" { hn_file(t, url)  return }
+    if v.scheme == "view-source" { hn_page(t, url, body, type_, from)  return }
+    if v.scheme != "http" and v.scheme != "https" { ho_other(t, url)  return }
+    hn_page(t, url, body, type_, from)
+}
+// Addresses for other programs (mailto: and so on): only when the person clicked, only what Windows knows.
+@capabilities(all)
+fn ho_other(t: i64, url: str) {
+    HT[t].busy = 0
+    HT[t].going = ""
+    HW[HT[t].win].stale = true
+    let v = url_parse(url, "")
+    if v.scheme != "mailto" and v.scheme != "tel" { hu_note(HT[t].win, "This kind of address cannot be opened: " + v.scheme)  return }
+    hu_askother(HT[t].win, t, url)
+}
+// Stops what is on its way. quiet: another page follows.
+@capabilities(all)
+fn ho_stop(t: i64, quiet: bool) {
+    if HT[t].wish != 0 { hn_stop(HT[t].wish)  HT[t].wish = 0 }
+    if HT[t].next >= 0 { ho_drop(HT[t].next)  HT[t].next = -1 }
+    if not quiet and HT[t].page >= 0 { hn_stoppage(HT[t].page) }
+    HT[t].busy = 0
+    HT[t].going = ""
+    HW[HT[t].win].stale = true
+}
+// The page is here: a process gets it. The old one is seen until the new one has painted.
+@capabilities(all)
+fn ho_arrived(t: i64, mode: i64, url: str, type_: str, charset: str, body: i64, size: i64, referrer: str) {
+    let k = HT[t].win
+    let p = ho_take()
+    if p < 0 { HT[t].busy = 0  hu_note(k, "Windows cannot start another page. Close some tabs first.")  return }
+    let way = HT[t].way
+    let zoom = if mode == 0 { hs_zoom(url) } else { 100 }
+    if way != 3 or url != ho_url(t) { hb_fresh(t) }
+    HT[t].zoom = zoom
+    HP[p].kind = 0
+    HP[p].tab = t
+    HP[p].win = k
+    HP[p].private = HT[t].private
+    HP[p].scale = wd_get(k, WV_SCALE) * zoom / 100
+    // the history
+    let mut sx = -1
+    let mut sy = -1
+    let mut state: [i64] = []
+    let doc = ho_no()
+    if way == 0 or HT[t].at < 0 {
+        while len(HT[t].steps) > HT[t].at + 1 { pop(HT[t].steps) }
+        let s = ho_nostep()
+        push(HT[t].steps, s)
+        HT[t].at = len(HT[t].steps) - 1
+        // fifty are enough
+        if HT[t].at > 50 { ho_forgetstep(t) }
+    } elif way == 3 {
+        HT[t].at = min(HT[t].goal, len(HT[t].steps) - 1)
+        for x in HT[t].steps[HT[t].at].state { push(state, x) }
+        sx = HT[t].steps[HT[t].at].sx
+        sy = HT[t].steps[HT[t].at].sy
+    } elif way == 2 {
+        for x in HT[t].steps[HT[t].at].state { push(state, x) }
+        sx = HT[t].steps[HT[t].at].sx
+        sy = HT[t].steps[HT[t].at].sy
+    }
+    let old = HT[t].steps[HT[t].at].doc
+    HT[t].steps[HT[t].at].url = url
+    HT[t].steps[HT[t].at].doc = doc
+    if way == 1 { let none_: [i64] = []  HT[t].steps[HT[t].at].state = none_ }
+    // others of the same page as before belong to nobody now: going there loads them
+    HP[p].doc = doc
+    if HT[t].next >= 0 { ho_drop(HT[t].next) }
+    HT[t].next = p
+    HT[t].since = raw_ms()
+    HT[t].wish = 0
+    HT[t].going = ""
+    HT[t].error = ""
+    HT[t].title = ""
+    HT[t].found = 0
+    HT[t].find = ""
+    HT[t].waits = 0
+    HT[t].menu = ""
+    HT[t].icon = if mode == 0 { hs_iconof(url) } else { "" }
+    HT[t].iconof = ""
+    HT[t].secure = if starts_with(url, "https:") { 1 } elif mode != 0 { 2 } else { 0 }
+    HW[k].stale = true
+    ho_changed()
+    ho_begin(p, mode, url, type_, charset, body, size, referrer, len(HT[t].steps), HT[t].at, sx, sy, state)
+    if HT[t].page < 0 { ho_swap(t) }
+    if mode == 0 and HT[t].private == 0 and way != 3 { hs_visit(url, "") }
+}
+fn ho_forgetstep(t: i64) {
+    let l: [Step] = []
+    let mut i = 1
+    while i < len(HT[t].steps) { let s = HT[t].steps[i]  push(l, s)  i = i + 1 }
+    HT[t].steps = l
+    HT[t].at = HT[t].at - 1
+}
+// The new page takes the place of the old one.
+@capabilities(all)
+fn ho_swap(t: i64) {
+    let p = HT[t].next
+    if p < 0 { return }
+    let old = HT[t].page
+    HT[t].page = p
+    HT[t].next = -1
+    ho_leave(old)
+    let k = HT[t].win
+    if HW[k].tab == t {
+        if HW[k].grab == old { HW[k].grab = -1 }
+        HT[t].cursor = 0
+        HT[t].link = ""
+        ho_showcursor(k)
+        ho_fit(p)
+        ho_tellflags(p)
+        ho_dirty(k, HW[k].x, HW[k].y, HW[k].w, HW[k].h)
+        ho_mousehere(k)
+    }
+}
+// A page of our own.
+@capabilities(all)
+fn ho_inside(t: i64, url: str) {
+    let html = hi_page(t, url)
+    if html == "" and url != "about:blank" { ho_failed(t, url, "address")  return }
+    let b = wn_utf(html)
+    ho_arrived(t, if url == "about:blank" { 0 } else { 1 }, url, "text/html", "utf-8", b[0], b[1], "")
+    free_bytes(b[0], b[1] + 8)
+}
+// It did not work: a page of ours says why. The address stays.
+@capabilities(all)
+fn ho_failed(t: i64, url: str, why: str) {
+    let html = hi_error(url, why)
+    let b = wn_utf(html)
+    ho_arrived(t, 1, url, "text/html", "utf-8", b[0], b[1], "")
+    free_bytes(b[0], b[1] + 8)
+    HT[t].error = why
+    HT[t].going = url
+    HT[t].secure = 0
+}
+// d steps back (less than 0) or ahead.
+@capabilities(all)
+fn ho_walk(t: i64, d: i64) {
+    let z = HT[t].at + d
+    if z < 0 or z >= len(HT[t].steps) or d == 0 { return }
+    let p = HT[t].page
+    if p >= 0 {
+        if HP[p].state == PGS_RUNS and HT[t].steps[z].doc == HP[p].doc and HT[t].wish == 0 {
+            HT[t].at = z
+            let n = len(HT[t].steps[z].state)
+            let u: [i64] = [z, len(HT[t].steps), n]
+            for x in HT[t].steps[z].state { push(u, x) }
+            HP[p].url = HT[t].steps[z].url
+            ms_puttext(u, HT[t].steps[z].url)
+            ho_say(p, PM_MOVED, u)
+            if not HP[p].keep { ho_say(p, PM_SCROLL, [max(0, HT[t].steps[z].sx), max(0, HT[t].steps[z].sy), 1]) }
+            HW[HT[t].win].stale = true
+            ho_changed()
+            return
+        }
+    }
+    ho_load(t, 3, z)
+}
+
+// --- where things are --------------------------------------------------------
+
+// The page of a tab gets the size of its place in the window.
+@capabilities(all)
+fn ho_fit(p: i64) {
+    let k = HP[p].win
+    if k < 0 or HP[p].state != PGS_RUNS { return }
+    let w = if HP[p].kind == 1 { wd_get(k, WV_W) } else { HW[k].w }
+    let h = if HP[p].kind == 1 { wd_get(k, WV_H) } else { HW[k].h }
+    let s = if HP[p].kind == 1 { wd_get(k, WV_SCALE) } else { wd_get(k, WV_SCALE) * HT[HP[p].tab].zoom / 100 }
+    if w == HP[p].w and h == HP[p].h and s == HP[p].scale { return }
+    HP[p].scale = s
+    if w == HP[p].w and h == HP[p].h { ho_say(p, PM_ZOOM, [s])  return }
+    // what was painted last stays on the screen, the window has its own copy
+    let m = ho_canvas(p, w, h)
+    ho_say(p, PM_SIZE, [w, h, s, m])
+}
+// The bar has told where its parts are.
+@capabilities(all)
+fn ho_rects(k: i64, nums: [i64], names: [str]) {
+    let s = wd_get(k, WV_SCALE)
+    let r: [i64] = []
+    let mut i = 0
+    for n in nums { push(r, if (i % 5) == 4 { n } else { (n * s / 1000 + 32) / 64 })  i = i + 1 }
+    // what floated and is gone now shows the page again
+    ho_overdirty(k)
+    HW[k].rects = r
+    HW[k].names = names
+    HW[k].ready = true
+    ho_overdirty(k)
+    while true {
+        let mut j = 0
+        while j < len(WHOLES) { if WHOLES[j] == k { break }  j = j + 5 }
+        if j >= len(WHOLES) { break }
+        let mut q = j
+        while q + 5 < len(WHOLES) { WHOLES[q] = WHOLES[q + 5]  q = q + 1 }
+        let mut c = 0
+        while c < 5 { pop(WHOLES)  c = c + 1 }
+    }
+    wd_set(k, WV_BW, 0)
+    i = 0
+    while i < len(names) {
+        let q = i * 5
+        if names[i] == "page" { ho_place(k, r[q], r[q + 1], r[q + 2], r[q + 3]) }
+        elif names[i] == "title" { wd_set(k, WV_BARH, r[q + 1] + r[q + 3]) }
+        elif names[i] == "max" { wd_set(k, WV_BX, r[q])  wd_set(k, WV_BY, r[q + 1])  wd_set(k, WV_BW, r[q + 2])  wd_set(k, WV_BH, r[q + 3]) }
+        else { push(WHOLES, k)  push(WHOLES, r[q])  push(WHOLES, r[q + 1])  push(WHOLES, r[q + 2])  push(WHOLES, r[q + 3]) }
+        i = i + 1
+    }
+}
+@capabilities(all)
+fn ho_place(k: i64, x: i64, y: i64, w: i64, h: i64) {
+    let full = wd_get(k, WV_FULL) == 1
+    let ax = if full { 0 } else { x }
+    let ay = if full { 0 } else { y }
+    let aw = if full { wd_get(k, WV_W) } else { max(1, min(w, wd_get(k, WV_W) - x)) }
+    let ah = if full { wd_get(k, WV_H) } else { max(1, wd_get(k, WV_H) - y) }
+    if ax == HW[k].x and ay == HW[k].y and aw == HW[k].w and ah == HW[k].h { return }
+    HW[k].x = ax
+    HW[k].y = ay
+    HW[k].w = aw
+    HW[k].h = ah
+    let t = HW[k].tab
+    if t >= 0 { if HT[t].page >= 0 { ho_fit(HT[t].page) }  if HT[t].next >= 0 { ho_fit(HT[t].next) } }
+    ho_dirtyall(k)
+}
+// Name of the part of the bar at x, y, "" none.
+fn ho_part(k: i64, x: i64, y: i64, begin: str) -> str {
+    let mut i = len(HW[k].names) - 1
+    while i >= 0 {
+        let q = i * 5
+        if starts_with(HW[k].names[i], begin) and x >= HW[k].rects[q] and x < HW[k].rects[q] + HW[k].rects[q + 2] and y >= HW[k].rects[q + 1] and y < HW[k].rects[q + 1] + HW[k].rects[q + 3] { return HW[k].names[i] }
+        i = i - 1
+    }
+    return ""
+}
+// Does the bar have this place, or the page?
+fn ho_onbar(k: i64, x: i64, y: i64) -> bool {
+    let mut i = 0
+    while i < len(HW[k].names) {
+        let q = i * 5
+        if HW[k].rects[q + 4] == 1 and x >= HW[k].rects[q] and x < HW[k].rects[q] + HW[k].rects[q + 2] and y >= HW[k].rects[q + 1] and y < HW[k].rects[q + 1] + HW[k].rects[q + 3] { return true }
+        i = i + 1
+    }
+    return y < HW[k].y or x < HW[k].x or x >= HW[k].x + HW[k].w or y >= HW[k].y + HW[k].h
+}
+
+// --- the picture of a window -------------------------------------------------
+
+fn ho_dirty(k: i64, x: i64, y: i64, w: i64, h: i64) {
+    if w <= 0 or h <= 0 { return }
+    push(HW[k].dirty, x)
+    push(HW[k].dirty, y)
+    push(HW[k].dirty, x + w)
+    push(HW[k].dirty, y + h)
+}
+fn ho_dirtyall(k: i64) { ho_dirty(k, 0, 0, wd_get(k, WV_W), wd_get(k, WV_H)) }
+// How far the shadow of a floating part reaches.
+fn ho_shade(k: i64) -> i64 { return 28 * wd_get(k, WV_SCALE) / 1000 }
+fn ho_overdirty(k: i64) {
+    let s = ho_shade(k)
+    let mut i = 0
+    while i < len(HW[k].names) { let q = i * 5  if HW[k].rects[q + 4] == 1 { ho_dirty(k, HW[k].rects[q] - s, HW[k].rects[q + 1] - s, HW[k].rects[q + 2] + 2 * s, HW[k].rects[q + 3] + 2 * s) }  i = i + 1 }
+}
+@capabilities(all)
+fn ho_compose(k: i64) {
+    let d = HW[k].dirty
+    if len(d) == 0 { return }
+    let none_: [i64] = []
+    HW[k].dirty = none_
+    let mut x0 = wd_get(k, WV_W)
+    let mut y0 = wd_get(k, WV_H)
+    let mut x1 = 0
+    let mut y1 = 0
+    let mut i = 0
+    while i < len(d) { x0 = min(x0, d[i])  y0 = min(y0, d[i + 1])  x1 = max(x1, d[i + 2])  y1 = max(y1, d[i + 3])  i = i + 4 }
+    x0 = max(0, x0)
+    y0 = max(0, y0)
+    x1 = min(wd_get(k, WV_W), x1)
+    y1 = min(wd_get(k, WV_H), y1)
+    if x1 <= x0 or y1 <= y0 or wd_get(k, WV_MIN) == 1 { return }
+    // the page
+    let px = HW[k].x
+    let py = HW[k].y
+    let ax = max(x0, px)
+    let ay = max(y0, py)
+    let zx = min(x1, px + HW[k].w)
+    let zy = min(y1, py + HW[k].h)
+    let t = HW[k].tab
+    let p = if t < 0 { -1 } else { HT[t].page }
+    if zx > ax and zy > ay {
+        if p >= 0 and HP[max(p, 0)].pics > 0 {
+            wd_blit(k, HP[p].bmp, ax - px, ay - py, zx - ax, zy - ay, ax, ay, false)
+        } elif p < 0 or HP[max(p, 0)].pics == 0 and (HP[max(p, 0)].dw == 0) { wd_box(k, ax, ay, zx - ax, zy - ay, hu_blank(k)) }
+    }
+    // the bar around it
+    let b = HW[k].page
+    if b >= 0 { if HP[b].pics > 0 {
+        let full = wd_get(k, WV_FULL) == 1
+        if not full {
+            if y0 < py { wd_blit(k, HP[b].bmp, x0, y0, x1 - x0, min(y1, py) - y0, x0, y0, false) }
+            if y1 > py + HW[k].h { let q = max(y0, py + HW[k].h)  wd_blit(k, HP[b].bmp, x0, q, x1 - x0, y1 - q, x0, q, false) }
+            if x0 < px { wd_blit(k, HP[b].bmp, x0, ay, px - x0, zy - ay, x0, ay, false) }
+            if x1 > px + HW[k].w { let q = max(x0, px + HW[k].w)  wd_blit(k, HP[b].bmp, q, ay, x1 - q, zy - ay, q, ay, false) }
+        }
+        let s = ho_shade(k)
+        i = 0
+        while i < len(HW[k].names) {
+            let q = i * 5
+            i = i + 1
+            if HW[k].rects[q + 4] != 1 { continue }
+            let ox = max(x0, HW[k].rects[q] - s)
+            let oy = max(if full { y0 } else { max(y0, py) }, HW[k].rects[q + 1] - s)
+            let rx = min(x1, HW[k].rects[q] + HW[k].rects[q + 2] + s)
+            let ry = min(y1, HW[k].rects[q + 1] + HW[k].rects[q + 3] + s)
+            wd_blit(k, HP[b].bmp, ox, oy, rx - ox, ry - oy, ox, oy, true)
+        }
+    } elif y0 < py { wd_box(k, x0, y0, x1 - x0, min(y1, py) - y0, hu_back(HW[k].private)) } }
+    wd_show(k, x0, y0, x1 - x0, y1 - y0)
+}
+
+// --- what pages say ----------------------------------------------------------
+
+@capabilities(all)
+fn ho_hear(p: i64) {
+    let mut n = 0
+    let no = HP[p].no
+    while n < 400 {
+        if HP[p].no != no { return }
+        let m = wr_next(HR[p])
+        if m == 0 { break }
+        HP[p].heard = raw_ms()
+        ho_message(p, m)
+        ms_free(m)
+        n = n + 1
+    }
+    // more is there than fits into one go
+    if n == 400 { call1(wn_k("SetEvent"), HX[HX_WAKE]) }
+    if HP[p].no == no and HP[p].state != PGS_LEAVES and (HR[p][0].bad or not pr_alive(HP[p].proc)) { ho_died(p, "") }
+}
+// The process is gone although nobody wanted that.
+@capabilities(all)
+fn ho_died(p: i64, why: str) {
+    let t = HP[p].tab
+    let k = HP[p].win
+    let kind = HP[p].kind
+    let url = HP[p].url
+    let isnew = if t >= 0 { HT[t].next == p } else { false }
+    hs_log("page ended: code {pr_code(HP[p].proc)} " + why)
+    if p == HX[HX_SPARE] { HX[HX_SPARE] = -1  HX[HX_SPAREAT] = raw_ms() + 3000  ho_drop(p)  return }
+    if kind == 1 {
+        // the bar itself: a new one takes over, but not for ever
+        ho_drop(p)
+        HW[k].page = -1
+        HX[HX_KEY] = HX[HX_KEY] + 1
+        if hu_again(k) { return }
+        HX[HX_END] = 1
+        return
+    }
+    ho_drop(p)
+    if t < 0 { return }
+    if isnew { HT[t].next = -1 } else { HT[t].page = -1 }
+    if HW[k].grab == p { HW[k].grab = -1 }
+    HT[t].way = 2
+    HT[t].goal = 0
+    ho_failed(t, url, "crash")
+}
+@capabilities(all)
+fn ho_message(p: i64, m: i64) {
+    let kind = ms_kind(m)
+    let k = HP[p].win
+    let t = HP[p].tab
+    if kind == HM_QUEUE { ho_queue(p, m)  return }
+    if kind == HM_FONT { ho_font(p, ms_at(m, 0), ms_text(m, [1]))  return }
+    if kind == HM_READY { if ms_at(m, 0) != 1 { ho_died(p, "the lock did not close") }  return }
+    if kind == HM_LEFT { if HP[p].state == PGS_LEAVES { HP[p].left = 0 }  return }
+    if kind == HM_ENDED { let e = ms_text(m, [0])  hs_log("page stopped: " + e)  ho_died(p, e)  return }
+    if HP[p].state != PGS_RUNS or k < 0 { return }
+    if kind == HM_PICTURE {
+        HP[p].pics = HP[p].pics + 1
+        HP[p].dw = ms_at(m, 5)
+        HP[p].dh = ms_at(m, 6)
+        HP[p].sx = ms_at(m, 7)
+        HP[p].sy = ms_at(m, 8)
+        HP[p].canvas = ms_at(m, 9) & 16777215
+        let x = ms_at(m, 1)
+        let y = ms_at(m, 2)
+        let w = min(ms_at(m, 3), HP[p].w)
+        let h = min(ms_at(m, 4), HP[p].h)
+        if HP[p].kind == 1 { ho_dirty(k, x, y, w, h) }
+        else {
+            if HT[t].next == p { ho_swap(t) }
+            if HW[k].tab == t and HT[t].page == p {
+                if HP[p].pics == 1 { ho_dirty(k, HW[k].x, HW[k].y, HW[k].w, HW[k].h) } else { ho_dirty(k, HW[k].x + x, HW[k].y + y, w, h) }
+            }
+        }
+        // the window takes its copy before the page may paint again
+        ho_compose(k)
+        ho_say(p, PM_SHOWN, [ms_at(m, 0)])
+        return
+    }
+    if kind == HM_FOUND { HT[max(t, 0)].found = ms_at(m, 0)  HT[max(t, 0)].foundat = ms_at(m, 1)  if t >= 0 { hu_found(k, t) }  return }
+    if kind == HM_KEYBACK {
+        let no = ms_at(m, 0)
+        if contains(HKEYS, no) { let v = HKEYS[no]  map_delete(HKEYS, no)  hu_key(k, v & 65535, v >> 16, false) }
+        return
+    }
+    if kind == HM_PASTE { ho_paste(p, ms_at(m, 0) == 1)  return }
+    if kind == HM_CARET {
+        let s = HP[p].scale
+        let ox = if HP[p].kind == 1 { 0 } else { HW[k].x }
+        let oy = if HP[p].kind == 1 { 0 } else { HW[k].y }
+        if HP[p].kind == HW[k].focus and (HP[p].kind == 1 or HW[k].tab == t) { wd_caret(k, ox + ms_at(m, 0) * s / 64000, oy + ms_at(m, 1) * s / 64000, ms_at(m, 2) * s / 64000) }
+    }
+}
+@capabilities(all)
+fn ho_paste(p: i64, plain: bool) {
+    let c = wd_pasted(HP[p].win)
+    let l: [str] = []
+    let mut i = 0
+    while i + 1 < len(c) { if not plain or c[i] == "text/plain" { push(l, c[i])  push(l, c[i + 1]) }  i = i + 2 }
+    if len(l) > 0 { ho_text(p, PM_PASTE, [if plain { 1 } else { 0 }, len(l) / 2], l) }
+}
+// A font file of Windows for a process that cannot open files.
+@capabilities(all)
+fn ho_font(p: i64, no: i64, name: str) {
+    let mut at = -1
+    let bad = contains(name, "/") or contains(name, "\\") or contains(name, ":") or contains(name, "..") or len(name) > 100
+    let low = to_lower(name)
+    if not bad and (ends_with(low, ".ttf") or ends_with(low, ".ttc") or ends_with(low, ".otf")) {
+        if contains(HFONTS, name) { at = HFONTS[name] } else {
+            let f = ho_openfile("C:\\Windows\\Fonts\\" + name)
+            at = len(HFONTV)
+            push(HFONTV, f[0])
+            push(HFONTV, f[1])
+            HFONTS[name] = at
+        }
+    }
+    if at < 0 { ho_say(p, PM_FONT, [no, 0, 0])  return }
+    if HFONTV[at] == 0 { ho_say(p, PM_FONT, [no, 0, 0])  return }
+    // the page gets the right to read it and nothing else
+    let v = wn_zero(8)
+    raw_calln(wn_k("DuplicateHandle"), [0 - 1, HFONTV[at], HP[p].proc.process, v, 4, 0, 0])
+    let h = read_i64(v)
+    free_bytes(v, 8)
+    ho_say(p, PM_FONT, [no, h, HFONTV[at + 1]])
+}
+// A file as memory that can be read: handle, size; 0 when there is none.
+@capabilities(all)
+fn ho_openfile(path: str) -> [i64] {
+    let n = wn_wide(path)
+    let f = raw_calln(wn_k("CreateFileW"), [n, 2147483648, 1, 0, 3, 0, 0])
+    wn_drop(n, path)
+    if f == 0 or f == 0 - 1 { return [0, 0] }
+    let v = wn_zero(8)
+    call2(wn_k("GetFileSizeEx"), f, v)
+    let size = read_i64(v)
+    free_bytes(v, 8)
+    let m = if size > 0 and size < 1073741824 { raw_calln(wn_k("CreateFileMappingW"), [f, 0, 2, 0, 0, 0]) } else { 0 }
+    wn_close(f)
+    return if m == 0 { [0, 0] } else { [m, size] }
+}
+
+// Text from words of a message: n units from i.
+@capabilities(all)
+fn ho_units(m: i64, i: i64, n: i64) -> str {
+    if n <= 0 or i < 0 or i + n > ms_count(m) { return "" }
+    let u: [i64] = [n]
+    let mut j = 0
+    while j < n { push(u, ms_at(m, i + j))  j = j + 1 }
+    let q = ms_new(0, u, 0, 0)
+    let t = ms_text(q, [0])
+    ms_free(q)
+    return t
+}
+// A row of messages from w[WQ]: kind, how many words, the words.
+@capabilities(all)
+fn ho_queue(p: i64, m: i64) {
+    let n = ms_count(m)
+    let no = HP[p].no
+    let mut i = 0
+    while i + 2 <= n and HP[p].no == no {
+        let kind = ms_at(m, i)
+        let c = ms_at(m, i + 1)
+        if c < 0 or i + 2 + c > n { return }
+        ho_wish(p, m, kind, i + 2, c)
+        i = i + 2 + c
+    }
+}
+// One message: words i to i + n. a: how many numbers stand in front of the text.
+@capabilities(all)
+fn ho_wish(p: i64, m: i64, kind: i64, i: i64, n: i64) {
+    let k = HP[p].win
+    let t = HP[p].tab
+    let a = ms_at(m, i)
+    let b = ms_at(m, i + 1)
+    // a page that is being left may only save something
+    if HP[p].state == PGS_LEAVES { if kind == QM_FETCH { hn_fetch(p, m, i, n) } elif kind == QM_STORE { ho_store(p, m, i) } elif kind == QM_COOKIE { hn_setcookie(p, ho_units(m, i + 1, a)) }  return }
+    if HP[p].state != PGS_RUNS or k < 0 { return }
+    if HP[p].kind == 1 {
+        match kind {
+            2 => { if HX[HX_SEEN] == 0 { println("bar " + ho_units(m, i + 2, b)) } }
+            15 => { HP[p].typing = a == 1 }
+            26 => { hu_note(k, "This cannot be chosen here.") }
+            27 => { hu_menu(k, -1, a, b, ms_at(m, i + 2), ho_units(m, i + 4, ms_at(m, i + 3))) }
+            28 => { HW[k].over = a  let s = split(ho_units(m, i + 2, b) + "\n", "\n")  ho_showcursor(k)  hu_hint(k, s[1]) }
+            32 => { if HW[k].tab >= 0 { ho_focus(k, 0)  ho_say(HT[HW[k].tab].page, PM_TABIN, [a]) } }
+            31 => { ho_copy(p, m, i) }
+            33 => { ho_do(p, m, i, n) }
+            35 => {
+                let c = n - 1
+                // numbers, then the length of the names, then they
+                let mut q = 0
+                while q < c { if ms_at(m, i + q) == n - q - 1 and (q % 5) == 0 { break }  q = q + 5 }
+                let r: [i64] = []
+                let mut j = 0
+                while j < q { push(r, ms_at(m, i + j))  j = j + 1 }
+                let s = ho_units(m, i + q + 1, ms_at(m, i + q))
+                let l = if s == "" { [] } else { split(s, "\n") }
+                if len(l) * 5 == len(r) { ho_rects(k, r, l) }
+            }
+            _ => {}
+        }
+        return
+    }
+    if t < 0 { return }
+    match kind {
+        1 => { hn_load(p, a, b, ms_at(m, i + 2), ho_units(m, i + 4, ms_at(m, i + 3))) }
+        2 => { if HX[HX_SEEN] == 0 { println("console " + ho_units(m, i + 2, b)) } }
+        3 => {
+            let s = ho_units(m, i + 1, a)
+            HT[t].title = s
+            if HT[t].at >= 0 { HT[t].steps[HT[t].at].title = s }
+            if HT[t].private == 0 and not HP[p].inside { hs_title(HP[p].url, s) }
+            if HW[k].tab == t { wd_title(k, ho_name(t)) }
+            HW[k].stale = true
+            ho_changed()
+        }
+        4 => { ho_linkgo(p, t, ho_units(m, i + 2, b), a) }
+        5 => { hn_cancel(p, a) }
+        6 => { if a == 2 { if HT[t].page == p or HT[t].next == p { if HT[t].wish == 0 { HT[t].busy = 0 }  HW[k].stale = true  hn_icon(t, "") } } }
+        7 => { ho_walk(t, a) }
+        8 => {
+            // the page changed its own address: the origin stays, whatever it says
+            let c = b
+            let u = ho_units(m, i + 3 + c, ms_at(m, i + 2 + c))
+            let v = url_parse(u, "")
+            if not v.ok or url_origin(v) != HP[p].origin and HP[p].origin != "null" { return }
+            let st: [i64] = []
+            let mut j = 0
+            while j < c and j < 200000 { push(st, ms_at(m, i + 2 + j))  j = j + 1 }
+            if a == 0 {
+                while len(HT[t].steps) > HT[t].at + 1 { pop(HT[t].steps) }
+                let s = ho_nostep()
+                push(HT[t].steps, s)
+                HT[t].at = len(HT[t].steps) - 1
+                if HT[t].at > 50 { ho_forgetstep(t) }
+                HT[t].steps[HT[t].at].doc = HP[p].doc
+                HT[t].steps[HT[t].at].title = HT[t].title
+            }
+            HT[t].steps[HT[t].at].url = u
+            HT[t].steps[HT[t].at].state = st
+            if HP[p].url != u { HP[p].url = u  if HT[t].private == 0 and not HP[p].inside and a == 0 { hs_visit(u, HT[t].title) } }
+            HW[k].stale = true
+            ho_changed()
+        }
+        9 => { hn_setcookie(p, ho_units(m, i + 1, a)) }
+        10 => { hu_dialog(k, t, a, ho_units(m, i + 3, b), ho_units(m, i + 3 + b, ms_at(m, i + 2) - b)) }
+        11 => { ho_opened(t, ho_units(m, i + 2, b), a) }
+        12 => { if HT[t].owner >= 0 or len(HT[t].steps) < 2 { ho_closetab(t) } }
+        13 => { if HT[t].at >= 0 { HT[t].steps[HT[t].at].sx = a  HT[t].steps[HT[t].at].sy = b } }
+        14 => { wd_copy(k, ho_units(m, i + 1, a), "") }
+        15 => { HP[p].typing = a == 1 }
+        17 => { HP[p].keep = a == 1 }
+        18 => { ho_store(p, m, i) }
+        20 => { ho_cast(p, m, i, n) }
+        23 => { hn_fetch(p, m, i, n) }
+        24 => { hu_note(k, ho_units(m, i + 1, a)) }
+        25 => { ho_form(p, t, m, i) }
+        26 => { hu_pick(k, t, a, [b, ms_at(m, i + 2), ms_at(m, i + 3), ms_at(m, i + 4)], ms_at(m, i + 5), ho_units(m, i + 8, ms_at(m, i + 7))) }
+        27 => { hu_menu(k, t, a, b, ms_at(m, i + 2), ho_units(m, i + 4, ms_at(m, i + 3))) }
+        28 => {
+            HT[t].cursor = a
+            let s = split(ho_units(m, i + 2, b) + "\n", "\n")
+            HT[t].link = s[0]
+            HT[t].hint = s[1]
+            if HW[k].tab == t { ho_showcursor(k)  hu_pointed(k, t) }
+        }
+        29 => { ho_zoom(t, a) }
+        30 => { hn_save(p, m, i) }
+        31 => { ho_copy(p, m, i) }
+        32 => { ho_focus(k, 1)  hu_tabin(k, a) }
+        33 => { if HP[p].inside { ho_do(p, m, i, n) } }
+        34 => { hn_icon(t, ho_units(m, i + 1, a)) }
+        _ => {}
+    }
+}
+// A page or a link wants to go elsewhere in its own tab.
+@capabilities(all)
+fn ho_linkgo(p: i64, t: i64, url: str, how: i64) {
+    if not HP[p].inside and not hn_mayopen(url) { return }
+    let from = if HP[p].inside { "" } else { HP[p].url }
+    // going on while the page still loads takes its place
+    let way = if how == 2 { 2 } elif how == 1 or HT[t].page != p { 1 } else { 0 }
+    ho_ask(t, url, way, 0, [], "", from)
+}
+@capabilities(all)
+fn ho_opened(t: i64, url: str, how: i64) {
+    if not hn_mayopen(url) and url != "" { return }
+    let from = if HT[t].page >= 0 { if HP[HT[t].page].inside { "" } else { HP[HT[t].page].url } } else { "" }
+    if how == 2 { let k = ho_window(HT[t].private, [])  if k >= 0 { let n = ho_tab(k, -1)  ho_select(n)  ho_ask(n, url, 0, 0, [], "", from) }  return }
+    let k = HT[t].win
+    // next to the one it came from, behind those that came from there before
+    let mut at = ho_placeof(k, t) + 1
+    while at < len(HW[k].order) { if HT[HW[k].order[at]].owner != t { break }  at = at + 1 }
+    let n = ho_tab(k, at)
+    HT[n].owner = t
+    if how == 0 { ho_select(n) }
+    ho_ask(n, if url == "" { "about:blank" } else { url }, 0, 0, [], "", from)
+}
+@capabilities(all)
+fn ho_form(p: i64, t: i64, m: i64, i: i64) {
+    let size = ms_at(m, i)
+    let words = ms_at(m, i + 1)
+    let body = ho_packed(m, i + 2, words, size)
+    let s = split(ho_units(m, i + 3 + words, ms_at(m, i + 2 + words)), "\n")
+    if len(s) < 2 { return }
+    if not hn_mayopen(s[0]) { return }
+    let target = if len(s) > 2 { to_lower(s[2]) } else { "" }
+    let mut to = t
+    if target != "" and target != "_self" and target != "_top" and target != "_parent" {
+        to = ho_tab(HT[t].win, ho_placeof(HT[t].win, t) + 1)
+        HT[to].owner = t
+        ho_select(to)
+    }
+    ho_ask(to, s[0], 0, 0, body, s[1], HP[p].url)
+}
+// Bytes that came 8 to a word.
+@capabilities(all)
+fn ho_packed(m: i64, i: i64, words: i64, size: i64) -> [i64] {
+    let r: [i64] = []
+    if words < 0 or size < 0 or size > words * 8 or i + words > ms_count(m) { return r }
+    let mut k = 0
+    while k < size {
+        let x = ms_at(m, i + k / 8)
+        let mut j = 0
+        while j < 8 and k + j < size { push(r, x >> (j * 8) & 255)  j = j + 1 }
+        k = k + 8
+    }
+    return r
+}
+@capabilities(all)
+fn ho_copy(p: i64, m: i64, i: i64) {
+    let n = ms_at(m, i)
+    let mut at = i + 2 + n * 2
+    let mut q = 0
+    let mut plain = ""
+    let mut html = ""
+    while q < n and q < 50 {
+        let a = ms_at(m, i + 1 + q * 2)
+        let b = ms_at(m, i + 2 + q * 2)
+        let kind = ho_units(m, at, a)
+        let data = ho_units(m, at + a, b)
+        at = at + a + b
+        if kind == "text/plain" { plain = data } elif kind == "text/html" { html = data }
+        q = q + 1
+    }
+    wd_copy(HP[p].win, plain, html)
+}
+// localStorage and sessionStorage. Other pages of the same origin hear of it.
+@capabilities(all)
+fn ho_store(p: i64, m: i64, i: i64) {
+    let which = ms_at(m, i)
+    let what = ms_at(m, i + 1)
+    let n = ms_at(m, i + 2)
+    let name = ho_units(m, i + 3, n)
+    let v = ho_units(m, i + 4 + n, ms_at(m, i + 3 + n))
+    if HP[p].origin == "null" or HP[p].inside { return }
+    hs_put(p, which, what, name, v)
+    if which != 1 { return }
+    let mut q = 0
+    while q < len(HP) {
+        if q != p and HP[q].no != 0 and HP[q].state == PGS_RUNS and HP[q].origin == HP[p].origin and HP[q].private == HP[p].private { ho_text(q, PM_STORED, [what], [name, v]) }
+        q = q + 1
+    }
+}
+@capabilities(all)
+fn ho_cast(p: i64, m: i64, i: i64, n: i64) {
+    let u: [i64] = []
+    let mut j = 0
+    while j < n - 1 { push(u, ms_at(m, i + j))  j = j + 1 }
+    let mut q = 0
+    while q < len(HP) {
+        if q != p and HP[q].no != 0 and HP[q].state == PGS_RUNS and HP[q].origin == HP[p].origin and HP[q].origin != "null" and HP[q].private == HP[p].private { ho_say(q, PM_CAST, u) }
+        q = q + 1
+    }
+}
+@capabilities(all)
+fn ho_do(p: i64, m: i64, i: i64, n: i64) {
+    let l = split(ho_units(m, i + 8, ms_at(m, i + 7)), "\n")
+    if len(l) < 3 { return }
+    let mut v = l[2]
+    let mut j = 3
+    while j < len(l) { v = v + "\n" + l[j]  j = j + 1 }
+    let r = [ms_at(m, i + 3), ms_at(m, i + 4), ms_at(m, i + 5), ms_at(m, i + 6)]
+    hu_do(HP[p].win, HP[p].tab, ms_at(m, i), l[0], l[1], v, ms_at(m, i + 1), ms_at(m, i + 2), r)
+}
+@capabilities(all)
+fn ho_zoom(t: i64, way: i64) {
+    let steps = [25, 33, 50, 67, 75, 80, 90, 100, 110, 125, 150, 175, 200, 250, 300, 400, 500]
+    let z = HT[t].zoom
+    let mut n = z
+    if way == 0 { n = 100 }
+    elif way > 0 { let mut i = 0  while i < len(steps) { if steps[i] > z { n = steps[i]  break }  i = i + 1 } }
+    else { let mut i = len(steps) - 1  while i >= 0 { if steps[i] < z { n = steps[i]  break }  i = i - 1 } }
+    if n == z { return }
+    HT[t].zoom = n
+    let p = HT[t].page
+    if p >= 0 {
+        if not HP[p].inside and HT[t].private == 0 { hs_setzoom(HP[p].url, n) }
+        ho_fit(p)
+    }
+    hu_zoomed(HT[t].win, n)
+}
+
+// --- mouse and keys ----------------------------------------------------------
+
+@capabilities(all)
+fn ho_showcursor(k: i64) {
+    let t = HW[k].tab
+    let bar = if HW[k].grab >= 0 { HW[k].grab == HW[k].page } else { ho_onbar(k, HW[k].mx, HW[k].my) }
+    wd_cursor(k, if bar { HW[k].over } elif t >= 0 { HT[t].cursor } else { 0 })
+}
+@capabilities(all)
+fn ho_focus(k: i64, to: i64) {
+    if HW[k].focus == to { return }
+    HW[k].focus = to
+    ho_allflags()
+}
+// Which page gets what the mouse does.
+fn ho_under(k: i64, x: i64, y: i64) -> i64 {
+    if HW[k].grab >= 0 { return HW[k].grab }
+    if ho_onbar(k, x, y) { return HW[k].page }
+    let t = HW[k].tab
+    return if t < 0 { -1 } else { HT[t].page }
+}
+@capabilities(all)
+fn ho_tomouse(k: i64, p: i64, kind: i64, x: i64, y: i64, button: i64, mods: i64, count: i64) {
+    if p < 0 { return }
+    let s = HP[p].scale
+    let ax = if HP[p].kind == 1 { x } else { x - HW[k].x }
+    let ay = if HP[p].kind == 1 { y } else { y - HW[k].y }
+    ho_say(p, PM_MOUSE, [kind, ax * 64000 / s, ay * 64000 / s, button, wd_get(k, WV_BUTTONS), mods & 15, count])
+}
+// The page under the mouse is another one now, or moved: it hears where the mouse is.
+@capabilities(all)
+fn ho_mousehere(k: i64) {
+    if HW[k].mx < 0 { return }
+    let p = ho_under(k, HW[k].mx, HW[k].my)
+    ho_tomouse(k, p, 0, HW[k].mx, HW[k].my, 0, 0, 0)
+}
+@capabilities(all)
+fn ho_mouse(k: i64, kind: i64, x: i64, y: i64, button: i64, count: i64, mods: i64) {
+    let t = HW[k].tab
+    let p = ho_under(k, x, y)
+    // whoever had the mouse before hears that it is gone
+    if HW[k].mx >= 0 and HW[k].grab < 0 {
+        let q = ho_under(k, HW[k].mx, HW[k].my)
+        if q != p { ho_tomouse(k, q, 3, HW[k].mx, HW[k].my, 0, mods, 0) }
+    }
+    HW[k].mx = x
+    HW[k].my = y
+    if kind == 1 {
+        HX[HX_LAST] = raw_ms()
+        let bar = p == HW[k].page
+        if not bar { hu_outside(k) }
+        if HW[k].grab < 0 { HW[k].grab = p }
+        // back and forward on the mouse
+        if button == 3 or button == 4 { if t >= 0 { ho_walk(t, if button == 3 { -1 } else { 1 }) }  HW[k].grab = -1  return }
+        if hu_mousedown(k, x, y, button, count, mods) { HW[k].grab = -1  return }
+        ho_focus(k, if bar { 1 } else { 0 })
+    }
+    if hu_mousemove(k, kind, x, y, button) { if kind == 2 { HW[k].grab = -1 }  return }
+    ho_tomouse(k, p, kind, x, y, button, mods, count)
+    if kind == 2 and wd_get(k, WV_BUTTONS) == 0 { HW[k].grab = -1  ho_showcursor(k) }
+    if kind == 0 { ho_showcursor(k) }
+}
+@capabilities(all)
+fn ho_key(k: i64, up: bool, vk: i64, scan: i64, mods: i64, text: str) {
+    HX[HX_LAST] = raw_ms()
+    // some keys belong to the browser whatever the page thinks
+    if not up { if hu_key(k, vk, mods, true) { return } }
+    let t = HW[k].tab
+    let p = if HW[k].focus == 1 { HW[k].page } elif t >= 0 { HT[t].page } else { -1 }
+    if p < 0 { if not up { hu_key(k, vk, mods, false) }  return }
+    let no = HX[HX_KEY] + 1
+    HX[HX_KEY] = no
+    if not up { HKEYS[no] = vk & 65535 | mods << 16 }
+    // a page that hangs answers to none
+    if not up and contains(HKEYS, no - 200) { map_delete(HKEYS, no - 200) }
+    ho_text(p, PM_KEY, [if up { 1 } else { 0 }, vk, scan, mods, no], [text])
+}
+
+// --- what Windows says -------------------------------------------------------
+
+@capabilities(all)
+fn ho_events() {
+    let mut i = 0
+    while i < len(WEV) {
+        let k = WEV[i]
+        let kind = WEV[i + 1]
+        let a = WEV[i + 2]
+        let b = WEV[i + 3]
+        let c = WEV[i + 4]
+        let d = WEV[i + 5]
+        let e = WEV[i + 6]
+        let f = WEV[i + 7]
+        let s = wd_text(i)
+        i = i + WEV_SIZE
+        if k >= len(HW) { continue }
+        if HW[k].slot < 0 { continue }
+        let t = HW[k].tab
+        match kind {
+            1 => { ho_mouse(k, 0, a, b, 0, 0, c) }
+            2 => { ho_mouse(k, 1, a, b, c, d, e) }
+            3 => { ho_mouse(k, 2, a, b, c, d, e) }
+            4 => {
+                if HW[k].mx >= 0 and HW[k].grab < 0 { ho_tomouse(k, ho_under(k, HW[k].mx, HW[k].my), 3, HW[k].mx, HW[k].my, 0, 0, 0) }
+                if HW[k].grab < 0 { HW[k].mx = -1 }
+            }
+            5 => {
+                let p = ho_under(k, a, b)
+                if p >= 0 {
+                    let q = HP[p].scale
+                    let ax = if HP[p].kind == 1 { a } else { a - HW[k].x }
+                    let ay = if HP[p].kind == 1 { b } else { b - HW[k].y }
+                    if not hu_wheel(k, p, d) { ho_say(p, PM_WHEEL, [ax * 64000 / q, ay * 64000 / q, c * 100 / ho_zoomof(p), d * 100 / ho_zoomof(p), e & 15, f]) }
+                }
+            }
+            6 => { ho_key(k, a == 1, b, c, d, s) }
+            7 => { ho_typed(k, PM_TEXT, [], s) }
+            8 => { ho_typed(k, PM_COMPOSE, [a, b], s) }
+            9 => { ho_resized(k) }
+            10 => { if a == 0 { hu_outside(k) }  ho_allflags()  hu_front(k, a == 1) }
+            11 => { ho_closewindow(k) }
+            12 => { ho_resized(k) }
+            13 => { ho_look() }
+            14 => { ho_second(s) }
+            15 => { if t >= 0 { if a == 1 { ho_walk(t, -1) } elif a == 2 { ho_walk(t, 1) } elif a == 3 { ho_reload(t, false) } elif a == 4 { ho_stop(t, false) } elif a == 5 { hu_key(k, 76, 2, true) } elif a == 7 { ho_go(t, hs_home(), 0) } } }
+            16 => { hs_session()  hs_flush()  hn_end() }
+            17 => { ho_files(k, a, b, s) }
+            18 => { wd_change(k, 2) }
+            19 => { HW[k].mx = a  HW[k].my = b  ho_tomouse(k, HW[k].page, 0, a, b, 0, 0, 0) }
+            _ => {}
+        }
+    }
+    wd_clear()
+}
+fn ho_zoomof(p: i64) -> i64 { return if HP[p].kind == 1 or HP[p].tab < 0 { 100 } else { max(10, HT[HP[p].tab].zoom) } }
+@capabilities(all)
+fn ho_typed(k: i64, kind: i64, nums: [i64], s: str) {
+    let t = HW[k].tab
+    let p = if HW[k].focus == 1 { HW[k].page } elif t >= 0 { HT[t].page } else { -1 }
+    if p >= 0 { ho_text(p, kind, nums, [s]) }
+}
+@capabilities(all)
+fn ho_resized(k: i64) {
+    ho_allflags()
+    if wd_get(k, WV_MIN) == 1 { return }
+    // until the bar has answered, the page keeps its distance to the edges
+    let full = wd_get(k, WV_FULL) == 1
+    if full { ho_place(k, 0, 0, wd_get(k, WV_W), wd_get(k, WV_H)) } elif HW[k].ready { ho_place(k, HW[k].x, if HW[k].y == 0 { HU_TOP * wd_get(k, WV_SCALE) / 1000 } else { HW[k].y }, wd_get(k, WV_W) - HW[k].x, wd_get(k, WV_H) - HW[k].y) } else { ho_guess(k) }
+    if HW[k].page >= 0 { ho_fit(HW[k].page) }
+    hu_sized(k)
+    ho_dirtyall(k)
+    ho_changed()
+}
+// Dark or light, movement or none: Windows has other settings now.
+@capabilities(all)
+fn ho_look() {
+    let dark = if hs_get("look") == "dark" { true } elif hs_get("look") == "light" or HX[HX_SEEN] == 0 { false } else { wd_wantsdark() }
+    HX[HX_DARK] = if dark { 1 } else { 0 }
+    HX[HX_CALM] = if HX[HX_SEEN] == 1 and wd_calm() { 1 } else { 0 }
+    let mut k = 0
+    while k < len(HW) { if HW[k].slot >= 0 { wd_dark(k, dark or HW[k].private == 1)  ho_dirtyall(k) }  k = k + 1 }
+    ho_allflags()
+}
+// The program was started once more, with an address or without.
+@capabilities(all)
+fn ho_second(words: str) {
+    let mut k = 0
+    while k < len(HW) { if HW[k].slot >= 0 and HW[k].private == 0 { break }  k = k + 1 }
+    if k >= len(HW) { k = ho_window(0, [])  if k < 0 { return } }
+    if words == "" { let n = ho_window(0, [])  if n >= 0 { let t = ho_tab(n, -1)  ho_select(t)  ho_go(t, hs_newtab(), 0) }  return }
+    let t = ho_tab(k, -1)
+    ho_select(t)
+    ho_go(t, hu_address(words), 0)
+    wd_front(k)
+}
+@capabilities(all)
+fn ho_files(k: i64, x: i64, y: i64, s: str) {
+    let l = split(s, "\n")
+    let t = HW[k].tab
+    let mut i = 0
+    while i < len(l) and i < 20 {
+        let u = hn_fileurl(l[i])
+        if i == 0 and t >= 0 and not ho_onbar(k, x, y) { ho_go(t, u, 0) } else { let n = ho_tab(k, -1)  if i == 0 { ho_select(n) }  ho_go(n, u, 0) }
+        i = i + 1
+    }
+}
+
+// --- the loop ----------------------------------------------------------------
+
+// Everything that can be done now. Windows may call this while the person holds the frame of a window.
+@capabilities(all)
+fn ho_tick() {
+    if HX[HX_IN] == 1 { return }
+    HX[HX_IN] = 1
+    ho_events()
+    let mut p = 0
+    while p < len(HP) { if HP[p].no != 0 { ho_hear(p) }  p = p + 1 }
+    hn_answers()
+    let now = raw_ms()
+    p = 0
+    while p < len(HP) { if HP[p].no != 0 and HP[p].state == PGS_LEAVES and now >= HP[p].left { ho_drop(p) }  p = p + 1 }
+    let mut t = 0
+    while t < len(HT) {
+        // a page that takes long to paint is shown empty rather than not at all
+        if HT[t].no != 0 and HT[t].next >= 0 and now - HT[t].since > 1200 { ho_swap(t) }
+        t = t + 1
+    }
+    if HX[HX_SPARE] < 0 and now >= HX[HX_SPAREAT] and HX[HX_END] == 0 { HX[HX_SPARE] = ho_process()  HX[HX_SPAREAT] = now + 5000 }
+    if HX[HX_SAVE] != 0 and now >= HX[HX_SAVE] { HX[HX_SAVE] = 0  hs_session() }
+    hs_tick(now)
+    let mut k = 0
+    while k < len(HW) {
+        if HW[k].slot >= 0 { hu_refresh(k, now)  ho_compose(k) }
+        k = k + 1
+    }
+    HX[HX_IN] = 0
+}
+// How long nothing has to be done, ms.
+fn ho_rest() -> i64 {
+    let now = raw_ms()
+    let mut r = 1000
+    for q in HP { if q.no != 0 and q.state == PGS_LEAVES { r = min(r, max(0, q.left - now)) } }
+    for t in HT { if t.no != 0 and t.next >= 0 { r = min(r, max(1, t.since + 1201 - now)) } }
+    if HX[HX_SPARE] < 0 { r = min(r, max(1, HX[HX_SPAREAT] - now)) }
+    if HX[HX_SAVE] != 0 { r = min(r, max(1, HX[HX_SAVE] - now)) }
+    return min(r, hu_rest(now))
+}
+@capabilities(all)
+fn ho_loop() {
+    let seen = HX[HX_SEEN] == 1
+    while HX[HX_END] == 0 {
+        if seen { wd_pump() }
+        ho_tick()
+        if HX[HX_END] != 0 { break }
+        hu_later()
+        wd_wait(seen, hn_events(HX[HX_WAKE]), ho_rest())
+    }
+    ho_end()
+}
+@capabilities(all)
+fn ho_end() {
+    hs_flush()
+    let mut p = 0
+    while p < len(HP) { ho_drop(p)  p = p + 1 }
+    hn_end()
+}
+// Gets everything ready. program: the exe, folder: where the person's things are ("" nowhere), seen: windows on the screen.
+@capabilities(all)
+fn ho_ready(program: str, home: str, folder: str, seen: bool) {
+    while len(HX) < HX_SIZE { push(HX, 0) }
+    push(HS, home)
+    push(HS, folder)
+    push(HS, program)
+    HX[HX_SEEN] = if seen { 1 } else { 0 }
+    // files that belong to the program are named from its folder
+    let there = wn_wide(home)
+    call1(wn_k("SetCurrentDirectoryW"), there)
+    wn_drop(there, home)
+    HX[HX_WAKE] = pr_event(true)
+    HX[HX_SPARE] = -1
+    HX[HX_SPAREAT] = 0
+    let si = wn_zero(48)
+    call1(wn_k("GetSystemInfo"), si)
+    HX[HX_CORES] = max(1, read_i32(si + 32))
+    free_bytes(si, 48)
+    wd_begin(seen)
+    hs_begin(folder)
+    hn_begin(folder)
+    ho_look()
+    HX[HX_SPARE] = ho_process()
+}

@@ -4,7 +4,7 @@
 import json, pathlib, re, sys
 FILES = """dom html cssom cssom-view uievents pointerevents pointerlock touch-events url fetch xhr FileAPI encoding webcrypto hr-time
 performance-timeline user-timing resource-timing navigation-timing intersection-observer resize-observer selection-api console geometry
-SVG clipboard-apis websockets requestidlecallback css-transitions css-animations streams compression css-conditional css-font-loading
+SVG clipboard-apis input-events websockets requestidlecallback css-transitions css-animations streams compression css-conditional css-font-loading
 screen-orientation beacon fullscreen permissions storage input-device-capabilities svg-animations wai-aria css-pseudo css-cascade css-fonts css-animations-2
 css-transitions-2 web-animations referrer-policy network-information notifications scheduling-apis largest-contentful-paint layout-instability paint-timing
 event-timing longtasks webidl mathml-core css-counter-styles css-nesting css-contain css-shadow css-parts""".split()

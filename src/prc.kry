@@ -1,0 +1,559 @@
+// Page processes: how the browser starts one, how it locks itself, and how the two talk.
+// Every page runs in a process of its own that Windows itself has locked before a single byte
+// of the page reaches it: no files, no registry, no network, no other programs, no windows.
+//
+// Both sides talk through two rings of shared memory and two events. A message is a block:
+//   0 kind, 8 how many words, 16 how many bytes, 24 spare, 32 the words (8 bytes each), then the bytes
+// Whoever takes a message out frees it (ms_free). The browser believes nothing the page writes:
+// every number of the shared memory is checked against what is possible.
+use std::ffi::{open, sym, call1, call2, call3, call4, read_i16, read_i32, read_i64, write_i16, write_i32, write_i64}
+use raw
+
+let WR_OUT = 1048576        // bytes of the ring to the page
+let WR_IN = 4194304         // bytes of the ring to the browser
+let WR_HEAD = 64            // in front of each ring: 0 bytes written so far, 8 bytes read so far
+let WR_ALL = 5243008        // both
+let MS_HEAD = 32
+let MS_MOST = 1073741824    // no message is larger
+
+struct Wire {
+    base: i64,         // where the shared memory is
+    out: i64,          // our ring to the other side
+    outsize: i64,
+    into: i64,         // its ring to us
+    insize: i64,
+    tell: i64,         // event: the other side has something to do
+    wake: i64,         // event: we have
+    queue: [i64],      // blocks that wait for room: address, size, how much is gone
+    part: i64,         // the message that is coming in: its block, or 0
+    have: i64,         // how much of it is here
+    size: i64,
+    bad: bool,         // the other side wrote nonsense
+}
+struct Proc {
+    process: i64,
+    pid: i64,
+    job: i64,
+    map: i64,
+    wake: i64,         // the page's event
+}
+
+// --- text for Windows --------------------------------------------------------
+
+@capabilities(all)
+fn wn_wide(s: str) -> i64 {
+    let u = wn_units(s)
+    let p = alloc(len(u) * 2 + 8)
+    let mut i = 0
+    while i < len(u) { write_i16(p + i * 2, u[i])  i = i + 1 }
+    write_i16(p + i * 2, 0)
+    return p
+}
+@capabilities(all)
+fn wn_drop(p: i64, s: str) { free_bytes(p, len(wn_units(s)) * 2 + 8) }
+// The UTF-16 units of a text.
+fn wn_units(s: str) -> [i64] {
+    let u: [i64] = []
+    let n = len(s)
+    let mut i = 0
+    while i < n {
+        let c = byte_at(s, i) & 255
+        let more = if c < 128 { 0 } elif c < 224 { 1 } elif c < 240 { 2 } else { 3 }
+        let mut v = if more == 0 { c } else { c & (127 >> (more + 1)) }
+        let mut k = 1
+        while k <= more and i + k < n { v = v << 6 | byte_at(s, i + k) & 63  k = k + 1 }
+        if v < 65536 { push(u, v) } else { push(u, 55296 + ((v - 65536) >> 10))  push(u, 56320 + ((v - 65536) & 1023)) }
+        i = i + more + 1
+    }
+    return u
+}
+// n units at p, or up to the first 0 when n is -1. Lone halves of a pair become U+FFFD.
+@capabilities(all)
+fn wn_text(p: i64, n: i64) -> str {
+    let r: [str] = []
+    let mut i = 0
+    while i < n or n < 0 {
+        let c = read_i16(p + i * 2) & 65535
+        if c == 0 and n < 0 { break }
+        i = i + 1
+        if c >= 55296 and c < 56320 {
+            let d = if i < n or n < 0 { read_i16(p + i * 2) & 65535 } else { 0 }
+            if d >= 56320 and d < 57344 { push(r, char_from(65536 + ((c - 55296) << 10) + (d - 56320)))  i = i + 1  continue }
+        }
+        push(r, if c >= 55296 and c < 57344 or c == 0 { char_from(65533) } else { char_from(c) })
+    }
+    return join(r, "")
+}
+@capabilities(all)
+fn wn_k(name: str) -> i64 { return sym(open("kernel32.dll"), name) }
+@capabilities(all)
+fn wn_a(name: str) -> i64 { return sym(open("advapi32.dll"), name) }
+@capabilities(all)
+fn wn_zero(n: i64) -> i64 {
+    let p = alloc(n)
+    let mut i = 0
+    while i + 8 <= n { write_i64(p + i, 0)  i = i + 8 }
+    while i < n { ptr_set_byte(p, i, 0)  i = i + 1 }
+    return p
+}
+@capabilities(all)
+fn wn_copy(to: i64, from: i64, n: i64) { if n > 0 { call3(wn_k("RtlMoveMemory"), to, from, n) } }
+// Where the numbers of a list are in memory. Only good until the list grows.
+@capabilities(all)
+fn wn_list(l: [i64]) -> i64 { return read_i64(arr_to_ptr(l) + 32) }
+@capabilities(all)
+fn wn_close(x: i64) { if x != 0 { call1(wn_k("CloseHandle"), x) } }
+@capabilities(all)
+fn wn_error() -> i64 { return raw_calln(wn_k("GetLastError"), []) & 4294967295 }
+
+// --- messages ----------------------------------------------------------------
+
+@capabilities(all)
+fn ms_new(kind: i64, words: [i64], bytes: i64, nbytes: i64) -> i64 {
+    let n = len(words)
+    let m = alloc(MS_HEAD + n * 8 + nbytes + 8)
+    write_i64(m, kind)
+    write_i64(m + 8, n)
+    write_i64(m + 16, nbytes)
+    write_i64(m + 24, 0)
+    if n > 0 { wn_copy(m + MS_HEAD, wn_list(words), n * 8) }
+    wn_copy(m + MS_HEAD + n * 8, bytes, nbytes)
+    return m
+}
+@capabilities(all)
+fn ms_kind(m: i64) -> i64 { return read_i64(m) }
+@capabilities(all)
+fn ms_count(m: i64) -> i64 { return read_i64(m + 8) }
+// Word i, 0 when there are not that many.
+@capabilities(all)
+fn ms_at(m: i64, i: i64) -> i64 { return if i < 0 or i >= read_i64(m + 8) { 0 } else { read_i64(m + MS_HEAD + i * 8) } }
+@capabilities(all)
+fn ms_words(m: i64) -> [i64] {
+    let n = read_i64(m + 8)
+    let r: [i64] = []
+    let mut i = 0
+    while i < n { push(r, read_i64(m + MS_HEAD + i * 8))  i = i + 1 }
+    return r
+}
+@capabilities(all)
+fn ms_size(m: i64) -> i64 { return read_i64(m + 16) }
+@capabilities(all)
+fn ms_data(m: i64) -> i64 { return m + MS_HEAD + read_i64(m + 8) * 8 }
+@capabilities(all)
+fn ms_bytes(m: i64) -> [i64] { return wn_bytes(ms_data(m), ms_size(m)) }
+@capabilities(all)
+fn wn_bytes(p: i64, n: i64) -> [i64] {
+    let r: [i64] = []
+    let mut i = 0
+    while i + 8 <= n {
+        let v = read_i64(p + i)
+        push(r, v & 255)
+        push(r, v >> 8 & 255)
+        push(r, v >> 16 & 255)
+        push(r, v >> 24 & 255)
+        push(r, v >> 32 & 255)
+        push(r, v >> 40 & 255)
+        push(r, v >> 48 & 255)
+        push(r, v >> 56 & 255)
+        i = i + 8
+    }
+    while i < n { push(r, ptr_byte_at(p, i) & 255)  i = i + 1 }
+    return r
+}
+@capabilities(all)
+fn ms_free(m: i64) { free_bytes(m, MS_HEAD + read_i64(m + 8) * 8 + read_i64(m + 16) + 8) }
+// Texts inside messages: length, then UTF-16 units.
+fn ms_puttext(u: [i64], s: str) {
+    let t = wn_units(s)
+    push(u, len(t))
+    for c in t { push(u, c) }
+}
+// The text at place at[0], which moves on.
+@capabilities(all)
+fn ms_text(m: i64, at: [i64]) -> str {
+    let n = ms_at(m, at[0])
+    let from = at[0] + 1
+    if n < 0 or from + n > ms_count(m) { at[0] = ms_count(m)  return "" }
+    let r: [str] = []
+    let mut i = 0
+    while i < n {
+        let c = ms_at(m, from + i) & 65535
+        i = i + 1
+        if c >= 55296 and c < 56320 and i < n {
+            let d = ms_at(m, from + i) & 65535
+            if d >= 56320 and d < 57344 { push(r, char_from(65536 + ((c - 55296) << 10) + (d - 56320)))  i = i + 1  continue }
+        }
+        push(r, if c >= 55296 and c < 57344 or c == 0 { char_from(65533) } else { char_from(c) })
+    }
+    at[0] = from + n
+    return join(r, "")
+}
+
+// --- the wire ----------------------------------------------------------------
+
+// here: this is the page.
+@capabilities(all)
+fn wr_new(base: i64, tell: i64, wake: i64, here: bool) -> [Wire] {
+    let a = base
+    let b = base + WR_HEAD + WR_OUT
+    return [Wire { base: base, out: if here { b } else { a }, outsize: if here { WR_IN } else { WR_OUT }, into: if here { a } else { b }, insize: if here { WR_OUT } else { WR_IN },
+        tell: tell, wake: wake, queue: [], part: 0, have: 0, size: 0, bad: false }]
+}
+@capabilities(all)
+fn wr_tell(w: [Wire]) { call1(wn_k("SetEvent"), w[0].tell) }
+// Puts a message in the row. It goes out as soon as there is room (wr_pump).
+@capabilities(all)
+fn wr_send(w: [Wire], m: i64) {
+    if w[0].bad { ms_free(m)  return }
+    push(w[0].queue, m)
+    push(w[0].queue, MS_HEAD + ms_count(m) * 8 + ms_size(m))
+    push(w[0].queue, 0)
+    wr_pump(w)
+}
+@capabilities(all)
+fn wr_say(w: [Wire], kind: i64, words: [i64]) { wr_send(w, ms_new(kind, words, 0, 0)) }
+// Bytes that still wait for room.
+fn wr_waiting(w: [Wire]) -> i64 {
+    let mut n = 0
+    let mut i = 0
+    while i < len(w[0].queue) { n = n + w[0].queue[i + 1] - w[0].queue[i + 2]  i = i + 3 }
+    return n
+}
+// Moves what waits into the ring as far as there is room. true: all of it is gone.
+@capabilities(all)
+fn wr_pump(w: [Wire]) -> bool {
+    let r = w[0].out
+    let size = w[0].outsize
+    let mut done = 0
+    let mut moved = false
+    while done < len(w[0].queue) {
+        let m = w[0].queue[done]
+        let all = w[0].queue[done + 1]
+        let mut gone = w[0].queue[done + 2]
+        let wrote = read_i64(r)
+        let used = wrote - read_i64(r + 8)
+        if used < 0 or used > size { w[0].bad = true  break }
+        let mut n = size - used
+        if n > all - gone { n = all - gone }
+        if n > 0 {
+            let at = wrote % size
+            let first = if n > size - at { size - at } else { n }
+            wn_copy(r + WR_HEAD + at, m + gone, first)
+            wn_copy(r + WR_HEAD, m + gone + first, n - first)
+            write_i64(r, wrote + n)
+            gone = gone + n
+            w[0].queue[done + 2] = gone
+            moved = true
+        }
+        if gone < all { break }
+        ms_free(m)
+        done = done + 3
+    }
+    if done > 0 { wr_drop(w, done) }
+    if moved { wr_tell(w) }
+    return len(w[0].queue) == 0
+}
+fn wr_drop(w: [Wire], n: i64) {
+    let q: [i64] = []
+    let mut i = n
+    while i < len(w[0].queue) { push(q, w[0].queue[i])  i = i + 1 }
+    w[0].queue = q
+}
+// Takes n bytes out of the ring of the other side to p; as many as there are. How many.
+@capabilities(all)
+fn wr_take(w: [Wire], p: i64, n: i64) -> i64 {
+    let r = w[0].into
+    let size = w[0].insize
+    let read = read_i64(r + 8)
+    let there = read_i64(r) - read
+    if there < 0 or there > size or read < 0 { w[0].bad = true  return 0 }
+    let k = if n > there { there } else { n }
+    if k <= 0 { return 0 }
+    let at = read % size
+    let first = if k > size - at { size - at } else { k }
+    wn_copy(p, r + WR_HEAD + at, first)
+    wn_copy(p + first, r + WR_HEAD, k - first)
+    write_i64(r + 8, read + k)
+    return k
+}
+@capabilities(all)
+fn wr_there(w: [Wire]) -> i64 {
+    let n = read_i64(w[0].into) - read_i64(w[0].into + 8)
+    if n < 0 or n > w[0].insize { w[0].bad = true  return 0 }
+    return n
+}
+// The next message, or 0 when there is no whole one yet. Never waits.
+@capabilities(all)
+fn wr_next(w: [Wire]) -> i64 {
+    if w[0].bad { return 0 }
+    if len(w[0].queue) > 0 { wr_pump(w) }
+    if w[0].part == 0 {
+        if wr_there(w) < MS_HEAD { return 0 }
+        let head = alloc(MS_HEAD)
+        wr_take(w, head, MS_HEAD)
+        let words = read_i64(head + 8)
+        let bytes = read_i64(head + 16)
+        if words < 0 or bytes < 0 or words > MS_MOST / 8 or bytes > MS_MOST { w[0].bad = true  free_bytes(head, MS_HEAD)  return 0 }
+        let size = MS_HEAD + words * 8 + bytes
+        let m = alloc(size + 8)
+        wn_copy(m, head, MS_HEAD)
+        free_bytes(head, MS_HEAD)
+        w[0].part = m
+        w[0].have = MS_HEAD
+        w[0].size = size
+    }
+    let mut got = false
+    while w[0].have < w[0].size {
+        let k = wr_take(w, w[0].part + w[0].have, w[0].size - w[0].have)
+        if k == 0 { break }
+        w[0].have = w[0].have + k
+        got = true
+    }
+    // somebody may be waiting for the room
+    if got { wr_tell(w) }
+    if w[0].have < w[0].size { return 0 }
+    let m = w[0].part
+    w[0].part = 0
+    return m
+}
+// Waits until the other side does something, at most ms (-1: for ever).
+@capabilities(all)
+fn wr_wait(w: [Wire], ms: i64) { call2(wn_k("WaitForSingleObject"), w[0].wake, if ms < 0 { 4294967295 } else { ms }) }
+// The page may wait until all it said is on its way.
+@capabilities(all)
+fn wr_flush(w: [Wire]) { while not wr_pump(w) and not w[0].bad { wr_wait(w, 1000) } }
+@capabilities(all)
+fn wr_end(w: [Wire]) {
+    let mut i = 0
+    while i < len(w[0].queue) { ms_free(w[0].queue[i])  i = i + 3 }
+    w[0].queue = []
+    if w[0].part != 0 { free_bytes(w[0].part, w[0].size + 8)  w[0].part = 0 }
+    w[0].bad = true
+    call1(wn_k("UnmapViewOfFile"), w[0].base)
+}
+
+// --- starting one ------------------------------------------------------------
+
+@capabilities(all)
+fn pr_event(inherit: bool) -> i64 {
+    let sa = pr_attributes(inherit)
+    let e = call4(wn_k("CreateEventW"), sa, 0, 0, 0)
+    free_bytes(sa, 24)
+    return e
+}
+@capabilities(all)
+fn pr_attributes(inherit: bool) -> i64 {
+    let sa = wn_zero(24)
+    write_i32(sa, 24)
+    if inherit { write_i32(sa + 16, 1) }
+    return sa
+}
+// Shared memory of n bytes, gone when nobody has it open any more.
+@capabilities(all)
+fn pr_memory(n: i64, inherit: bool) -> i64 {
+    let sa = pr_attributes(inherit)
+    let m = raw_calln(wn_k("CreateFileMappingW"), [0 - 1, sa, 4, n >> 32, n & 4294967295, 0])
+    free_bytes(sa, 24)
+    return m
+}
+@capabilities(all)
+fn pr_view(map: i64) -> i64 { return raw_calln(wn_k("MapViewOfFile"), [map, 6, 0, 0, 0]) }
+// What a token says about itself: a block, its size in front (16 bytes).
+@capabilities(all)
+fn pr_info(token: i64, what: i64) -> i64 {
+    let n = wn_zero(8)
+    raw_calln(wn_a("GetTokenInformation"), [token, what, 0, 0, n])
+    let size = read_i32(n) & 4294967295
+    let p = wn_zero(size + 24)
+    write_i64(p, size)
+    raw_calln(wn_a("GetTokenInformation"), [token, what, p + 16, size, n])
+    free_bytes(n, 8)
+    return p
+}
+// A copy of our own token that can do less. tight: everything it says about the person only counts
+// against it, and nothing in Windows is open to it. Else: the same rights as before, for the first
+// moments of the process, while Windows loads its parts.
+@capabilities(all)
+fn pr_token(mine: i64, tight: bool) -> i64 {
+    let user = pr_info(mine, 1)
+    let groups = pr_info(mine, 2)
+    let n = read_i32(groups + 16)
+    let list = wn_zero((n + 2) * 16)
+    write_i64(list, read_i64(user + 16))
+    let mut k = 1
+    let mut i = 0
+    while i < n {
+        let at = groups + 24 + i * 16
+        // the mark of trust among the groups is none
+        if (read_i32(at + 8) & 32) == 0 { write_i64(list + k * 16, read_i64(at))  k = k + 1 }
+        i = i + 1
+    }
+    let out = wn_zero(8)
+    let nobody = wn_zero(16)
+    ptr_set_byte(nobody, 0, 1)
+    ptr_set_byte(nobody, 1, 1)
+    let only = wn_zero(16)
+    write_i64(only, nobody)
+    if tight { raw_calln(wn_a("CreateRestrictedToken"), [mine, 1, k, list, 0, 0, 1, only, out]) }
+    else { raw_calln(wn_a("CreateRestrictedToken"), [mine, 0, 0, 0, 0, 0, k, list, out]) }
+    let t = read_i64(out)
+    free_bytes(only, 16)
+    free_bytes(nobody, 16)
+    free_bytes(out, 8)
+    free_bytes(list, (n + 2) * 16)
+    free_bytes(groups, read_i64(groups) + 24)
+    free_bytes(user, read_i64(user) + 24)
+    return t
+}
+// Starts `program words` as a locked process that shares the memory `map` and the handles given.
+// out: for what it prints (tests), 0 none. free: without the lock (tests). process 0: it did not work.
+@capabilities(all)
+fn pr_start(program: str, words: str, map: i64, handles: [i64], wake: i64, out: i64, free: bool) -> Proc {
+    let failed = Proc { process: 0, pid: 0, job: 0, map: 0, wake: 0 }
+    let p8 = wn_zero(8)
+    call3(wn_a("OpenProcessToken"), 0 - 1, 983551, p8)
+    let mine = read_i64(p8)
+    if mine == 0 { free_bytes(p8, 8)  return failed }
+    let tight = if free { 0 } else { pr_token(mine, true) }
+    let first = if free { 0 } else { pr_token(mine, false) }
+    let mut start = 0
+    if not free {
+        // the first thread borrows the wider one until the process locks itself
+        raw_calln(wn_a("DuplicateTokenEx"), [first, 33554432, 0, 2, 2, p8])
+        start = read_i64(p8)
+        wn_close(first)
+        if tight == 0 or start == 0 { free_bytes(p8, 8)  return failed }
+    }
+    wn_close(mine)
+
+    // all of it dies with the browser, and it cannot start anything
+    let job = call2(wn_k("CreateJobObjectW"), 0, 0)
+    let lim = wn_zero(144)
+    write_i32(lim + 16, 8192 | 1024 | (if free { 0 } else { 8 | 512 }))
+    write_i32(lim + 40, 1)
+    write_i64(lim + 120, 8589934592)
+    call4(wn_k("SetInformationJobObject"), job, 9, lim, 144)
+    free_bytes(lim, 144)
+    if not free {
+        let ui = wn_zero(8)
+        write_i32(ui, 255)
+        call4(wn_k("SetInformationJobObject"), job, 4, ui, 4)
+        free_bytes(ui, 8)
+    }
+
+    let size = wn_zero(8)
+    call4(wn_k("InitializeProcThreadAttributeList"), 0, 4, 0, size)
+    let asize = read_i64(size)
+    let al = wn_zero(asize)
+    call4(wn_k("InitializeProcThreadAttributeList"), al, if free { 2 } else { 4 }, 0, size)
+    free_bytes(size, 8)
+    let hl: [i64] = []
+    for x in handles { if x != 0 { push(hl, x) } }
+    if out != 0 { push(hl, out) }
+    let hn = len(hl)
+    let hp = alloc(hn * 8 + 8)
+    wn_copy(hp, wn_list(hl), hn * 8)
+    raw_calln(wn_k("UpdateProcThreadAttribute"), [al, 0, 131074, hp, hn * 8, 0, 0])
+    let jp = wn_zero(8)
+    write_i64(jp, job)
+    raw_calln(wn_k("UpdateProcThreadAttribute"), [al, 0, 131085, jp, 8, 0, 0])
+    let mp = wn_zero(8)
+    let cp = wn_zero(8)
+    if not free {
+        // no windows of any kind, no code made while running, only parts of Windows itself, nothing from
+        // elsewhere, places in memory by chance, wrong handles end it
+        write_i64(mp, 1 | 1 << 8 | 1 << 12 | 1 << 16 | 1 << 20 | 1 << 24 | 1 << 28 | 1 << 32 | 1 << 36 | 1 << 44 | 1 << 48 | 1 << 52 | 1 << 56 | 1 << 60)
+        raw_calln(wn_k("UpdateProcThreadAttribute"), [al, 0, 131079, mp, 8, 0, 0])
+        write_i32(cp, 1)
+        raw_calln(wn_k("UpdateProcThreadAttribute"), [al, 0, 131086, cp, 4, 0, 0])
+    }
+    let si = wn_zero(112)
+    write_i32(si, 112)
+    if out != 0 { write_i32(si + 60, 256)  write_i64(si + 88, out)  write_i64(si + 96, out) }
+    write_i64(si + 104, al)
+    let pi = wn_zero(24)
+    let exe = wn_wide(program)
+    let line = "\"" + program + "\" " + words
+    let cl = wn_wide(line)
+    let home = wn_wide("C:\\Windows\\System32")
+    // suspended, wide environment, more start information, no console
+    let flags = 4 | 1024 | 524288 | 8
+    let ok = if free { raw_calln(wn_k("CreateProcessW"), [exe, cl, 0, 0, 1, flags, 0, 0, si, pi]) }
+        else { raw_calln(wn_a("CreateProcessAsUserW"), [tight, exe, cl, 0, 0, 1, flags, 0, home, si, pi]) }
+    let why = wn_error()
+    let process = read_i64(pi)
+    let thread = read_i64(pi + 8)
+    let pid = read_i32(pi + 16) & 4294967295
+    call1(wn_k("DeleteProcThreadAttributeList"), al)
+    free_bytes(al, asize)
+    free_bytes(hp, hn * 8 + 8)
+    free_bytes(jp, 8)
+    free_bytes(mp, 8)
+    free_bytes(cp, 8)
+    free_bytes(si, 112)
+    free_bytes(pi, 24)
+    wn_drop(exe, program)
+    wn_drop(cl, line)
+    wn_drop(home, "C:\\Windows\\System32")
+    wn_close(tight)
+    if (ok & 4294967295) == 0 { wn_close(start)  wn_close(job)  free_bytes(p8, 8)  return Proc { process: 0, pid: why, job: 0, map: 0, wake: 0 } }
+    if not free {
+        write_i64(p8, thread)
+        if (call2(wn_a("SetThreadToken"), p8, start) & 4294967295) == 0 { call2(wn_k("TerminateProcess"), process, 1) }
+        wn_close(start)
+    }
+    free_bytes(p8, 8)
+    call1(wn_k("ResumeThread"), thread)
+    wn_close(thread)
+    return Proc { process: process, pid: pid, job: job, map: map, wake: wake }
+}
+@capabilities(all)
+fn pr_alive(p: Proc) -> bool { return p.process != 0 and (call2(wn_k("WaitForSingleObject"), p.process, 0) & 4294967295) == 258 }
+@capabilities(all)
+fn pr_code(p: Proc) -> i64 {
+    let v = wn_zero(8)
+    call2(wn_k("GetExitCodeProcess"), p.process, v)
+    let r = read_i32(v) & 4294967295
+    free_bytes(v, 8)
+    return r
+}
+@capabilities(all)
+fn pr_kill(p: Proc) { if p.process != 0 { call2(wn_k("TerminateProcess"), p.process, 9)  wn_close(p.process)  wn_close(p.job)  wn_close(p.map)  wn_close(p.wake) } }
+// Gives a handle of ours to the process: its number over there, 0 when that fails.
+@capabilities(all)
+fn pr_give(p: Proc, x: i64) -> i64 {
+    let v = wn_zero(8)
+    raw_calln(wn_k("DuplicateHandle"), [0 - 1, x, p.process, v, 0, 0, 2])
+    let r = read_i64(v)
+    free_bytes(v, 8)
+    return r
+}
+
+// --- the page's side ---------------------------------------------------------
+
+// Locks this process for good. Everything it needs from files must be loaded before. true: it is locked.
+@capabilities(all)
+fn pr_lock() -> bool {
+    // what gets ready at its first use must do so now
+    net_random(8)
+    raw_us()
+    let p8 = wn_zero(8)
+    call3(wn_a("OpenProcessToken"), 0 - 1, 136, p8)
+    let t = read_i64(p8)
+    if t == 0 { free_bytes(p8, 8)  return false }
+    // the lowest level of trust Windows has: S-1-16-0
+    let sid = wn_zero(16)
+    ptr_set_byte(sid, 0, 1)
+    ptr_set_byte(sid, 1, 1)
+    ptr_set_byte(sid, 7, 16)
+    let label = wn_zero(16)
+    write_i64(label, sid)
+    write_i32(label + 8, 32)
+    let low = call4(wn_a("SetTokenInformation"), t, 25, label, 28) & 4294967295
+    free_bytes(label, 16)
+    free_bytes(sid, 16)
+    wn_close(t)
+    free_bytes(p8, 8)
+    let back = raw_calln(wn_a("RevertToSelf"), []) & 4294967295
+    return low != 0 and back != 0
+}

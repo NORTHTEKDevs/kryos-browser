@@ -1,0 +1,1562 @@
+// The web platform for scripts: changing text as a person does. Fields, editable parts of the page,
+// execCommand, undo, copy and paste. The keys that lead here are in bkey.kry. Prefix ed_.
+// Everything works on the running window. A place in the page is a node and how far in it.
+use js
+use jsk
+use jval
+use jprop
+use jrun
+use jworld
+use jbase
+use jnum
+use jrealm
+use juni
+use dom
+use style
+use la
+use laquery
+use cshost
+use field
+use bweb
+use btab
+use bnode
+use bevent
+use bwatch
+use bload
+use bpage
+use bstyle
+use bwin
+use bhtml
+use bform
+use bframe
+use bview
+use bmouse
+use bxfer
+use raw
+use bcmd
+use bkey
+
+let PG_EDIT = 92       // of all windows: a block of ED_WORDS
+let PG_UNDO = 103      // list block: what was done in this window, a list block for each step
+let PG_UNDOAT = 104    // number * 8: how many of them are done (the others were taken back)
+let ED_GOAL = 1        // going up and down: number * 8, where on the line the caret wants to be
+let ED_GNODE = 2       // and the place that is true for
+let ED_GAT = 3
+let ED_LOG = 4         // the step being written, or 0
+let ED_PENDING = 5     // list block: formats for what is typed next: number * 8, value
+let ED_PARA = 6        // number * 8: what Enter makes: 0 div, 1 p, 2 br
+let ED_CSS = 7         // 8: styleWithCSS
+let ED_EVENT = 8       // the event the ranges below belong to
+let ED_RANGES = 9
+let ED_COMP = 10       // composing text: node or field, from, to (numbers * 8)
+let ED_CFROM = 11
+let ED_CTO = 12
+let ED_KEYWIN = 13     // block of the window that has the keyboard (bkey.kry)
+let ED_NEWWORD = 14    // 8: the next letter begins another step
+let ED_CTEXT = 15      // the text before composing began
+
+// a step
+let US_GROUP = 0       // number * 8: 0 stands alone, 1 typing, 2 deleting back, 3 deleting ahead
+let US_WHO = 1         // field or editable element
+let US_BEFORE = 2      // what was picked: node, place, node, place
+let US_AFTER = 6
+let US_OPS = 10        // then five words each: UO_... * 8 and four values
+let UO_TEXT = 1        // text node, from, old, new
+let UO_IN = 2          // node, parent, before
+let UO_OUT = 3
+let UO_ATTR = 4        // element, name, old, new
+let UO_FIELD = 5       // field, from, old, new
+let QM_COPY = 31       // for the clipboard: how many, then length of the kind and of the data of each; text: all of it in a row
+
+fn ed_st(h: [i64]) -> i64 {
+    let v = bl_pg(h, PG_EDIT)
+    if v != 0 { return v >> 3 }
+    let b = j_alloc(h, ED_SIZE, T_VALS)
+    bl_put(h, PG_EDIT, j_ref(b))
+    return b
+}
+
+// --- letters and words -------------------------------------------------------
+
+fn ed_cp(h: [i64], f: i64, i: i64, n: i64) -> i64 {
+    let c = js_get(h, f, i)
+    if c >= 0xD800 and c < 0xDC00 and i + 1 < n { let d = js_get(h, f, i + 1)  if d >= 0xDC00 and d < 0xE000 { return ((c - 0xD800) << 10) + (d - 0xDC00) + 65536 } }
+    return c
+}
+// The end of what looks like one letter and starts at `at`.
+fn ed_right(h: [i64], v: i64, at: i64) -> i64 {
+    let n = js_len(h, v)
+    if at >= n { return n }
+    let f = js_flat(h, v)
+    let c = ed_cp(h, f, at, n)
+    let mut i = at + (if c > 65535 { 2 } else { 1 })
+    if i >= n { return n }
+    if c == 13 { return if js_get(h, f, i) == 10 { i + 1 } else { i } }
+    if c < 0x300 and js_get(h, f, i) < 0x300 { return i }
+    // Other CR LF Control Extend ZWJ RI Prepend SpacingMark L V T LV LVT Extended_Pictographic
+    let first = uni_grapheme_class(h, c)
+    if first >= 1 and first <= 3 { return i }
+    let mut last = first
+    let mut flags = 1
+    let mut picture = first == 14
+    while i < n {
+        let d = ed_cp(h, f, i, n)
+        let k = uni_grapheme_class(h, d)
+        let mut on = k == 4 or k == 5 or k == 8 or last == 7 and (k == 0 or k > 3)
+        if last == 5 and k == 14 and picture { on = true }
+        if last == 6 and k == 6 and flags == 1 { on = true  flags = 2 }
+        if last == 9 and (k == 9 or k == 10 or k == 12 or k == 13) or (last == 12 or last == 10) and (k == 10 or k == 11) or (last == 13 or last == 11) and k == 11 { on = true }
+        if not on { return i }
+        if k == 14 { picture = true }
+        if k != 4 or last != 14 { last = k } else { last = 14 }
+        i = i + (if d > 65535 { 2 } else { 1 })
+    }
+    return n
+}
+fn ed_left(h: [i64], v: i64, at: i64) -> i64 {
+    if at <= 1 { return 0 }
+    let f = js_flat(h, v)
+    let c = js_get(h, f, at - 1)
+    if c < 0x300 and not (c == 10 and js_get(h, f, at - 2) == 13) { return at - 1 }
+    let mut i = max(0, at - 60)
+    if i > 0 { let d = js_get(h, f, i)  if d >= 0xDC00 and d < 0xE000 { i = i - 1 } }
+    while true {
+        let k = ed_right(h, v, i)
+        if k >= at { return i }
+        i = k
+    }
+    return 0
+}
+fn ed_wordright(h: [i64], v: i64, at: i64) -> i64 {
+    let n = js_len(h, v)
+    if at >= n { return n }
+    let f = js_flat(h, v)
+    let k = mo_sort(js_get(h, f, at))
+    if k == 2 { return at + 1 }
+    let mut i = at
+    if k != 0 { while i < n and mo_wordy(h, f, i, n) == k { i = i + 1 } }
+    while i < n and mo_sort(js_get(h, f, i)) == 0 { i = i + 1 }
+    return max(i, at + 1)
+}
+fn ed_wordleft(h: [i64], v: i64, at: i64) -> i64 {
+    if at <= 0 { return 0 }
+    let n = js_len(h, v)
+    let f = js_flat(h, v)
+    let mut i = at
+    while i > 0 and mo_sort(js_get(h, f, i - 1)) == 0 { i = i - 1 }
+    if i == 0 { return 0 }
+    let k = mo_sort(js_get(h, f, i - 1))
+    if k == 2 { return if i == at { i - 1 } else { i } }
+    while i > 0 and mo_wordy(h, f, i - 1, n) == k { i = i - 1 }
+    return i
+}
+
+// --- telling the page --------------------------------------------------------
+
+fn ed_event(h: [i64], w: World, kind: i64, can: bool, type_: str, data: i64, dt: i64, r: [i64]) -> i64 {
+    let v = be_new(h, w, IF_InputEvent, kind, true, can)
+    j_hold(h, v * 8 + 1)
+    let s = ed_st(h)
+    h[v + EV_COMPOSED] = TRUE
+    h[v + EF_UIEvent_view] = h[H_THIS]
+    h[v + EF_InputEvent_data] = if data == 0 { NULL } else { data }
+    h[v + EF_InputEvent_inputType] = js_text(h, type_)
+    h[v + EF_InputEvent_dataTransfer] = if dt == 0 { NULL } else { dt }
+    h[v + EF_InputEvent_isComposing] = j_bool(h[s + ED_COMP] != 0)
+    h[s + ED_EVENT] = 0
+    if len(r) == 4 {
+        let a = ja_new(h, 1)
+        j_hold(h, a * 8 + 1)
+        let q = bx_new(h, IF_StaticRange, RA_WORDS)
+        h[q + RA_SN] = r[0] * 8 + 1
+        h[q + RA_SO] = j_int(r[1])
+        h[q + RA_EN] = r[2] * 8 + 1
+        h[q + RA_EO] = j_int(r[3])
+        ja_push(h, a, q * 8 + 1)
+        h[s + ED_RANGES] = a * 8 + 1
+        h[s + ED_EVENT] = v * 8 + 1
+    }
+    return v
+}
+//web InputEvent.getTargetRanges
+fn b_targetranges(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let s = ed_st(h)
+    if h[s + ED_EVENT] == h[at - 5] and h[s + ED_RANGES] != 0 { return h[s + ED_RANGES] }
+    return ja_new(h, 0) * 8 + 1
+}
+// May this be done? r: what it will be done to, or empty.
+fn ed_ask(h: [i64], w: World, e: i64, type_: str, data: i64, dt: i64, r: [i64]) -> bool {
+    if not be_wanted(h, h[K_beforeinput]) { return true }
+    let v = ed_event(h, w, h[K_beforeinput], not starts_with(type_, "insertComposition"), type_, data, dt, r)
+    let go = be_send(h, w, v, e)
+    let s = ed_st(h)
+    h[s + ED_EVENT] = 0
+    h[s + ED_RANGES] = 0
+    return go
+}
+fn ed_told(h: [i64], w: World, e: i64, type_: str, data: i64, dt: i64) {
+    if not be_wanted(h, h[K_input]) { return }
+    let none_: [i64] = []
+    let v = ed_event(h, w, h[K_input], false, type_, data, dt, none_)
+    let r = be_send(h, w, v, e)
+}
+
+// --- steps that can be taken back --------------------------------------------
+
+fn ed_isfield(h: [i64], e: i64) -> bool { return if dm_iselement(h, e) { bf_istext(h, e) } else { false } }
+fn ed_picked(h: [i64], w: World, who: i64) -> [i64] {
+    if ed_isfield(h, who) { return [who * 8 + 1, bf_sel(h, who, FM_FROM) * 8, who * 8 + 1, bf_sel(h, who, FM_TO) * 8] }
+    let s = ed_sel(h)
+    return if len(s) == 0 { [0, 0, 0, 0] } else { [s[0] * 8 + 1, s[1] * 8, s[2] * 8 + 1, s[3] * 8] }
+}
+fn ed_open(h: [i64], w: World, who: i64, group: i64) {
+    let p = ed_picked(h, w, who)
+    let mut l = jl_new(h, 24)
+    l = jl_push(h, l, group * 8)
+    l = jl_push(h, l, who * 8 + 1)
+    let mut i = 0
+    while i < 8 { l = jl_push(h, l, if i < 4 { p[i] } else { 0 })  i = i + 1 }
+    h[ed_st(h) + ED_LOG] = j_ref(l)
+}
+fn ed_shut(h: [i64], w: World) {
+    let s = ed_st(h)
+    let l = h[s + ED_LOG] >> 3
+    h[s + ED_LOG] = 0
+    let fresh = h[s + ED_NEWWORD] != 0
+    h[s + ED_NEWWORD] = 0
+    if l == 0 { return }
+    let n = jl_len(h, l)
+    if n <= US_OPS { return }
+    let who = h[l + 2 + US_WHO] >> 3
+    let p = ed_picked(h, w, who)
+    let mut i = 0
+    while i < 4 { h[l + 2 + US_AFTER + i] = p[i]  i = i + 1 }
+    let mut u = bl_list(h, PG_UNDO)
+    let at = bl_pg(h, PG_UNDOAT) >> 3
+    if jl_len(h, u) > at { bl_cut(h, u, at, jl_len(h, u) - at) }
+    if at > 0 and h[l + 2 + US_GROUP] != 0 and not fresh {
+        let last = h[u + 1 + at] >> 3
+        let mut same = h[last + 2 + US_GROUP] == h[l + 2 + US_GROUP] and h[last + 2 + US_WHO] == h[l + 2 + US_WHO]
+        i = 0
+        while i < 4 and same { same = h[last + 2 + US_AFTER + i] == h[l + 2 + US_BEFORE + i]  i = i + 1 }
+        if same {
+            i = 0
+            while i < 4 { h[last + 2 + US_AFTER + i] = p[i]  i = i + 1 }
+            let mut m = last
+            i = US_OPS
+            while i < n { m = jl_push(h, m, h[l + 2 + i])  i = i + 1 }
+            h[u + 1 + at] = j_ref(m)
+            return
+        }
+    }
+    u = jl_push(h, u, j_ref(l))
+    if jl_len(h, u) > 400 { bl_cut(h, u, 0, 100) }
+    bl_put(h, PG_UNDO, j_ref(u))
+    bl_put(h, PG_UNDOAT, jl_len(h, u) * 8)
+}
+fn ed_forget(h: [i64]) { bl_put(h, PG_UNDO, 0)  bl_put(h, PG_UNDOAT, 0) }
+fn ed_op(h: [i64], kind: i64, a: i64, b: i64, c: i64, d: i64) {
+    let s = ed_st(h)
+    let mut l = h[s + ED_LOG] >> 3
+    if l == 0 { return }
+    l = jl_push(h, l, kind * 8)
+    l = jl_push(h, l, a)
+    l = jl_push(h, l, b)
+    l = jl_push(h, l, c)
+    l = jl_push(h, l, d)
+    h[s + ED_LOG] = j_ref(l)
+}
+// The only ways the page is changed here.
+fn ed_data(h: [i64], w: World, n: i64, from: i64, count: i64, t: i64) {
+    let v = h[n + DN_DATA]
+    let c = min(count, js_len(h, v) - from)
+    if c <= 0 and js_len(h, t) == 0 { return }
+    let old = js_part(h, v, from, from + max(0, c))
+    ed_op(h, UO_TEXT, n * 8 + 1, from * 8, old, t)
+    bn_setdata(h, w, n, from, max(0, c), t)
+}
+fn ed_out(h: [i64], w: World, c: i64) {
+    let p = dm_parent(h, c)
+    if p == 0 { return }
+    j_hold(h, c * 8 + 1)
+    ed_op(h, UO_OUT, c * 8 + 1, p * 8 + 1, h[c + DN_NEXT], 0)
+    bn_out(h, w, c, false)
+}
+fn ed_in(h: [i64], w: World, p: i64, c: i64, before: i64) {
+    if dm_parent(h, c) != 0 { ed_out(h, w, c) }
+    j_hold(h, c * 8 + 1)
+    ed_op(h, UO_IN, c * 8 + 1, p * 8 + 1, if before == 0 { 0 } else { before * 8 + 1 }, 0)
+    bn_put(h, w, p, c, before)
+}
+fn ed_attr(h: [i64], w: World, e: i64, name: i64, v: i64) {
+    ed_op(h, UO_ATTR, e * 8 + 1, name, dm_attr(h, e, name), v)
+    if v == 0 { bh_delattr(h, w, e, name) } else { bh_setattr(h, w, e, name, v) }
+}
+fn ed_make(h: [i64], w: World, near: i64, name: i64) -> i64 { let e = bm_make(h, dm_doc(h, near), name)  j_hold(h, e * 8 + 1)  return e }
+
+// Does one of them again, or takes it back. False: the page is not as it was.
+fn ed_redo(h: [i64], w: World, l: i64, i: i64, back: bool) -> bool {
+    let k = h[l + 2 + i] >> 3
+    let a = h[l + 3 + i] >> 3
+    let b = h[l + 4 + i]
+    let c = h[l + 5 + i]
+    let d = h[l + 6 + i]
+    if k == UO_TEXT or k == UO_FIELD {
+        let is = if back { d } else { c }
+        let to = if back { c } else { d }
+        let v = if k == UO_TEXT { h[a + DN_DATA] } else { fd_typed(h, a) }
+        let from = b >> 3
+        let n = js_len(h, is)
+        if from + n > js_len(h, v) { return false }
+        let now = js_part(h, v, from, from + n)
+        if not js_same(h, now, is) { return false }
+        if k == UO_TEXT { bn_setdata(h, w, a, from, n, to)  return true }
+        let left = js_part(h, v, 0, from)
+        let right = js_part(h, v, from + n, js_len(h, v))
+        ed_fieldset(h, w, a, js_join(h, js_join(h, left, to), right))
+        return true
+    }
+    if k == UO_ATTR { let to = if back { c } else { d }  if to == 0 { bh_delattr(h, w, a, b) } else { bh_setattr(h, w, a, b, to) }  return true }
+    if (k == UO_IN) == back { if h[a + DN_PARENT] != b { return false }  bn_out(h, w, a, false)  return true }
+    if h[a + DN_PARENT] != 0 { return false }
+    if c != 0 { if h[(c >> 3) + DN_PARENT] != b { return false } }
+    bn_put(h, w, b >> 3, a, c >> 3)
+    return true
+}
+fn ed_canundo(h: [i64], again: bool) -> bool { let at = bl_pg(h, PG_UNDOAT) >> 3  return if again { at < bl_count(h, PG_UNDO) } else { at > 0 } }
+fn ed_undo(h: [i64], w: World, again: bool) -> bool {
+    if not ed_canundo(h, again) { return false }
+    let at = bl_pg(h, PG_UNDOAT) >> 3
+    let u = bl_pg(h, PG_UNDO) >> 3
+    let l = h[u + 2 + (if again { at } else { at - 1 })] >> 3
+    j_hold(h, j_ref(l))
+    let who = h[l + 2 + US_WHO] >> 3
+    if not dm_bit(h, who, DB_IN) or h[who + DN_DOC] != h[H_DOC] { ed_forget(h)  return false }
+    let t = if again { "historyRedo" } else { "historyUndo" }
+    let none_: [i64] = []
+    if not ed_ask(h, w, who, t, 0, 0, none_) { return true }
+    if bl_pg(h, PG_UNDO) >> 3 != u or bl_pg(h, PG_UNDOAT) >> 3 != at { return true }
+    let n = jl_len(h, l)
+    let mut i = if again { US_OPS } else { n - 5 }
+    let mut good = true
+    while i >= US_OPS and i < n and good { good = ed_redo(h, w, l, i, not again)  i = i + (if again { 5 } else { -5 }) }
+    if not good { ed_forget(h)  return true }
+    bl_put(h, PG_UNDOAT, (if again { at + 1 } else { at - 1 }) * 8)
+    let p = l + 2 + (if again { US_AFTER } else { US_BEFORE })
+    if h[p] != 0 {
+        if ed_isfield(h, who) {
+            if bl_pg(h, PG_FOCUS) != who * 8 + 1 { if bm_canfocus(h, w, who) { bm_setfocus(h, w, who) } }
+            ed_setsel(h, w, who, h[p + 1] >> 3, h[p + 3] >> 3, 0)
+            mo_showcaret(h, w, who)
+        } elif ed_there(h, h[p] >> 3, h[p + 1] >> 3) and ed_there(h, h[p + 2] >> 3, h[p + 3] >> 3) {
+            bz_set(h, w, bz_of(h, h[H_DOC] >> 3), h[p] >> 3, h[p + 1] >> 3, h[p + 2] >> 3, h[p + 3] >> 3)
+            ed_show(h, w)
+        }
+    }
+    ed_told(h, w, who, t, 0, 0)
+    return true
+}
+fn ed_there(h: [i64], n: i64, at: i64) -> bool { return n != 0 and dm_bit(h, n, DB_IN) and h[n + DN_DOC] == h[H_DOC] and at <= br_nodes(h, n) }
+
+// --- fields ------------------------------------------------------------------
+
+fn ed_canwrite(h: [i64], e: i64) -> bool { return ed_isfield(h, e) and not bf_isoff(h, e) and not dm_hasattr(h, e, h[K_readonly]) }
+// Picks letters a to z of a field; back: the caret is at a.
+fn ed_setsel(h: [i64], w: World, e: i64, a0: i64, z0: i64, dir: i64) {
+    let b = fd_need(h, e)
+    let n = js_len(h, fd_typed(h, e))
+    let z = min(n, z0)
+    let a = min(a0, z)
+    if h[b + FM_FROM] == a * 8 and h[b + FM_TO] == z * 8 and h[b + FM_DIR] == dir * 8 { return }
+    h[b + FM_FROM] = a * 8
+    h[b + FM_TO] = z * 8
+    h[b + FM_DIR] = dir * 8
+    dm_touch(h, e)
+    if a != z { bl_task(h, TK_FIRE, h[K_select], e * 8 + 1, 8) }
+    if be_wanted(h, h[K_selectionchange]) { bl_task(h, TK_FIRE, h[K_selectionchange], e * 8 + 1, 8) }
+}
+// The text the person sees in field e is v from now on.
+fn ed_fieldset(h: [i64], w: World, e: i64, v: i64) {
+    let k = fd_kind(h, e)
+    let c = fd_clean(h, e, k, v)
+    let b = fd_need(h, e)
+    let same = js_same(h, c, v)
+    h[b + FM_VALUE] = c
+    h[b + FM_RAW] = if same { 0 } else { v }
+    let bad = k == FT_NUMBER and js_len(h, c) == 0 and js_len(h, v) > 0
+    h[b + FM_BITS] = ((h[b + FM_BITS] | ((FB_DIRTY | FB_TYPED) * 8)) & ~(FB_BAD * 8)) | (if bad { FB_BAD * 8 } else { 0 })
+    bf_changed(h, w, e)
+}
+// Text as it can go into field e of kind k.
+fn ed_fits(h: [i64], k: i64, t: i64) -> i64 {
+    if k == FT_AREA { return fd_lines(h, t) }
+    let v = fd_lines(h, t)
+    let n = js_len(h, v)
+    let f = js_flat(h, v)
+    let u: [i64] = []
+    let mut odd = false
+    let mut end = n
+    while end > 0 and js_get(h, f, end - 1) == 10 { end = end - 1  odd = true }
+    let mut i = 0
+    while i < end {
+        let c = js_get(h, f, i)
+        if k == FT_NUMBER and not (c >= 48 and c <= 57 or c == 43 or c == 45 or c == 46 or c == 101 or c == 69) { odd = true } elif c == 10 { odd = true  push(u, 32) } else { push(u, c) }
+        i = i + 1
+    }
+    return if odd { js_from(h, u, 0, len(u)) } else { v }
+}
+// The person puts t in the place of letters a to z of field e. False: nothing happened.
+fn ed_fieldput(h: [i64], w: World, e: i64, a0: i64, z0: i64, t0: i64, type_: str, group: i64) -> bool {
+    if not ed_canwrite(h, e) { return false }
+    let k = fd_kind(h, e)
+    let sp = h[H_SP]
+    j_hold(h, t0)
+    let mut v = fd_typed(h, e)
+    j_hold(h, v)
+    let mut a = min(a0, js_len(h, v))
+    let mut z = max(a, min(z0, js_len(h, v)))
+    let mut t = ed_fits(h, k, t0)
+    let most = fd_maxlength(h, e, k)
+    if most >= 0 {
+        let room = max(0, most - (js_len(h, v) - (z - a)))
+        if js_len(h, t) > room {
+            let mut cut = 0
+            while cut < room { let q = ed_right(h, t, cut)  if q > room { break }  cut = q }
+            t = js_part(h, t, 0, cut)
+        }
+    }
+    j_hold(h, t)
+    let adds = starts_with(type_, "insert")
+    if (a == z or adds) and js_len(h, t) == 0 and not (adds and a != z) { h[H_SP] = sp  return false }
+    let none_: [i64] = []
+    let data = if adds and type_ != "insertLineBreak" { t } else { 0 }
+    if not ed_ask(h, w, e, type_, data, 0, none_) or not dm_bit(h, e, DB_IN) or not ed_canwrite(h, e) { h[H_SP] = sp  return true }
+    let now = fd_typed(h, e)
+    if not js_same(h, now, v) { v = now  a = bf_sel(h, e, FM_FROM)  z = bf_sel(h, e, FM_TO) }
+    let left = js_part(h, v, 0, a)
+    let old = js_part(h, v, a, z)
+    let right = js_part(h, v, z, js_len(h, v))
+    ed_open(h, w, e, group)
+    ed_op(h, UO_FIELD, e * 8 + 1, a * 8, old, t)
+    let head = js_join(h, left, t)
+    ed_fieldset(h, w, e, js_join(h, head, right))
+    let b = fd_need(h, e)
+    h[b + FM_FROM] = (a + js_len(h, t)) * 8
+    h[b + FM_TO] = h[b + FM_FROM]
+    h[b + FM_DIR] = 0
+    dm_touch(h, e)
+    ed_shut(h, w)
+    ed_told(h, w, e, type_, data, 0)
+    if dm_bit(h, e, DB_IN) { mo_showcaret(h, w, e) }
+    h[H_SP] = sp
+    return true
+}
+// What typing does to what is picked in a field.
+fn ed_fieldtype(h: [i64], w: World, e: i64, t: i64, type_: str) -> bool {
+    let c = if js_len(h, t) > 0 { js_get(h, js_flat(h, t), 0) } else { 0 }
+    ed_wordstart(h, c)
+    return ed_fieldput(h, w, e, bf_sel(h, e, FM_FROM), bf_sel(h, e, FM_TO), t, type_, if type_ == "insertText" { 1 } else { 0 })
+}
+// A letter after a space begins another step.
+fn ed_wordstart(h: [i64], c: i64) {
+    let u = bl_pg(h, PG_UNDO) >> 3
+    let at = bl_pg(h, PG_UNDOAT) >> 3
+    if u == 0 or at == 0 { return }
+    let l = h[u + 1 + at] >> 3
+    let v = h[l + 1 + jl_len(h, l)]
+    if h[l + 2 + US_GROUP] != 8 or not j_isstr(v) { return }
+    let n = js_len(h, v)
+    if n == 0 { return }
+    let d = js_get(h, js_flat(h, v), n - 1)
+    if (d == 32 or d == 160 or d == 10) and c != 32 and c != 160 { h[ed_st(h) + ED_NEWWORD] = 8 }
+}
+// Deletes in a field: way -1 back, 1 ahead; unit 0 letter, 1 word, 2 line.
+fn ed_fielddelete(h: [i64], w: World, e: i64, way: i64, unit: i64) -> bool {
+    let a = bf_sel(h, e, FM_FROM)
+    let z = bf_sel(h, e, FM_TO)
+    let nothing = h[H_BASE]
+    if a != z { return ed_fieldput(h, w, e, a, z, nothing, if way < 0 { "deleteContentBackward" } else { "deleteContentForward" }, 0) }
+    let v = fd_typed(h, e)
+    let secret = fd_kind(h, e) == FT_PASSWORD
+    let to = if unit == 2 or unit == 1 and secret { let r = mo_textline(h, v, a)  if way < 0 { r[0] } else { r[1] } } elif way < 0 { if unit == 1 { ed_wordleft(h, v, a) } else { ed_left(h, v, a) } } else { if unit == 1 { ed_wordright(h, v, a) } else { ed_right(h, v, a) } }
+    if to == a { return false }
+    let name = if unit == 2 { "deleteSoftLine" } elif unit == 1 { "deleteWord" } else { "deleteContent" }
+    return ed_fieldput(h, w, e, min(a, to), max(a, to), nothing, name + (if way < 0 { "Backward" } else { "Forward" }), if unit == 0 { if way < 0 { 2 } else { 3 } } else { 0 })
+}
+
+// --- places in the page ------------------------------------------------------
+
+// The outermost editable element around n, 0: nothing can be changed there.
+fn ed_host(h: [i64], n: i64) -> i64 {
+    let mut e = n
+    while e != 0 and not dm_iselement(h, e) { e = dm_parent(h, e) }
+    if e == 0 { return 0 }
+    if not bm_editable(h, e) { return 0 }
+    while true {
+        let p = dm_parent(h, e)
+        if p == 0 or not dm_iselement(h, p) { break }
+        if not bm_editable(h, p) { break }
+        e = p
+    }
+    if dm_is(h, e, h[K_html]) { let b = bn_body(h, h[H_DOC] >> 3)  if b != 0 { return b } }
+    return e
+}
+fn ed_plain(h: [i64], host: i64) -> bool { let a = dm_attr(h, host, h[K_contenteditable])  return if a == 0 { false } else { js_str(h, bx_low(h, a)) == "plaintext-only" } }
+// What is picked: anchor node, place, moving end's node, place. Empty: nothing.
+fn ed_sel(h: [i64]) -> [i64] {
+    let s = bz_of(h, h[H_DOC] >> 3)
+    let r = h[s + 6] >> 3
+    if r == 0 { let none_: [i64] = []  return none_ }
+    let a = [h[r + RA_SN] >> 3, j_toint(h[r + RA_SO]), h[r + RA_EN] >> 3, j_toint(h[r + RA_EO])]
+    return if h[s + 7] == 16 { [a[2], a[3], a[0], a[1]] } else { a }
+}
+// The same with the first place first.
+fn ed_span(h: [i64]) -> [i64] {
+    let r = h[bz_of(h, h[H_DOC] >> 3) + 6] >> 3
+    if r == 0 { let none_: [i64] = []  return none_ }
+    return [h[r + RA_SN] >> 3, j_toint(h[r + RA_SO]), h[r + RA_EN] >> 3, j_toint(h[r + RA_EO])]
+}
+fn ed_caret(h: [i64], w: World, n: i64, at: i64) { bz_set(h, w, bz_of(h, h[H_DOC] >> 3), n, at, n, at) }
+fn ed_pick(h: [i64], w: World, a: i64, ao: i64, z: i64, zo: i64) { bz_set(h, w, bz_of(h, h[H_DOC] >> 3), a, ao, z, zo) }
+// 0 nothing to see, 1 in a line, 2 a block
+fn ed_form(h: [i64], w: World, e: i64) -> i64 {
+    let s = h[e + DN_STYLE] >> 3
+    if s != 0 {
+        let d = w[h[373] >> 3][s + SP_display]
+        return if d == V_none { 0 } elif d == V_inline or d == V_contents { 1 } else { 2 }
+    }
+    let n = h[e + DN_NAME]
+    if h[e + DN_SPACE] != 0 { return 1 }
+    return if n == h[K_div] or n == h[K_p] or n == h[K_li] or n == h[K_ul] or n == h[K_ol] or n == h[K_h1] or n == h[K_h2] or n == h[K_h3] or n == h[K_h4] or n == h[K_h5] or n == h[K_h6] or n == h[K_blockquote] or n == h[K_pre] or n == h[K_table] or n == h[K_tbody] or n == h[K_tr] or n == h[K_td] or n == h[K_th] or n == h[K_hr] or n == h[K_section] or n == h[K_article] or n == h[K_header] or n == h[K_footer] or n == h[K_dl] or n == h[K_dt] or n == h[K_dd] or n == h[K_figure] or n == h[K_address] or n == h[K_center] or n == h[K_body] { 2 } else { 1 }
+}
+fn ed_isblock(h: [i64], w: World, n: i64) -> bool { return if dm_iselement(h, n) { ed_form(h, w, n) == 2 } else { false } }
+// Something the caret does not go into.
+fn ed_atom(h: [i64], e: i64) -> bool {
+    if h[e + DN_SPACE] != 0 { return true }
+    let n = h[e + DN_NAME]
+    if n == h[K_br] or n == h[K_img] or n == h[K_hr] or n == h[K_input] or n == h[K_textarea] or n == h[K_select] or n == h[K_button] or n == h[K_iframe] or n == h[K_video] or n == h[K_audio] or n == h[K_canvas] or n == h[K_object] or n == h[K_embed] or n == h[K_meter] or n == h[K_progress] { return true }
+    let a = dm_attr(h, e, h[K_contenteditable])
+    return if a == 0 { false } else { js_str(h, bx_low(h, a)) == "false" and bm_editable(h, dm_parent(h, e)) }
+}
+// The nearest block around n, host at the outermost.
+fn ed_blockin(h: [i64], w: World, n: i64, host: i64) -> i64 {
+    let mut p = n
+    while p != 0 and p != host { if ed_isblock(h, w, p) and not ed_atom(h, p) { return p }  p = dm_parent(h, p) }
+    return host
+}
+fn ed_keeps(h: [i64], w: World, n: i64) -> bool {
+    let mut p = if dm_iselement(h, n) { n } else { dm_parent(h, n) }
+    while p != 0 and dm_iselement(h, p) {
+        let s = h[p + DN_STYLE] >> 3
+        if s != 0 { let v = w[h[373] >> 3][s + SP_white_space_collapse]  return v == V_preserve or v == V_break_spaces }
+        p = dm_parent(h, p)
+    }
+    return false
+}
+// Text with something to see in it?
+fn ed_inky(h: [i64], w: World, t: i64) -> bool {
+    let v = h[t + DN_DATA]
+    let n = js_len(h, v)
+    if n == 0 { return false }
+    if ed_keeps(h, w, t) { return true }
+    let f = js_flat(h, v)
+    let mut i = 0
+    while i < n { if not dm_blank(js_get(h, f, i)) { return true }  i = i + 1 }
+    return false
+}
+// What comes after (way 1) or before (-1) node n in its line: a text or an atom, 0 the line ends there.
+fn ed_beside(h: [i64], w: World, n: i64, block: i64, way: i64) -> i64 {
+    let mut p = n
+    while p != block and p != 0 {
+        let mut c = if way > 0 { dm_next(h, p) } else { dm_prev(h, p) }
+        while c != 0 {
+            let g = ed_firstin(h, w, c, way)
+            if g != 0 { return if ed_isblock(h, w, g) and not (ed_atom(h, g) and not dm_is(h, g, h[K_hr])) { 0 } else { g } }
+            c = if way > 0 { dm_next(h, c) } else { dm_prev(h, c) }
+        }
+        p = dm_parent(h, p)
+    }
+    return 0
+}
+// The first (or last) thing to see in c: text, atom, or a block itself.
+fn ed_firstin(h: [i64], w: World, c: i64, way: i64) -> i64 {
+    if dm_istext(h, c) { return if js_len(h, h[c + DN_DATA]) > 0 { c } else { 0 } }
+    if not dm_iselement(h, c) { return 0 }
+    if ed_atom(h, c) { return c }
+    let k = ed_form(h, w, c)
+    if k == 0 { return 0 }
+    if k == 2 { return c }
+    let mut x = if way > 0 { dm_first(h, c) } else { dm_last(h, c) }
+    while x != 0 { let g = ed_firstin(h, w, x, way)  if g != 0 { return g }  x = if way > 0 { dm_next(h, x) } else { dm_prev(h, x) } }
+    return 0
+}
+// A br that only keeps its block open: nothing follows on its line.
+fn ed_filler(h: [i64], w: World, b: i64, host: i64) -> bool { return ed_beside(h, w, b, ed_blockin(h, w, dm_parent(h, b), host), 1) == 0 }
+// Nothing to see in block e, or only its filler.
+fn ed_hollow(h: [i64], w: World, e: i64) -> bool {
+    let mut c = dm_walk(h, e, e)
+    let mut brs = 0
+    while c != 0 {
+        if dm_istext(h, c) { if ed_inky(h, w, c) { return false } }
+        elif dm_iselement(h, c) {
+            if dm_is(h, c, h[K_br]) { brs = brs + 1  if brs > 1 { return false } }
+            elif ed_atom(h, c) or dm_is(h, c, h[K_table]) or dm_is(h, c, h[K_li]) and c != e { return false }
+        }
+        c = dm_walk(h, c, e)
+    }
+    return true
+}
+// Keeps an empty block open.
+fn ed_fill(h: [i64], w: World, e: i64) {
+    if not dm_iselement(h, e) or not dm_bit(h, e, DB_IN) or not ed_hollow(h, w, e) { return }
+    let mut c = dm_walk(h, e, e)
+    let mut deep = e
+    while c != 0 { if dm_is(h, c, h[K_br]) { return }  if dm_iselement(h, c) and dm_parent(h, c) == deep { deep = c }  c = dm_walk(h, c, e) }
+    ed_in(h, w, deep, ed_make(h, w, e, h[K_br]), 0)
+}
+
+// Where the caret stands at a place: x, y, height, in the page. False: nowhere.
+fn ed_rect(h: [i64], w: World, n: i64, at: i64, out: [i64]) -> bool {
+    let i = bv_no(h, w)
+    let y = h[373] >> 3
+    let b = bv_b(h)
+    if dm_istext(h, n) {
+        let ps: [i64] = []
+        bv_lpieces(h, w, n, ps)
+        if len(ps) == 0 { return false }
+        let r: [i64] = []
+        if not bv_lcaret(h, w, n, at, r) { return false }
+        push(out, r[0])
+        push(out, r[1])
+        push(out, r[3])
+        return true
+    }
+    let c = if dm_iselement(h, n) and ed_atom(h, n) { 0 } else { br_child(h, n, at) }
+    if c != 0 { if ed_edge(h, w, c, 1, out) { return true } }
+    if at > 0 { let p = br_child(h, n, at - 1)  if p != 0 { if ed_edge(h, w, p, -1, out) { return true } } }
+    let m: [i64] = []
+    if not bv_lmodel(h, w, n, m) { return false }
+    let s = h[n + DN_STYLE] >> 3
+    push(out, m[8])
+    push(out, m[9])
+    push(out, max(m[11], if s == 0 { 1024 } else { la_fontsize(w[y], s) * 5 / 4 }))
+    return true
+}
+// The near (way 1) or far (-1) edge of what stands at a place.
+fn ed_edge(h: [i64], w: World, c: i64, way: i64, out: [i64]) -> bool {
+    if dm_istext(h, c) { return ed_rect(h, w, c, if way > 0 { 0 } else { js_len(h, h[c + DN_DATA]) }, out) }
+    if not dm_iselement(h, c) { return false }
+    if ed_atom(h, c) {
+        let r: [i64] = []
+        if not bv_lbounds(h, w, c, r) { return false }
+        let br = dm_is(h, c, h[K_br])
+        push(out, if way > 0 or br { r[0] } else { r[0] + r[2] })
+        push(out, if way < 0 and br { r[1] + r[3] } else { r[1] })
+        push(out, r[3])
+        return true
+    }
+    let mut x = if way > 0 { dm_first(h, c) } else { dm_last(h, c) }
+    while x != 0 { if ed_edge(h, w, x, way, out) { return true }  x = if way > 0 { dm_next(h, x) } else { dm_prev(h, x) } }
+    return false
+}
+// The next place in root where a caret could stand, changed in p. False: there is none.
+fn ed_walk(h: [i64], w: World, root: i64, p: [i64], way: i64) -> bool {
+    let mut n = p[0]
+    let mut at = p[1]
+    let mut guard = 0
+    while guard < 200000 {
+        guard = guard + 1
+        if dm_istext(h, n) {
+            let v = h[n + DN_DATA]
+            if way > 0 and at < js_len(h, v) or way < 0 and at > 0 {
+                p[0] = n
+                p[1] = if way > 0 { ed_right(h, v, at) } else { ed_left(h, v, at) }
+                return true
+            }
+            if n == root { return false }
+            at = bn_index(h, n) + (if way > 0 { 1 } else { 0 })
+            n = dm_parent(h, n)
+            continue
+        }
+        let c = if way > 0 { br_child(h, n, at) } elif at > 0 { br_child(h, n, at - 1) } else { 0 }
+        if c == 0 {
+            if n == root or dm_parent(h, n) == 0 { return false }
+            at = bn_index(h, n) + (if way > 0 { 1 } else { 0 })
+            n = dm_parent(h, n)
+            continue
+        }
+        let past = if way > 0 { at + 1 } else { at - 1 }
+        if dm_istext(h, c) {
+            let ps: [i64] = []
+            bv_lpieces(h, w, c, ps)
+            if len(ps) == 0 { at = past  continue }
+            p[0] = c
+            p[1] = if way > 0 { 0 } else { js_len(h, h[c + DN_DATA]) }
+            return true
+        }
+        if not dm_iselement(h, c) { at = past  continue }
+        if ed_form(h, w, c) == 0 { at = past  continue }
+        if ed_atom(h, c) {
+            if dm_is(h, c, h[K_br]) and way > 0 { if ed_filler(h, w, c, root) { at = past  continue } }
+            p[0] = n
+            p[1] = past
+            return true
+        }
+        let k = br_nodes(h, c)
+        n = c
+        at = if way > 0 { 0 } else { k }
+        if ed_isblock(h, w, c) { if ed_hollow(h, w, c) { p[0] = c  p[1] = 0  return true } }
+    }
+    return false
+}
+fn ed_apart(a: [i64], b: [i64]) -> bool { return la_abs(a[0] - b[0]) > 4 or la_abs(a[1] - b[1]) > a[2] / 2 }
+// One letter further, as it is seen.
+fn ed_letter(h: [i64], w: World, root: i64, p: [i64], way: i64) -> bool {
+    let a: [i64] = []
+    let had = ed_rect(h, w, p[0], p[1], a)
+    let q = [p[0], p[1]]
+    let mut guard = 0
+    while guard < 5000 {
+        guard = guard + 1
+        if not ed_walk(h, w, root, q, way) { return false }
+        let r: [i64] = []
+        if not ed_rect(h, w, q[0], q[1], r) { continue }
+        if had { if not ed_apart(a, r) { continue } }
+        p[0] = q[0]
+        p[1] = q[1]
+        return true
+    }
+    return false
+}
+// What a caret at p would pass: as mo_sort; 2: the end of its line.
+fn ed_passes(h: [i64], w: World, root: i64, p: [i64], way: i64) -> i64 {
+    let q = [p[0], p[1]]
+    if not ed_letter(h, w, root, q, way) { return -1 }
+    let a: [i64] = []
+    let b: [i64] = []
+    if ed_rect(h, w, p[0], p[1], a) and ed_rect(h, w, q[0], q[1], b) { if la_abs(a[1] - b[1]) > a[2] / 2 and (not dm_istext(h, q[0]) or q[0] != p[0]) { return 2 } }
+    if not dm_istext(h, q[0]) { return 3 }
+    let v = h[q[0] + DN_DATA]
+    let k = if way > 0 { q[1] - 1 } else { q[1] }
+    if k < 0 or k >= js_len(h, v) { return 3 }
+    return mo_wordy(h, js_flat(h, v), k, js_len(h, v))
+}
+fn ed_word(h: [i64], w: World, root: i64, p: [i64], way: i64) -> bool {
+    let mut k = ed_passes(h, w, root, p, way)
+    if k < 0 { return false }
+    if k == 2 { return ed_letter(h, w, root, p, way) }
+    let mut guard = 0
+    if way > 0 {
+        let first = k
+        while k == first and first != 0 and guard < 2000 { ed_letter(h, w, root, p, way)  k = ed_passes(h, w, root, p, way)  guard = guard + 1 }
+        while k == 0 and guard < 2000 { ed_letter(h, w, root, p, way)  k = ed_passes(h, w, root, p, way)  guard = guard + 1 }
+        return true
+    }
+    while k == 0 and guard < 2000 { ed_letter(h, w, root, p, way)  k = ed_passes(h, w, root, p, way)  guard = guard + 1 }
+    let first = k
+    while k == first and k > 0 and k != 2 and guard < 2000 { ed_letter(h, w, root, p, way)  k = ed_passes(h, w, root, p, way)  guard = guard + 1 }
+    return true
+}
+// To the end of the line.
+fn ed_lineend(h: [i64], w: World, root: i64, p: [i64], way: i64) -> bool {
+    let a: [i64] = []
+    if not ed_rect(h, w, p[0], p[1], a) { return false }
+    let mut did = false
+    let mut guard = 0
+    while guard < 20000 {
+        guard = guard + 1
+        let q = [p[0], p[1]]
+        if not ed_letter(h, w, root, q, way) { break }
+        let r: [i64] = []
+        if not ed_rect(h, w, q[0], q[1], r) { break }
+        if r[1] >= a[1] + a[2] - 32 or r[1] + r[2] <= a[1] + 32 { break }
+        p[0] = q[0]
+        p[1] = q[1]
+        did = true
+    }
+    return did
+}
+// n lines up or down.
+fn ed_lines(h: [i64], w: World, root: i64, p: [i64], way: i64, lines: i64) -> bool {
+    let s = ed_st(h)
+    let i = bv_no(h, w)
+    let y = h[373] >> 3
+    let a: [i64] = []
+    if not ed_rect(h, w, p[0], p[1], a) { return false }
+    let goal = if h[s + ED_GNODE] == p[0] * 8 + 1 and h[s + ED_GAT] == p[1] * 8 { h[s + ED_GOAL] >> 3 } else { a[0] }
+    let mut did = false
+    let mut k = 0
+    while k < lines {
+        k = k + 1
+        let out: [i64] = []
+        let now: [i64] = []
+        if not ed_rect(h, w, p[0], p[1], now) { break }
+        if not bv_lbeyond(h, w, now[1], now[2], goal, way > 0, out) { break }
+        if not dm_inside(h, out[0], root) { break }
+        if dm_iselement(h, out[0]) { p[0] = dm_parent(h, out[0])  p[1] = bn_index(h, out[0]) } else { p[0] = out[0]  p[1] = out[1] }
+        did = true
+    }
+    h[s + ED_GOAL] = goal * 8
+    h[s + ED_GNODE] = p[0] * 8 + 1
+    h[s + ED_GAT] = p[1] * 8
+    return did
+}
+// The first (way -1) or last place of root.
+fn ed_far(h: [i64], w: World, root: i64, p: [i64], way: i64) -> bool {
+    let q = if way < 0 { [root, 0] } else { [root, br_nodes(h, root)] }
+    let k = ed_walk(h, w, root, q, 0 - way)
+    if not k { return false }
+    p[0] = q[0]
+    p[1] = q[1]
+    return true
+}
+// Moves the end of what is picked. unit: 0 letter 1 word 2 end of the line 3 lines (count of them) 4 end of everything. more: the other end stays.
+fn ed_go(h: [i64], w: World, root: i64, way: i64, unit: i64, count: i64, more: bool) -> bool {
+    bv_flush(h, w)
+    let s = ed_sel(h)
+    if len(s) == 0 { return false }
+    h[ed_st(h) + ED_PENDING] = 0
+    let mut p = [s[2], s[3]]
+    let empty = s[0] == s[2] and s[1] == s[3]
+    if not more and not empty and unit == 0 {
+        // the caret goes to that end of it
+        let r = ed_span(h)
+        p = if way < 0 { [r[0], r[1]] } else { [r[2], r[3]] }
+        ed_caret(h, w, p[0], p[1])
+        ed_show(h, w)
+        return true
+    }
+    let did = if unit == 0 { ed_letter(h, w, root, p, way) } elif unit == 1 { ed_word(h, w, root, p, way) } elif unit == 2 { ed_lineend(h, w, root, p, way) } elif unit == 3 { ed_lines(h, w, root, p, way, count) } else { ed_far(h, w, root, p, way) }
+    if not did and (empty or more) { return false }
+    if more { ed_pick(h, w, s[0], s[1], p[0], p[1]) } else { ed_caret(h, w, p[0], p[1]) }
+    ed_show(h, w)
+    return true
+}
+// Scrolls until the moving end of what is picked shows.
+fn ed_show(h: [i64], w: World) {
+    let s = ed_sel(h)
+    if len(s) == 0 { return }
+    bv_flush(h, w)
+    let r: [i64] = []
+    if not ed_rect(h, w, s[2], s[3], r) { return }
+    let y0 = h[373] >> 3
+    let i = bv_no(h, w)
+    let mut p = if dm_iselement(h, s[2]) { s[2] } else { mo_up(h, s[2]) }
+    let root = h[(h[H_DOC] >> 3) + DN_ROOT] >> 3
+    while p != 0 and p != root {
+        let st = mo_style(h, p)
+        if st != 0 {
+            if bv_scrolls(w[y0], st) {
+                let g: [i64] = []
+                let now = bv_range(h, w, p)
+                if len(now) == 4 and bv_lmodel(h, w, p, g) {
+                    let dx = ed_need(r[0], 128, g[8], g[10])
+                    let dy = ed_need(r[1], r[2], g[9], g[11])
+                    if dx != 0 or dy != 0 { if bv_put(h, w, p, now[0] + dx, now[1] + dy) { let t = bv_range(h, w, p)  r[0] = r[0] - (t[0] - now[0])  r[1] = r[1] - (t[1] - now[1]) } }
+                }
+            }
+        }
+        p = mo_up(h, p)
+    }
+    let dx = ed_need(r[0], 128, w[WN][WN_SCROLLX], w[WN][WN_WIDTH] * 64)
+    let dy = ed_need(r[1], r[2], w[WN][WN_SCROLLY], w[WN][WN_HEIGHT] * 64)
+    if dx != 0 or dy != 0 { let k = bv_put(h, w, 0, w[WN][WN_SCROLLX] + dx, w[WN][WN_SCROLLY] + dy) }
+}
+fn ed_need(a: i64, size: i64, from: i64, room: i64) -> i64 { return if a < from { a - from } elif a + size > from + room { min(a - from, a + size - from - room) } else { 0 } }
+
+// --- changing the page -------------------------------------------------------
+
+// Splits everything from the place (n, at) up to and with `top` in two. Gives the second part of top.
+fn ed_split(h: [i64], w: World, n0: i64, at: i64, top: i64) -> i64 {
+    let mut n = n0
+    let mut ref = 0
+    if dm_istext(h, n) {
+        let k = js_len(h, h[n + DN_DATA])
+        if at <= 0 { ref = n } elif at >= k { ref = dm_next(h, n) } else {
+            let rest = js_part(h, h[n + DN_DATA], at, k)
+            let t = dm_text(h, dm_doc(h, n), rest)
+            j_hold(h, t * 8 + 1)
+            ed_data(h, w, n, at, k - at, h[H_BASE])
+            ed_in(h, w, dm_parent(h, n), t, dm_next(h, n))
+            ref = t
+        }
+        n = dm_parent(h, n)
+    } else { ref = br_child(h, n, at) }
+    while true {
+        let c = bn_cloneone(h, w, n, dm_doc(h, n))
+        j_hold(h, c * 8 + 1)
+        if dm_hasattr(h, c, h[K_id]) { bh_delattr(h, w, c, h[K_id]) }
+        ed_in(h, w, dm_parent(h, n), c, dm_next(h, n))
+        while ref != 0 { let next = dm_next(h, ref)  ed_in(h, w, c, ref, 0)  ref = next }
+        if n == top { return c }
+        ref = c
+        n = dm_parent(h, n)
+    }
+    return 0
+}
+// e goes, what is in it stays.
+fn ed_unwrap(h: [i64], w: World, e: i64) {
+    let p = dm_parent(h, e)
+    if p == 0 { return }
+    while dm_first(h, e) != 0 { ed_in(h, w, p, dm_first(h, e), e) }
+    ed_out(h, w, e)
+}
+// Bold in what is about to come in means nothing where all is bold already: such elements go.
+fn ed_thin(h: [i64], w: World, host: i64, f: i64) {
+    let s = ed_sel(h)
+    if len(s) == 0 { return }
+    let mut c = dm_walk(h, f, f)
+    while c != 0 {
+        if dm_iselement(h, c) {
+            let n = h[c + DN_NAME]
+            let k = if n == h[K_b] or n == h[K_strong] { 1 } elif n == h[K_i] or n == h[K_em] { 2 } elif n == h[K_u] { 3 } elif n == h[K_s] or n == h[K_strike] { 4 } else { 0 }
+            if k != 0 and h[c + DN_SPACE] == 0 {
+                let own = if dm_iselement(h, s[2]) and s[2] != host { ek_spec(h, w, s[2], k) } else { "" }
+                let v = if own != "" { own } else { ek_near(h, w, host, s[2], k) }
+                if v != "" and v == ek_spec(h, w, c, k) and (h[c + DN_ATTRS] == 0 or jl_len(h, h[c + DN_ATTRS] >> 3) == 0) {
+                    let p = dm_parent(h, c)
+                    let first = dm_first(h, c)
+                    let after = dm_over(h, c, f)
+                    while dm_first(h, c) != 0 { let k = dm_first(h, c)  dm_remove(h, k)  dm_insert(h, p, k, c) }
+                    dm_remove(h, c)
+                    c = if first != 0 { first } else { after }
+                    continue
+                }
+            }
+        }
+        c = dm_walk(h, c, f)
+    }
+}
+// Puts the nodes first..last (of one parent) into e, which takes their place.
+fn ed_wrap(h: [i64], w: World, e: i64, first: i64, last: i64) {
+    let p = dm_parent(h, first)
+    ed_in(h, w, p, e, first)
+    let mut c = first
+    while c != 0 { let next = dm_next(h, c)  ed_in(h, w, e, c, 0)  if c == last { break }  c = next }
+}
+// e with another name.
+fn ed_rename(h: [i64], w: World, e: i64, name: i64) -> i64 {
+    if dm_is(h, e, name) { return e }
+    let x = ed_make(h, w, e, name)
+    let l = h[e + DN_ATTRS] >> 3
+    if l != 0 { let n = jl_len(h, l)  let mut i = 0  while i + 1 < n { bh_setattr(h, w, x, h[l + 2 + i], h[l + 3 + i])  i = i + 2 } }
+    ed_in(h, w, dm_parent(h, e), x, e)
+    while dm_first(h, e) != 0 { ed_in(h, w, x, dm_first(h, e), 0) }
+    ed_out(h, w, e)
+    return x
+}
+fn ed_cellish(h: [i64], e: i64) -> bool { let n = h[e + DN_NAME]  return n == h[K_td] or n == h[K_th] or n == h[K_caption] }
+fn ed_tableish(h: [i64], e: i64) -> bool { let n = h[e + DN_NAME]  return ed_cellish(h, e) or n == h[K_tr] or n == h[K_tbody] or n == h[K_thead] or n == h[K_tfoot] }
+// Takes everything between two places out; the caret is where it was afterwards.
+fn ed_cut(h: [i64], w: World, host: i64, a: i64, ao: i64, b: i64, bo: i64) {
+    bs_flush(h, w)
+    let ba = ed_blockin(h, w, a, host)
+    let bb = ed_blockin(h, w, b, host)
+    let r = br_new(h, a)
+    j_hold(h, r * 8 + 1)
+    br_select(h, w, r, a, ao, b, bo)
+    if a == b and dm_istext(h, a) { ed_data(h, w, a, ao, bo - ao, h[H_BASE]) }
+    else {
+        let top = br_common(h, r)
+        let mut l = jl_new(h, 8)
+        let mut c = if dm_istext(h, a) { dm_walk(h, a, top) } else { let k = br_child(h, a, ao)  if k != 0 { k } else { dm_over(h, a, top) } }
+        let mut guard = 0
+        while c != 0 and guard < 1000000 {
+            guard = guard + 1
+            if br_cmp(h, c, 0, b, bo) >= 0 and c != b { break }
+            if c == b { if dm_istext(h, c) or bo == 0 { break }  c = dm_first(h, c)  if c == 0 { break }  continue }
+            let p = dm_parent(h, c)
+            if p == b and bn_index(h, c) >= bo { break }
+            if dm_inside(h, b, c) or dm_iselement(h, c) and ed_tableish(h, c) { c = dm_walk(h, c, top)  continue }
+            l = jl_push(h, l, c * 8 + 1)
+            c = dm_over(h, c, top)
+        }
+        j_hold(h, j_ref(l))
+        let n = jl_len(h, l)
+        let mut i = 0
+        while i < n { ed_out(h, w, h[l + 2 + i] >> 3)  i = i + 1 }
+        if dm_istext(h, a) { ed_data(h, w, a, ao, js_len(h, h[a + DN_DATA]) - ao, h[H_BASE]) }
+        if dm_istext(h, b) { ed_data(h, w, b, 0, bo, h[H_BASE]) }
+    }
+    if ba != bb and dm_bit(h, ba, DB_IN) and dm_bit(h, bb, DB_IN) and not ed_cellish(h, ba) and not ed_cellish(h, bb) { ed_joinblocks(h, w, host, ba, bb) }
+    ed_sweep(h, w, host, a)
+    ed_sweep(h, w, host, b)
+    let n = h[r + RA_SN] >> 3
+    let at = j_toint(h[r + RA_SO])
+    let k = ed_blockin(h, w, n, host)
+    ed_fill(h, w, k)
+    let p = ed_deep(h, w, n, at)
+    ed_caret(h, w, p[0], p[1])
+    if dm_istext(h, p[0]) { ed_spaces(h, w, host, p[0], p[1], p[1]) }
+}
+// The start of block bb goes to the end of block ba.
+fn ed_joinblocks(h: [i64], w: World, host: i64, ba: i64, bb: i64) {
+    let mut p = ba
+    let mut before = 0
+    let mut c = dm_first(h, bb)
+    if dm_inside(h, bb, ba) { let mut x = bb  while dm_parent(h, x) != ba { x = dm_parent(h, x) }  before = x }
+    elif dm_inside(h, ba, bb) { let mut x = ba  while dm_parent(h, x) != bb { x = dm_parent(h, x) }  c = dm_next(h, x) }
+    // its filler is in the way
+    let last = if before != 0 { dm_prev(h, before) } else { dm_last(h, p) }
+    if last != 0 and c != 0 { if dm_is(h, last, h[K_br]) { ed_out(h, w, last) } }
+    while c != 0 {
+        if ed_isblock(h, w, c) { break }
+        let next = dm_next(h, c)
+        ed_in(h, w, p, c, before)
+        c = next
+    }
+    let mut x = bb
+    while x != host and x != 0 and x != ba {
+        let up = dm_parent(h, x)
+        if up == 0 or dm_inside(h, ba, x) { break }
+        let mut k = dm_first(h, x)
+        while k != 0 { if not dm_istext(h, k) { break }  if ed_inky(h, w, k) { break }  k = dm_next(h, k) }
+        if k != 0 { break }
+        ed_out(h, w, x)
+        x = up
+    }
+}
+// Takes an empty text out, and the inline elements that held nothing else.
+fn ed_sweep(h: [i64], w: World, host: i64, n: i64) {
+    let mut x = n
+    if not dm_inside(h, x, host) or x == host { return }
+    if dm_istext(h, x) { if js_len(h, h[x + DN_DATA]) > 0 { return } } elif dm_first(h, x) != 0 or ed_atom(h, x) or ed_isblock(h, w, x) { return }
+    while x != host {
+        let p = dm_parent(h, x)
+        if p == 0 { return }
+        ed_out(h, w, x)
+        if dm_first(h, p) != 0 or p == host or ed_isblock(h, w, p) { return }
+        x = p
+    }
+}
+// The same place in a text, if there is one right there.
+fn ed_deep(h: [i64], w: World, n0: i64, at0: i64) -> [i64] {
+    let mut n = n0
+    let mut at = at0
+    let mut guard = 0
+    while not dm_istext(h, n) and guard < 100 {
+        guard = guard + 1
+        let p = if at > 0 { br_child(h, n, at - 1) } else { 0 }
+        let c = br_child(h, n, at)
+        if p != 0 { if dm_istext(h, p) { return [p, js_len(h, h[p + DN_DATA])] } }
+        if c != 0 { if dm_istext(h, c) { return [c, 0] } }
+        if p != 0 { if dm_iselement(h, p) and not ed_atom(h, p) and ed_form(h, w, p) == 1 { n = p  at = br_nodes(h, p)  continue } }
+        if c != 0 { if dm_iselement(h, c) and not ed_atom(h, c) and (ed_form(h, w, c) == 1 or p == 0) { n = c  at = 0  continue } }
+        break
+    }
+    return [n, at]
+}
+// Spaces that would not be seen become ones that are, and back.
+fn ed_spaces(h: [i64], w: World, host: i64, n: i64, from: i64, to: i64) {
+    if ed_keeps(h, w, n) { return }
+    let v = h[n + DN_DATA]
+    let size = js_len(h, v)
+    let f = js_flat(h, v)
+    let mut a = min(from, size)
+    let mut z = min(to, size)
+    while a > 0 { let c = js_get(h, f, a - 1)  if c != 32 and c != 160 { break }  a = a - 1 }
+    while z < size { let c = js_get(h, f, z)  if c != 32 and c != 160 { break }  z = z + 1 }
+    if a == z { return }
+    let block = ed_blockin(h, w, n, host)
+    let before = if a == 0 { ed_beside(h, w, n, block, -1) } else { -1 }
+    let after = if z == size { ed_beside(h, w, n, block, 1) } else { -1 }
+    let starts = before == 0 or before > 0 and dm_is(h, max(before, 0), h[K_br])
+    let ends = after == 0 or after > 0 and dm_is(h, max(after, 0), h[K_br])
+    let u: [i64] = []
+    let mut odd = false
+    let mut last = 0
+    let mut i = a
+    while i < z {
+        let c = js_get(h, f, i)
+        let mut d = c
+        if c == 32 or c == 160 { d = if i == 0 and starts or last == 32 or i == size - 1 and ends { 160 } else { 32 } }
+        if d != c { odd = true }
+        push(u, d)
+        last = d
+        i = i + 1
+    }
+    if odd { ed_data(h, w, n, a, z - a, js_from(h, u, 0, len(u))) }
+}
+// Text at the caret. Nothing is picked.
+fn ed_puttext(h: [i64], w: World, host: i64, t: i64) {
+    let s = ed_sel(h)
+    if len(s) == 0 or js_len(h, t) == 0 { return }
+    let p = ed_deep(h, w, s[2], s[3])
+    let mut n = p[0]
+    let mut at = p[1]
+    if not dm_istext(h, n) {
+        let x = dm_text(h, dm_doc(h, n), h[H_BASE])
+        j_hold(h, x * 8 + 1)
+        ed_in(h, w, n, x, br_child(h, n, at))
+        n = x
+        at = 0
+    }
+    ed_data(h, w, n, at, 0, t)
+    let end = at + js_len(h, t)
+    ed_spaces(h, w, host, n, at, end)
+    if end == js_len(h, h[n + DN_DATA]) {
+        let b = ed_beside(h, w, n, ed_blockin(h, w, n, host), 1)
+        if b != 0 { if dm_is(h, b, h[K_br]) { if ed_filler(h, w, b, host) and not (ed_keeps(h, w, n) and js_get(h, js_flat(h, h[n + DN_DATA]), end - 1) == 10) { ed_out(h, w, b) } } }
+    }
+    ed_caret(h, w, n, end)
+}
+// The part of a line around a place that lies bare in `box`, as a block of its own.
+fn ed_ownblock(h: [i64], w: World, box: i64, n: i64, at: i64) -> i64 {
+    let mut c = n
+    if n == box { c = br_child(h, box, at)  if c == 0 and at > 0 { c = br_child(h, box, at - 1) } } else { while dm_parent(h, c) != box { c = dm_parent(h, c) } }
+    let s = ed_st(h)
+    let e = ed_make(h, w, box, if h[s + ED_PARA] == 8 { h[K_p] } else { h[K_div] })
+    if c == 0 { ed_in(h, w, box, e, 0)  if n == box { ed_caret(h, w, e, 0) }  return e }
+    if ed_isblock(h, w, c) { ed_in(h, w, box, e, if at > bn_index(h, c) { dm_next(h, c) } else { c })  ed_caret(h, w, e, 0)  return e }
+    let mut a = c
+    let mut z = c
+    while true { let q = dm_prev(h, a)  if q == 0 { break }  if ed_isblock(h, w, q) or dm_is(h, q, h[K_br]) { break }  a = q }
+    while not dm_is(h, z, h[K_br]) { let q = dm_next(h, z)  if q == 0 { break }  if ed_isblock(h, w, q) { break }  z = q }
+    let r = br_new(h, n)
+    j_hold(h, r * 8 + 1)
+    // the caret moves along: count from the first of them
+    let base = bn_index(h, a)
+    ed_wrap(h, w, e, a, z)
+    if n == box { ed_caret(h, w, e, max(0, at - base)) } else { ed_caret(h, w, n, at) }
+    return e
+}
+// Enter.
+fn ed_paragraph(h: [i64], w: World, host: i64) {
+    bs_flush(h, w)
+    let s = ed_sel(h)
+    if len(s) == 0 { return }
+    let mut n = s[2]
+    let mut at = s[3]
+    let st = ed_st(h)
+    let mut b = ed_blockin(h, w, n, host)
+    if ed_plain(h, host) or h[st + ED_PARA] == 16 or dm_is(h, b, h[K_pre]) { ed_break(h, w, host)  return }
+    let mut li = n
+    while li != host and li != 0 and not dm_is(h, li, h[K_li]) { li = dm_parent(h, li) }
+    if li == host { li = 0 }
+    if li != 0 { if ed_hollow(h, w, li) and dm_parent(h, li) != host { ed_offlist(h, w, host, li)  return } }
+    if b == host or ed_cellish(h, b) or dm_is(h, b, h[K_body]) or dm_is(h, b, h[K_blockquote]) {
+        b = ed_ownblock(h, w, b, n, at)
+        bs_flush(h, w)
+        let q = ed_sel(h)
+        n = q[2]
+        at = q[3]
+        ed_fill(h, w, b)
+    }
+    // is the caret at its end?
+    let atend = (if dm_istext(h, n) { at >= js_len(h, h[n + DN_DATA]) } else { br_child(h, n, at) == 0 or ed_hollow(h, w, b) }) and (n == b or ed_nothingafter(h, w, n, b, host))
+    let mut c = ed_split(h, w, n, at, b)
+    if atend {
+        let k = h[c + DN_NAME]
+        if k == h[K_h1] or k == h[K_h2] or k == h[K_h3] or k == h[K_h4] or k == h[K_h5] or k == h[K_h6] { c = ed_rename(h, w, c, if h[st + ED_PARA] == 8 { h[K_p] } else { h[K_div] }) }
+        // a link ends with its line
+        let mut x = dm_walk(h, c, c)
+        while x != 0 { if dm_is(h, x, h[K_a]) and dm_alltext(h, x) == h[H_BASE] { ed_unwrap(h, w, x)  x = dm_walk(h, c, c) } else { x = dm_walk(h, x, c) } }
+    }
+    bs_flush(h, w)
+    ed_fill(h, w, b)
+    ed_fill(h, w, c)
+    let mut p = c
+    while true { let f = dm_first(h, p)  if f == 0 { break }  if dm_istext(h, f) { p = f  break }  if not dm_iselement(h, f) or ed_atom(h, f) { break }  p = f }
+    ed_caret(h, w, p, 0)
+}
+fn ed_nothingafter(h: [i64], w: World, n: i64, b: i64, host: i64) -> bool {
+    let x = ed_beside(h, w, n, b, 1)
+    if x == 0 { return true }
+    return if dm_is(h, x, h[K_br]) { ed_filler(h, w, x, host) } else { false }
+}
+// Shift and Enter.
+fn ed_break(h: [i64], w: World, host: i64) {
+    bs_flush(h, w)
+    let s = ed_sel(h)
+    if len(s) == 0 { return }
+    let mut n = s[2]
+    let mut at = s[3]
+    if ed_keeps(h, w, n) {
+        // a line end shows as it is; at the very end it needs another one behind it
+        let last = if dm_istext(h, n) { at >= js_len(h, h[n + DN_DATA]) } else { br_child(h, n, at) == 0 }
+        let two = last and ed_nothingafter(h, w, n, ed_blockin(h, w, n, host), host)
+        let nl = js_text(h, "\n")
+        ed_puttext(h, w, host, if two { js_join(h, nl, nl) } else { nl })
+        if two { let q = ed_sel(h)  if dm_istext(h, q[2]) and q[3] > 0 { ed_caret(h, w, q[2], q[3] - 1) } }
+        return
+    }
+    if dm_istext(h, n) {
+        let k = js_len(h, h[n + DN_DATA])
+        let p = dm_parent(h, n)
+        if at > 0 and at < k {
+            let rest = js_part(h, h[n + DN_DATA], at, k)
+            let t = dm_text(h, dm_doc(h, n), rest)
+            j_hold(h, t * 8 + 1)
+            ed_data(h, w, n, at, k - at, h[H_BASE])
+            ed_in(h, w, p, t, dm_next(h, n))
+            ed_spaces(h, w, host, t, 0, 0)
+        }
+        at = bn_index(h, n) + (if at > 0 { 1 } else { 0 })
+        n = p
+    }
+    let b = ed_make(h, w, n, h[K_br])
+    ed_in(h, w, n, b, br_child(h, n, at))
+    if ed_filler(h, w, b, host) { ed_in(h, w, n, ed_make(h, w, n, h[K_br]), dm_next(h, b)) }
+    let next = dm_next(h, b)
+    if next != 0 { if dm_istext(h, next) { ed_caret(h, w, next, 0)  return } }
+    ed_caret(h, w, n, bn_index(h, b) + 1)
+}
+// A line of a list that leaves it.
+fn ed_offlist(h: [i64], w: World, host: i64, li: i64) {
+    let list = dm_parent(h, li)
+    let up = dm_parent(h, list)
+    let sel = ed_sel(h)
+    if up != 0 { if dm_is(h, up, h[K_li]) and up != host {
+        // one step out: what follows stays below it
+        let c = ed_split(h, w, list, bn_index(h, li) + 1, list)
+        ed_in(h, w, dm_parent(h, up), li, dm_next(h, up))
+        if dm_firstel(h, c) != 0 { ed_in(h, w, li, c, 0) } else { ed_out(h, w, c) }
+        if dm_firstel(h, list) == 0 { ed_out(h, w, list) }
+        if len(sel) == 4 { if ed_there(h, sel[2], sel[3]) { ed_caret(h, w, sel[2], sel[3]) } }
+        return
+    } }
+    if dm_is(h, up, h[K_ul]) or dm_is(h, up, h[K_ol]) {
+        let c = ed_split(h, w, list, bn_index(h, li) + 1, list)
+        ed_in(h, w, up, li, c)
+        if dm_firstel(h, c) == 0 { ed_out(h, w, c) }
+        if dm_firstel(h, list) == 0 { ed_out(h, w, list) }
+        if len(sel) == 4 { if ed_there(h, sel[2], sel[3]) { ed_caret(h, w, sel[2], sel[3]) } }
+        return
+    }
+    let c = ed_split(h, w, list, bn_index(h, li) + 1, list)
+    let st = ed_st(h)
+    // blocks in it come out as they are
+    let mut inner = dm_firstel(h, li)
+    while inner != 0 { if ed_isblock(h, w, inner) and not ed_atom(h, inner) { break }  inner = dm_nextel(h, inner) }
+    if inner != 0 and not (dm_is(h, inner, h[K_ul]) or dm_is(h, inner, h[K_ol])) { while dm_first(h, li) != 0 { ed_in(h, w, up, dm_first(h, li), c) }  ed_out(h, w, li) }
+    else {
+        let e = ed_make(h, w, li, if h[st + ED_PARA] == 8 { h[K_p] } else { h[K_div] })
+        ed_in(h, w, up, e, c)
+        while dm_first(h, li) != 0 { ed_in(h, w, e, dm_first(h, li), 0) }
+        ed_out(h, w, li)
+        ed_fill(h, w, e)
+        if len(sel) == 4 { if sel[2] == li { ed_caret(h, w, e, min(sel[3], br_nodes(h, e))) } }
+    }
+    if dm_firstel(h, c) == 0 { ed_out(h, w, c) }
+    if dm_firstel(h, list) == 0 { ed_out(h, w, list) }
+    if len(sel) == 4 { if sel[2] != li and ed_there(h, sel[2], sel[3]) { ed_caret(h, w, sel[2], sel[3]) } }
+}
+// A fragment at the caret. Nothing is picked.
+fn ed_putnodes(h: [i64], w: World, host: i64, f: i64) {
+    let first = dm_first(h, f)
+    if first == 0 { return }
+    bs_flush(h, w)
+    let s = ed_sel(h)
+    if len(s) == 0 { return }
+    let mut blocks = false
+    let mut l = jl_new(h, 8)
+    let mut c = first
+    while c != 0 { if dm_iselement(h, c) { if ed_form(h, w, c) == 2 { blocks = true } }  l = jl_push(h, l, c * 8 + 1)  c = dm_next(h, c) }
+    j_hold(h, j_ref(l))
+    let k = jl_len(h, l)
+    let last = h[l + 1 + k] >> 3
+    let b = ed_blockin(h, w, s[2], host)
+    let n = s[2]
+    let at = s[3]
+    let mut p = n
+    let mut before = 0
+    let mut gone = 0
+    if blocks and b != host and not ed_cellish(h, b) and not dm_is(h, b, h[K_li]) {
+        p = dm_parent(h, b)
+        if ed_hollow(h, w, b) { before = b  gone = b } else { before = ed_split(h, w, n, at, b) }
+    } elif dm_istext(h, n) {
+        p = dm_parent(h, n)
+        let size = js_len(h, h[n + DN_DATA])
+        if at == 0 { before = n } elif at >= size { before = dm_next(h, n) } else {
+            let rest = js_part(h, h[n + DN_DATA], at, size)
+            let t = dm_text(h, dm_doc(h, n), rest)
+            j_hold(h, t * 8 + 1)
+            ed_data(h, w, n, at, size - at, h[H_BASE])
+            ed_in(h, w, p, t, dm_next(h, n))
+            before = t
+        }
+    } else {
+        before = br_child(h, n, at)
+        if before != 0 { if dm_is(h, before, h[K_br]) { if ed_filler(h, w, before, host) { let x = dm_next(h, before)  ed_out(h, w, before)  before = x } } }
+    }
+    let mut i = 0
+    while i < k { ed_in(h, w, p, h[l + 2 + i] >> 3, before)  i = i + 1 }
+    if gone != 0 { ed_out(h, w, gone) }
+    bs_flush(h, w)
+    // the halves of a block that was cut join what came
+    if blocks and before != 0 and gone == 0 and b != host and dm_bit(h, b, DB_IN) and before != b {
+        if ed_isblock(h, w, first) and not ed_atom(h, first) and not dm_is(h, first, h[K_table]) and not dm_is(h, first, h[K_ul]) and not dm_is(h, first, h[K_ol]) and first != last { ed_joinblocks(h, w, host, b, first) } elif ed_hollow(h, w, b) { ed_out(h, w, b) }
+        if dm_bit(h, last, DB_IN) and ed_isblock(h, w, last) and not ed_atom(h, last) and not dm_is(h, last, h[K_table]) {
+            let end = br_nodes(h, last)
+            let e = ed_deep(h, w, last, end)
+            ed_caret(h, w, e[0], e[1])
+            let x = ed_blockin(h, w, e[0], host)
+            if ed_hollow(h, w, before) { ed_out(h, w, before) } else { ed_joinblocks(h, w, host, x, before) }
+            return
+        }
+    }
+    if dm_istext(h, last) { ed_caret(h, w, last, js_len(h, h[last + DN_DATA]))  return }
+    if dm_parent(h, last) == 0 { return }
+    if dm_iselement(h, last) and not ed_atom(h, last) { let e = ed_deep(h, w, last, br_nodes(h, last))  ed_caret(h, w, e[0], e[1])  return }
+    ed_caret(h, w, dm_parent(h, last), bn_index(h, last) + 1)
+}
+
+// --- what the person does ----------------------------------------------------
+
+// Types text where the page can be changed.
+fn ed_type(h: [i64], w: World, host: i64, t: i64, type_: str) -> bool {
+    let sp = h[H_SP]
+    j_hold(h, t)
+    let r = ed_span(h)
+    if len(r) == 0 { return false }
+    if not ed_ask(h, w, host, type_, if type_ == "insertParagraph" or type_ == "insertLineBreak" { 0 } else { t }, 0, r) { h[H_SP] = sp  return true }
+    ed_dotype(h, w, host, t, type_)
+    ed_told(h, w, host, type_, if type_ == "insertParagraph" or type_ == "insertLineBreak" { 0 } else { t }, 0)
+    h[H_SP] = sp
+    return true
+}
+fn ed_dotype(h: [i64], w: World, host: i64, t: i64, type_: str) {
+    let r = ed_span(h)
+    if len(r) == 0 or not dm_bit(h, host, DB_IN) { return }
+    if not dm_inside(h, r[0], host) or not dm_inside(h, r[2], host) { return }
+    bs_flush(h, w)
+    let c = if js_len(h, t) > 0 { js_get(h, js_flat(h, t), 0) } else { 0 }
+    ed_wordstart(h, c)
+    let empty = r[0] == r[2] and r[1] == r[3]
+    ed_open(h, w, host, if type_ == "insertText" and empty { 1 } else { 0 })
+    if not empty { ed_cut(h, w, host, r[0], r[1], r[2], r[3]) }
+    if type_ == "insertParagraph" { ed_paragraph(h, w, host) }
+    elif type_ == "insertLineBreak" { ed_break(h, w, host) }
+    else {
+        let n = js_len(h, t)
+        let f = js_flat(h, t)
+        let keeps = ed_keeps(h, w, ed_sel(h)[2])
+        let mut from = 0
+        let mut i = 0
+        while i <= n {
+            let nl = if i == n { true } else { js_get(h, f, i) == 10 and not keeps }
+            if nl {
+                if i > from { let part = js_part(h, t, from, i)  if h[ed_st(h) + ED_PENDING] != 0 { ed_putstyled(h, w, host, part) } else { ed_puttext(h, w, host, part) } }
+                if i < n { ed_paragraph(h, w, host) }
+                from = i + 1
+            }
+            i = i + 1
+        }
+    }
+    ed_shut(h, w)
+    ed_show(h, w)
+}
+// Deletes what is picked, or from the caret: way -1 back, 1 ahead; unit 0 letter, 1 word, 2 line.
+fn ed_delete(h: [i64], w: World, host: i64, way: i64, unit: i64, ask: bool) -> bool {
+    bv_flush(h, w)
+    let mut r = ed_span(h)
+    if len(r) == 0 { return false }
+    let empty = r[0] == r[2] and r[1] == r[3]
+    let name = (if empty and unit == 1 { "deleteWord" } elif empty and unit == 2 { "deleteSoftLine" } else { "deleteContent" }) + (if way < 0 { "Backward" } else { "Forward" })
+    let mut li = 0
+    if empty {
+        let p = [r[0], r[1]]
+        let did = if unit == 0 { ed_letter(h, w, host, p, way) } elif unit == 1 { ed_word(h, w, host, p, way) } else { ed_lineend(h, w, host, p, way) }
+        // before the first letter of a list its line leaves the list
+        if way < 0 {
+            let mut x = r[0]
+            while x != host and x != 0 and not dm_is(h, x, h[K_li]) { x = dm_parent(h, x) }
+            if x != host and x != 0 { if dm_prevel(h, x) == 0 { let q = [r[0], r[1]]  if not ed_letter(h, w, x, q, -1) and dm_parent(h, x) != host { li = x } } }
+        }
+        if not did and li == 0 { return true }
+        if li == 0 { r = if way < 0 { [p[0], p[1], r[2], r[3]] } else { [r[0], r[1], p[0], p[1]] } }
+    }
+    let sp = h[H_SP]
+    if ask { if not ed_ask(h, w, host, name, 0, 0, r) { h[H_SP] = sp  return true } }
+    if not dm_bit(h, host, DB_IN) or not ed_there(h, r[0], r[1]) or not ed_there(h, r[2], r[3]) { h[H_SP] = sp  return true }
+    ed_open(h, w, host, if empty and unit == 0 { if way < 0 { 2 } else { 3 } } else { 0 })
+    if li != 0 { bs_flush(h, w)  ed_offlist(h, w, host, li) } else { ed_cut(h, w, host, r[0], r[1], r[2], r[3]) }
+    ed_shut(h, w)
+    ed_told(h, w, host, name, 0, 0)
+    ed_show(h, w)
+    h[H_SP] = sp
+    return true
+}
+
+// --- copy and paste ----------------------------------------------------------
+
+// Where text goes now: the field with the focus, or the editable element around the caret. 0: nowhere.
+fn ed_target(h: [i64]) -> i64 {
+    let e = bl_pg(h, PG_FOCUS) >> 3
+    if e != 0 { if ed_isfield(h, e) { return e } }
+    let s = ed_sel(h)
+    if len(s) == 0 { return 0 }
+    return ed_host(h, s[2])
+}
+// What is picked as a DataTransfer: its text and its HTML.
+fn ed_fillwith(h: [i64], w: World, dt: i64) -> bool {
+    let e = bl_pg(h, PG_FOCUS) >> 3
+    if e != 0 { if ed_isfield(h, e) {
+        let a = bf_sel(h, e, FM_FROM)
+        let z = bf_sel(h, e, FM_TO)
+        if a == z or fd_kind(h, e) == FT_PASSWORD { return false }
+        dt_put(h, dt, js_text(h, "text/plain"), js_part(h, fd_typed(h, e), a, z))
+        return true
+    } }
+    let s = bz_of(h, h[H_DOC] >> 3)
+    let r = h[s + 6] >> 3
+    if r == 0 { return false }
+    if h[r + RA_SN] == h[r + RA_EN] and h[r + RA_SO] == h[r + RA_EO] { return false }
+    let t = bp_selectedtext(h, w, r)
+    j_hold(h, t)
+    dt_put(h, dt, js_text(h, "text/plain"), t)
+    dt_put(h, dt, js_text(h, "text/html"), ed_html(h, w, r))
+    return true
+}
+fn ed_html(h: [i64], w: World, r: i64) -> i64 {
+    let c0 = br_common(h, r)
+    let mut f = br_take(h, w, 0, r, 2)
+    j_hold(h, f * 8 + 1)
+    // the inline elements around it come along
+    let mut c = if dm_iselement(h, c0) { c0 } else { dm_parent(h, c0) }
+    while c != 0 and dm_iselement(h, c) {
+        if ed_isblock(h, w, c) { break }
+        let x = bn_cloneone(h, w, c, dm_doc(h, c))
+        j_hold(h, x * 8 + 1)
+        dm_moveall(h, f, x)
+        f = dm_fragment(h, dm_doc(h, c))
+        j_hold(h, f * 8 + 1)
+        dm_append(h, f, x)
+        c = dm_parent(h, c)
+    }
+    return bn_outhtml(h, f, false)
+}
+fn ed_clipevent(h: [i64], w: World, kind: i64, t: i64, dt: i64) -> bool {
+    let v = be_new(h, w, IF_ClipboardEvent, kind, true, true)
+    h[v + EV_COMPOSED] = TRUE
+    h[v + EF_ClipboardEvent_clipboardData] = dt * 8 + 1
+    return be_send(h, w, v, t)
+}
+fn ed_who(h: [i64], w: World) -> i64 {
+    let e = bl_pg(h, PG_FOCUS) >> 3
+    if e != 0 { return e }
+    let s = ed_sel(h)
+    if len(s) == 4 { let mut n = s[2]  while n != 0 and not dm_iselement(h, n) { n = dm_parent(h, n) }  if n != 0 { return n } }
+    let b = bn_body(h, h[H_DOC] >> 3)
+    return if b != 0 { b } else { h[(h[H_DOC] >> 3) + DN_ROOT] >> 3 }
+}
+// Copies (cut: and takes away) what is picked. False: there was nothing.
+fn ed_copy(h: [i64], w: World, cut: bool) -> bool {
+    let sp = h[H_SP]
+    let t = ed_who(h, w)
+    if t == 0 { return false }
+    let dt = dt_new(h, 1)
+    j_hold(h, dt * 8 + 1)
+    let go = ed_clipevent(h, w, if cut { h[K_cut] } else { h[K_copy] }, t, dt)
+    let mut any = not go
+    if go {
+        dt_empty(h, dt)
+        any = ed_fillwith(h, w, dt)
+        if any and cut {
+            let e = ed_target(h)
+            if e != 0 {
+                if ed_isfield(h, e) { if not ed_fieldput(h, w, e, bf_sel(h, e, FM_FROM), bf_sel(h, e, FM_TO), h[H_BASE], "deleteByCut", 0) { any = any } }
+                else {
+                    let r = ed_span(h)
+                    if ed_ask(h, w, e, "deleteByCut", 0, 0, r) and ed_there(h, r[0], r[1]) and ed_there(h, r[2], r[3]) { ed_open(h, w, e, 0)  ed_cut(h, w, e, r[0], r[1], r[2], r[3])  ed_shut(h, w)  ed_told(h, w, e, "deleteByCut", 0, 0) }
+                }
+            }
+        }
+    }
+    if any { ed_send(h, w, dt) }
+    dt_lock(h, dt)
+    h[H_SP] = sp
+    return any
+}
+fn ed_send(h: [i64], w: World, dt: i64) {
+    let l = h[dt + DT_ITEMS] >> 3
+    let n = jl_len(h, l)
+    let nums: [i64] = [0]
+    let mut all = h[H_BASE]
+    let mut i = 0
+    while i < n {
+        let o = h[l + 2 + i] >> 3
+        if h[o + DI_KIND] == 0 {
+            nums[0] = nums[0] + 1
+            push(nums, js_len(h, h[o + DI_TYPE]))
+            push(nums, js_len(h, h[o + DI_DATA]))
+            all = js_join(h, all, h[o + DI_TYPE])
+            all = js_join(h, all, h[o + DI_DATA])
+        }
+        i = i + 1
+    }
+    if nums[0] > 0 { bq_say(h, w, QM_COPY, nums, all) }
+}
+// The person pastes: kinds and data of what the clipboard has; files: File objects. plain: only its text.
+fn ed_paste(h: [i64], w: World, kinds: [str], data: [str], files: [i64], plain: bool) {
+    let sp = h[H_SP]
+    let t = ed_who(h, w)
+    if t == 0 { return }
+    let dt = dt_new(h, 0)
+    j_hold(h, dt * 8 + 1)
+    let mut i = 0
+    while i < len(kinds) { if not plain or kinds[i] == "text/plain" { dt_put(h, dt, js_text(h, kinds[i]), js_text(h, data[i])) }  i = i + 1 }
+    i = 0
+    while i < len(files) and not plain { dt_putfile(h, dt, files[i])  i = i + 1 }
+    if ed_clipevent(h, w, h[K_paste], t, dt) { ed_insertfrom(h, w, dt, "insertFromPaste", plain) }
+    dt_lock(h, dt)
+    h[H_SP] = sp
+}
+// Puts what a DataTransfer has where text goes now.
+fn ed_insertfrom(h: [i64], w: World, dt: i64, type_: str, plain: bool) {
+    let e = ed_target(h)
+    if e == 0 { return }
+    let text = dt_get(h, dt, "text/plain")
+    if ed_isfield(h, e) { if text != 0 { ed_fieldtype(h, w, e, text, type_) }  return }
+    let r = ed_span(h)
+    if not ed_ask(h, w, e, type_, 0, dt * 8 + 1, r) { return }
+    let html = if plain or ed_plain(h, e) { 0 } else { dt_get(h, dt, "text/html") }
+    if html != 0 {
+        let ctx = if dm_iselement(h, r[0]) { r[0] } else { dm_parent(h, r[0]) }
+        let f = bn_parse(h, w, 0, ctx, html)
+        j_hold(h, f * 8 + 1)
+        ed_washed(h, w, f)
+        ed_dohtml(h, w, e, f)
+    } elif text != 0 { ed_dotype(h, w, e, fd_lines(h, text), type_) }
+    ed_told(h, w, e, type_, 0, dt * 8 + 1)
+}
+fn ed_dohtml(h: [i64], w: World, host: i64, f: i64) {
+    let r = ed_span(h)
+    if len(r) == 0 { return }
+    ed_open(h, w, host, 0)
+    if r[0] != r[2] or r[1] != r[3] { ed_cut(h, w, host, r[0], r[1], r[2], r[3]) }
+    ed_thin(h, w, host, f)
+    ed_putnodes(h, w, host, f)
+    ed_shut(h, w)
+    ed_show(h, w)
+}
+// Nothing that runs or loads as a page comes in from outside.
+fn ed_washed(h: [i64], w: World, f: i64) {
+    let mut c = dm_walk(h, f, f)
+    while c != 0 {
+        let mut next = dm_walk(h, c, f)
+        let k = (h[c + 1] >> 3) & 255
+        let n = if dm_iselement(h, c) { h[c + DN_NAME] } else { 0 }
+        if k == C_COMMENT or k == C_PI or n != 0 and (n == h[K_script] or n == h[K_style] or n == h[K_link] or n == h[K_meta] or n == h[K_title] or n == h[K_base] or n == h[K_iframe] or n == h[K_object] or n == h[K_embed] or n == h[K_noscript] or n == h[K_template]) {
+            next = dm_over(h, c, f)
+            dm_remove(h, c)
+        } elif n != 0 {
+            let l = h[c + DN_ATTRS] >> 3
+            if l != 0 {
+                let bad: [i64] = []
+                let m = jl_len(h, l)
+                let mut i = 0
+                while i + 1 < m {
+                    let a = js_str(h, h[l + 2 + i])
+                    let v = h[l + 3 + i]
+                    if starts_with(a, "on") or a == "srcdoc" or a == "formaction" { push(bad, h[l + 2 + i]) }
+                    elif a == "href" or a == "src" or a == "action" or a == "xlink:href" { if starts_with(to_lower(replace(replace(replace(trim(js_str(h, js_part(h, v, 0, min(js_len(h, v), 200)))), "\n", ""), "\t", ""), " ", "")), "javascript:") { push(bad, h[l + 2 + i]) } }
+                    i = i + 2
+                }
+                i = 0
+                while i < len(bad) { dm_delattr(h, c, bad[i])  i = i + 1 }
+            }
+        }
+        c = next
+    }
+}

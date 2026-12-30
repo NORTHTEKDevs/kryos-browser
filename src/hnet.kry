@@ -1,0 +1,907 @@
+// What pages want from the network, checked and fetched here: a page process has no connection of its
+// own. The rules between sites (same origin, CORS, which cookies, which bytes a page may even see) are
+// kept on this side of the wall. Also: downloads, pictures for tabs, files of this computer. Prefix hn_.
+use std::ffi::{open, sym, call1, call2, call3, call4, read_i16, read_i32, read_i64, write_i32, write_i64}
+use raw
+use prc
+use pgproc
+use bload
+use bfetch
+use url
+use net
+use http
+use cook
+use stash
+use wnd
+use host
+use hstore
+use hui
+use hpages
+use hblock
+use bwin
+
+// A request on its way. what: 1 a page for a tab, 2 a load of a page, 3 fetch() of a page, 4 a download, 5 a picture for a tab
+struct Wish { no: i64, what: i64, net: i64, id: i64, page: i64, pno: i64, tab: i64, tno: i64, key: i64, kind: i64, ld: i64, method: str, url: str, first: str, origin: str, from: str, top: str, mode: i64, cred: i64, redir: i64, cache: i64, heads: [str], body: [i64], hops: i64, crossed: bool, asking: bool, listens: bool, down: i64 }
+// A file that is or was fetched. state: 0 on its way, 1 done, 2 failed, 3 stopped by the person
+struct Down { no: i64, url: str, name: str, path: str, state: i64, got: i64, total: i64, wish: i64, began: i64, why: str, private: i64, size: i64 }
+
+let NETS: [[Net]] = []            // the usual one, the one of private windows
+let NW: [Wish] = []
+let NWAT: map<i64, i64> = {}      // number of a request * 2 + which net -> place in NW
+let NPRE: map<str, i64> = {}      // what a site allowed others to ask: until when, ms
+let NICONS: map<str, str> = {}    // address of a picture -> data: address, "" there is none
+let ND: [Down] = []
+let NM_SAME = 1
+let NM_NOCORS = 2
+let NM_CORS = 3
+
+@capabilities(all)
+fn hn_begin(folder: str) {
+    let n = net_start(if folder == "" { "" } else { folder + "/net" }, 24)
+    push(NETS, n)
+    let none_: [Net] = []
+    push(NETS, none_)
+    hb_begin()
+}
+@capabilities(all)
+fn hn_net(private: i64) -> i64 {
+    if private == 0 { return 0 }
+    if len(NETS[1]) == 0 { let n = net_start("", 12)  NETS[1] = n }
+    return 1
+}
+// The last private window is closed: nothing of it stays.
+@capabilities(all)
+fn hn_forget() {
+    if len(NETS[1]) == 0 { return }
+    net_end(NETS[1])
+    let none_: [Net] = []
+    NETS[1] = none_
+    let mut i = 0
+    while i < len(NW) { if NW[i].no != 0 and NW[i].net == 1 { hn_free(i) }  i = i + 1 }
+    let keep: [Down] = []
+    for d in ND { if d.private == 0 { push(keep, d) } }
+    while len(ND) > 0 { pop(ND) }
+    for d in keep { push(ND, d) }
+    hs_forget()
+}
+@capabilities(all)
+fn hn_end() {
+    if len(NETS) == 0 { return }
+    if len(NETS[0]) > 0 { net_end(NETS[0])  let none_: [Net] = []  NETS[0] = none_ }
+    if len(NETS[1]) > 0 { net_end(NETS[1])  let none_: [Net] = []  NETS[1] = none_ }
+}
+@capabilities(all)
+fn hn_events(wake: i64) -> [i64] {
+    let l = [wake]
+    if len(NETS[0]) > 0 { push(l, net_event(NETS[0])) }
+    if len(NETS[1]) > 0 { push(l, net_event(NETS[1])) }
+    return l
+}
+
+// --- requests ----------------------------------------------------------------
+
+fn hn_blank() -> Wish { let a: [str] = []  let b: [i64] = []  return Wish { no: 0, what: 0, net: 0, id: 0, page: -1, pno: 0, tab: -1, tno: 0, key: 0, kind: 0, ld: 0, method: "GET", url: "", first: "", origin: "", from: "", top: "", mode: 0, cred: 2, redir: 0, cache: 0, heads: a, body: b, hops: 0, crossed: false, asking: false, listens: false, down: -1 } }
+fn hn_new(what: i64) -> i64 {
+    let mut i = 0
+    while i < len(NW) { if NW[i].no == 0 { break }  i = i + 1 }
+    let w = hn_blank()
+    if i == len(NW) { push(NW, w) } else { NW[i] = w }
+    NW[i].no = ho_no()
+    NW[i].what = what
+    return i
+}
+fn hn_free(i: i64) { map_delete(NWAT, NW[i].id * 2 + NW[i].net)  let w = hn_blank()  NW[i] = w }
+fn hn_find(no: i64) -> i64 { let mut i = 0  while i < len(NW) { if NW[i].no == no { return i }  i = i + 1 }  return -1 }
+@capabilities(all)
+fn hn_drop(i: i64) { if NW[i].id != 0 and len(NETS[NW[i].net]) > 0 { net_stop(NETS[NW[i].net], NW[i].id) }  hn_free(i) }
+@capabilities(all)
+fn hn_stop(no: i64) { let i = hn_find(no)  if i >= 0 { hn_drop(i) } }
+// A page is gone: nobody waits for its loads any more. What a page sent as its last word still goes out.
+@capabilities(all)
+fn hn_gone(p: i64) {
+    let mut i = 0
+    while i < len(NW) {
+        if NW[i].no != 0 and NW[i].page == p and (NW[i].what == 2 or NW[i].what == 3) {
+            if NW[i].what == 3 and NW[i].listens { NW[i].page = -1 } else { hn_drop(i) }
+        }
+        i = i + 1
+    }
+}
+@capabilities(all)
+fn hn_stoppage(p: i64) {
+    let mut i = 0
+    while i < len(NW) {
+        if NW[i].no != 0 and NW[i].page == p and NW[i].what == 2 { ho_text(p, PM_LOADED, [NW[i].key, 0], ["", "", NW[i].url])  hn_drop(i) }
+        i = i + 1
+    }
+}
+@capabilities(all)
+fn hn_tabgone(t: i64) {
+    let mut i = 0
+    while i < len(NW) { if NW[i].no != 0 and NW[i].tab == t and (NW[i].what == 1 or NW[i].what == 5) { hn_drop(i) }  i = i + 1 }
+}
+@capabilities(all)
+fn hn_cancel(p: i64, key: i64) {
+    let mut i = 0
+    while i < len(NW) { if NW[i].no != 0 and NW[i].page == p and NW[i].key == key and (NW[i].what == 2 or NW[i].what == 3) { hn_drop(i)  return }  i = i + 1 }
+}
+// Sends request i, or first the question whether it may be sent.
+@capabilities(all)
+fn hn_send(i: i64) {
+    let u = url_parse(NW[i].url, "")
+    let cross = url_origin(u) != NW[i].origin or NW[i].crossed
+    let cors = NW[i].mode == NM_CORS and (cross or NW[i].method != "GET" and NW[i].method != "HEAD")
+    let creds = NW[i].cred == 2 or NW[i].cred == 1 and not cross
+    let net = NW[i].net
+    if len(NETS[net]) == 0 { hn_failed(i, "")  return }
+    let mut id = 0
+    if NW[i].mode == NM_CORS and cross and not NW[i].asking {
+        let odd = hn_odd(NW[i].heads)
+        let simple = NW[i].method == "GET" or NW[i].method == "HEAD" or NW[i].method == "POST"
+        if (len(odd) > 0 or not simple or NW[i].listens and len(NW[i].body) > 0) and not hn_allowed(i, odd, creds) {
+            NW[i].asking = true
+            let q: [str] = ["access-control-request-method", NW[i].method]
+            if len(odd) > 0 { push(q, "access-control-request-headers")  push(q, join(odd, ",")) }
+            let none_: [i64] = []
+            id = net_ask(NETS[net], Ask { method: "OPTIONS", url: NW[i].url, headers: q, body: none_, kind: NET_FETCH, top: NW[i].top, from: NW[i].from, creds: false, redirect: 2, cache: 3, file: "", cors: if NW[i].crossed { 3 } else { 2 } })
+            NW[i].id = id
+            NWAT[id * 2 + NW[i].net] = i
+            return
+        }
+    }
+    id = net_ask(NETS[net], Ask { method: NW[i].method, url: NW[i].url, headers: NW[i].heads, body: NW[i].body, kind: NW[i].kind, top: NW[i].top, from: NW[i].from, creds: creds, redirect: if NW[i].what == 3 or NW[i].mode == NM_CORS { 2 } else { 0 }, cache: NW[i].cache, file: "", cors: if not cors { -1 } elif NW[i].crossed { 3 } else { 1 } })
+    NW[i].id = id
+    NWAT[id * 2 + NW[i].net] = i
+}
+// Every answer that is there.
+@capabilities(all)
+fn hn_answers() {
+    let mut w = 0
+    let told: map<i64, i64> = {}
+    while w < 2 {
+        if len(NETS[w]) > 0 {
+            for r in net_done(NETS[w]) {
+                let key = r.id * 2 + w
+                if contains(NWAT, key) {
+                    let i = NWAT[key]
+                    map_delete(NWAT, key)
+                    if NW[i].page >= 0 { told[NW[i].page] = 1 }
+                    hn_came(i, r)
+                }
+                net_free(r)
+            }
+        }
+        w = w + 1
+    }
+    // answers may have brought cookies the page can see
+    for p in keys(told) { if HP[p].no != 0 { hn_tellcookies(p) } }
+}
+@capabilities(all)
+fn hn_came(i: i64, r: Reply) {
+    let what = NW[i].what
+    if NW[i].asking { hn_answered(i, r)  return }
+    if what == 1 { hn_pagecame(i, r)  return }
+    if what == 5 { hn_iconcame(i, r)  return }
+    if what == 4 { hn_downcame(i, r)  return }
+    // redirects of requests that must be checked at every step
+    let s = r.status
+    let there = net_header(r, "location")
+    if (s == 301 or s == 302 or s == 303 or s == 307 or s == 308) and there != "" and (what == 3 or NW[i].mode == NM_CORS) { hn_hop(i, r, there)  return }
+    if what == 2 { hn_loadcame(i, r) } else { hn_fetchcame(i, r) }
+}
+@capabilities(all)
+fn hn_failed(i: i64, why: str) {
+    let p = NW[i].page
+    if p >= 0 {
+        if NW[i].what == 2 { ho_text(p, PM_LOADED, [NW[i].key, 0], ["", "", NW[i].url]) }
+        elif NW[i].what == 3 { ho_text(p, PM_HEAD, [NW[i].key, 0, 1], [why, NW[i].url, ""]) }
+    }
+    hn_free(i)
+}
+// The next step of a redirect.
+@capabilities(all)
+fn hn_hop(i: i64, r: Reply, there: str) {
+    if NW[i].redir == 1 { hn_failed(i, "redirect")  return }
+    let u = url_parse(NW[i].url, "")
+    let cross = url_origin(u) != NW[i].origin or NW[i].crossed
+    if NW[i].redir == 2 { ho_text(NW[i].page, PM_HEAD, [NW[i].key, 0, 4 | 16], ["", NW[i].url, ""])  hn_free(i)  return }
+    let v = url_parse(there, NW[i].url)
+    let creds = NW[i].cred == 2 or NW[i].cred == 1 and not cross
+    if not v.ok or v.scheme != "http" and v.scheme != "https" or NW[i].hops >= 20 { hn_failed(i, "")  return }
+    if NW[i].mode == NM_SAME and url_origin(v) != NW[i].origin { hn_failed(i, "")  return }
+    if NW[i].mode == NM_CORS and cross and not hn_lets(i, r, creds) { hn_failed(i, "")  return }
+    if NW[i].mode == NM_CORS and url_origin(v) != NW[i].origin and (v.user != "" or v.pass != "") { hn_failed(i, "")  return }
+    if cross and url_origin(v) != url_origin(u) { NW[i].crossed = true }
+    let s = r.status
+    if (s == 301 or s == 302) and NW[i].method == "POST" or s == 303 and NW[i].method != "GET" and NW[i].method != "HEAD" {
+        NW[i].method = "GET"
+        let none_: [i64] = []
+        NW[i].body = none_
+        NW[i].heads = hn_without(NW[i].heads, " content-encoding content-language content-location content-type content-length ")
+    }
+    if url_origin(v) != url_origin(u) { NW[i].heads = hn_without(NW[i].heads, " authorization ") }
+    let mut next = url_href(v)
+    if not v.hasf and u.hasf { next = next + "#" + u.frag }
+    NW[i].url = next
+    NW[i].hops = NW[i].hops + 1
+    if NW[i].page >= 0 { if hn_blocked(NW[i].page, next) { hn_failed(i, "")  return } }
+    hn_send(i)
+}
+fn hn_without(h: [str], names: str) -> [str] {
+    let r: [str] = []
+    let mut i = 0
+    while i + 1 < len(h) { if not contains(names, " " + to_lower(h[i]) + " ") { push(r, h[i])  push(r, h[i + 1]) }  i = i + 2 }
+    return r
+}
+
+// --- the rules between sites -------------------------------------------------
+
+// Request headers a site must be asked about first, sorted.
+fn hn_odd(h: [str]) -> [str] {
+    let r: [str] = []
+    let mut i = 0
+    while i + 1 < len(h) {
+        let n = to_lower(h[i])
+        let v = h[i + 1]
+        i = i + 2
+        let mut fine = false
+        if n == "accept" or n == "accept-language" or n == "content-language" { fine = len(v) <= 128 }
+        elif n == "content-type" { let t = trim(split(to_lower(v), ";")[0])  fine = len(v) <= 128 and (t == "application/x-www-form-urlencoded" or t == "multipart/form-data" or t == "text/plain") }
+        elif n == "range" { fine = starts_with(v, "bytes=") and len(v) < 40 }
+        if fine { continue }
+        let mut k = 0
+        let mut known = false
+        for x in r { if x == n { known = true } }
+        if known { continue }
+        push(r, n)
+        k = len(r) - 1
+        while k > 0 { if r[k - 1] <= r[k] { break }  let t = r[k - 1]  r[k - 1] = r[k]  r[k] = t  k = k - 1 }
+    }
+    return r
+}
+// Does the answer let the asking origin see it?
+fn hn_lets(i: i64, r: Reply, creds: bool) -> bool {
+    let o = trim(net_header(r, "access-control-allow-origin"))
+    if o == "*" and not creds { return true }
+    if o != (if NW[i].crossed { "null" } else { NW[i].origin }) { return false }
+    return not creds or trim(net_header(r, "access-control-allow-credentials")) == "true"
+}
+fn hn_prekey(i: i64, creds: bool, what: str) -> str { return "{NW[i].net} {creds} " + NW[i].origin + " " + NW[i].url + " " + what }
+fn hn_allowed(i: i64, odd: [str], creds: bool) -> bool {
+    let now = raw_now()
+    let m = hn_prekey(i, creds, "=" + NW[i].method)
+    if not contains(NPRE, m) { return false }
+    if NPRE[m] < now { return false }
+    for h in odd { let k = hn_prekey(i, creds, h)  if not contains(NPRE, k) { return false }  if NPRE[k] < now { return false } }
+    return true
+}
+@capabilities(all)
+fn raw_now() -> i64 { return raw_ms() }
+// The site has answered whether it may be asked.
+@capabilities(all)
+fn hn_answered(i: i64, r: Reply) {
+    let u = url_parse(NW[i].url, "")
+    let cross = url_origin(u) != NW[i].origin or NW[i].crossed
+    let creds = NW[i].cred == 2 or NW[i].cred == 1 and not cross
+    if r.status < 200 or r.status > 299 or not hn_lets(i, r, creds) { hn_failed(i, "")  return }
+    let ways = "," + replace(net_header(r, "access-control-allow-methods"), " ", "") + ","
+    let heads = "," + replace(to_lower(net_header(r, "access-control-allow-headers")), " ", "") + ","
+    let m = NW[i].method
+    let simple = m == "GET" or m == "HEAD" or m == "POST"
+    if not simple and not contains(ways, "," + m + ",") and (creds or not contains(ways, ",*,")) { hn_failed(i, "")  return }
+    let odd = hn_odd(NW[i].heads)
+    for h in odd { if not contains(heads, "," + h + ",") and (creds or h == "authorization" or not contains(heads, ",*,")) { hn_failed(i, "")  return } }
+    let age = net_header(r, "access-control-max-age")
+    let secs = if age == "" { 5 } else { max(0, min(7200, hp_int(age))) }
+    let until = raw_ms() + secs * 1000
+    if len(NPRE) > 2000 { for k in keys(NPRE) { map_delete(NPRE, k) } }
+    NPRE[hn_prekey(i, creds, "=" + m)] = until
+    for h in odd { NPRE[hn_prekey(i, creds, h)] = until }
+    // go on, but do not ask again
+    NW[i].asking = true
+    hn_real(i)
+}
+@capabilities(all)
+fn hn_real(i: i64) {
+    // with `asking` set hn_send does not ask again; afterwards it is an ordinary answer
+    hn_send(i)
+    NW[i].asking = false
+}
+
+// --- loads of pages ----------------------------------------------------------
+
+fn hn_blocked(p: i64, url: str) -> bool { if hb_blocks(url, HP[p].url) { hb_count(HP[p].tab)  return true }  return false }
+fn hn_netkind(ld: i64) -> i64 { return match ld { 1 => NET_SCRIPT, 5 => NET_SCRIPT, 2 => NET_STYLE, 8 => NET_STYLE, 3 => NET_PICTURE, 6 => NET_FONT, 7 => NET_FRAME, _ => NET_FETCH } }
+@capabilities(all)
+fn hn_load(p: i64, key: i64, ld: i64, bits: i64, url: str) {
+    let u = url_parse(url, "")
+    if HP[p].inside or not u.ok { ho_text(p, PM_LOADED, [key, 0], ["", "", url])  return }
+    if u.scheme == "file" and starts_with(HP[p].url, "file:") {
+        let b = hn_readfile(url)
+        let m: [i64] = [key, if b[0] == 0 { 0 } else { 200 }]
+        ms_puttext(m, hn_typeof(url))
+        ms_puttext(m, "")
+        ms_puttext(m, url)
+        wr_send(HR[p], ms_new(PM_LOADED, m, b[0], b[1]))
+        st_free(b[0], b[1])
+        return
+    }
+    if u.scheme != "http" and u.scheme != "https" or hn_blocked(p, url) { ho_text(p, PM_LOADED, [key, 0], ["", "", url])  return }
+    let i = hn_new(2)
+    let cors = (bits & 4) != 0 or ld == 6 or ld == 5
+    NW[i].net = hn_net(HP[p].private)
+    NW[i].page = p
+    NW[i].key = key
+    NW[i].ld = ld
+    NW[i].kind = hn_netkind(ld)
+    NW[i].url = url
+    NW[i].first = url
+    NW[i].origin = HP[p].origin
+    NW[i].from = HP[p].url
+    NW[i].top = HP[p].url
+    NW[i].mode = if cors { NM_CORS } else { NM_NOCORS }
+    NW[i].cred = if cors { 1 } else { 2 }
+    hn_send(i)
+}
+fn hn_type(r: Reply) -> str { return to_lower(trim(split(net_header(r, "content-type"), ";")[0])) }
+fn hn_charset(r: Reply) -> str {
+    let p = split(net_header(r, "content-type"), ";")
+    let mut i = 1
+    while i < len(p) {
+        let s = trim(p[i])
+        if starts_with(to_lower(s), "charset=") { return trim(replace(substr(s, 8, len(s)), "\"", "")) }
+        i = i + 1
+    }
+    return ""
+}
+fn hn_isscript(t: str) -> bool { return contains(t, "javascript") or contains(t, "ecmascript") or contains(t, "jscript") or contains(t, "livescript") }
+@capabilities(all)
+fn hn_loadcame(i: i64, r: Reply) {
+    let p = NW[i].page
+    let u = url_parse(r.url, "")
+    let cross = url_origin(u) != NW[i].origin or NW[i].crossed
+    let creds = NW[i].cred == 2 or NW[i].cred == 1 and not cross
+    let t = hn_type(r)
+    let ld = NW[i].ld
+    let mut why = ""
+    if r.status == 0 { why = r.error }
+    elif NW[i].mode == NM_CORS and cross and not hn_lets(i, r, creds) { why = "Blocked: the site does not allow other sites to use this." }
+    elif to_lower(trim(net_header(r, "x-content-type-options"))) == "nosniff" and ((ld == 1 or ld == 5) and not hn_isscript(t) or (ld == 2 or ld == 8) and t != "text/css") { why = "Blocked: the site says this is no script and no style sheet." }
+    elif ld == 1 and (starts_with(t, "image/") or starts_with(t, "audio/") or starts_with(t, "video/") or t == "text/csv") { why = "Blocked: this is no script." }
+    elif NW[i].mode == NM_NOCORS and cross and ld != 7 and hn_secret(r, t) { why = "Blocked: data of another site." }
+    elif ld == 7 and cross and not hn_framable(r, HP[p].origin) { why = "Blocked: the site does not want to be shown inside others." }
+    let bad = why != ""
+    if bad { ho_text(p, PM_LOADED, [NW[i].key, 0], ["", "", r.url]) } else {
+        let m: [i64] = [NW[i].key, r.status]
+        ms_puttext(m, t)
+        ms_puttext(m, hn_charset(r))
+        ms_puttext(m, r.url)
+        wr_send(HR[p], ms_new(PM_LOADED, m, r.body, r.size))
+    }
+    hn_free(i)
+}
+// Documents and data of another site never enter the process of a page that has no right to read them,
+// not even as a broken script or picture.
+@capabilities(all)
+fn hn_secret(r: Reply, t: str) -> bool {
+    let doc = t == "text/html" or t == "text/xml" or t == "application/xml" or ends_with(t, "+xml") and t != "image/svg+xml"
+    let data = t == "application/json" or t == "text/json" or ends_with(t, "+json")
+    if not doc and not data and t != "text/plain" and t != "" { return false }
+    if (doc or data) and to_lower(trim(net_header(r, "x-content-type-options"))) == "nosniff" { return true }
+    // sites give wrong types: look at the first letters
+    let head = to_lower(raw_text(hn_ascii(r.body, min(r.size, 512))))
+    let s = trim(head)
+    if starts_with(s, "<!doctype html") or starts_with(s, "<html") or starts_with(s, "<head") or starts_with(s, "<body") or starts_with(s, "<?xml") and not contains(s, "<svg") { return true }
+    return starts_with(s, ")]\}'") or starts_with(s, "\{\"") or starts_with(s, "[\{\"")
+}
+@capabilities(all)
+fn hn_ascii(p: i64, n: i64) -> [i64] { let r: [i64] = []  let mut i = 0  while i < n { let c = ptr_byte_at(p, i) & 255  push(r, if c < 128 and c > 0 { c } else { 63 })  i = i + 1 }  return r }
+fn hn_framable(r: Reply, origin: str) -> bool {
+    let csp = to_lower(net_header(r, "content-security-policy"))
+    if contains(csp, "frame-ancestors") {
+        let s = " " + trim(split(split(csp, "frame-ancestors")[1], ";")[0]) + " "
+        if contains(s, " * ") or contains(s, " " + origin + " ") { return true }
+        let o = url_parse(origin, "")
+        if contains(s, " " + o.scheme + ": ") or contains(s, " " + o.host + " ") { return true }
+        for w in split(s, " ") {
+            let q = if contains(w, "://") { split(w, "://")[1] } else { w }
+            if starts_with(q, "*.") and ends_with(o.host, substr(q, 1, len(q))) { return true }
+        }
+        return false
+    }
+    let x = to_lower(trim(net_header(r, "x-frame-options")))
+    return x != "deny" and x != "sameorigin"
+}
+
+// --- fetch and XMLHttpRequest ------------------------------------------------
+
+@capabilities(all)
+fn hn_fetch(p: i64, m: i64, at: i64, n: i64) {
+    let key = ms_at(m, at)
+    let bits = ms_at(m, at + 1)
+    let size = ms_at(m, at + 2)
+    let words = ms_at(m, at + 3)
+    if words < 0 or 5 + words > n { return }
+    let l = split(ho_units(m, at + 5 + words, ms_at(m, at + 4 + words)), "\n")
+    if len(l) < 5 { return }
+    let u = url_parse(l[1], "")
+    let mode = bits & 3
+    let cross = url_origin(u) != HP[p].origin
+    if HP[p].inside or not u.ok or u.scheme != "http" and u.scheme != "https" or mode == NM_SAME and cross or mode == 0 or hn_blocked(p, l[1]) {
+        ho_text(p, PM_HEAD, [key, 0, 1], ["", l[1], ""])
+        return
+    }
+    let i = hn_new(3)
+    let heads: [str] = []
+    let mut j = 5
+    while j < len(l) {
+        let c = index_of(l[j], ":")
+        if c > 0 { push(heads, substr(l[j], 0, c))  push(heads, trim(substr(l[j], c + 1, len(l[j])))) }
+        j = j + 1
+    }
+    let cache = bits >> 6 & 7
+    if cache == 3 { push(heads, "cache-control")  push(heads, "max-age=0") }
+    NW[i].net = hn_net(HP[p].private)
+    NW[i].page = p
+    NW[i].key = key
+    NW[i].kind = NET_FETCH
+    NW[i].method = l[0]
+    NW[i].url = l[1]
+    NW[i].first = l[1]
+    NW[i].origin = HP[p].origin
+    NW[i].from = if l[2] == "" or l[3] == "no-referrer" { "" } else { HP[p].url }
+    NW[i].top = HP[p].url
+    NW[i].mode = mode
+    NW[i].cred = if (bits & 8) != 0 { 2 } elif (bits & 4) != 0 { 1 } else { 0 }
+    NW[i].redir = if (bits & 16) != 0 { 1 } elif (bits & 32) != 0 { 2 } else { 0 }
+    NW[i].cache = match cache { 1 => 3, 2 => 1, 4 => 4, 5 => 2, _ => 0 }
+    NW[i].heads = heads
+    NW[i].listens = (bits & 512) != 0 or (bits & 4096) != 0
+    if (bits & 1024) != 0 { NW[i].body = ho_packed(m, at + 4, words, size) }
+    hn_send(i)
+}
+@capabilities(all)
+fn hn_fetchcame(i: i64, r: Reply) {
+    let p = NW[i].page
+    if p < 0 { hn_free(i)  return }
+    let u = url_parse(r.url, "")
+    let cross = url_origin(u) != NW[i].origin or NW[i].crossed
+    let creds = NW[i].cred == 2 or NW[i].cred == 1 and not cross
+    let key = NW[i].key
+    if r.status == 0 { hn_failed(i, r.error)  return }
+    if NW[i].mode == NM_CORS and cross and not hn_lets(i, r, creds) { hn_failed(i, "")  return }
+    let more = if NW[i].hops > 0 or r.redirected { 8 } else { 0 }
+    if NW[i].mode == NM_NOCORS and cross { ho_text(p, PM_HEAD, [key, 0, 3 | 16], ["", "", ""])  hn_free(i)  return }
+    let lines: [str] = []
+    let shown = "," + replace(to_lower(net_header(r, "access-control-expose-headers")), " ", "") + ","
+    let all = not cross or not creds and contains(shown, ",*,")
+    let mut j = 0
+    while j + 1 < len(r.headers) {
+        let n = to_lower(r.headers[j])
+        if all or contains(" cache-control content-language content-length content-type expires last-modified pragma ", " " + n + " ") or contains(shown, "," + n + ",") { push(lines, n + ": " + replace(r.headers[j + 1], "\n", " ")) }
+        j = j + 2
+    }
+    let empty = NW[i].method == "HEAD" or r.size == 0
+    ho_text(p, PM_HEAD, [key, r.status, (if cross { 2 } else { 1 }) | more | (if empty { 16 } else { 0 })], [hn_reason(r.status), r.url, join(lines, "\n")])
+    if not empty { wr_send(HR[p], ms_new(PM_DATA, [key, 1], r.body, r.size)) }
+    hn_free(i)
+}
+fn hn_reason(s: i64) -> str {
+    return match s { 200 => "OK", 201 => "Created", 202 => "Accepted", 204 => "No Content", 206 => "Partial Content", 301 => "Moved Permanently", 302 => "Found", 303 => "See Other", 304 => "Not Modified", 307 => "Temporary Redirect", 308 => "Permanent Redirect", 400 => "Bad Request", 401 => "Unauthorized", 403 => "Forbidden", 404 => "Not Found", 405 => "Method Not Allowed", 409 => "Conflict", 410 => "Gone", 422 => "Unprocessable Content", 429 => "Too Many Requests", 500 => "Internal Server Error", 501 => "Not Implemented", 502 => "Bad Gateway", 503 => "Service Unavailable", 504 => "Gateway Timeout", _ => "" }
+}
+
+// --- cookies -----------------------------------------------------------------
+
+@capabilities(all)
+fn hn_jar(p: i64) -> str {
+    if not starts_with(HP[p].url, "http") { return "" }
+    return net_cookie_read(NETS[hn_net(HP[p].private)], HP[p].url, HP[p].url)
+}
+@capabilities(all)
+fn hn_setcookie(p: i64, line: str) {
+    if HP[p].inside or not starts_with(HP[p].url, "http") or len(line) > 8192 { return }
+    net_cookie_write(NETS[hn_net(HP[p].private)], HP[p].url, HP[p].url, line)
+    HP[p].jar = "\n"
+    hn_tellcookies(p)
+}
+@capabilities(all)
+fn hn_tellcookies(p: i64) {
+    if HP[p].inside or HP[p].state != PGS_RUNS { return }
+    let c = hn_jar(p)
+    if c == HP[p].jar { return }
+    HP[p].jar = c
+    ho_text(p, PM_COOKIES, [], [c])
+}
+
+// --- pages -------------------------------------------------------------------
+
+@capabilities(all)
+fn hn_page(t: i64, url: str, body: [i64], type_: str, from: str) {
+    let i = hn_new(1)
+    let way = HT[t].way
+    NW[i].net = hn_net(HT[t].private)
+    NW[i].tab = t
+    NW[i].tno = HT[t].no
+    NW[i].kind = NET_PAGE
+    // the text of a page as it came
+    if starts_with(url, "view-source:") { NW[i].ld = 100 }
+    NW[i].url = if NW[i].ld == 100 { substr(url, 12, len(url)) } else { url }
+    NW[i].first = url
+    NW[i].from = from
+    NW[i].origin = ""
+    if type_ != "" { NW[i].method = "POST"  NW[i].body = body  NW[i].heads = ["content-type", type_] }
+    elif way == 2 { if HT[t].goal == 1 { NW[i].cache = 1 } else { NW[i].heads = ["cache-control", "max-age=0"] } }
+    elif way == 3 { NW[i].cache = 4 }
+    HT[t].wish = NW[i].no
+    hn_send(i)
+}
+fn hn_shows(t: str) -> bool {
+    return t == "" or starts_with(t, "text/") and t != "text/csv" and t != "text/calendar" and t != "text/vcard" or contains(t, "html") or t == "application/xml" or ends_with(t, "+xml") or t == "application/json" or ends_with(t, "+json") or hn_isscript(t)
+        or t == "image/png" or t == "image/jpeg" or t == "image/gif" or t == "image/webp" or t == "image/bmp" or t == "image/x-icon" or t == "image/vnd.microsoft.icon"
+}
+@capabilities(all)
+fn hn_pagecame(i: i64, r: Reply) {
+    let t = NW[i].tab
+    let no = NW[i].no
+    let from = NW[i].from
+    let first = NW[i].first
+    let tno = NW[i].tno
+    let source = NW[i].ld == 100
+    hn_free(i)
+    if HT[t].no != tno or HT[t].wish != no { return }
+    HT[t].wish = 0
+    if source and r.status != 0 { ho_arrived(t, 0, first, "text/plain", hn_charset(r), r.body, r.size, "")  return }
+    if r.status == 0 { ho_failed(t, first, r.error)  return }
+    if r.status == 204 or r.status == 205 { ho_stop(t, false)  return }
+    let mut type_ = hn_type(r)
+    let how = net_header(r, "content-disposition")
+    if type_ == "" or type_ == "application/octet-stream" and how == "" and r.size < 4194304 { type_ = hn_guess(r.body, r.size, r.url) }
+    if starts_with(trim(to_lower(how)), "attachment") or not hn_shows(type_) {
+        // a file, not a page
+        HT[t].busy = 0
+        HT[t].going = ""
+        hn_keep(r.url, hn_nameof(how, r.url, type_), r.body, r.size, HT[t].private)
+        if HT[t].page < 0 and len(HT[t].steps) == 0 { if len(HW[HT[t].win].order) > 1 { ho_closetab(t) } else { ho_go(t, hs_newtab(), 0) } }
+        return
+    }
+    let ref = hn_referrer(from, r.url)
+    if starts_with(type_, "image/") and type_ != "image/svg+xml" {
+        let b = wn_utf(hi_picture(r.url))
+        ho_arrived(t, 0, r.url, "text/html", "utf-8", b[0], b[1], ref)
+        free_bytes(b[0], b[1] + 8)
+        return
+    }
+    ho_arrived(t, 0, r.url, type_, hn_charset(r), r.body, r.size, ref)
+}
+// What the next page may know about where the person came from.
+fn hn_referrer(from: str, to: str) -> str {
+    if from == "" { return "" }
+    let f = url_parse(from, "")
+    let t = url_parse(to, "")
+    if not f.ok or f.scheme != "http" and f.scheme != "https" or f.scheme == "https" and t.scheme == "http" { return "" }
+    return if url_origin(f) == url_origin(t) { url_href_no_frag(url_set(url_set(f, "username", ""), "password", "")) } else { url_origin(f) + "/" }
+}
+// The type of bytes nobody named.
+@capabilities(all)
+fn hn_guess(p: i64, n: i64, url: str) -> str {
+    if n == 0 { return "text/html" }
+    let a = hn_ascii(p, min(n, 512))
+    let s = trim(to_lower(raw_text(a)))
+    let b0 = ptr_byte_at(p, 0) & 255
+    if starts_with(s, "<!doctype html") or starts_with(s, "<html") or starts_with(s, "<head") or starts_with(s, "<body") or starts_with(s, "<script") or starts_with(s, "<!--") or starts_with(s, "<title") or starts_with(s, "<div") or starts_with(s, "<p") or starts_with(s, "<h1") or starts_with(s, "<table") { return "text/html" }
+    if starts_with(s, "<?xml") { return "text/xml" }
+    if starts_with(s, "%pdf-") { return "application/pdf" }
+    if b0 == 137 and starts_with(substr(s, 1, len(s)), "png") { return "image/png" }
+    if b0 == 255 and n > 2 and (ptr_byte_at(p, 1) & 255) == 216 { return "image/jpeg" }
+    if starts_with(s, "gif8") { return "image/gif" }
+    if starts_with(s, "riff") and contains(s, "webp") { return "image/webp" }
+    let mut i = 0
+    while i < min(n, 1024) { let c = ptr_byte_at(p, i) & 255  if c < 9 or c > 13 and c < 32 and c != 27 { return "application/octet-stream" }  i = i + 1 }
+    return "text/plain"
+}
+// May a page of the web send the person there?
+fn hn_mayopen(url: str) -> bool { let u = url_parse(url, "")  return u.ok and (u.scheme == "http" or u.scheme == "https" or u.scheme == "mailto" or u.scheme == "tel" or url == "about:blank") }
+
+// --- files of this computer --------------------------------------------------
+
+fn hn_fileurl(path: str) -> str {
+    if starts_with(path, "\\\\") { return "file:" + hn_escaped(replace(path, "\\", "/")) }
+    return "file:///" + hn_escaped(replace(path, "\\", "/"))
+}
+fn hn_escaped(s: str) -> str { return replace(replace(replace(replace(s, "%", "%25"), "#", "%23"), "?", "%3F"), " ", "%20") }
+fn hn_pathof(url: str) -> str {
+    let u = url_parse(url, "")
+    let p = url_unpercent(url_pathname(u))
+    if u.host != "" { return "" }
+    return replace(if starts_with(p, "/") { substr(p, 1, len(p)) } else { p }, "/", "\\")
+}
+// The bytes of a file: where, how many; 0 when it cannot be read.
+@capabilities(all)
+fn hn_readfile(url: str) -> [i64] {
+    let p = hn_pathof(url)
+    if p == "" or contains(p, "\\\\") or starts_with(p, ".") { return [0, 0] }
+    let f = st_get_file(p, 104857600)
+    return if f[1] < 0 { [0, 0] } else { f }
+}
+fn hn_typeof(url: str) -> str {
+    let p = to_lower(split(split(url, "?")[0], "#")[0])
+    let d = split(p, ".")
+    return match d[len(d) - 1] { "html" => "text/html", "htm" => "text/html", "xhtml" => "application/xhtml+xml", "css" => "text/css", "js" => "text/javascript", "mjs" => "text/javascript", "json" => "application/json", "xml" => "text/xml", "svg" => "image/svg+xml", "png" => "image/png", "jpg" => "image/jpeg", "jpeg" => "image/jpeg", "gif" => "image/gif", "webp" => "image/webp", "bmp" => "image/bmp", "ico" => "image/x-icon", "txt" => "text/plain", "md" => "text/plain", "log" => "text/plain", "ttf" => "font/ttf", "otf" => "font/otf", "woff" => "font/woff", "woff2" => "font/woff2", _ => "" }
+}
+@capabilities(all)
+fn hn_file(t: i64, url: str) {
+    let b = hn_readfile(url)
+    if b[0] == 0 { ho_failed(t, url, "file")  return }
+    let mut type_ = hn_typeof(url)
+    if type_ == "" { type_ = hn_guess(b[0], b[1], url) }
+    if starts_with(type_, "image/") and type_ != "image/svg+xml" {
+        let q = wn_utf(hi_picture(url))
+        ho_arrived(t, 0, url, "text/html", "utf-8", q[0], q[1], "")
+        free_bytes(q[0], q[1] + 8)
+    } elif hn_shows(type_) { ho_arrived(t, 0, url, type_, "", b[0], b[1], "") } else { ho_failed(t, url, "kind") }
+    st_free(b[0], b[1])
+}
+
+// --- downloads ---------------------------------------------------------------
+
+@capabilities(all)
+fn hn_folder() -> str {
+    let own = hs_get("downloads")
+    if own != "" { return own }
+    // the folder for downloads as Windows knows it
+    let g = wn_zero(16)
+    write_i32(g, 927851152)
+    write_i32(g + 4, 1164251711)
+    write_i32(g + 8, 0 - 1002871663)
+    write_i32(g + 12, 2068209298)
+    let v = wn_zero(8)
+    let r = call4(sym(open("shell32.dll"), "SHGetKnownFolderPath"), g, 0, 0, v) & 4294967295
+    let p = read_i64(v)
+    let s = if r == 0 and p != 0 { wn_text(p, -1) } else { hs_env("USERPROFILE") + "\\Downloads" }
+    if p != 0 { call1(sym(open("ole32.dll"), "CoTaskMemFree"), p) }
+    free_bytes(g, 16)
+    free_bytes(v, 8)
+    return s
+}
+// A name for a file: from the header, else from the address. Nothing that Windows would take for something else.
+fn hn_nameof(how: str, url: str, type_: str) -> str {
+    let mut n = ""
+    for part in split(how, ";") {
+        let s = trim(part)
+        let low = to_lower(s)
+        if starts_with(low, "filename*=") { let q = split(s, "''")  if len(q) > 1 { n = url_unpercent(q[1]) } }
+        elif starts_with(low, "filename=") and n == "" { n = replace(trim(substr(s, 9, len(s))), "\"", "") }
+    }
+    if n == "" {
+        let u = url_parse(url, "")
+        let p = split(url_pathname(u), "/")
+        n = url_unpercent(p[len(p) - 1])
+    }
+    return hn_clean(n, type_)
+}
+fn hn_clean(name: str, type_: str) -> str {
+    let r: [str] = []
+    for c in wn_units(name) { push(r, if c < 32 or c == 34 or c == 42 or c == 47 or c == 58 or c == 60 or c == 62 or c == 63 or c == 92 or c == 124 or c >= 8232 and c <= 8238 or c >= 55296 and c < 57344 { "_" } else { char_from(c) }) }
+    let mut n = trim(join(r, ""))
+    while starts_with(n, ".") { n = substr(n, 1, len(n)) }
+    while ends_with(n, ".") or ends_with(n, " ") { n = substr(n, 0, len(n) - 1) }
+    if n == "" { n = "download" }
+    let stem = to_upper(split(n, ".")[0])
+    if stem == "CON" or stem == "PRN" or stem == "AUX" or stem == "NUL" or len(stem) == 4 and (starts_with(stem, "COM") or starts_with(stem, "LPT")) { n = "_" + n }
+    if not contains(n, ".") {
+        let e = match type_ { "text/html" => ".html", "application/pdf" => ".pdf", "image/png" => ".png", "image/jpeg" => ".jpg", "image/gif" => ".gif", "image/webp" => ".webp", "text/plain" => ".txt", "application/json" => ".json", "text/csv" => ".csv", "application/zip" => ".zip", _ => "" }
+        n = n + e
+    }
+    if len(n) > 180 { let d = split(n, ".")  let e = d[len(d) - 1]  n = hn_cut(n, 150) + "." + (if len(e) < 12 { e } else { "bin" }) }
+    return n
+}
+fn hn_cut(s: str, most: i64) -> str { let u = wn_units(s)  let r: [str] = []  let mut i = 0  while i < len(u) and i < most { push(r, if u[i] >= 55296 and u[i] < 57344 { "_" } else { char_from(u[i]) })  i = i + 1 }  return join(r, "") }
+// A path nobody has yet.
+@capabilities(all)
+fn hn_place(name: str) -> str {
+    let f = hn_folder()
+    let d = split(name, ".")
+    let ext = if len(d) > 1 { "." + d[len(d) - 1] } else { "" }
+    let stem = substr(name, 0, len(name) - len(ext))
+    let mut p = f + "\\" + name
+    let mut i = 1
+    while hs_there(p) or hs_there(p + ".part") { p = f + "\\" + stem + " ({i})" + ext  i = i + 1 }
+    return p
+}
+fn hn_nodown() -> Down { return Down { no: 0, url: "", name: "", path: "", state: 0, got: 0, total: -1, wish: 0, began: 0, why: "", private: 0, size: 0 } }
+@capabilities(all)
+fn hn_download(url: str, name: str, from: str, private: i64) { hn_downloadto(url, hn_place(if name == "" { hn_nameof("", url, "") } else { hn_clean(name, "") }), from, private) }
+@capabilities(all)
+fn hn_downloadto(url: str, path: str, from: str, private: i64) {
+    let d = hn_nodown()
+    let p = split(path, "\\")
+    push(ND, d)
+    let k = len(ND) - 1
+    ND[k].no = ho_no()
+    ND[k].url = url
+    ND[k].name = p[len(p) - 1]
+    ND[k].path = path
+    ND[k].began = raw_ms()
+    ND[k].private = private
+    let i = hn_new(4)
+    ND[k].wish = NW[i].no
+    NW[i].net = hn_net(private)
+    NW[i].down = ND[k].no
+    NW[i].url = url
+    let none_: [i64] = []
+    let id = net_ask(NETS[NW[i].net], Ask { method: "GET", url: url, headers: [], body: none_, kind: NET_DOWNLOAD, top: from, from: from, creds: true, redirect: 0, cache: 0, file: path, cors: 0 })
+    NW[i].id = id
+    NWAT[id * 2 + NW[i].net] = i
+    hu_downs()
+}
+fn hn_downat(no: i64) -> i64 { let mut i = 0  while i < len(ND) { if ND[i].no == no { return i }  i = i + 1 }  return -1 }
+@capabilities(all)
+fn hn_downcame(i: i64, r: Reply) {
+    let k = hn_downat(NW[i].down)
+    hn_free(i)
+    if k < 0 { return }
+    ND[k].wish = 0
+    if r.status == 0 or r.status >= 400 {
+        ND[k].state = 2
+        ND[k].why = if r.status == 0 { r.error } else { "The site answered {r.status}." }
+    } else {
+        ND[k].size = r.size
+        ND[k].got = r.size
+        hn_mark(ND[k].path, ND[k].url)
+        ND[k].state = 1
+    }
+    hs_downs()
+    hu_downs()
+}
+// Bytes that are here already become a file.
+@capabilities(all)
+fn hn_keep(url: str, name: str, body: i64, size: i64, private: i64) {
+    let d = hn_nodown()
+    let path = hn_place(name)
+    let p = split(path, "\\")
+    push(ND, d)
+    let k = len(ND) - 1
+    ND[k].no = ho_no()
+    ND[k].url = url
+    ND[k].name = p[len(p) - 1]
+    ND[k].path = path
+    ND[k].began = raw_ms()
+    ND[k].private = private
+    ND[k].size = size
+    ND[k].got = size
+    ND[k].total = size
+    if st_put_file(path, 1, body, size) { hn_mark(path, url)  ND[k].state = 1 } else { ND[k].state = 2  ND[k].why = "The file could not be written." }
+    hs_downs()
+    hu_downs()
+}
+// Windows asks before it runs a program from the web: this says where the file is from.
+@capabilities(all)
+fn hn_mark(path: str, url: str) { if starts_with(url, "http") { st_put_text(path + ":Zone.Identifier", 1, "[ZoneTransfer]\r\nZoneId=3\r\nHostUrl=" + replace(replace(url, "\r", ""), "\n", "") + "\r\n") } }
+@capabilities(all)
+fn hn_stopdown(no: i64) {
+    let k = hn_downat(no)
+    if k < 0 { return }
+    if ND[k].state != 0 { return }
+    hn_stop(ND[k].wish)
+    ND[k].wish = 0
+    ND[k].state = 3
+    hu_downs()
+}
+// How far they are. True: something moved.
+@capabilities(all)
+fn hn_watchdowns() -> bool {
+    let mut did = false
+    let mut k = 0
+    while k < len(ND) {
+        if ND[k].state == 0 and ND[k].wish != 0 {
+            let i = hn_find(ND[k].wish)
+            if i >= 0 { let g = net_progress(NETS[NW[i].net], NW[i].id)  if g[0] != ND[k].got or g[1] != ND[k].total { ND[k].got = g[0]  ND[k].total = g[1]  did = true } }
+        }
+        k = k + 1
+    }
+    return did
+}
+fn hn_running() -> i64 { let mut n = 0  for d in ND { if d.state == 0 { n = n + 1 } }  return n }
+// A page gives the person a file: made by a script, or a link that is to be saved.
+@capabilities(all)
+fn hn_save(p: i64, m: i64, at: i64) {
+    let size = ms_at(m, at)
+    let words = ms_at(m, at + 1)
+    if words < 0 or at + 2 + words >= ms_count(m) { return }
+    let l = split(ho_units(m, at + 3 + words, ms_at(m, at + 2 + words)) + "\n", "\n")
+    if l[0] == "" {
+        let b = ho_packed(m, at + 2, words, size)
+        let q = st_of_bytes(b)
+        hn_keep("", hn_clean(l[1], ""), q, len(b), HP[p].private)
+        st_free(q, len(b))
+    } elif starts_with(l[0], "http") { hn_download(l[0], l[1], HP[p].url, HP[p].private) }
+    elif starts_with(l[0], "data:") { let d = hn_data(l[0])  hn_keep("", hn_clean(l[1], ""), d[0], d[1], HP[p].private)  st_free(d[0], d[1]) }
+}
+// The bytes of a data: address.
+@capabilities(all)
+fn hn_data(url: str) -> [i64] {
+    let c = index_of(url, ",")
+    if c < 0 { return [0, 0] }
+    let head = to_lower(substr(url, 0, c))
+    let t = url_unpercent(substr(url, c + 1, len(url)))
+    let b = if ends_with(head, ";base64") { hn_unb64(t) } else { raw_codes(t) }
+    return [st_of_bytes(b), len(b)]
+}
+fn hn_unb64(s: str) -> [i64] {
+    let r: [i64] = []
+    let mut acc = 0
+    let mut n = 0
+    for c in raw_codes(s) {
+        let v = if c >= 65 and c <= 90 { c - 65 } elif c >= 97 and c <= 122 { c - 71 } elif c >= 48 and c <= 57 { c + 4 } elif c == 43 or c == 45 { 62 } elif c == 47 or c == 95 { 63 } else { -1 }
+        if v < 0 { continue }
+        acc = (acc << 6 | v) & 16777215
+        n = n + 1
+        if n == 4 { push(r, acc >> 16 & 255)  push(r, acc >> 8 & 255)  push(r, acc & 255)  n = 0  acc = 0 }
+    }
+    if n == 2 { push(r, acc >> 4 & 255) } elif n == 3 { push(r, acc >> 10 & 255)  push(r, acc >> 2 & 255) }
+    return r
+}
+@capabilities(all)
+fn hn_b64(p: i64, n: i64) -> str {
+    let a = split("A B C D E F G H I J K L M N O P Q R S T U V W X Y Z a b c d e f g h i j k l m n o p q r s t u v w x y z 0 1 2 3 4 5 6 7 8 9 + /", " ")
+    let r: [str] = []
+    let mut i = 0
+    while i < n {
+        let x = ptr_byte_at(p, i) & 255
+        let y = if i + 1 < n { ptr_byte_at(p, i + 1) & 255 } else { 0 }
+        let z = if i + 2 < n { ptr_byte_at(p, i + 2) & 255 } else { 0 }
+        push(r, a[x >> 2])
+        push(r, a[(x & 3) << 4 | y >> 4])
+        push(r, if i + 1 < n { a[(y & 15) << 2 | z >> 6] } else { "=" })
+        push(r, if i + 2 < n { a[z & 63] } else { "=" })
+        i = i + 3
+    }
+    return join(r, "")
+}
+
+// --- pictures for tabs -------------------------------------------------------
+
+// url "": the page named none, so it is where it always was.
+@capabilities(all)
+fn hn_icon(t: i64, url: str) {
+    let at = ho_url(t)
+    if not starts_with(at, "http") { return }
+    if url == "" and HT[t].iconof != "" { return }
+    let v = url_parse(at, "")
+    let u = if url == "" { url_origin(v) + "/favicon.ico" } else { url }
+    if HT[t].iconof == u or not starts_with(u, "http") and not starts_with(u, "data:image/") or len(u) > 200000 { return }
+    HT[t].iconof = u
+    if starts_with(u, "data:") { HT[t].icon = u  HW[HT[t].win].stale = true  if HT[t].private == 0 { hs_icon(at, u) }  return }
+    if contains(NICONS, u) { if NICONS[u] != "" { HT[t].icon = NICONS[u]  HW[HT[t].win].stale = true }  return }
+    let i = hn_new(5)
+    NW[i].net = hn_net(HT[t].private)
+    NW[i].tab = t
+    NW[i].tno = HT[t].no
+    NW[i].kind = NET_PICTURE
+    NW[i].url = u
+    NW[i].first = u
+    NW[i].from = ""
+    NW[i].top = at
+    NW[i].origin = url_origin(v)
+    NW[i].mode = NM_NOCORS
+    hn_send(i)
+}
+@capabilities(all)
+fn hn_iconcame(i: i64, r: Reply) {
+    let t = NW[i].tab
+    let u = NW[i].first
+    let tno = NW[i].tno
+    hn_free(i)
+    let mut d = ""
+    if r.status == 200 and r.size > 0 and r.size < 150000 {
+        let mut k = hn_type(r)
+        let g = hn_guess(r.body, r.size, u)
+        if starts_with(g, "image/") { k = g } elif not starts_with(k, "image/") and r.size > 4 { if read_i32(r.body) == 65536 { k = "image/x-icon" } }
+        if starts_with(k, "image/") { d = "data:" + k + ";base64," + hn_b64(r.body, r.size) }
+    }
+    NICONS[u] = d
+    if HT[t].no != tno or HT[t].iconof != u or d == "" { return }
+    HT[t].icon = d
+    HW[HT[t].win].stale = true
+    if HT[t].private == 0 { hs_icon(ho_url(t), d) }
+}

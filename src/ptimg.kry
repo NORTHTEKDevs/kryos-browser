@@ -1,0 +1,288 @@
+// The painter: decoded pictures and the background layers.
+use paint
+use ptbox
+use bview
+use svg
+use svgfile
+use style
+use lagen
+use path
+use pict
+use dom
+use js
+use jsk
+
+let PT_HOLD = 33554432      // most pixels kept in decoded pictures
+
+fn pi_svg(w: [[i64]], n: i64) -> bool {
+    let len_ = min(len(w[n]), 256)
+    let mut i = 0
+    while i < len_ {
+        let c = w[n][i] & 255
+        if c == 60 { return true }
+        if c > 32 and c != 239 and c != 187 and c != 191 { return false }
+        i = i + 1
+    }
+    return false
+}
+
+fn pi_keep(p: [Pt], key: i64, pic: Pict) -> i64 {
+    let n = len(pic.px)
+    if p[0].v[1] + n > PT_HOLD {
+        while len(p[0].pics) > 0 { pop(p[0].pics) }
+        let fresh: map<i64, i64> = {}
+        p[0].keys = fresh
+        p[0].v[1] = 0
+    }
+    p[0].v[1] = p[0].v[1] + n
+    let at = len(p[0].pics)
+    push(p[0].pics, pic)
+    p[0].keys[key] = at
+    return at
+}
+
+// The place in p[0].pics of the picture in world list n, -1 when it has none.
+// wide, high: the size to draw an SVG at (CSS px).
+fn pi_get(w: [[i64]], p: [Pt], n: i64, wide: i64, high: i64) -> i64 {
+    if n <= 0 or n >= len(w) { return -1 }
+    let vector = pi_svg(w, n)
+    let key = if vector { (n * 16777216 + len(w[n])) * 1024 + ((wide * 8191 + high) & 1023) + 512 } else { (n * 16777216 + len(w[n])) * 1024 }
+    if contains(p[0].keys, key) { return p[0].keys[key] }
+    if vector { return pi_keep(p, key, sv_pict(w[n], max(1, wide), max(1, high))) }
+    return pi_keep(p, key, pict_read(w[n]))
+}
+
+// A copy of picture i scaled to dw x dh.
+fn pi_sized(p: [Pt], i: i64, dw: i64, dh: i64) -> i64 {
+    if p[0].pics[i].w == dw and p[0].pics[i].h == dh { return i }
+    let key = 0 - (((i + 1) * 65536 + dw) * 65536 + dh)
+    if contains(p[0].keys, key) { return p[0].keys[key] }
+    let pic = pict_size(p[0].pics[i], dw, dh)
+    return pi_keep(p, key, pic)
+}
+
+// Draws picture i into the rectangle (device pixels, whole).
+fn pi_draw(p: [Pt], g: [Gfx], px: [i64], i: i64, x: i64, y0: i64, dw: i64, dh: i64, smooth: bool) {
+    if dw <= 0 or dh <= 0 or p[0].pics[i].w <= 0 or p[0].pics[i].h <= 0 { return }
+    if p[0].pics[i].w == dw and p[0].pics[i].h == dh {
+        pa_composite(g, px, p[0].pics[i].px, dw, dh, x, y0)
+        return
+    }
+    if dw * dh <= 4194304 and smooth {
+        let k = pi_sized(p, i, dw, dh)
+        if p[0].pics[k].w == dw and p[0].pics[k].h == dh {
+            pa_composite(g, px, p[0].pics[k].px, dw, dh, x, y0)
+            return
+        }
+    }
+    pa_image(g, px, p[0].pics[i], 0.0, 0.0, p[0].pics[i].w as f64, p[0].pics[i].h as f64, x as f64, y0 as f64, dw as f64, dh as f64, pa_identity(), smooth)
+}
+
+// --- backgrounds -------------------------------------------------------------
+
+// Where the layers of one box go: box[] = x0 y0 x1 y1, border widths t r b l,
+// paddings t r b l, all device pixels; view: the window's x y w h.
+fn pi_area(box: [i64], mode: i64, out: [i64]) {
+    let mut t = 0
+    let mut r = 0
+    let mut bb = 0
+    let mut l = 0
+    if mode != V_border_box { t = box[4]  r = box[5]  bb = box[6]  l = box[7] }
+    if mode == V_content_box { t = t + box[8]  r = r + box[9]  bb = bb + box[10]  l = l + box[11] }
+    out[0] = box[0] + l
+    out[1] = box[1] + t
+    out[2] = box[2] - r
+    out[3] = box[3] - bb
+}
+
+// colour: the background colour (0 when the canvas has it already).
+fn pi_background(h: [i64], w: [[i64]], y: [i64], p: [Pt], g: [Gfx], px: [i64], s: i64, node: i64, box: [i64], radii: [f64], scale: f64, view: [i64], colour: i64) {
+    let list = y[s + SP_background]
+    let n = if list == 0 { 0 } else { min(16, y[list]) }
+    let area: [i64] = [0, 0, 0, 0]
+    let last_clip = if n == 0 { V_border_box } else { y[list + 1 + (n - 1) * 12 + 10] }
+    if (colour >> 24) != 0 {
+        pi_area(box, last_clip, area)
+        let inner: [f64] = []
+        if last_clip == V_border_box or last_clip == V_text { pb_inner(radii, 0, 0, 0, 0, inner) }
+        else { pb_inner(radii, area[1] - box[1], box[2] - area[2], box[3] - area[3], area[0] - box[0], inner) }
+        if last_clip != V_text { pb_round(g, px, area[0], area[1], area[2], area[3], inner, colour) }
+    }
+    let mut i = n - 1
+    while i >= 0 {
+        let at = list + 1 + i * 12
+        let image = y[at]
+        if image != 0 and y[at + 10] != V_text { pi_layer(h, w, y, p, g, px, at, image, node, box, radii, scale, view) }
+        i = i - 1
+    }
+}
+
+fn pi_layer(h: [i64], w: [[i64]], y: [i64], p: [Pt], g: [Gfx], px: [i64], at: i64, image: i64, node: i64, box: [i64], radii: [f64], scale: f64, view: [i64]) {
+    let type_ = y[image]
+    let clip: [i64] = [0, 0, 0, 0]
+    pi_area(box, y[at + 10], clip)
+    // the canvas is painted everywhere, not only inside the root's box
+    if len(view) > 4 {
+        clip[0] = view[0]
+        clip[1] = view[1]
+        clip[2] = view[0] + view[2]
+        clip[3] = view[1] + view[3]
+    }
+    let area: [i64] = [0, 0, 0, 0]
+    pi_area(box, y[at + 9], area)
+    if y[at + 8] == V_fixed {
+        area[0] = view[0]
+        area[1] = view[1]
+        area[2] = view[0] + view[2]
+        area[3] = view[1] + view[3]
+    }
+    let aw = (area[2] - area[0]) as f64
+    let ah = (area[3] - area[1]) as f64
+    if aw <= 0.0 or ah <= 0.0 or clip[2] <= clip[0] or clip[3] <= clip[1] { return }
+    let mut pic = -1
+    // the natural size in device pixels, 0 when the picture has none
+    let mut nw = 0.0
+    let mut nh = 0.0
+    if type_ == 1 {
+        let n = bv_background(h, w, node, js_str(h, y[image + 2]))
+        pic = pi_get(w, p, n, (aw / scale) as i64, (ah / scale) as i64)
+        if pic < 0 or p[0].pics[pic].w <= 0 { return }
+        nw = (p[0].pics[pic].w as f64) * scale
+        nh = (p[0].pics[pic].h as f64) * scale
+    }
+    let mode = y[at + 3]
+    let mut tw = aw
+    let mut th = ah
+    if mode == 1 or mode == 2 {
+        if nw > 0.0 and nh > 0.0 {
+            let kx = aw / nw
+            let ky = ah / nh
+            let k = if (mode == 1) == (kx > ky) { kx } else { ky }
+            tw = nw * k
+            th = nh * k
+        }
+    } else {
+        let vw = y[at + 4]
+        let vh = y[at + 5]
+        let autow = vw == 0 or (vw & 15) == LK_AUTO
+        let autoh = vh == 0 or (vh & 15) == LK_AUTO
+        if not autow { tw = pb_len(y, vw, aw, scale) }
+        if not autoh { th = pb_len(y, vh, ah, scale) }
+        if nw > 0.0 and nh > 0.0 {
+            if autow and autoh { tw = nw  th = nh }
+            elif autow { tw = th * nw / nh }
+            elif autoh { th = tw * nh / nw }
+        }
+    }
+    if tw < 0.5 or th < 0.5 { return }
+    let rx = y[at + 6]
+    let ry = y[at + 7]
+    if rx == V_round { let c = max(1, (aw / tw + 0.5) as i64)  tw = aw / (c as f64) }
+    if ry == V_round { let c = max(1, (ah / th + 0.5) as i64)  th = ah / (c as f64) }
+    if rx == V_round and ry != V_round and (y[at + 5] == 0 or (y[at + 5] & 15) == LK_AUTO) and nw > 0.0 { th = tw * nh / nw }
+    if ry == V_round and rx != V_round and (y[at + 4] == 0 or (y[at + 4] & 15) == LK_AUTO) and nh > 0.0 { tw = th * nw / nh }
+    let xs: [f64] = []
+    let ys: [f64] = []
+    pi_tiles(xs, (area[0]) as f64, aw, tw, pb_len(y, y[at + 1], aw - tw, scale), rx, clip[0] as f64, clip[2] as f64)
+    pi_tiles(ys, (area[1]) as f64, ah, th, pb_len(y, y[at + 2], ah - th, scale), ry, clip[1] as f64, clip[3] as f64)
+    if len(xs) == 0 or len(ys) == 0 { return }
+    let saved = pa_clip_save(g)
+    let inner: [f64] = []
+    pb_inner(radii, clip[1] - box[1], box[2] - clip[2], box[3] - clip[3], clip[0] - box[0], inner)
+    if pb_square(inner) { pa_clip_rect(g, clip[0], clip[1], clip[2] - clip[0], clip[3] - clip[1]) }
+    else {
+        let path: [f64] = []
+        pa_round_rect(path, clip[0] as f64, clip[1] as f64, (clip[2] - clip[0]) as f64, (clip[3] - clip[1]) as f64, inner)
+        pa_clip_path(g, path, pa_identity(), false)
+    }
+    let blend = y[at + 11]
+    let op = g[0].op
+    if blend != V_normal and blend != 0 { g[0].op = pt_blendop(blend) }
+    let many = len(xs) * len(ys)
+    if type_ == 1 and many > 4000 {
+        // thousands of small tiles: let the pattern do it
+        let path: [f64] = []
+        pa_rect(path, clip[0] as f64, clip[1] as f64, (clip[2] - clip[0]) as f64, (clip[3] - clip[1]) as f64)
+        let m: [f64] = [tw / (p[0].pics[pic].w as f64), 0.0, 0.0, th / (p[0].pics[pic].h as f64), xs[0], ys[0]]
+        pa_fill(g, px, path, pa_identity(), pa_pattern(p[0].pics[pic], 0, true, m), false)
+    } else {
+        let mut j = 0
+        let mut done = 0
+        while j < len(ys) and done < 4000 {
+            let mut i = 0
+            while i < len(xs) and done < 4000 {
+                let x0 = pa_floor(xs[i] + 0.5)
+                let y0 = pa_floor(ys[j] + 0.5)
+                let x1 = max(x0 + 1, pa_floor(xs[i] + tw + 0.5))
+                let y1 = max(y0 + 1, pa_floor(ys[j] + th + 0.5))
+                if x1 > g[0].x0 and x0 < g[0].x1 and y1 > g[0].y0 and y0 < g[0].y1 {
+                    if type_ == 1 { pi_draw(p, g, px, pic, x0, y0, x1 - x0, y1 - y0, true) }
+                    else { pb_gradient(g, px, y, image, x0 as f64, y0 as f64, (x1 - x0) as f64, (y1 - y0) as f64, scale, x0, y0, x1, y1) }
+                    done = done + 1
+                }
+                i = i + 1
+            }
+            j = j + 1
+        }
+    }
+    g[0].op = op
+    pa_clip_back(g, saved)
+}
+
+// Where the tiles start along one axis.
+fn pi_tiles(out: [f64], start: f64, room: f64, size: f64, offset: f64, repeat: i64, lo: f64, hi: f64) {
+    let mut step = size
+    let mut first = start + offset
+    let mut mode = repeat
+    if mode == V_space {
+        let c = pa_floor(room / size)
+        if c >= 2 {
+            step = size + (room - (c as f64) * size) / ((c - 1) as f64)
+            first = start
+        } else { mode = V_no_repeat }
+    }
+    if mode == V_no_repeat {
+        if first < hi and first + size > lo { push(out, first) }
+        return
+    }
+    if step < 0.5 { return }
+    let back = pa_ceil((first - lo) / step)
+    let mut at = first - (back as f64) * step
+    let mut n = 0
+    while at < hi and n < 20000 {
+        if at + size > lo { push(out, at) }
+        at = at + step
+        n = n + 1
+    }
+}
+
+fn pt_blendop(k: i64) -> i64 {
+    if k == V_multiply { return PA_MULTIPLY }
+    if k == V_screen { return PA_SCREEN }
+    if k == V_overlay { return PA_OVERLAY }
+    if k == V_darken { return PA_DARKEN }
+    if k == V_lighten { return PA_LIGHTEN }
+    if k == V_color_dodge { return PA_DODGE }
+    if k == V_color_burn { return PA_BURN }
+    if k == V_hard_light { return PA_HARD_LIGHT }
+    if k == V_soft_light { return PA_SOFT_LIGHT }
+    if k == V_difference { return PA_DIFFERENCE }
+    if k == V_exclusion { return PA_EXCLUSION }
+    if k == V_hue { return PA_HUE }
+    if k == V_saturation { return PA_SATURATION }
+    if k == V_color { return PA_COLOR }
+    if k == V_luminosity { return PA_LUMINOSITY }
+    if k == V_plus_lighter { return PA_LIGHTER }
+    return PA_OVER
+}
+
+// mask-image: the layers of SP_mask drawn into an empty layer.
+fn pi_mask(h: [i64], w: [[i64]], y: [i64], p: [Pt], g: [Gfx], px: [i64], s: i64, node: i64, box: [i64], radii: [f64], scale: f64, view: [i64]) {
+    let list = y[s + SP_mask]
+    let mut i = min(16, y[list]) - 1
+    while i >= 0 {
+        let at = list + 1 + i * 12
+        if y[at] != 0 { pi_layer(h, w, y, p, g, px, at, y[at], node, box, radii, scale, view) }
+        i = i - 1
+    }
+}

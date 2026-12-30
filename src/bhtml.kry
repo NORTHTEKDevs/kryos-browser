@@ -33,9 +33,13 @@ use bframe
 use jrealm
 use bobs
 use bview
+use bwait
 use bfont
 use svgfile
 use bcanvas
+use bcmd
+use bkey
+use bown
 
 //web show HTML*Element
 
@@ -110,6 +114,12 @@ fn bm_click(h: [i64], w: World, e: i64, x: i64, y: i64, keys: i64, trusted: bool
     h[v + EF_UIEvent_detail] = j_int(if trusted { 1 } else { 0 })
     h[v + EF_MouseEvent_clientX] = j_int(x)
     h[v + EF_MouseEvent_clientY] = j_int(y)
+    if keys != 0 {
+        h[v + EF_MouseEvent_shiftKey] = j_bool((keys & 1) != 0)
+        h[v + EF_MouseEvent_ctrlKey] = j_bool((keys & 2) != 0)
+        h[v + EF_MouseEvent_altKey] = j_bool((keys & 4) != 0)
+        h[v + EF_MouseEvent_metaKey] = j_bool((keys & 8) != 0)
+    }
     if not trusted { h[v + EV_BITS] = h[v + EV_BITS] & ~(EB_TRUSTED * 8)  h[v + EF_PointerEvent_pointerId] = j_int(-1) }
     return be_send(h, w, v, e)
 }
@@ -186,7 +196,7 @@ fn bm_editable(h: [i64], e0: i64) -> bool {
         if a != 0 { let s = js_str(h, bx_low(h, a))  if s == "" or s == "true" or s == "plaintext-only" { return true }  if s == "false" { return false } }
         e = dm_parent(h, e)
     }
-    return false
+    return bl_pg(h, PG_DESIGN) != 0 and h[e0 + DN_DOC] == h[H_DOC] and dm_bit(h, e0, DB_IN)
 }
 //web get ElementContentEditable.isContentEditable
 fn b_isContentEditable(h: [i64], w: World, at: i64, n: i64) -> i64 { return j_bool(bm_editable(h, h[at - 5] >> 3)) }
@@ -301,6 +311,7 @@ fn bm_tabindex(h: [i64], e: i64) -> i64 {
 }
 fn bm_canfocus(h: [i64], w: World, e: i64) -> bool {
     if not dm_bit(h, e, DB_IN) or h[e + DN_DOC] != h[H_DOC] or bf_isoff(h, e) { return false }
+    if bm_blocked(h, e) { return false }
     if dm_is(h, e, h[K_input]) { let t = dm_attr(h, e, h[K_type])  if t != 0 { if js_str(h, bx_low(h, t)) == "hidden" { return false } } }
     if bm_tabindex(h, e) < 0 { let a = dm_attr(h, e, h[K_tabindex])  if a == 0 { return false }  if bx_parseint(h, a) == BX_NONE { return false } }
     bs_flush(h, w)
@@ -327,23 +338,31 @@ fn b_blur(h: [i64], w: World, at: i64, n: i64) -> i64 { if bl_pg(h, PG_FOCUS) ==
 // The focus goes to e (0: nowhere).
 fn bm_setfocus(h: [i64], w: World, e: i64) {
     let old = bl_pg(h, PG_FOCUS) >> 3
-    if old == e { return }
+    if old == e { if e != 0 { ky_claim(h, w) }  return }
     let sp = h[H_SP]
+    if e != 0 { j_hold(h, e * 8 + 1)  ky_here(h, w) }
+    // without the keyboard the page remembers it and says nothing
+    let on = ky_ison(h, w)
     if old != 0 {
         j_hold(h, old * 8 + 1)
-        bf_leaving(h, w, old)
+        let had = dm_bit(h, old, DB_FOCUS)
+        if dm_bit(h, old, DB_IN) { bf_leaving(h, w, old) }
         bl_put(h, PG_FOCUS, 0)
-        cs_state(h, w[h[373] >> 3], old)
-        bm_focusevent(h, w, old, h[K_blur], false, e)
-        bm_focusevent(h, w, old, h[K_focusout], true, e)
-        if bl_pg(h, PG_FOCUS) != 0 { h[H_SP] = sp  return }
+        ky_mark(h, w, old, false)
+        if had {
+            bm_focusevent(h, w, old, h[K_blur], false, e)
+            bm_focusevent(h, w, old, h[K_focusout], true, e)
+        }
+        if bl_pg(h, PG_FOCUS) != 0 or e != 0 and not dm_bit(h, max(e, 1), DB_IN) { h[H_SP] = sp  return }
     }
     if e != 0 {
         bl_put(h, PG_FOCUS, e * 8 + 1)
-        cs_state(h, w[h[373] >> 3], e)
         bf_entered(h, w, e)
-        bm_focusevent(h, w, e, h[K_focus], false, old)
-        bm_focusevent(h, w, e, h[K_focusin], true, old)
+        if on {
+            ky_mark(h, w, e, true)
+            bm_focusevent(h, w, e, h[K_focus], false, old)
+            bm_focusevent(h, w, e, h[K_focusin], true, old)
+        }
     }
     bq_say(h, w, QM_FOCUS, [if e == 0 { 0 } elif bf_istext(h, e) or bm_editable(h, e) { 1 } else { 0 }], 0)
     h[H_SP] = sp
@@ -434,18 +453,6 @@ fn b_setcookie(h: [i64], w: World, at: i64, n: i64) -> i64 {
     bl_put(h, PG_COOKIE, js_text(h, join(out, "; ")))
     return UNDEF
 }
-//web get Document.designMode
-fn b_designMode(h: [i64], w: World, at: i64, n: i64) -> i64 { return js_text(h, "off") }
-//web set Document.designMode
-fn b_setdesignMode(h: [i64], w: World, at: i64, n: i64) -> i64 { return UNDEF }
-//web Document.execCommand
-//web Document.queryCommandEnabled
-//web Document.queryCommandIndeterm
-//web Document.queryCommandState
-//web Document.queryCommandSupported
-fn b_execCommand(h: [i64], w: World, at: i64, n: i64) -> i64 { return FALSE }
-//web Document.queryCommandValue
-fn b_queryValue(h: [i64], w: World, at: i64, n: i64) -> i64 { return h[H_BASE] }
 //web Document.clear
 //web Document.captureEvents
 //web Document.releaseEvents
@@ -806,6 +813,29 @@ fn bm_togglelater(h: [i64], w: World, e: i64, open: bool) {
     h[v + EF_ToggleEvent_newState] = js_text(h, if open { "open" } else { "closed" })
     bl_task(h, TK_INTERNAL, BT_SEND * 8, v * 8 + 1, e * 8 + 1)
 }
+// The modal dialog that is open on top, 0 none.
+fn bm_modal(h: [i64]) -> i64 {
+    let l = bl_pg(h, PG_TOPS) >> 3
+    if l == 0 { return 0 }
+    let mut i = jl_len(h, l) - 1
+    while i >= 0 { if bn_extra(h, h[l + 2 + i] >> 3, EX_MODAL) != 0 { return h[l + 2 + i] >> 3 }  i = i - 1 }
+    return 0
+}
+// Does a modal dialog keep the person away from e?
+fn bm_blocked(h: [i64], e: i64) -> bool {
+    let m = bm_modal(h)
+    if m == 0 { return false }
+    if bm_within(h, e, m) { return false }
+    let l = bl_pg(h, PG_TOPS) >> 3
+    let mut i = jl_len(h, l) - 1
+    while i >= 0 and h[l + 2 + i] >> 3 != m { if bm_within(h, e, h[l + 2 + i] >> 3) { return false }  i = i - 1 }
+    return true
+}
+fn bm_within(h: [i64], e: i64, box: i64) -> bool {
+    let mut p = e
+    while p != 0 { if dm_inside(h, p, box) { return true }  let r = bn_root(h, p, false)  if not bn_isshadow(h, r) { return false }  p = h[r + SR_HOST] >> 3 }
+    return false
+}
 fn bm_offtop(h: [i64], e: i64) {
     let l = bl_pg(h, PG_TOPS) >> 3
     if l == 0 { return }
@@ -1087,6 +1117,34 @@ fn bm_tofragment(h: [i64], w: World) {
     if e != 0 { dm_setbit(h, e, DB_TARGET)  cs_state(h, w[h[373] >> 3], e) }
     bl_put(h, PG_TARGET, if e == 0 { 0 } else { e * 8 + 1 })
 }
+// Scrolls to the place the address names.
+fn bm_toplace(h: [i64], w: World) {
+    let e = bl_pg(h, PG_TARGET) >> 3
+    if e != 0 {
+        if not dm_inside(h, e, h[H_DOC] >> 3) { return }
+        bv_flush(h, w)
+        bv_reveal(h, w, e, V_start, V_nearest, 0)
+        return
+    }
+    let u = js_str(h, h[(h[H_DOC] >> 3) + DN_URL])
+    let c = str_find(u, "#")
+    if c < 0 { return }
+    let name = to_lower(substr(u, c + 1, len(u)))
+    if name == "" or name == "top" { bv_to(h, w, 0, 0, 0, 0) }
+}
+// While a page loads it grows: it stays at the place its address names until somebody scrolls.
+let PG_TOWARD = 106    // 0 nothing yet, 1 not wanted, else 2 + the way down it was put to
+fn bm_hold(h: [i64], w: World) {
+    let t = bl_pg(h, PG_TOWARD)
+    if t == 8 or jw_isframe(h) { return }
+    let y = w[WN][WN_SCROLLY]
+    if t >= 16 and (t >> 3) - 2 != y or t == 0 and y != 0 { bl_put(h, PG_TOWARD, 8)  return }
+    if str_find(js_str(h, h[(h[H_DOC] >> 3) + DN_URL]), "#") < 0 { bl_put(h, PG_TOWARD, 8)  return }
+    if bl_pg(h, PG_TARGET) == 0 { bm_tofragment(h, w) }
+    if bl_pg(h, PG_TARGET) == 0 { return }
+    bm_toplace(h, w)
+    bl_put(h, PG_TOWARD, (2 + w[WN][WN_SCROLLY]) * 8)
+}
 let PG_TARGET = 64     // the element with :target
 fn bm_called(h: [i64], d: i64, name: str) -> i64 {
     let a = js_atomof(h, name)
@@ -1102,10 +1160,23 @@ fn bm_flush(h: [i64], w: World) { bv_flush(h, w) }
 fn bm_used(h: [i64], w: World, e: i64, name: i64) -> [i64] { return bv_used(h, w, e, name) }
 fn bm_nobox() -> [i64] { let l: [i64] = []  return l }
 // alert 1, confirm 2 (NULL: no), prompt 3
-fn bm_dialog(h: [i64], w: World, k: i64, text: i64, more: i64) -> i64 {
-    bq_say(h, w, QM_CONSOLE, [1], js_join(h, js_text(h, "dialog: "), text))
-    return NULL
+fn bm_dialog(h: [i64], w: World, k: i64, text: i64, more: i64) -> i64 { return bw_dialog(h, w, k, text, more) }
+// Something small for the site that goes out even when the page is left. Nobody waits for an answer.
+fn bm_beacon(h: [i64], w: World, url: i64, data: i64) {
+    let sp = h[H_SP]
+    let o = jo_new(h, h[P_ObjectPrototype])
+    j_hold(h, o * 8 + 1)
+    jo_add(h, o, h[K_method], js_text(h, "POST"), A_ALL)
+    jo_add(h, o, h[K_mode], js_text(h, "no-cors"), A_ALL)
+    jo_add(h, o, h[K_credentials], js_text(h, "include"), A_ALL)
+    jo_add(h, o, h[K_keepalive], TRUE, A_ALL)
+    if data != UNDEF and data != NULL { jo_add(h, o, h[K_body], data, A_ALL) }
+    let r = ft_request(h, w, sp, url, o * 8 + 1)
+    j_hold(h, r * 8 + 1)
+    let p = jq_new(h)
+    h[p + PX_SEEN] = 8
+    let no = ft_send(h, w, r, p * 8 + 1, 0)
+    h[H_SP] = sp
 }
-fn bm_beacon(h: [i64], w: World, url: i64, data: i64) { return }
-fn bm_link(h: [i64], w: World, e: i64, words: str) { return }
+fn bm_link(h: [i64], w: World, e: i64, words: str) { iu_link(h, w, e, words) }
 fn bz_clonewords(k: i64) -> i64 { return 0 }

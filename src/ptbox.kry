@@ -1,0 +1,397 @@
+// The painter: rectangles, borders, shadows, backgrounds and gradients, all in
+// device pixels of the canvas g / px.
+use paint
+use ptimg
+use style
+use path
+use pict
+use la
+
+// c over the opaque colour under, both 0xAARRGGBB; the result is opaque.
+fn pb_over(under: i64, c: i64) -> i64 {
+    let a = (c >> 24) & 255
+    if a == 255 { return c }
+    if a == 0 { return under }
+    let q = 255 - a
+    let r = (((c >> 16) & 255) * a + ((under >> 16) & 255) * q + 127) / 255
+    let gg = (((c >> 8) & 255) * a + ((under >> 8) & 255) * q + 127) / 255
+    let bb = ((c & 255) * a + (under & 255) * q + 127) / 255
+    return 4278190080 | (r << 16) | (gg << 8) | bb
+}
+
+fn pb_rect(g: [Gfx], px: [i64], x0: i64, y0: i64, x1: i64, y1: i64, c: i64) {
+    if x1 > x0 and y1 > y0 and (c >> 24) != 0 { pa_box(g, px, x0, y0, x1 - x0, y1 - y0, c) }
+}
+
+// A rounded rectangle; radii: 8 numbers in device pixels.
+fn pb_round(g: [Gfx], px: [i64], x0: i64, y0: i64, x1: i64, y1: i64, radii: [f64], c: i64) {
+    if x1 <= x0 or y1 <= y0 or (c >> 24) == 0 { return }
+    if pb_square(radii) { pa_box(g, px, x0, y0, x1 - x0, y1 - y0, c)  return }
+    pa_fill_round(g, px, x0 as f64, y0 as f64, (x1 - x0) as f64, (y1 - y0) as f64, radii, pa_solid(c))
+}
+
+fn pb_square(r: [f64]) -> bool {
+    return r[0] + r[1] + r[2] + r[3] + r[4] + r[5] + r[6] + r[7] <= 0.0
+}
+
+// The corner radii of a style for a box w by hh (1/64 px), in device pixels.
+fn pb_radii(y: [i64], s: i64, w: i64, hh: i64, scale: f64, out: [f64]) {
+    let mut i = 0
+    while i < 8 {
+        let v = y[s + SP_border_tl_x + i]
+        let mut r = 0
+        if v != 0 { r = sp_len(y, v, if (i & 1) == 0 { w } else { hh }) }
+        push(out, (max(0, r) as f64) * scale / 64.0)
+        i = i + 1
+    }
+    let mut k = 1.0
+    let fw = (w as f64) * scale / 64.0
+    let fh = (hh as f64) * scale / 64.0
+    k = pb_shrink(k, fw, out[0] + out[2])
+    k = pb_shrink(k, fw, out[6] + out[4])
+    k = pb_shrink(k, fh, out[1] + out[7])
+    k = pb_shrink(k, fh, out[3] + out[5])
+    i = 0
+    while i < 8 { out[i] = out[i] * k  i = i + 1 }
+}
+fn pb_shrink(k: f64, room: f64, want: f64) -> f64 {
+    if want > room and want > 0.0 and room / want < k { return room / want }
+    return k
+}
+// The radii of the box lying t, r, bb, l inside.
+fn pb_inner(radii: [f64], t: i64, r: i64, bb: i64, l: i64, out: [f64]) {
+    let cut: [i64] = [l, t, r, t, r, bb, l, bb]
+    let mut i = 0
+    while i < 8 {
+        let v = radii[i] - (cut[i] as f64)
+        push(out, if v > 0.0 { v } else { 0.0 })
+        i = i + 1
+    }
+}
+
+// --- borders -----------------------------------------------------------------
+
+// The two shades of the 3D border styles, as Edge makes them: the colour scaled
+// so that its brightest part goes down, or up, by a third.
+fn pb_tone(c: i64, up: bool) -> i64 {
+    let a = c & 4278190080
+    let r = (c >> 16) & 255
+    let g = (c >> 8) & 255
+    let bb = c & 255
+    let top = max(r, max(g, bb))
+    if top == 0 { return if up { a | 5526612 } else { c } }
+    let to = if up { min(255, top + 84) } else { max(0, top - 84) }
+    return a | ((r * to / top) << 16) | ((g * to / top) << 8) | (bb * to / top)
+}
+// inset and outset: what one side looks like
+fn pb_shade(style: i64, side: i64, c: i64) -> i64 {
+    let topleft = side == 0 or side == 3
+    let dark = if style == V_inset { topleft } else { not topleft }
+    return pb_tone(c, not dark)
+}
+
+// wd, col, st: top, right, bottom, left. The box is x0 y0 x1 y1.
+fn pb_borders(g: [Gfx], px: [i64], x0: i64, y0: i64, x1: i64, y1: i64, radii: [f64], wd: [i64], col: [i64], st: [i64]) {
+    let mut i = 0
+    let mut plain = true
+    while i < 4 {
+        if st[i] == V_none or st[i] == V_hidden or st[i] == 0 { wd[i] = 0 }
+        elif wd[i] > 0 {
+            if st[i] == V_inset or st[i] == V_outset { col[i] = pb_shade(st[i], i, col[i]) }
+            elif st[i] != V_solid { plain = false }
+        }
+        i = i + 1
+    }
+    if wd[0] + wd[1] + wd[2] + wd[3] == 0 { return }
+    let round = not pb_square(radii)
+    if plain {
+        pb_ring(g, px, x0, y0, x1, y1, radii, wd, col)
+        return
+    }
+    let first = if wd[0] > 0 { 0 } elif wd[1] > 0 { 1 } elif wd[2] > 0 { 2 } else { 3 }
+    let style = st[first]
+    if style == V_double or style == V_groove or style == V_ridge {
+        let outer: [i64] = [0, 0, 0, 0]
+        let inner: [i64] = [0, 0, 0, 0]
+        let c1: [i64] = [0, 0, 0, 0]
+        let c2: [i64] = [0, 0, 0, 0]
+        i = 0
+        while i < 4 {
+            let part = if style == V_double { (wd[i] + 1) / 3 } else { (wd[i] + 1) / 2 }
+            outer[i] = if style == V_double { part } else { wd[i] - wd[i] / 2 }
+            inner[i] = if style == V_double { part } else { wd[i] / 2 }
+            c1[i] = col[i]
+            c2[i] = col[i]
+            if style != V_double {
+                c1[i] = pb_shade(if style == V_groove { V_inset } else { V_outset }, i, col[i])
+                c2[i] = pb_shade(if style == V_groove { V_outset } else { V_inset }, i, col[i])
+            }
+            i = i + 1
+        }
+        pb_ring(g, px, x0, y0, x1, y1, radii, outer, c1)
+        let r2: [f64] = []
+        pb_inner(radii, wd[0] - inner[0], wd[1] - inner[1], wd[2] - inner[2], wd[3] - inner[3], r2)
+        pb_ring(g, px, x0 + wd[3] - inner[3], y0 + wd[0] - inner[0], x1 - wd[1] + inner[1], y1 - wd[2] + inner[2], r2, inner, c2)
+        return
+    }
+    if round and (style == V_dashed or style == V_dotted) and wd[0] == wd[1] and wd[1] == wd[2] and wd[2] == wd[3] {
+        let t = wd[0] as f64
+        let path: [f64] = []
+        let mid: [f64] = []
+        let mut k = 0
+        while k < 8 { push(mid, if radii[k] > t / 2.0 { radii[k] - t / 2.0 } else { 0.0 })  k = k + 1 }
+        pa_round_rect(path, (x0 as f64) + t / 2.0, (y0 as f64) + t / 2.0, ((x1 - x0) as f64) - t, ((y1 - y0) as f64) - t, mid)
+        let dash: [f64] = if style == V_dotted { [0.0, t * 2.0] } else { [t * 3.0, t * 2.0] }
+        let pen = Pen { width: t, cap: if style == V_dotted { 1 } else { 0 }, join: 0, limit: 10.0, dash: dash, offset: 0.0, dots: false }
+        pa_stroke(g, px, path, pa_identity(), pen, pa_solid(col[0]))
+        return
+    }
+    // side by side: top and bottom take the corners when both are broken lines
+    pb_side(g, px, x0, y0, x1, y0 + wd[0], true, st[0], col[0])
+    pb_side(g, px, x0, y1 - wd[2], x1, y1, true, st[2], col[2])
+    let ly0 = if st[0] == V_solid { y0 } else { y0 + wd[0] }
+    let ly1 = if st[2] == V_solid { y1 } else { y1 - wd[2] }
+    pb_side(g, px, x0, ly0, x0 + wd[3], ly1, false, st[3], col[3])
+    pb_side(g, px, x1 - wd[1], ly0, x1, ly1, false, st[1], col[1])
+}
+
+// One straight side as a filled strip, dashes or dots.
+fn pb_side(g: [Gfx], px: [i64], x0: i64, y0: i64, x1: i64, y1: i64, across: bool, style: i64, c: i64) {
+    let thick = if across { y1 - y0 } else { x1 - x0 }
+    let long = if across { x1 - x0 } else { y1 - y0 }
+    if thick <= 0 or long <= 0 { return }
+    if style != V_dashed and style != V_dotted { pb_rect(g, px, x0, y0, x1, y1, c)  return }
+    let dash = if style == V_dotted { thick } else { thick * (if thick >= 3 { 2 } else { 3 }) }
+    let gap = if style == V_dotted { thick } else { max(1, dash / 2) }
+    // a dash at both ends, the gaps evened out
+    let n = max(1, (long + gap + (dash + gap) / 2) / (dash + gap))
+    let mut k = 0
+    while k < n and k < 4000 {
+        let a = if n == 1 { 0 } else { (k * (long - dash) * 2 + (n - 1)) / ((n - 1) * 2) }
+        let z = min(long, a + dash)
+        if style == V_dotted and thick >= 3 {
+            let r = (thick as f64) / 2.0
+            let cx = if across { ((x0 + a) as f64) + r } else { ((x0 + x1) as f64) / 2.0 }
+            let cy = if across { ((y0 + y1) as f64) / 2.0 } else { ((y0 + a) as f64) + r }
+            let path: [f64] = []
+            pa_ellipse(path, cx, cy, r, r, 0.0, 0.0, 6.283185307179586, false)
+            pa_fill(g, px, path, pa_identity(), pa_solid(c), false)
+        } elif across { pb_rect(g, px, x0 + a, y0, x0 + z, y1, c) }
+        else { pb_rect(g, px, x0, y0 + a, x1, y0 + z, c) }
+        k = k + 1
+    }
+}
+
+// Solid sides, mitred where their colours differ.
+fn pb_ring(g: [Gfx], px: [i64], x0: i64, y0: i64, x1: i64, y1: i64, radii: [f64], wd: [i64], col: [i64]) {
+    if x1 <= x0 or y1 <= y0 { return }
+    let same = (wd[0] == 0 or wd[1] == 0 or col[0] == col[1]) and (wd[1] == 0 or wd[2] == 0 or col[1] == col[2]) and (wd[2] == 0 or wd[3] == 0 or col[2] == col[3]) and (wd[3] == 0 or wd[0] == 0 or col[3] == col[0])
+    if pb_square(radii) and same {
+        pb_rect(g, px, x0, y0, x1, y0 + wd[0], col[0])
+        pb_rect(g, px, x0, max(y0 + wd[0], y1 - wd[2]), x1, y1, col[2])
+        pb_rect(g, px, x0, y0 + wd[0], x0 + wd[3], y1 - wd[2], col[3])
+        pb_rect(g, px, max(x0 + wd[3], x1 - wd[1]), y0 + wd[0], x1, y1 - wd[2], col[1])
+        return
+    }
+    let widths: [f64] = [wd[0] as f64, wd[1] as f64, wd[2] as f64, wd[3] as f64]
+    pa_ring(g, px, x0 as f64, y0 as f64, (x1 - x0) as f64, (y1 - y0) as f64, radii, widths, col)
+}
+
+// --- shadows -----------------------------------------------------------------
+
+fn pb_shadows(g: [Gfx], px: [i64], y: [i64], s: i64, x0: i64, y0: i64, x1: i64, y1: i64, radii: [f64], scale: f64, inset: bool) {
+    let list = y[s + SP_box_shadow]
+    if list == 0 { return }
+    let k = scale / 64.0
+    let mut i = min(32, y[list]) - 1
+    while i >= 0 {
+        let at = list + 1 + i * 6
+        if (y[at + 5] != 0) == inset {
+            let ox = ((y[at] >> 4) as f64) * k
+            let oy = ((y[at + 1] >> 4) as f64) * k
+            let blur = ((y[at + 2] >> 4) as f64) * k
+            let spread = ((y[at + 3] >> 4) as f64) * k
+            pa_shadow(g, px, x0 as f64, y0 as f64, (x1 - x0) as f64, (y1 - y0) as f64, radii, ox, oy, blur, spread, y[at + 4], inset)
+        }
+        i = i - 1
+    }
+}
+
+// --- gradients ---------------------------------------------------------------
+
+fn pb_mix(a: i64, c: i64, t: f64) -> i64 {
+    let aa = (a >> 24) & 255
+    let ca = (c >> 24) & 255
+    let na = (aa as f64) * (1.0 - t) + (ca as f64) * t
+    let mut r = (na + 0.5) as i64
+    let mut out = r << 24
+    if na <= 0.0 { return 0 }
+    let mut i = 16
+    while i >= 0 {
+        let v = (((a >> i) & 255) * aa) as f64
+        let z = (((c >> i) & 255) * ca) as f64
+        let m = ((v * (1.0 - t) + z * t) / na + 0.5) as i64
+        out = out | (max(0, min(255, m)) << i)
+        i = i - 8
+    }
+    return out
+}
+
+// The stops of an image record as (offset, colour) pairs along a line `length`
+// long (device pixels). Offsets are in 0..1 of the part from range[0] to range[1].
+fn pb_stops(y: [i64], at: i64, length: f64, scale: f64, range: [f64]) -> [f64] {
+    let n = max(0, min(256, y[at + 8]))
+    let pos: [f64] = []
+    let col: [i64] = []
+    let kind: [i64] = []
+    let known: [i64] = []
+    let mut i = 0
+    while i < n {
+        let p = at + 9 + i * 3
+        push(kind, y[p])
+        push(col, y[p + 1])
+        let v = y[p + 2]
+        if (v & 15) == LK_AUTO { push(pos, 0.0)  push(known, 0) }
+        else {
+            let mut at_ = 0.0
+            if (v & 15) == LK_PCT { at_ = ((v >> 4) as f64) / 1000000.0 * length }
+            elif (v & 15) == LK_PX { at_ = ((v >> 4) as f64) * scale / 64.0 }
+            else { at_ = ((sp_len(y, v, (length * 64.0 / scale) as i64)) as f64) * scale / 64.0 }
+            push(pos, at_)
+            push(known, 1)
+        }
+        i = i + 1
+    }
+    let out: [f64] = []
+    if n == 0 { return out }
+    if known[0] == 0 { pos[0] = 0.0  known[0] = 1 }
+    if known[n - 1] == 0 { pos[n - 1] = length  known[n - 1] = 1 }
+    let mut last = pos[0]
+    i = 1
+    while i < n {
+        if known[i] == 1 { if pos[i] < last { pos[i] = last }  last = pos[i] }
+        i = i + 1
+    }
+    i = 1
+    while i < n {
+        if known[i] == 0 {
+            let mut j = i
+            while j < n - 1 and known[j] == 0 { j = j + 1 }
+            let a = pos[i - 1]
+            let step = (pos[j] - a) / ((j - i + 1) as f64)
+            let mut k = i
+            while k < j { pos[k] = a + step * ((k - i + 1) as f64)  k = k + 1 }
+            i = j
+        }
+        i = i + 1
+    }
+    let lo = pos[0]
+    let mut hi = pos[n - 1]
+    if hi - lo < 0.001 { hi = lo + 0.001 }
+    range[0] = lo
+    range[1] = hi
+    let span = hi - lo
+    i = 0
+    while i < n {
+        if kind[i] == 1 and i > 0 and i < n - 1 {
+            // a hint bends the run between its neighbours
+            let a = pos[i - 1]
+            let z = pos[i + 1]
+            let h = if z > a { (pos[i] - a) / (z - a) } else { 0.5 }
+            let mut k = 1
+            while k < 8 {
+                let t = (k as f64) / 8.0
+                let e = if h <= 0.001 { 1.0 } elif h >= 0.999 { 0.0 } else { pow(t, log(0.5) / log(h)) }
+                push(out, (a + (z - a) * t - lo) / span)
+                push(out, pb_mix(col[i - 1], col[i + 1], e) as f64)
+                k = k + 1
+            }
+        } elif kind[i] == 0 {
+            push(out, (pos[i] - lo) / span)
+            push(out, col[i] as f64)
+        }
+        i = i + 1
+    }
+    return out
+}
+
+// Fills the pixels x0 y0 x1 y1 with the gradient record at `at`, laid over the
+// tile tx ty tw th. The clip of g already limits it.
+fn pb_gradient(g: [Gfx], px: [i64], y: [i64], at: i64, tx: f64, ty: f64, tw: f64, th: f64, scale: f64, x0: i64, y0: i64, x1: i64, y1: i64) {
+    if tw <= 0.0 or th <= 0.0 or x1 <= x0 or y1 <= y0 { return }
+    let type_ = y[at]
+    let repeating = (y[at + 1] & 1) != 0
+    let range: [f64] = [0.0, 1.0]
+    let spread = if repeating { 1 } else { 0 }
+    let path: [f64] = []
+    pa_rect(path, x0 as f64, y0 as f64, (x1 - x0) as f64, (y1 - y0) as f64)
+    if type_ == 2 {
+        let mut a = ((y[at + 2] as f64) / 1000.0) * 0.017453292519943295
+        let corner = y[at + 3]
+        if corner != 0 and (corner & (corner - 1)) != 0 {
+            let q = pa_atan2(th, tw)
+            a = if corner == 3 { q } elif corner == 6 { 3.141592653589793 - q } elif corner == 12 { 3.141592653589793 + q } else { 6.283185307179586 - q }
+        }
+        let dx = sin(a)
+        let dy = 0.0 - cos(a)
+        let length = pa_absf(tw * dx) + pa_absf(th * dy)
+        let stops = pb_stops(y, at, length, scale, range)
+        if len(stops) == 0 { return }
+        let sx = tx + tw / 2.0 - dx * length / 2.0
+        let sy = ty + th / 2.0 - dy * length / 2.0
+        let paint = pa_linear(sx + dx * range[0], sy + dy * range[0], sx + dx * range[1], sy + dy * range[1], stops, spread, pa_identity())
+        pa_fill(g, px, path, pa_identity(), paint, false)
+        return
+    }
+    let cx = tx + (pb_len(y, y[at + 6], tw, scale))
+    let cy = ty + (pb_len(y, y[at + 7], th, scale))
+    if type_ == 4 {
+        let stops = pb_stops(y, at, 1.0, scale, range)
+        if len(stops) == 0 { return }
+        let from = ((y[at + 2] as f64) / 1000.0 - 90.0) * 0.017453292519943295
+        let paint = pa_conic(from, cx, cy, stops, spread, pa_identity())
+        pa_fill(g, px, path, pa_identity(), paint, false)
+        return
+    }
+    if type_ != 3 { return }
+    let circle = y[at + 2] == 0
+    let size = y[at + 3]
+    let mut rx = 0.0
+    let mut ry = 0.0
+    let left = pa_absf(cx - tx)
+    let right = pa_absf(tx + tw - cx)
+    let top = pa_absf(cy - ty)
+    let bottom = pa_absf(ty + th - cy)
+    if size == 0 {
+        rx = pb_len(y, y[at + 4], tw, scale)
+        ry = if circle { rx } else { pb_len(y, y[at + 5], th, scale) }
+    } else {
+        let near = size == 1 or size == 2
+        let ex = if near == (left < right) { left } else { right }
+        let ey = if near == (top < bottom) { top } else { bottom }
+        if size == 1 or size == 3 {
+            rx = ex
+            ry = ey
+            if circle { rx = if near == (ex < ey) { ex } else { ey }  ry = rx }
+        } else {
+            if circle { rx = sqrt(ex * ex + ey * ey)  ry = rx }
+            else { rx = ex * 1.4142135623730951  ry = ey * 1.4142135623730951 }
+        }
+    }
+    if rx < 0.001 { rx = 0.001 }
+    if ry < 0.001 { ry = 0.001 }
+    let stops = pb_stops(y, at, rx, scale, range)
+    if len(stops) == 0 { return }
+    let m = pa_scale(pa_translate(pa_identity(), cx, cy), 1.0, ry / rx)
+    let mut r0 = range[0]
+    let r1 = range[1]
+    if r0 < 0.0 { r0 = 0.0 }
+    let paint = pa_radial(0.0, 0.0, r0, 0.0, 0.0, r1, stops, spread, m)
+    pa_fill(g, px, path, pa_identity(), paint, false)
+}
+// A length of an image record in device pixels; base is what percentages mean.
+fn pb_len(y: [i64], v: i64, base: f64, scale: f64) -> f64 {
+    if (v & 15) == LK_PCT { return ((v >> 4) as f64) / 1000000.0 * base }
+    if (v & 15) == LK_PX { return ((v >> 4) as f64) * scale / 64.0 }
+    return (sp_len(y, v, (base * 64.0 / scale) as i64) as f64) * scale / 64.0
+}
