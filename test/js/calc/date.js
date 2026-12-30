@@ -1,0 +1,12 @@
+function p(x) { print(x) }
+var d = new Date(2026, 11, 29, 15, 4, 5, 6)
+p(d.getTime()); p(d.toString()); p(d.toDateString()); p(d.toTimeString()); p(d.toUTCString()); p(d.toISOString())
+p(d.toLocaleString()); p(d.toLocaleDateString()); p(d.toLocaleTimeString())
+p(JSON.stringify(d)); p(d.getDay()); p(d.getTimezoneOffset()); p(d.getYear())
+p(Date.parse("2026-01-01")); p(Date.parse("2026-01-01T10:00:00")); p(Date.parse("March 7, 2014 GMT+5")); p(Date.UTC(99, 1))
+p(new Date("Tue Dec 29 2026 15:04:05 GMT-0900").getTime())
+d.setMonth(1, 31); p(d.toString()); d.setUTCHours(30); p(d.toISOString())
+p(new Date(8640000000000000).toISOString()); p(new Date(-8640000000000000).toUTCString()); p("" + new Date(8640000000000001))
+p(new Date(-62198755200000).toString()); p(new Date(1900, 0, 1).toString()); p(new Date(1970, 0, 1).getTime())
+p(new Date(2025, 2, 9, 2, 30).toString()); p(new Date(2025, 10, 2, 1, 30).toString())
+p(d + 1 === d.toString() + 1); p(d - 0); p(typeof Date.now())
