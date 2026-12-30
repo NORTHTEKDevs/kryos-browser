@@ -32,11 +32,12 @@ let PA_HUE = 22
 let PA_SATURATION = 23
 let PA_COLOR = 24
 let PA_LUMINOSITY = 25
+let PA_CLEAR = 26
 
 // A drawing state for pixels of w x h. op: PA_*, alpha: 0 to 255 on top of
 // everything. x0..y1: the clip rectangle. mask: the clip shape, or empty.
 // cell, lo, hi, cov, src, pts, subs are working space.
-struct Gfx { w: i64, h: i64, argb: bool, op: i64, alpha: i64, x0: i64, y0: i64, x1: i64, y1: i64, mask: [i64], cell: [f64], lo: [i64], hi: [i64], cov: [i64], src: [i64], pts: [f64], subs: [i64], box: [i64] }
+struct Gfx { w: i64, h: i64, argb: bool, op: i64, alpha: i64, x0: i64, y0: i64, x1: i64, y1: i64, mask: i64, cell: [f64], lo: [i64], hi: [i64], cov: [i64], src: [i64], pts: [f64], subs: [i64], box: [i64] }
 
 // kind 0 solid, 1 linear, 2 radial, 3 conic, 4 picture, 5 four border sides
 struct Paint { kind: i64, color: i64, inv: [f64], geo: [f64], lut: [i64], spread: i64, pic: [i64], pw: i64, ph: i64, smooth: bool }
@@ -59,7 +60,7 @@ fn pa_new(w: i64, h: i64, argb: bool) -> [Gfx] {
     while i < b { push(lo, a + 2)  push(hi, 0)  i = i + 1 }
     let cov = pc_zeros(a + 2)
     let src = pc_zeros(a + 2)
-    return [Gfx { w: a, h: b, argb: argb, op: 0, alpha: 255, x0: 0, y0: 0, x1: a, y1: b, mask: [], cell: cell, lo: lo, hi: hi, cov: cov, src: src, pts: [], subs: [], box: [0, 0, 0, 0] }]
+    return [Gfx { w: a, h: b, argb: argb, op: 0, alpha: 255, x0: 0, y0: 0, x1: a, y1: b, mask: 0, cell: cell, lo: lo, hi: hi, cov: cov, src: src, pts: [], subs: [], box: [0, 0, 0, 0] }]
 }
 
 // Empty see-through pixels of the same size, for a group drawn apart.
@@ -925,6 +926,7 @@ fn pa_part(s: i64, d: i64, fa: i64, fb: i64) -> i64 { return min(255, (s * fa + 
 fn pa_compose(op: i64, s: i64, d: i64) -> i64 {
     let sa = s >> 24
     let da = d >> 24
+    if op == PA_CLEAR { return 0 }
     if op >= PA_MULTIPLY { return pa_mixed(op, s, d) }
     let mut fa = 255
     let mut fb = 255 - sa
@@ -1060,9 +1062,11 @@ fn pa_byte(v: f64) -> i64 {
 }
 
 // Puts n colours from src[from..] on the pixels px[at..], weighted by
-// cov[from..] (coverage 0..255). This is where every drawing ends up.
-fn pa_put(px: [i64], at: i64, src: [i64], cov: [i64], from: i64, n: i64, op: i64, alpha: i64, mask: [i64], argb: bool) {
-    let masked = len(mask) > 0
+// cov[from..] (coverage 0..255), inside the clip shape mask whose numbers for the
+// first pixel are at mi (pa_maskat). This is where every drawing ends up.
+fn pa_put(px: [i64], at: i64, src: [i64], cov: [i64], from: i64, n: i64, op: i64, alpha: i64, mask: i64, mi: i64, argb: bool) {
+    if mi < 0 { return }
+    let masked = mi > 0
     let opaque = if argb { 0 } else { 4278190080 }
     let keep = if argb { 4294967295 } else { 16777215 }
     let mut i = 0
@@ -1070,7 +1074,7 @@ fn pa_put(px: [i64], at: i64, src: [i64], cov: [i64], from: i64, n: i64, op: i64
         while i < n {
             let mut k = cov[from + i]
             if alpha != 255 { k = (k * alpha + 127) / 255 }
-            if masked { k = (k * mask[at + i] + 127) / 255 }
+            if masked { k = (k * MASKS[mask - 1][mi + i] + 127) / 255 }
             if k > 0 {
                 let mut s = src[from + i]
                 if k != 255 { s = pa_fade(s, k) }
@@ -1089,7 +1093,7 @@ fn pa_put(px: [i64], at: i64, src: [i64], cov: [i64], from: i64, n: i64, op: i64
         let d = px[at + i] | opaque
         let mut out = pa_compose(op, s, d)
         if masked {
-            let m = mask[at + i]
+            let m = MASKS[mask - 1][mi + i]
             if m != 255 { out = pa_fade(out, m) + pa_fade(d, 255 - m) }
         }
         px[at + i] = out & keep
@@ -1146,16 +1150,16 @@ fn pa_cover(g: [Gfx], px: [i64], paint: Paint, odd: bool) {
     pa_edges(pts, g[0].subs, g[0].cell, g[0].lo, g[0].hi, w + 2, x0 as f64, x1 as f64, max(y0, pa_floor(top)), min(y1, pa_ceil(bottom)), 0.0, 0.0)
     pa_rows(g, g[0].cell, g[0].lo, g[0].hi, g[0].cov, g[0].src, g[0].mask, px, paint, odd, ya, yb, all)
 }
-fn pa_rows(g: [Gfx], cell: [f64], lo: [i64], hi: [i64], cov: [i64], src: [i64], mask: [i64], px: [i64], paint: Paint, odd: bool, ya: i64, yb: i64, all: bool) {
+fn pa_rows(g: [Gfx], cell: [f64], lo: [i64], hi: [i64], cov: [i64], src: [i64], mask: i64, px: [i64], paint: Paint, odd: bool, ya: i64, yb: i64, all: bool) {
     let w = g[0].w
     let x0 = g[0].x0
     let x1 = g[0].x1
     let op = g[0].op
     let alpha = g[0].alpha
     let argb = g[0].argb
-    let flat = paint.kind == 0 and op == PA_OVER and alpha == 255 and len(mask) == 0
+    let flat = paint.kind == 0 and op == PA_OVER and alpha == 255
     let color = paint.color
-    if paint.kind == 0 and not flat { pa_shade(paint, 0, 0, w, src) }
+    if paint.kind == 0 and (not flat or mask != 0) { pa_shade(paint, 0, 0, w, src) }
     let mut y = ya
     while y < yb {
         let mut a = lo[y]
@@ -1180,10 +1184,12 @@ fn pa_rows(g: [Gfx], cell: [f64], lo: [i64], hi: [i64], cov: [i64], src: [i64], 
             b = x1
         }
         if b > a {
-            if flat { pa_flat_put(px, y * w + a, cov, a, b - a, color, argb) }
+            let mi = pa_maskat(mask, a, y)
+            if mi < 0 { }
+            elif flat and mi == 0 { pa_flat_put(px, y * w + a, cov, a, b - a, color, argb) }
             else {
                 if paint.kind != 0 { pa_shade(paint, y, a, b, src) }
-                pa_put(px, y * w + a, src, cov, a, b - a, op, alpha, mask, argb)
+                pa_put(px, y * w + a, src, cov, a, b - a, op, alpha, mask, mi, argb)
             }
         }
         y = y + 1
@@ -1217,38 +1223,135 @@ fn pa_clip_rect(g: [Gfx], x: i64, y: i64, w: i64, h: i64) {
     g[0].x1 = max(g[0].x0, min(g[0].x1, a + max(0, min(100000000, w))))
     g[0].y1 = max(g[0].y0, min(g[0].y1, b + max(0, min(100000000, h))))
 }
+// Clip shapes that are no rectangles, on a stack; g[0].mask is the place + 1 of the one that counts, 0: none.
+// Each: [x, y, width, height, a word per line: 0 all of it is inside, -1 nothing is, else where its numbers
+// start (0..255 how much of the pixel is inside) ..., the numbers]. The rectangle of the clip always lies
+// within that of its shape. Whoever narrows a clip does it between pa_clip_save and pa_clip_back, which
+// takes the shapes made meanwhile off the stack.
+let MASKS: [[i64]] = []
+
+// Where the numbers for pixel x of line y are: 0 no limit there, -1 nothing of that line is inside.
+fn pa_maskat(k: i64, x: i64, y: i64) -> i64 {
+    if k == 0 { return 0 }
+    let r = MASKS[k - 1][4 + y - MASKS[k - 1][1]]
+    return if r <= 0 { r } else { r + x - MASKS[k - 1][0] }
+}
+// For a canvas, which keeps its clip shape between two drawings: the shape as a list of its own ([] none) ...
+@capabilities(compute)
+fn pa_mask_own(g: [Gfx]) -> [i64] {
+    let out: [i64] = []
+    if g[0].mask > 0 { for x in MASKS[g[0].mask - 1] { push(out, x) } }
+    return out
+}
+// ... and that shape as the only one there is, for a canvas whose corner lies at (x, y) of the first.
+@capabilities(compute)
+fn pa_mask_use(g: [Gfx], m: [i64], x: i64, y: i64) {
+    while len(MASKS) > 0 { let gone = pop(MASKS) }
+    g[0].mask = 0
+    if len(m) < 4 { return }
+    let k: [i64] = [m[0] - x, m[1] - y]
+    let mut i = 2
+    while i < len(m) { push(k, m[i])  i = i + 1 }
+    push(MASKS, k)
+    g[0].mask = 1
+}
 // The clip becomes what it was and also inside the path.
 @capabilities(compute)
 fn pa_clip_path(g: [Gfx], path: [f64], m: [f64], odd: bool) {
     let w = g[0].w
-    let h = g[0].h
-    let next = pc_zeros(w * h)
-    let keep_mask = g[0].mask
-    let keep_op = g[0].op
-    let keep_alpha = g[0].alpha
-    let keep_argb = g[0].argb
-    let empty: [i64] = []
-    g[0].mask = empty
-    g[0].op = PA_OVER
-    g[0].alpha = 255
-    g[0].argb = true
-    pa_fill(g, next, path, m, pa_solid(4294967295), odd)
-    g[0].op = keep_op
-    g[0].alpha = keep_alpha
-    g[0].argb = keep_argb
-    let old = len(keep_mask) > 0
-    let mut i = 0
-    while i < w * h {
-        let v = next[i] >> 24
-        next[i] = if old { (v * keep_mask[i] + 127) / 255 } else { v }
-        i = i + 1
-    }
-    g[0].mask = next
+    pa_reset(g)
+    pa_flat(path, m, 0.1, g[0].pts, g[0].subs)
+    let r: [i64] = [0, 0, 0, 0]
+    pa_reach(g[0].pts, r)
+    let x0 = max(g[0].x0, r[0])
+    let y0 = max(g[0].y0, r[1])
+    let x1 = min(g[0].x1, r[2])
+    let y1 = min(g[0].y1, r[3])
+    if x1 <= x0 or y1 <= y0 or w == 0 { g[0].x1 = g[0].x0  g[0].y1 = g[0].y0  return }
+    pa_edges(g[0].pts, g[0].subs, g[0].cell, g[0].lo, g[0].hi, w + 2, x0 as f64, x1 as f64, y0, y1, 0.0, 0.0)
+    let next: [i64] = [x0, y0, x1 - x0, y1 - y0]
+    let all = pa_maskrows(g[0].cell, g[0].lo, g[0].hi, g[0].cov, w, odd, x0, y0, x1, y1, g[0].mask, next)
+    g[0].x0 = x0
+    g[0].y0 = y0
+    g[0].x1 = x1
+    g[0].y1 = y1
+    if all { return }
+    push(MASKS, next)
+    g[0].mask = len(MASKS)
 }
-// What pa_clip_back needs to undo later clipping (canvas save and restore).
-struct Clip { x0: i64, y0: i64, x1: i64, y1: i64, mask: [i64] }
+// the pixels some point lies in: [x0, y0, x1, y1]
+fn pa_reach(pts: [f64], out: [i64]) {
+    if len(pts) == 0 { return }
+    let mut ax = pts[0]
+    let mut bx = ax
+    let mut ay = pts[1]
+    let mut by = ay
+    let mut i = 2
+    let n = len(pts)
+    while i + 1 < n {
+        let x = pts[i]
+        let y = pts[i + 1]
+        if x < ax { ax = x }
+        if x > bx { bx = x }
+        if y < ay { ay = y }
+        if y > by { by = y }
+        i = i + 2
+    }
+    out[0] = pa_floor(ax)
+    out[1] = pa_floor(ay)
+    out[2] = pa_ceil(bx)
+    out[3] = pa_ceil(by)
+}
+// Adds the lines of a shape to out. True: everything is inside, or was cut the same way by the shape before.
+fn pa_maskrows(cell: [f64], lo: [i64], hi: [i64], cov: [i64], w: i64, odd: bool, x0: i64, y0: i64, x1: i64, y1: i64, old: i64, out: [i64]) -> bool {
+    let mut y = y0
+    while y < y1 { push(out, 0)  y = y + 1 }
+    let mut all = true
+    y = y0
+    while y < y1 {
+        let mut a = lo[y]
+        let mut b = hi[y]
+        lo[y] = w + 2
+        hi[y] = 0
+        if b > a {
+            let rest = pa_sum(cell, y * (w + 2), a, b, odd, cov, w)
+            if rest > 0 {
+                let mut k = max(b, 0)
+                while k < x1 { cov[k] = rest  k = k + 1 }
+                b = max(b, x1)
+            }
+            a = max(a, x0)
+            b = min(b, x1)
+        }
+        let mut row = 0
+        if b <= a { row = -1  all = false }
+        else {
+            let mut whole = a == x0 and b == x1
+            let mut x = a
+            while whole and x < b { if cov[x] != 255 { whole = false }  x = x + 1 }
+            if not whole { all = false }
+            let was = pa_maskat(old, x0, y)
+            if was < 0 { row = -1 }
+            elif not whole or was > 0 {
+                row = len(out)
+                x = x0
+                while x < x1 {
+                    let mut v = if x >= a and x < b { cov[x] } else { 0 }
+                    if was > 0 and v != 0 { v = (v * MASKS[old - 1][was + x - x0] + 127) / 255 }
+                    push(out, v)
+                    x = x + 1
+                }
+            }
+        }
+        out[4 + y - y0] = row
+        y = y + 1
+    }
+    return all
+}
+// What pa_clip_back needs to undo later clipping.
+struct Clip { x0: i64, y0: i64, x1: i64, y1: i64, mask: i64, top: i64 }
 @capabilities(compute)
-fn pa_clip_save(g: [Gfx]) -> Clip { return Clip { x0: g[0].x0, y0: g[0].y0, x1: g[0].x1, y1: g[0].y1, mask: g[0].mask } }
+fn pa_clip_save(g: [Gfx]) -> Clip { return Clip { x0: g[0].x0, y0: g[0].y0, x1: g[0].x1, y1: g[0].y1, mask: g[0].mask, top: len(MASKS) } }
 @capabilities(compute)
 fn pa_clip_back(g: [Gfx], c: Clip) {
     g[0].x0 = c.x0
@@ -1256,6 +1359,57 @@ fn pa_clip_back(g: [Gfx], c: Clip) {
     g[0].x1 = c.x1
     g[0].y1 = c.y1
     g[0].mask = c.mask
+    while len(MASKS) > c.top { let gone = pop(MASKS) }
+}
+// Narrows the clip by a picture of how much counts (0..255 a pixel), wide x high, its corner at (x, y).
+@capabilities(compute)
+fn pa_clip_map(g: [Gfx], m: [i64], x: i64, y: i64, wide: i64, high: i64) {
+    pa_clip_rect(g, x, y, wide, high)
+    let x0 = g[0].x0
+    let y0 = g[0].y0
+    let x1 = g[0].x1
+    let y1 = g[0].y1
+    if x1 <= x0 or y1 <= y0 { return }
+    let old = g[0].mask
+    let out: [i64] = [x0, y0, x1 - x0, y1 - y0]
+    let mut j = y0
+    while j < y1 { push(out, 0)  j = j + 1 }
+    j = y0
+    while j < y1 {
+        let was = pa_maskat(old, x0, j)
+        let line = (j - y) * wide - x
+        let mut sum = 0
+        let mut i = x0
+        while i < x1 { sum = sum + m[line + i]  i = i + 1 }
+        if sum == 0 or was < 0 { out[4 + j - y0] = -1 }
+        elif sum < 255 * (x1 - x0) or was > 0 {
+            out[4 + j - y0] = len(out)
+            i = x0
+            while i < x1 {
+                let mut v = m[line + i]
+                if was > 0 and v != 0 { v = (v * MASKS[old - 1][was + i - x0] + 127) / 255 }
+                push(out, v)
+                i = i + 1
+            }
+        }
+        j = j + 1
+    }
+    push(MASKS, out)
+    g[0].mask = len(MASKS)
+}
+// The clip as such a picture of the whole canvas (nothing outside the rectangle either).
+@capabilities(compute)
+fn pa_clip_asmap(g: [Gfx]) -> [i64] {
+    let w = g[0].w
+    let out = pc_zeros(w * g[0].h)
+    let mut y = g[0].y0
+    while y < g[0].y1 {
+        let at = pa_maskat(g[0].mask, g[0].x0, y)
+        let mut x = g[0].x0
+        while at >= 0 and x < g[0].x1 { out[y * w + x] = if at == 0 { 255 } else { MASKS[g[0].mask - 1][at + x - g[0].x0] }  x = x + 1 }
+        y = y + 1
+    }
+    return out
 }
 
 // --- rectangles and pictures -------------------------------------------------
@@ -1272,31 +1426,49 @@ fn pa_box(g: [Gfx], px: [i64], x: i64, y: i64, w: i64, h: i64, color: i64) {
     let y0 = max(g[0].y0, b)
     let y1 = min(g[0].y1, b + max(0, min(100000000, h)))
     let c = pa_premul(color)
-    let plain = g[0].op == PA_OVER and g[0].alpha == 255 and len(g[0].mask) == 0
+    let plain = g[0].op == PA_OVER and g[0].alpha == 255
+    let mask = g[0].mask
     if x1 <= x0 and not pa_unbounded(g[0].op) { return }
     if plain and (c >> 24) == 255 {
         let v = if g[0].argb { c } else { c & 16777215 }
         let mut j = y0
         while j < y1 {
-            let mut i = j * cw + x0
-            let end = j * cw + x1
-            while i < end { px[i] = v  i = i + 1 }
+            let mi = pa_maskat(mask, x0, j)
+            if mi == 0 {
+                let mut i = j * cw + x0
+                let end = j * cw + x1
+                while i < end { px[i] = v  i = i + 1 }
+            } elif mi > 0 { pa_boxline(px, j * cw + x0, x1 - x0, c, mask, mi, g[0].argb) }
             j = j + 1
         }
     } elif not pa_unbounded(g[0].op) {
-        let cov = g[0].cov
-        let src = g[0].src
-        let mut i = 0
-        while i < x1 - x0 { cov[i] = 255  src[i] = c  i = i + 1 }
-        let mut j = y0
-        while j < y1 {
-            pa_put(px, j * cw + x0, src, cov, 0, x1 - x0, g[0].op, g[0].alpha, g[0].mask, g[0].argb)
-            j = j + 1
-        }
+        pa_boxrows(px, cw, g[0].cov, g[0].src, x0, y0, x1, y1, c, g[0].op, g[0].alpha, mask, g[0].argb)
     } else {
         let p: [f64] = []
         pa_rect(p, a as f64, b as f64, w as f64, h as f64)
         pa_fill(g, px, p, pa_identity(), pa_solid(color), false)
+    }
+}
+
+fn pa_boxrows(px: [i64], cw: i64, cov: [i64], src: [i64], x0: i64, y0: i64, x1: i64, y1: i64, c: i64, op: i64, alpha: i64, mask: i64, argb: bool) {
+    let mut i = 0
+    while i < x1 - x0 { cov[i] = 255  src[i] = c  i = i + 1 }
+    let mut j = y0
+    while j < y1 {
+        pa_put(px, j * cw + x0, src, cov, 0, x1 - x0, op, alpha, mask, pa_maskat(mask, x0, j), argb)
+        j = j + 1
+    }
+}
+// One line of a full colour where the clip shape cuts it.
+fn pa_boxline(px: [i64], at: i64, n: i64, c: i64, mask: i64, mi: i64, argb: bool) {
+    let opaque = if argb { 0 } else { 4278190080 }
+    let keep = if argb { 4294967295 } else { 16777215 }
+    let mut i = 0
+    while i < n {
+        let k = MASKS[mask - 1][mi + i]
+        if k == 255 { px[at + i] = c & keep }
+        elif k > 0 { let s = pa_fade(c, k)  px[at + i] = (s + pa_fade(px[at + i] | opaque, 255 - (s >> 24))) & keep }
+        i = i + 1
     }
 }
 
@@ -1312,49 +1484,42 @@ fn pa_fill_rect(g: [Gfx], px: [i64], x: f64, y: f64, w: f64, h: f64, m: [f64], p
 // with the state's op, alpha and clip.
 @capabilities(compute)
 fn pa_composite(g: [Gfx], px: [i64], s: [i64], sw: i64, sh: i64, x: i64, y: i64) {
-    let cw = g[0].w
-    if len(px) < cw * g[0].h or sw < 0 or sh < 0 or sw > 65535 or sh > 65535 or len(s) < sw * sh { return }
-    let a = max(-100000000, min(100000000, x))
-    let b = max(-100000000, min(100000000, y))
-    let x0 = max(g[0].x0, a)
-    let x1 = min(g[0].x1, a + sw)
-    let y0 = max(g[0].y0, b)
-    let y1 = min(g[0].y1, b + sh)
-    let op = g[0].op
-    let cov = g[0].cov
-    let src = g[0].src
-    let mask = g[0].mask
+    if len(px) < g[0].w * g[0].h or sw < 0 or sh < 0 or sw > 65535 or sh > 65535 or len(s) < sw * sh { return }
+    pa_compositein(px, s, sw, sh, max(-100000000, min(100000000, x)), max(-100000000, min(100000000, y)), g[0].cov, g[0].src, g[0].w, g[0].x0, g[0].y0, g[0].x1, g[0].y1, g[0].op, g[0].alpha, g[0].mask, g[0].argb)
+}
+fn pa_compositein(px: [i64], s: [i64], sw: i64, sh: i64, a: i64, b: i64, cov: [i64], src: [i64], cw: i64, cx0: i64, cy0: i64, cx1: i64, cy1: i64, op: i64, alpha: i64, mask: i64, argb: bool) {
+    let x0 = max(cx0, a)
+    let x1 = min(cx1, a + sw)
+    let y0 = max(cy0, b)
+    let y1 = min(cy1, b + sh)
     if pa_unbounded(op) {
-        let mut j = g[0].y0
-        while j < g[0].y1 {
-            let mut i = g[0].x0
-            while i < g[0].x1 {
+        let mut j = cy0
+        while j < cy1 {
+            let mut i = cx0
+            while i < cx1 {
                 cov[i] = 255
                 src[i] = if i >= x0 and i < x1 and j >= y0 and j < y1 { s[(j - b) * sw + i - a] } else { 0 }
                 i = i + 1
             }
-            pa_put(px, j * cw + g[0].x0, src, cov, g[0].x0, g[0].x1 - g[0].x0, op, g[0].alpha, mask, g[0].argb)
+            pa_put(px, j * cw + cx0, src, cov, cx0, cx1 - cx0, op, alpha, mask, pa_maskat(mask, cx0, j), argb)
             j = j + 1
         }
         return
     }
     if x1 <= x0 or y1 <= y0 { return }
-    if op == PA_OVER and g[0].alpha == 255 and len(mask) == 0 {
-        let mut j = y0
-        while j < y1 {
-            pa_copy_line(px, j * cw + x0, s, (j - b) * sw + x0 - a, x1 - x0, g[0].argb)
-            j = j + 1
-        }
-        return
-    }
+    let plain = op == PA_OVER and alpha == 255
     let mut i = 0
     while i < x1 - x0 { cov[i] = 255  i = i + 1 }
     let mut j = y0
     while j < y1 {
         let from = (j - b) * sw + x0 - a
-        i = 0
-        while i < x1 - x0 { src[i] = s[from + i]  i = i + 1 }
-        pa_put(px, j * cw + x0, src, cov, 0, x1 - x0, op, g[0].alpha, mask, g[0].argb)
+        let mi = pa_maskat(mask, x0, j)
+        if mi == 0 and plain { pa_copy_line(px, j * cw + x0, s, from, x1 - x0, argb) }
+        elif mi >= 0 {
+            i = 0
+            while i < x1 - x0 { src[i] = s[from + i]  i = i + 1 }
+            pa_put(px, j * cw + x0, src, cov, 0, x1 - x0, op, alpha, mask, mi, argb)
+        }
         j = j + 1
     }
 }
@@ -1549,7 +1714,7 @@ fn pa_outline(pts: [f64], subs: [i64], q: [f64], closed: bool, pen: Pen, hw: f64
     let back: [f64] = []
     let mut i = n - 1
     while i >= 0 { push(back, q[i * 2])  push(back, q[i * 2 + 1])  i = i - 1 }
-    if closed and n > 2 {
+    if closed and n >= 2 {
         pa_side(o, q, true, hw, pen.join, pen.limit, step)
         pa_piece(pts, subs, o)
         let r: [f64] = []
@@ -2150,11 +2315,10 @@ fn pa_shadow(g: [Gfx], px: [i64], x: f64, y: f64, w: f64, h: f64, radii: [f64], 
     if inset { i = 0  while i < len(shade) { shade[i] = 255 - shade[i]  i = i + 1 } }
     pa_blur_mask(shade, mw, mh, sigma)
     let own = pa_mask_of(tool, x, y, w, h, r, mx, my)
-    let c = pa_premul(color)
-    let cov = g[0].cov
-    let src = g[0].src
-    let op = g[0].op
-    i = x0
+    pa_shadowrows(px, cw, shade, own, mx, my, mw, x0, y0, x1, y1, pa_premul(color), inset, g[0].cov, g[0].src, g[0].op, g[0].alpha, g[0].mask, g[0].argb)
+}
+fn pa_shadowrows(px: [i64], cw: i64, shade: [i64], own: [i64], mx: i64, my: i64, mw: i64, x0: i64, y0: i64, x1: i64, y1: i64, c: i64, inset: bool, cov: [i64], src: [i64], op: i64, alpha: i64, mask: i64, argb: bool) {
+    let mut i = x0
     while i < x1 { src[i] = c  i = i + 1 }
     let mut j = y0
     while j < y1 {
@@ -2165,7 +2329,39 @@ fn pa_shadow(g: [Gfx], px: [i64], x: f64, y: f64, w: f64, h: f64, radii: [f64], 
             cov[i] = (shade[line + i] * (if inset { a } else { 255 - a }) + 127) / 255
             i = i + 1
         }
-        pa_put(px, j * cw + x0, src, cov, x0, x1 - x0, op, g[0].alpha, g[0].mask, g[0].argb)
+        pa_put(px, j * cw + x0, src, cov, x0, x1 - x0, op, alpha, mask, pa_maskat(mask, x0, j), argb)
         j = j + 1
     }
+}
+
+// A number as text to its value, NaN when it is none. Unlike parse_float it
+// never stops the program.
+fn pa_number(s: str) -> f64 {
+    let n = len(s)
+    let mut i = 0
+    let mut sign = 1.0
+    if i < n and (byte_at(s, i) == 43 or byte_at(s, i) == 45) { if byte_at(s, i) == 45 { sign = -1.0 }  i = i + 1 }
+    let mut v = 0.0
+    let mut digits = 0
+    while i < n and byte_at(s, i) >= 48 and byte_at(s, i) <= 57 { v = v * 10.0 + ((byte_at(s, i) - 48) as f64)  i = i + 1  digits = digits + 1 }
+    if i < n and byte_at(s, i) == 46 {
+        i = i + 1
+        let mut p = 0.1
+        while i < n and byte_at(s, i) >= 48 and byte_at(s, i) <= 57 { v = v + ((byte_at(s, i) - 48) as f64) * p  p = p * 0.1  i = i + 1  digits = digits + 1 }
+    }
+    let none_ = 0.0 / 0.0
+    if digits == 0 { return none_ }
+    if i < n and (byte_at(s, i) | 32) == 101 {
+        i = i + 1
+        let mut es = 1
+        if i < n and (byte_at(s, i) == 43 or byte_at(s, i) == 45) { if byte_at(s, i) == 45 { es = -1 }  i = i + 1 }
+        let mut e = 0
+        let mut ed = 0
+        while i < n and byte_at(s, i) >= 48 and byte_at(s, i) <= 57 { e = min(400, e * 10 + byte_at(s, i) - 48)  i = i + 1  ed = ed + 1 }
+        if ed == 0 { return none_ }
+        let mut k = 0
+        while k < e { v = if es > 0 { v * 10.0 } else { v / 10.0 }  k = k + 1 }
+    }
+    if i != n { return none_ }
+    return sign * v
 }

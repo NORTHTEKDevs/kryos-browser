@@ -1,15 +1,745 @@
-// The web platform for scripts, part 13: the rules of style sheets as objects.
+// The web platform for scripts, part 13: the rules of style sheets as objects, media lists,
+// sheets made by scripts and adoptedStyleSheets. Prefix bc_ (with bcustom.kry).
+//
+// A rule lives in the style memory (cssheet.kry). Its object is made when a script asks for
+// it. Both have the same number (RL_OBJ), so that an object whose rule is gone knows it.
 use js
 use jval
+use jprop
+use jrun
+use jgen
 use jworld
+use dom
+use url
+use style
+use csmem
+use cstok
+use cstab
+use cssel
+use cssheet
+use cscomp
+use cshost
+use cscssom
+use cstext
 use bweb
 use btab
+use bnode
+use bload
+use bwin
+use bstyle
+use bpage
+use jsk
 
-// Declarations of a rule (C_DECL objects of kind 2).
-fn bc_ruleget(h: [i64], w: World, o: i64, name: i64) -> i64 { return h[H_BASE] }
-fn bc_ruleset(h: [i64], w: World, o: i64, name: i64, v: i64, prio: str) { return }
-fn bc_ruletext(h: [i64], w: World, o: i64) -> i64 { return h[H_BASE] }
-fn bc_rulesettext(h: [i64], w: World, o: i64, v: i64) { return }
-fn bc_rulecount(h: [i64], w: World, o: i64) -> i64 { return 0 }
-fn bc_ruleitem(h: [i64], w: World, o: i64, i: i64) -> i64 { return h[H_BASE] }
-fn bc_ruleprio(h: [i64], w: World, o: i64, name: i64) -> i64 { return h[H_BASE] }
+//web show CSSRule CSSStyleRule CSSGroupingRule CSSConditionRule CSSMediaRule CSSSupportsRule CSSContainerRule CSSImportRule CSSKeyframesRule CSSKeyframeRule
+//web show CSSFontFaceRule CSSLayerBlockRule CSSLayerStatementRule CSSPropertyRule CSSScopeRule CSSNestedDeclarations CSSRuleList CSSPageRule CSSNamespaceRule CSSCounterStyleRule
+
+let RO_FIRST = 7700000000000   // the numbers of rules with objects start here: nothing else in the style memory looks like it
+let RO_WORDS = 13              // 6 place of the rule * 8, 7 its number * 8, 8 the rule around or 0, 9 its style or 0, 10 its list of rules or 0, 11 its media list or 0, 12 the sheet
+let LK_RULES = 28              // cssRules: LI_ROOT the sheet or rule, LI_TREE HS_FILLS * 8 when the list was made; places of rules without an object hold 0
+let EX_ADOPTED = 74            // the array adoptedStyleSheets of a document or shadow root
+let EX_ADOPTS = 75             // list block: the sheets that count now
+
+fn bc_isrule(h: [i64], v: i64) -> bool { return not bc_issheet(h, v) }
+fn bc_issheet(h: [i64], v: i64) -> bool { return bx_iface(h, v >> 3) == IF_CSSStyleSheet }
+// Where the rule of object o is, 0 when it is gone.
+fn bc_place(h: [i64], y: [i64], o: i64) -> i64 {
+    let r = h[o + 6] >> 3
+    return if r == 0 or y[r + RL_OBJ] != h[o + 7] >> 3 { 0 } else { r }
+}
+fn bc_face(kind: i64) -> i64 {
+    return match kind {
+        1 => IF_CSSStyleRule,
+        2 => IF_CSSMediaRule,
+        3 => IF_CSSSupportsRule,
+        4 => IF_CSSLayerBlockRule,
+        5 => IF_CSSLayerStatementRule,
+        6 => IF_CSSKeyframesRule,
+        7 => IF_CSSKeyframeRule,
+        8 => IF_CSSFontFaceRule,
+        9 => IF_CSSImportRule,
+        10 => IF_CSSContainerRule,
+        11 => IF_CSSPropertyRule,
+        12 => IF_CSSNestedDeclarations,
+        13 => IF_CSSScopeRule,
+        _ => IF_CSSRule,
+    }
+}
+fn bc_make(h: [i64], y: [i64], r: i64, sheet: i64, around: i64) -> i64 {
+    let o = bx_new(h, bc_face(y[r + RL_TYPE]), RO_WORDS)
+    let root = cs_root(y)
+    y[root + R_SERIAL] = y[root + R_SERIAL] + 1
+    y[r + RL_OBJ] = RO_FIRST + y[root + R_SERIAL]
+    h[o + 6] = r * 8
+    h[o + 7] = y[r + RL_OBJ] * 8
+    h[o + 8] = around
+    h[o + 12] = sheet
+    return o * 8 + 1
+}
+
+// --- lists of rules ----------------------------------------------------------
+
+// the vector of rules that belongs to a sheet or rule, 0 when it is gone
+fn bc_vec(h: [i64], y: [i64], owner: i64) -> i64 {
+    let o = owner >> 3
+    if bc_issheet(h, owner) { let s = cs_sheetof(y, h[o + 6] >> 3)  return if s == 0 { 0 } else { y[s + HS_RULES] } }
+    let r = bc_place(h, y, o)
+    return if r == 0 { 0 } else { y[r + RL_KIDS] }
+}
+fn bc_age(h: [i64], y: [i64], owner: i64) -> i64 {
+    if not bc_issheet(h, owner) { return 0 }
+    let s = cs_sheetof(y, h[(owner >> 3) + 6] >> 3)
+    return if s == 0 { 0 } else { y[s + HS_FILLS] * 8 }
+}
+fn bc_listof(h: [i64], y: [i64], owner: i64) -> i64 {
+    let at = (owner >> 3) + (if bc_issheet(h, owner) { 8 } else { 10 })
+    if h[at] != 0 { return h[at] }
+    let l = bx_newas(h, IF_CSSRuleList, C_LIST | F_ODD, LI_WORDS)
+    h[l + LI_ROOT] = owner
+    h[l + LI_KIND] = LK_RULES * 8
+    h[at] = l * 8 + 1
+    return l * 8 + 1
+}
+fn bc_listlen(h: [i64], y: [i64], l: i64) -> i64 { return cv_len(y, bc_vec(h, y, h[l + LI_ROOT])) }
+// The object of rule i of list l, 0 when there is none.
+fn bc_listat(h: [i64], y: [i64], l: i64, i: i64) -> i64 {
+    let owner = h[l + LI_ROOT]
+    let v = bc_vec(h, y, owner)
+    let n = cv_len(y, v)
+    if i < 0 or i >= n { return 0 }
+    let age = bc_age(h, y, owner)
+    let mut b = h[l + LI_LIST] >> 3
+    let good = if b == 0 { false } else { jl_len(h, b) == n and h[l + LI_TREE] == age }
+    if not good {
+        b = jl_new(h, n)
+        let mut k = 0
+        while k < n { b = jl_push(h, b, 0)  k = k + 1 }
+        h[l + LI_LIST] = j_ref(b)
+        h[l + LI_TREE] = age
+    }
+    let have = h[b + 2 + i]
+    if have != 0 { return have }
+    let o = if bc_issheet(h, owner) { bc_make(h, y, cv_at(y, v, i), owner, 0) } else { bc_make(h, y, cv_at(y, v, i), h[(owner >> 3) + 12], owner) }
+    h[b + 2 + i] = o
+    return o
+}
+// Rule i came (by = 1) or went (by = -1): the objects of the others keep their rules.
+fn bc_shift(h: [i64], y: [i64], owner: i64, i: i64, by: i64) {
+    let l = h[(owner >> 3) + (if bc_issheet(h, owner) { 8 } else { 10 })] >> 3
+    if l == 0 { return }
+    let mut b = h[l + LI_LIST] >> 3
+    if b == 0 { return }
+    let n = jl_len(h, b)
+    if n + by != cv_len(y, bc_vec(h, y, owner)) { h[l + LI_LIST] = 0  return }
+    if by < 0 { bl_cut(h, b, i, 1)  return }
+    b = jl_push(h, b, 0)
+    let mut k = n
+    while k > i { h[b + 2 + k] = h[b + 1 + k]  k = k - 1 }
+    h[b + 2 + i] = 0
+    h[l + LI_LIST] = j_ref(b)
+}
+//web get CSSRuleList.length
+fn b_rules_length(h: [i64], w: World, at: i64, n: i64) -> i64 { return j_int(bc_listlen(h, w[h[373] >> 3], h[at - 5] >> 3)) }
+//web CSSRuleList.item
+fn b_rules_item(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let v = bc_listat(h, w[h[373] >> 3], h[at - 5] >> 3, j_f64(h[at]) as i64)
+    return if v == 0 { NULL } else { v }
+}
+// May this page look into the sheet? One from elsewhere only when it was asked for with CORS.
+fn bc_open(h: [i64], y: [i64], o: i64) -> bool {
+    let own = h[o + 7] >> 3
+    if own == 0 { return true }
+    if not dm_is(h, own, h[K_link]) or dm_hasattr(h, own, h[K_crossorigin]) { return true }
+    let s = cs_sheetof(y, h[o + 6] >> 3)
+    if s == 0 or y[s + HS_URL] == 0 { return true }
+    let u = js_str(h, y[s + HS_URL])
+    if starts_with(u, "data:") or starts_with(u, "blob:") { return true }
+    return url_origin(url_parse(u, "")) == js_str(h, bw_origin(h))
+}
+//web get CSSStyleSheet.cssRules
+//web get CSSStyleSheet.rules
+fn b_sheet_rules(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    if not bc_open(h, w[h[373] >> 3], h[at - 5] >> 3) { bx_fail(h, "SecurityError", "Failed to read the 'cssRules' property from 'CSSStyleSheet': Cannot access rules") }
+    return bc_listof(h, w[h[373] >> 3], h[at - 5])
+}
+//web get CSSGroupingRule.cssRules
+//web get CSSKeyframesRule.cssRules
+fn b_group_rules(h: [i64], w: World, at: i64, n: i64) -> i64 { return bc_listof(h, w[h[373] >> 3], h[at - 5]) }
+
+// the selector list of the nearest style rule around, for & in rules put into r
+fn bc_outersel(y: [i64], r: i64) -> i64 {
+    let mut u = r
+    while u != 0 { if y[u + RL_TYPE] == RT_STYLE { return y[u + RL_SEL] }  u = y[u + RL_PARENT] }
+    return 0
+}
+// One rule from its text into the vector of a group; 0: it is not one rule.
+fn bc_parse(h: [i64], y: [i64], r: i64, text: i64) -> i64 {
+    let t: [i64] = []
+    ct_text(h, text, t)
+    let st: [i64] = []
+    let cx: [i64] = []
+    cr_scratch(y, st, cx)
+    let tmp = cv_new(y)
+    cr_rules(h, y, st, cx, t, 0, len(t), tmp, y[r + RL_SHEET], r, y[r + RL_LAYER], bc_outersel(y, r), 1)
+    let n = cv_len(y, tmp)
+    let got = if n == 1 { cv_at(y, tmp, 0) } else { 0 }
+    let mut i = 0
+    while got == 0 and i < n { cs_droprule(y, cv_at(y, tmp, i), 0)  i = i + 1 }
+    cv_free(y, tmp)
+    return got
+}
+fn bc_insert(h: [i64], w: World, at: i64, owner: i64, text: i64, index: f64) -> i64 {
+    let v = bc_vec(h, w[h[373] >> 3], owner)
+    let n = cv_len(w[h[373] >> 3], v)
+    if index > n as f64 { bx_error(h, at, "IndexSizeError", "The index provided ({index as i64}) is larger than the maximum index ({n}).") }
+    let i = index as i64
+    let mut ok = false
+    if bc_issheet(h, owner) {
+        let o = owner >> 3
+        if h[o + 11] != 0 and starts_with(to_lower(trim(js_str(h, text))), "@import") { bx_error(h, at, "SyntaxError", "Can't insert @import rules into a constructed stylesheet.") }
+        if v != 0 { ok = cs_rule_insert(h, w[h[373] >> 3], h[o + 6] >> 3, i, text) }
+        if ok { bs_imports(h, w) }
+    } elif v != 0 {
+        let r = bc_parse(h, w[h[373] >> 3], bc_place(h, w[h[373] >> 3], owner >> 3), text)
+        if r != 0 { cv_insert(w[h[373] >> 3], v, i, r)  ch_dirty(w[h[373] >> 3])  ok = true }
+    }
+    if not ok { bx_error(h, at, "SyntaxError", "Failed to parse the rule '" + js_str(h, text) + "'.") }
+    bc_shift(h, w[h[373] >> 3], owner, i, 1)
+    return j_int(i)
+}
+fn bc_delete(h: [i64], w: World, at: i64, owner: i64, index: f64) {
+    let v = bc_vec(h, w[h[373] >> 3], owner)
+    let n = cv_len(w[h[373] >> 3], v)
+    if index >= n as f64 { bx_error(h, at, "IndexSizeError", "The index provided ({index as i64}) is larger than the maximum index ({n - 1}).") }
+    let i = index as i64
+    if bc_issheet(h, owner) { cs_rule_delete(w[h[373] >> 3], h[(owner >> 3) + 6] >> 3, i) }
+    else { bc_cut(w[h[373] >> 3], v, i) }
+    bc_shift(h, w[h[373] >> 3], owner, i, -1)
+}
+fn bc_cut(y: [i64], v: i64, i: i64) {
+    let r = cv_at(y, v, i)
+    cv_remove(y, v, i)
+    if y[r + RL_OBJ] != 0 { y[r + RL_SHEET] = 0  y[r + RL_PARENT] = 0 } else { cs_droprule(y, r, 0) }
+    ch_dirty(y)
+}
+//web CSSStyleSheet.insertRule
+//web CSSGroupingRule.insertRule
+fn b_insertRule(h: [i64], w: World, at: i64, n: i64) -> i64 { return bc_insert(h, w, at, h[at - 5], h[at], if n > 1 and h[at + 1] != UNDEF { j_f64(h[at + 1]) } else { 0.0 }) }
+//web CSSStyleSheet.deleteRule
+//web CSSGroupingRule.deleteRule
+fn b_deleteRule(h: [i64], w: World, at: i64, n: i64) -> i64 { bc_delete(h, w, at, h[at - 5], j_f64(h[at]))  return UNDEF }
+//web CSSStyleSheet.removeRule
+fn b_removeRule(h: [i64], w: World, at: i64, n: i64) -> i64 { bc_delete(h, w, at, h[at - 5], if n > 0 and h[at] != UNDEF { j_f64(h[at]) } else { 0.0 })  return UNDEF }
+//web CSSStyleSheet.addRule
+fn b_addRule(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let part = fn_or(h, h[at], "undefined")
+    let body = fn_or(h, h[at + 1], "undefined")
+    let text = js_text(h, part + " \{ " + body + " \}")
+    j_hold(h, text)
+    let end = cv_len(w[h[373] >> 3], bc_vec(h, w[h[373] >> 3], h[at - 5]))
+    bc_insert(h, w, at, h[at - 5], text, if n > 2 and h[at + 2] != UNDEF { j_f64(h[at + 2]) } else { end as f64 })
+    return j_int(-1)
+}
+fn fn_or(h: [i64], v: i64, other: str) -> str { return if v == UNDEF { other } else { js_str(h, v) } }
+
+// --- sheets made by scripts --------------------------------------------------
+
+//web new CSSStyleSheet
+fn b_newSheet(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let o = bx_made(h, w, at, IF_CSSStyleSheet, 12)
+    j_hold(h, o * 8 + 1)
+    let d = h[at]
+    let mut media = ""
+    let m = bd_get(h, w, d, h[K_media])
+    if m != UNDEF { media = if bx_is(h, m, IF_MediaList, IF_MediaList) { bc_mediatext(h, w[h[373] >> 3], h[(m >> 3) + 6]) } else { js_str(h, jr_str(h, w, m)) } }
+    let base = bd_str(h, w, d, h[K_baseURL], NULL)
+    let off = bd_bool(h, w, d, h[K_disabled], false)
+    let doc = h[H_DOC] >> 3
+    let url = if base == NULL { bh_base(h, doc) } else { bx_url(h, doc, base) }
+    let id = cs_sheet(h, w[h[373] >> 3], h[H_BASE], 3, media, url, 0)
+    if off { cs_disable(w[h[373] >> 3], id, true) }
+    h[o + 6] = id * 8
+    h[o + 11] = 8
+    let mut l = bl_list(h, PG_SHEETOBJ)
+    l = jl_push(h, l, id * 8)
+    l = jl_push(h, l, o * 8 + 1)
+    bl_put(h, PG_SHEETOBJ, j_ref(l))
+    return o * 8 + 1
+}
+//web CSSStyleSheet.replaceSync #0
+//web CSSStyleSheet.replace #1
+fn b_replaceSync(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let o = h[at - 5] >> 3
+    let k = bx_k(h, at)
+    if h[o + 11] == 0 { bx_error(h, at, "NotAllowedError", "Can't call " + (if k == 0 { "replaceSync" } else { "replace" }) + " on non-constructed CSSStyleSheets.") }
+    let id = h[o + 6] >> 3
+    cs_replace(h, w[h[373] >> 3], id, h[at])
+    bc_noimports(w[h[373] >> 3], id)
+    if k == 0 { return UNDEF }
+    let p = jq_new(h)
+    jq_resolve(h, w, p, o * 8 + 1)
+    return p * 8 + 1
+}
+fn bc_noimports(y: [i64], id: i64) {
+    let v = y[cs_sheetof(y, id) + HS_RULES]
+    let mut i = 0
+    while i < cv_len(y, v) {
+        let r = cv_at(y, v, i)
+        if y[r + RL_TYPE] == RT_IMPORT { cv_remove(y, v, i)  cs_droprule(y, r, 0) } else { i = i + 1 }
+    }
+}
+//web get DocumentOrShadowRoot.adoptedStyleSheets
+fn b_adopted(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let d = h[at - 5] >> 3
+    let have = bn_extra(h, d, EX_ADOPTED)
+    if have != 0 { return have }
+    let a = ja_new(h, 4)
+    bc_fill(h, a, bn_extra(h, d, EX_ADOPTS) >> 3)
+    bn_setextra(h, d, EX_ADOPTED, a * 8 + 1)
+    // scripts may push to it: looked at before styles are worked out
+    let l = jl_push(h, bl_list(h, PG_ADOPTED), d * 8 + 1)
+    bl_put(h, PG_ADOPTED, j_ref(l))
+    return a * 8 + 1
+}
+fn bc_fill(h: [i64], a: i64, l: i64) {
+    h[a + 5] = 0
+    if l == 0 { return }
+    let n = jl_len(h, l)
+    let mut i = 0
+    while i < n { ja_push(h, a, h[l + 2 + i])  i = i + 1 }
+}
+//web set DocumentOrShadowRoot.adoptedStyleSheets
+fn b_setadopted(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let d = h[at - 5] >> 3
+    let l = h[at] >> 3
+    let n1 = jl_len(h, l)
+    let mut i = 0
+    while i < n1 {
+        if h[(h[l + 2 + i] >> 3) + 11] == 0 { bx_error(h, at, "NotAllowedError", "Can't adopt non-constructed stylesheets.") }
+        i = i + 1
+    }
+    bc_adopt(h, w, d, l)
+    let a = bn_extra(h, d, EX_ADOPTED)
+    if a != 0 { bc_fill(h, a >> 3, l) }
+    return UNDEF
+}
+fn bc_adopt(h: [i64], w: World, d: i64, l: i64) {
+    let ids: [i64] = []
+    let n = jl_len(h, l)
+    let mut i = 0
+    while i < n { push(ids, h[(h[l + 2 + i] >> 3) + 6] >> 3)  i = i + 1 }
+    bn_setextra(h, d, EX_ADOPTS, j_ref(l))
+    cs_adopt(h, w[h[373] >> 3], d, ids)
+}
+// The arrays scripts have in hand: did one change?
+fn bc_synced(h: [i64], w: World) {
+    let q = bl_pg(h, PG_ADOPTED) >> 3
+    if q == 0 { return }
+    let n = jl_len(h, q)
+    let mut i = 0
+    while i < n {
+        let d = h[q + 2 + i] >> 3
+        i = i + 1
+        let a = bn_extra(h, d, EX_ADOPTED) >> 3
+        let l = bn_extra(h, d, EX_ADOPTS) >> 3
+        let c = h[a + 5] >> 3
+        let mut same = c == (if l == 0 { 0 } else { jl_len(h, l) })
+        let mut k = 0
+        while same and k < c { same = h[(h[a + 4] >> 3) + 1 + k] == h[l + 2 + k]  k = k + 1 }
+        if same { continue }
+        let mut next = jl_new(h, c)
+        k = 0
+        while k < c {
+            let v = h[(h[a + 4] >> 3) + 1 + k]
+            if bx_is(h, v, IF_CSSStyleSheet, IF_CSSStyleSheet) { if h[(v >> 3) + 11] != 0 { next = jl_push(h, next, v) } }
+            k = k + 1
+        }
+        bc_adopt(h, w, d, next)
+        bc_fill(h, a, next)
+    }
+}
+
+// --- the declarations of a rule ----------------------------------------------
+// C_DECL objects of kind 2: word 6 the rule's object.
+
+//web get CSSStyleRule.style
+//web get CSSKeyframeRule.style
+//web get CSSFontFaceRule.style
+//web get CSSNestedDeclarations.style
+fn b_rule_style(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let o = h[at - 5] >> 3
+    if h[o + 9] != 0 { return h[o + 9] }
+    let s = bx_newas(h, IF_CSSStyleProperties, C_DECL | F_ODD, 9)
+    h[s + 6] = o * 8 + 1
+    h[s + 7] = 16
+    h[o + 9] = s * 8 + 1
+    return s * 8 + 1
+}
+fn bc_decls(h: [i64], y: [i64], o: i64) -> [str] {
+    let r = bc_place(h, y, h[o + 6] >> 3)
+    return cr_decllist(h, y, if r == 0 { 0 } else { y[r + RL_DECLS] })
+}
+fn bc_write(h: [i64], y: [i64], o: i64, d: [str]) {
+    let r = bc_place(h, y, h[o + 6] >> 3)
+    if r == 0 { return }
+    let t: [i64] = []
+    ct_str(h, cs_decl_text(d), t)
+    let st: [i64] = []
+    let cx: [i64] = []
+    cr_scratch(y, st, cx)
+    let dl: [i64] = []
+    let z = len(t)
+    let mut p = 0
+    while p < z {
+        let mut e = p
+        while e < z and (t[e] & 255) != CSK_SEMI { e = ct_next(t, e, z) }
+        if y[r + RL_TYPE] != RT_FONTFACE { cr_decl(h, y, st, cx, t, p, e, dl) }
+        elif p + 6 <= e and (t[p] & 255) == CSK_IDENT and cr_clean(t, p + 6, e) { cr_entry(dl, 0, 0, cr_tokblock(y, t, p + 6, e), t[p + 2]) }
+        p = e + 3
+    }
+    let old = y[r + RL_DECLS]
+    y[r + RL_DECLS] = cr_declblock(y, dl)
+    cs_declfree(y, old)
+    ch_dirty(y)
+}
+fn bc_ruleget(h: [i64], w: World, o: i64, name: i64) -> i64 {
+    let d = bc_decls(h, w[h[373] >> 3], o)
+    let n = js_str(h, name)
+    let at = cs_decl_find(d, n)
+    return js_text(h, if at >= 0 { d[at + 1] } else { cs_decl_get(h, w[h[373] >> 3], d, n) })
+}
+fn bc_ruleset(h: [i64], w: World, o: i64, name: i64, v: i64, prio: str) {
+    let d = bc_decls(h, w[h[373] >> 3], o)
+    let before = cs_decl_text(d)
+    let n = js_str(h, name)
+    let val = trim(js_str(h, v))
+    if bx_iface(h, h[o + 6] >> 3) == IF_CSSFontFaceRule {
+        let at = cs_decl_find(d, n)
+        if val == "" { if at >= 0 { cs_decl_drop(d, at) } } elif at >= 0 { d[at + 1] = val } else { cs_decl_put(d, n, val, "") }
+    }
+    elif val == "" { cs_decl_remove(h, w[h[373] >> 3], d, n) }
+    else { cs_decl_set(h, w[h[373] >> 3], d, n, val, prio) }
+    if cs_decl_text(d) != before { bc_write(h, w[h[373] >> 3], o, d) }
+}
+fn bc_ruletext(h: [i64], w: World, o: i64) -> i64 { return js_text(h, cs_decl_text(bc_decls(h, w[h[373] >> 3], o))) }
+fn bc_rulesettext(h: [i64], w: World, o: i64, v: i64) {
+    let d = cs_decl_parse(h, js_str(h, v))
+    let out: [str] = []
+    let mut i = 0
+    while i + 2 < len(d) { cs_decl_set(h, w[h[373] >> 3], out, d[i], d[i + 1], d[i + 2])  i = i + 3 }
+    bc_write(h, w[h[373] >> 3], o, out)
+}
+fn bc_rulecount(h: [i64], w: World, o: i64) -> i64 { return len(bc_decls(h, w[h[373] >> 3], o)) / 3 }
+fn bc_ruleitem(h: [i64], w: World, o: i64, i: i64) -> i64 {
+    let d = bc_decls(h, w[h[373] >> 3], o)
+    return js_text(h, if i >= 0 and i * 3 < len(d) { d[i * 3] } else { "" })
+}
+fn bc_ruleprio(h: [i64], w: World, o: i64, name: i64) -> i64 { return js_text(h, cs_decl_priority(h, w[h[373] >> 3], bc_decls(h, w[h[373] >> 3], o), js_str(h, name))) }
+
+// --- rules -------------------------------------------------------------------
+
+//web get CSSRule.type
+fn b_rule_type(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let r = bc_place(h, w[h[373] >> 3], h[at - 5] >> 3)
+    if r == 0 { return j_int(0) }
+    let t = match w[h[373] >> 3][r + RL_TYPE] { 1 => 1, 2 => 4, 3 => 12, 6 => 7, 7 => 8, 8 => 5, 9 => 3, _ => 0 }
+    return j_int(t)
+}
+//web get CSSRule.cssText
+fn b_rule_text(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let r = bc_place(h, w[h[373] >> 3], h[at - 5] >> 3)
+    return if r == 0 { h[H_BASE] } else { js_text(h, cr_text(h, w[h[373] >> 3], r, 0)) }
+}
+//web set CSSRule.cssText
+fn b_rule_settext(h: [i64], w: World, at: i64, n: i64) -> i64 { return UNDEF }
+//web get CSSRule.parentRule
+fn b_rule_parent(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let o = h[at - 5] >> 3
+    let r = bc_place(h, w[h[373] >> 3], o)
+    if r == 0 or h[o + 8] == 0 { return NULL }
+    return if w[h[373] >> 3][r + RL_PARENT] == 0 { NULL } else { h[o + 8] }
+}
+//web get CSSRule.parentStyleSheet
+fn b_rule_sheet(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let mut o = h[at - 5] >> 3
+    while h[o + 8] != 0 { o = h[o + 8] >> 3 }
+    let r = bc_place(h, w[h[373] >> 3], o)
+    if r == 0 { return NULL }
+    return if w[h[373] >> 3][r + RL_SHEET] == 0 { NULL } else { h[o + 12] }
+}
+fn bc_pre(h: [i64], w: World, at: i64) -> str {
+    let r = bc_place(h, w[h[373] >> 3], h[at - 5] >> 3)
+    return if r == 0 { "" } else { cr_preludetext(h, w[h[373] >> 3], w[h[373] >> 3][r + RL_PRE]) }
+}
+//web get CSSStyleRule.selectorText
+//web get CSSConditionRule.conditionText
+//web get CSSContainerRule.containerQuery #1
+//web get CSSContainerRule.containerName #2
+//web get CSSLayerBlockRule.name
+fn b_rule_pre(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let s = bc_pre(h, w, at)
+    let k = bx_k(h, at)
+    if k == 0 { return js_text(h, s) }
+    // a container's name comes before its question
+    let named = not starts_with(s, "(") and not starts_with(s, "not ") and not contains(split(s, " ")[0], "(")
+    let name = if named { split(s, " ")[0] } else { "" }
+    return js_text(h, if k == 2 { name } else { trim(substr(s, len(name), len(s))) })
+}
+//web set CSSStyleRule.selectorText
+fn b_rule_setselector(h: [i64], w: World, at: i64, n: i64) -> i64 { bc_setsel(h, w[h[373] >> 3], h[at - 5] >> 3, h[at])  return UNDEF }
+fn bc_setsel(h: [i64], y: [i64], o: i64, text: i64) {
+    let r = bc_place(h, y, o)
+    if r == 0 { return }
+    let t: [i64] = []
+    ct_text(h, text, t)
+    let up = y[r + RL_PARENT]
+    let sel = bc_outersel(y, up)
+    let s = sel_list(h, y, t, 0, len(t), if sel != 0 { cr_selmode(y, up) } else { 0 }, sel, 0)
+    if s == 0 { return }
+    sel_free(y, y[r + RL_SEL])
+    y[r + RL_SEL] = s
+    cs_free(y, y[r + RL_PRE])
+    y[r + RL_PRE] = cr_tokblock(y, t, 0, len(t))
+    ch_dirty(y)
+}
+//web get CSSMediaRule.matches
+//web get CSSSupportsRule.matches #1
+fn b_rule_matches(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let r = bc_place(h, w[h[373] >> 3], h[at - 5] >> 3)
+    if r == 0 { return FALSE }
+    return j_bool(if bx_k(h, at) == 1 { w[h[373] >> 3][r + RL_EXTRA] == 1 } else { cq_block(h, w[h[373] >> 3], w[h[373] >> 3][r + RL_PRE]) })
+}
+//web get CSSLayerStatementRule.nameList
+fn b_rule_names(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let l = split(bc_pre(h, w, at), ", ")
+    let a = ja_new(h, len(l))
+    let mut i = 0
+    while i < len(l) { ja_push(h, a, js_text(h, l[i]))  i = i + 1 }
+    return a * 8 + 1
+}
+//web get CSSScopeRule.start #0
+//web get CSSScopeRule.end #1
+fn b_rule_scope(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let s = bc_pre(h, w, at)
+    let cut = index_of(s, "to (")
+    let part = if bx_k(h, at) == 1 { if cut < 0 { "" } else { substr(s, cut + 3, len(s)) } } elif cut == 0 { "" } else { trim(if cut < 0 { s } else { substr(s, 0, cut) }) }
+    return if len(part) < 2 { NULL } else { js_text(h, substr(part, 1, len(part) - 1)) }
+}
+//web get CSSPropertyRule.name #0
+//web get CSSPropertyRule.syntax #1
+//web get CSSPropertyRule.inherits #2
+//web get CSSPropertyRule.initialValue #3
+fn b_rule_property(h: [i64], w: World, at: i64, n: i64) -> i64 { return bc_property(h, w[h[373] >> 3], h[at - 5] >> 3, bx_k(h, at)) }
+fn bc_property(h: [i64], y: [i64], o: i64, k: i64) -> i64 {
+    let r = bc_place(h, y, o)
+    if r == 0 { return NULL }
+    let x = y[r + RL_EXTRA]
+    if k == 0 { return js_text(h, cv_str(h, y[r + RL_NAME])) }
+    if k == 1 { return js_text(h, cv_str(h, y[x])) }
+    if k == 2 { return j_bool(y[x + 1] == 1) }
+    return if y[x + 2] == 0 { NULL } else { js_text(h, trim(cs_tokens_str(h, y, y[x + 2]))) }
+}
+//web get CSSImportRule.href #0
+//web get CSSImportRule.layerName #1
+//web get CSSImportRule.supportsText #2
+//web get CSSImportRule.styleSheet #3
+fn b_rule_import(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let o = h[at - 5] >> 3
+    let r = bc_place(h, w[h[373] >> 3], o)
+    let k = bx_k(h, at)
+    if r == 0 or k == 2 { return NULL }
+    if k == 0 { return js_text(h, js_str(h, w[h[373] >> 3][r + RL_NAME])) }
+    if k == 1 {
+        let l = w[h[373] >> 3][r + RL_LAYER]
+        if l == 0 { return NULL }
+        let s = js_str(h, l)
+        return js_text(h, if starts_with(s, "#") { "" } else { s })
+    }
+    let s = w[h[373] >> 3][r + RL_EXTRA]
+    if s == 0 { return NULL }
+    let v = bs_object(h, w[h[373] >> 3][s + HS_ID], 0)
+    h[(v >> 3) + 10] = o * 8 + 1
+    return v
+}
+//web get CSSStyleSheet.ownerRule
+fn b_sheet_rule(h: [i64], w: World, at: i64, n: i64) -> i64 { let v = h[(h[at - 5] >> 3) + 10]  return if v == 0 { NULL } else { v } }
+//web get StyleSheet.parentStyleSheet
+fn b_sheet_parent(h: [i64], w: World, at: i64, n: i64) -> i64 { let v = h[(h[at - 5] >> 3) + 10]  return if v == 0 { NULL } else { h[(v >> 3) + 12] } }
+
+// --- keyframes ---------------------------------------------------------------
+
+//web get CSSKeyframesRule.name
+fn b_frames_name(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let r = bc_place(h, w[h[373] >> 3], h[at - 5] >> 3)
+    return if r == 0 { h[H_BASE] } else { js_text(h, js_str(h, w[h[373] >> 3][r + RL_NAME])) }
+}
+//web set CSSKeyframesRule.name
+fn b_frames_setname(h: [i64], w: World, at: i64, n: i64) -> i64 { bc_setname(h, w[h[373] >> 3], h[at - 5] >> 3, h[at])  return UNDEF }
+fn bc_setname(h: [i64], y: [i64], o: i64, name: i64) {
+    let r = bc_place(h, y, o)
+    let t: [i64] = []
+    ct_text(h, name, t)
+    if r == 0 or len(t) != 3 or (t[0] & 255) != CSK_IDENT { return }
+    cs_free(y, y[r + RL_PRE])
+    y[r + RL_PRE] = cr_tokblock(y, t, 0, 3)
+    y[r + RL_NAME] = t[1]
+    ch_dirty(y)
+}
+//web get CSSKeyframesRule.length
+fn b_frames_length(h: [i64], w: World, at: i64, n: i64) -> i64 { return j_int(cv_len(w[h[373] >> 3], bc_vec(h, w[h[373] >> 3], h[at - 5]))) }
+fn bc_keytext(y: [i64], r: i64) -> str {
+    let o = y[r + RL_SEL]
+    let out: [str] = []
+    let mut i = 0
+    while i < y[o] { let n = cv_thousand(y[o + 1 + i])  push(out, "{n}%")  i = i + 1 }
+    return join(out, ", ")
+}
+//web get CSSKeyframeRule.keyText
+fn b_frame_key(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let r = bc_place(h, w[h[373] >> 3], h[at - 5] >> 3)
+    return if r == 0 { h[H_BASE] } else { js_text(h, bc_keytext(w[h[373] >> 3], r)) }
+}
+// a keyframe rule from its text, 0 when it is none
+fn bc_frame(h: [i64], y: [i64], r: i64, text: str) -> i64 {
+    let t: [i64] = []
+    ct_str(h, "@keyframes x \{ " + text + " \}", t)
+    let st: [i64] = []
+    let cx: [i64] = []
+    cr_scratch(y, st, cx)
+    let tmp = cv_new(y)
+    cr_rules(h, y, st, cx, t, 0, len(t), tmp, y[r + RL_SHEET], 0, y[r + RL_LAYER], 0, 1)
+    let mut got = 0
+    let mut i = 0
+    while i < cv_len(y, tmp) {
+        let k = cv_at(y, tmp, i)
+        if got == 0 and y[k + RL_TYPE] == RT_KEYFRAMES and cv_len(y, y[k + RL_KIDS]) == 1 { got = cv_at(y, y[k + RL_KIDS], 0)  cv_remove(y, y[k + RL_KIDS], 0)  y[got + RL_PARENT] = r }
+        cs_droprule(y, k, 0)
+        i = i + 1
+    }
+    cv_free(y, tmp)
+    return got
+}
+//web set CSSKeyframeRule.keyText
+fn b_frame_setkey(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let r = bc_place(h, w[h[373] >> 3], h[at - 5] >> 3)
+    if r == 0 { return UNDEF }
+    let k = bc_frame(h, w[h[373] >> 3], r, js_str(h, h[at]) + " \{ \}")
+    if k == 0 { bx_error(h, at, "SyntaxError", "The key '" + js_str(h, h[at]) + "' is invalid and cannot be parsed") }
+    bc_takekey(w[h[373] >> 3], r, k)
+    return UNDEF
+}
+fn bc_takekey(y: [i64], r: i64, k: i64) {
+    let old = y[r + RL_SEL]
+    y[r + RL_SEL] = y[k + RL_SEL]
+    y[k + RL_SEL] = old
+    cs_droprule(y, k, 0)
+    ch_dirty(y)
+}
+//web CSSKeyframesRule.appendRule
+fn b_frames_append(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let r = bc_place(h, w[h[373] >> 3], h[at - 5] >> 3)
+    if r == 0 { return UNDEF }
+    let k = bc_frame(h, w[h[373] >> 3], r, js_str(h, h[at]))
+    if k == 0 { return UNDEF }
+    let v = bc_vec(h, w[h[373] >> 3], h[at - 5])
+    let end = cv_len(w[h[373] >> 3], v)
+    cv_push(w[h[373] >> 3], v, k)
+    ch_dirty(w[h[373] >> 3])
+    bc_shift(h, w[h[373] >> 3], h[at - 5], end, 1)
+    return UNDEF
+}
+//web CSSKeyframesRule.findRule #0
+//web CSSKeyframesRule.deleteRule #1
+fn b_frames_find(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let r = bc_place(h, w[h[373] >> 3], h[at - 5] >> 3)
+    let del = bx_k(h, at) == 1
+    let nothing = if del { UNDEF } else { NULL }
+    if r == 0 { return nothing }
+    let k = bc_frame(h, w[h[373] >> 3], r, js_str(h, h[at]) + " \{ \}")
+    if k == 0 { return nothing }
+    let want = bc_keytext(w[h[373] >> 3], k)
+    cs_droprule(w[h[373] >> 3], k, 0)
+    let v = bc_vec(h, w[h[373] >> 3], h[at - 5])
+    let mut i = cv_len(w[h[373] >> 3], v) - 1
+    while i >= 0 {
+        if bc_keytext(w[h[373] >> 3], cv_at(w[h[373] >> 3], v, i)) == want {
+            if not del { let l = bc_listof(h, w[h[373] >> 3], h[at - 5])  return bc_listat(h, w[h[373] >> 3], l >> 3, i) }
+            bc_delete(h, w, at, h[at - 5], i as f64)
+            return UNDEF
+        }
+        i = i - 1
+    }
+    return nothing
+}
+
+// --- media lists -------------------------------------------------------------
+// 6 the sheet or rule it belongs to
+
+//web get StyleSheet.media #9
+//web get CSSMediaRule.media #11
+//web get CSSImportRule.media #11
+fn b_media(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let p = (h[at - 5] >> 3) + bx_k(h, at)
+    if h[p] != 0 { return h[p] }
+    let o = bx_newas(h, IF_MediaList, C_LIST | F_ODD, LI_WORDS)
+    h[o + 6] = h[at - 5]
+    h[o + LI_KIND] = LK_MEDIA * 8
+    h[p] = o * 8 + 1
+    return o * 8 + 1
+}
+let LK_MEDIA = 29
+fn bc_mediatext(h: [i64], y: [i64], owner: i64) -> str {
+    let o = owner >> 3
+    if bc_issheet(h, owner) { let s = cs_sheetof(y, h[o + 6] >> 3)  return if s == 0 { "" } else { cr_preludetext(h, y, y[s + HS_MEDIA]) } }
+    let r = bc_place(h, y, o)
+    return if r == 0 { "" } else { cr_preludetext(h, y, y[r + RL_PRE]) }
+}
+fn bc_setmedia(h: [i64], w: World, owner: i64, text: str) {
+    let o = owner >> 3
+    if bc_issheet(h, owner) { bs_setmedia(h, w, h[o + 6] >> 3, text)  return }
+    bc_rulemedia(h, w[h[373] >> 3], bc_place(h, w[h[373] >> 3], o), text)
+}
+fn bc_rulemedia(h: [i64], y: [i64], r: i64, text: str) {
+    if r == 0 { return }
+    let t: [i64] = []
+    ct_str(h, text, t)
+    cs_free(y, y[r + RL_PRE])
+    y[r + RL_PRE] = cr_tokblock(y, t, 0, len(t))
+    ch_dirty(y)
+}
+fn bc_medialist(h: [i64], w: World, o: i64) -> [str] {
+    let s = bc_mediatext(h, w[h[373] >> 3], h[o + 6])
+    let empty: [str] = []
+    return if s == "" { empty } else { split(s, ", ") }
+}
+//web get MediaList.mediaText
+fn b_media_text(h: [i64], w: World, at: i64, n: i64) -> i64 { return js_text(h, bc_mediatext(h, w[h[373] >> 3], h[(h[at - 5] >> 3) + 6])) }
+//web set MediaList.mediaText
+fn b_media_settext(h: [i64], w: World, at: i64, n: i64) -> i64 { bc_setmedia(h, w, h[(h[at - 5] >> 3) + 6], js_str(h, h[at]))  return UNDEF }
+//web get MediaList.length
+fn b_media_length(h: [i64], w: World, at: i64, n: i64) -> i64 { return j_int(len(bc_medialist(h, w, h[at - 5] >> 3))) }
+//web MediaList.item
+fn b_media_item(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let l = bc_medialist(h, w, h[at - 5] >> 3)
+    let i = j_f64(h[at])
+    return if i < len(l) as f64 { js_text(h, l[i as i64]) } else { NULL }
+}
+//web MediaList.appendMedium #0
+//web MediaList.deleteMedium #1
+fn b_media_change(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let o = h[at - 5] >> 3
+    let l = bc_medialist(h, w, o)
+    let m = to_lower(trim(js_str(h, h[at])))
+    let out: [str] = []
+    let mut i = 0
+    while i < len(l) { if to_lower(l[i]) != m { push(out, l[i]) }  i = i + 1 }
+    if bx_k(h, at) == 0 { push(out, m) } elif len(out) == len(l) { bx_error(h, at, "NotFoundError", "Failed to delete '" + m + "'.") }
+    bc_setmedia(h, w, h[o + 6], join(out, ", "))
+    return UNDEF
+}
+// For bn_own: item i of a list of rules or media, 0 none
+fn bc_own(h: [i64], w: World, o: i64, i: i64) -> i64 {
+    if h[o + LI_KIND] == LK_RULES * 8 { return bc_listat(h, w[h[373] >> 3], o, i) }
+    let l = bc_medialist(h, w, o)
+    return if i < len(l) { js_text(h, l[i]) } else { 0 }
+}
+fn bc_owncount(h: [i64], w: World, o: i64) -> i64 { return if h[o + LI_KIND] == LK_RULES * 8 { bc_listlen(h, w[h[373] >> 3], o) } else { len(bc_medialist(h, w, o)) } }

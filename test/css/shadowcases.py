@@ -129,6 +129,8 @@ def cases():
     add("adopt-attach", "", '<div id="h"><i>light</i></div>', [["mk", "s", "i { %s }" % c(122)], ["attach", "h"], ALL, ["adopt", "^h", "s"], ["add", "^h", "n", "i", ""], ALL])
 
     # ---- what changes
+    add("revert-layers", "@layer one { #h { max-width: 6px; margin-left: 3px } } #h { max-width: revert-layer; margin-left: revert }",
+        host("h", style("@layer one { i { max-width: 7px; margin-left: 5px } } @layer two { i { max-width: revert-layer } } i { margin-left: revert-layer } b { max-width: 2px } b { max-width: revert }") + "<i>a</i><b>b</b>"))
     add("change-slot-attr", "", host("h", style("slot[name=a]::slotted(*) { max-width: 3px }") + '<div style="%s"><slot name="a"></slot></div><div style="%s"><slot></slot></div>' % (c(130), c(131)), '<i id="x">a<b>b</b></i>'),
         [ALL, ["attr", "x", "slot", "a"], ALL, ["unattr", "x", "slot"], ALL, ["attr", "x", "slot", "nowhere"], ALL])
     add("change-slot-name", "", host("h", style(".one { %s } .two { %s } .two slot::slotted(i) { max-width: 5px }" % (c(132), c(133))) + '<div class="one"><slot id="s1" name="a"></slot></div><div class="two"><slot id="s2" name="b"></slot></div>', '<i slot="a">x</i>'),
