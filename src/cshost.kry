@@ -214,6 +214,20 @@ fn cs_disable(y: [i64], id: i64, off: bool) {
     let v = if off { 1 } else { 0 }
     if y[s + HS_OFF] != v { y[s + HS_OFF] = v  ch_dirty(y) }
 }
+// the media list of a sheet was changed ("" : all media)
+@capabilities(compute)
+fn cs_setmedia(h: [i64], y: [i64], id: i64, media: str) {
+    let s = cs_sheetof(y, id)
+    if s == 0 { return }
+    cs_free(y, y[s + HS_MEDIA])
+    y[s + HS_MEDIA] = 0
+    if media != "" {
+        let t: [i64] = []
+        ct_str(h, media, t)
+        y[s + HS_MEDIA] = cr_tokblock(y, t, 0, len(t))
+    }
+    ch_dirty(y)
+}
 // Puts sheet id in front of sheet before (0: at the end).
 fn cs_move(y: [i64], id: i64, before: i64) {
     let v = y[cs_root(y) + R_SHEETS]
@@ -342,7 +356,10 @@ fn ci_layers(h: [i64], y: [i64], rules: i64, names: [i64], depth: i64) {
         let r = cv_at(y, rules, i)
         let k = y[r + RL_TYPE]
         i = i + 1
-        if k == RT_LAYERS { ci_layername(y, names, y[r + RL_NAME]) }
+        if k == RT_LAYERS {
+            let mut n = 0
+            while n < cv_len(y, y[r + RL_EXTRA]) { ci_layername(y, names, cv_at(y, y[r + RL_EXTRA], n))  n = n + 1 }
+        }
         elif k == RT_LAYER { ci_layername(y, names, y[r + RL_NAME])  ci_layers(h, y, y[r + RL_KIDS], names, depth + 1) }
         elif (k == RT_MEDIA and cq_block(h, y, y[r + RL_PRE])) or (k == RT_SUPPORTS and y[r + RL_EXTRA] == 1) or k == RT_CONTAINER { ci_layers(h, y, y[r + RL_KIDS], names, depth + 1) }
         elif k == RT_IMPORT and depth < 24 {
@@ -460,6 +477,18 @@ fn ci_scanlist(y: [i64], ix: i64, list: i64, group: i64, depth: i64) {
     let mut i = 0
     while i < y[list] { ci_scan(y, ix, y[list + 1 + i], group, depth)  i = i + 1 }
 }
+fn ci_watchlist(y: [i64], ix: i64, list: i64) {
+    if list == 0 { return }
+    ci_scanlist(y, ix, list, 0, 1)
+    let mut i = 0
+    while i < y[list] {
+        let s = y[list + 1 + i]
+        let mut p = s + SL_BODY
+        let mut c = 0
+        while c < y[s + SL_NCOMP] { ci_watch(y, ix, 0, p)  p = p + 2 + y[p + 1] * 4  c = c + 1 }
+        i = i + 1
+    }
+}
 fn ci_addrule(h: [i64], y: [i64], ix: i64, r: i64, level: i64, cont: i64, order: [i64]) {
     let list = y[r + RL_SEL]
     if list == 0 or y[r + RL_DECLS] == 0 {
@@ -480,6 +509,7 @@ fn ci_addrule(h: [i64], y: [i64], ix: i64, r: i64, level: i64, cont: i64, order:
         ci_scan(y, ix, s, -1, 0)
         ci_key(y, s + SL_BODY, out)
         order[0] = order[0] + 1
+        if y[s + SL_PE] != 0 { y[ix + IX_PSEUDO] = y[ix + IX_PSEUDO] | (1 << y[s + SL_PE]) }
         if out[0] == 4 { y[ix + IX_ANY] = ci_entry(y, ix, s, r, order[0], level, cont, y[ix + IX_ANY]) }
         else {
             let t = if out[0] == 1 { y[ix + IX_ID] } elif out[0] == 2 { y[ix + IX_CLASS] } else { y[ix + IX_TAG] }
@@ -504,6 +534,12 @@ fn ci_walk(h: [i64], y: [i64], ix: i64, rules: i64, origin: i64, cont: i64, orde
         elif k == RT_SUPPORTS { if y[r + RL_EXTRA] == 1 { ci_walk(h, y, ix, y[r + RL_KIDS], origin, cont, order, depth + 1) } }
         elif k == RT_LAYER { ci_walk(h, y, ix, y[r + RL_KIDS], origin, cont, order, depth + 1) }
         elif k == RT_CONTAINER { y[ix + IX_CONTAINER] = 1  ci_walk(h, y, ix, y[r + RL_KIDS], origin, r, order, depth + 1) }
+        elif k == RT_SCOPE {
+            // a change at a root or a limit reaches everything below it
+            ci_watchlist(y, ix, y[r + RL_NAME])
+            ci_watchlist(y, ix, y[r + RL_EXTRA])
+            ci_walk(h, y, ix, y[r + RL_KIDS], origin, r, order, depth + 1)
+        }
         elif k == RT_KEYFRAMES { ch_put(y, y[root + R_KEYF], y[r + RL_NAME], r) }
         elif k == RT_FONTFACE { cv_push(y, y[root + R_FACES], r) }
         elif k == RT_PROPERTY { ch_put(y, y[root + R_REGS], y[r + RL_NAME], r) }
@@ -526,6 +562,7 @@ fn cs_reindex(h: [i64], y: [i64]) {
     let mut i = 0
     while i < cv_len(y, e) { cs_free(y, cv_at(y, e, i))  i = i + 1 }
     y[e] = 0
+    y[ix + IX_PSEUDO] = 0
     ch_clear(y, y[ix + IX_ID])
     ch_clear(y, y[ix + IX_CLASS])
     ch_clear(y, y[ix + IX_TAG])
@@ -628,14 +665,18 @@ fn cs_diff(y: [i64], a: i64, b: i64) -> i64 {
 fn cu_one(h: [i64], y: [i64], w: Cw, e: i64, ps: i64, changed: [i64]) -> bool {
     let old = h[e + DN_STYLE] >> 3
     let rec = ce_record(h, y, e)
+    // the pseudo element styles of before, when any sheet makes such things
+    let mut pseudo = y[y[cs_root(y) + R_INDEX] + IX_PSEUDO] != 0
+    let mut j = 1
+    while j <= 12 { if y[rec + ER_PSEUDO + j] != 0 { pseudo = true }  j = j + 1 }
     let before: [i64] = []
     let mut k = 1
-    while k <= 12 { push(before, y[rec + ER_PSEUDO + k])  k = k + 1 }
+    while pseudo and k <= 12 { push(before, y[rec + ER_PSEUDO + k])  k = k + 1 }
     let base = ce_element(h, y, w, e, ps, true)
     let s = ca_update(h, y, w, e, ps, old, base)
     let mut how = cs_diff(y, old, s)
     k = 1
-    while k <= 12 {
+    while pseudo and k <= 12 {
         let d = cs_diff(y, before[k - 1], y[rec + ER_PSEUDO + k])
         if d == 1 or (d != 0 and how == 0) { how = d }
         k = k + 1
@@ -676,6 +717,18 @@ fn cu_hasmarks(h: [i64], doc: i64) {
         i = i + 1
     }
 }
+fn cu_textscan(h: [i64], y: [i64], doc: i64) {
+    let todo: [i64] = [doc]
+    while len(todo) > 0 {
+        let n = pop(todo)
+        if n != doc {
+            let rec = ce_rec(h, y, n)
+            if rec != 0 and y[rec + ER_KIDS] != 0 and y[rec + ER_KIDS] != ce_kidhash(h, n) { dm_restyle(h, n) }
+        }
+        let mut c = dm_first(h, n)
+        while c != 0 { if dm_iselement(h, c) { push(todo, c) }  c = dm_next(h, c) }
+    }
+}
 // Works out the styles that are out of date. changed gets pairs (element,
 // 1 its boxes must be made again, 2 only painting). Gives how many elements
 // were computed.
@@ -688,9 +741,14 @@ fn cs_update(h: [i64], y: [i64], doc: i64, changed: [i64]) -> i64 {
     let uses = y[ix + IX_USES]
     let full = y[root + R_FULL] != 0
     y[root + R_FULL] = 0
+    // text put into an element marks nothing: when :empty is asked about and the
+    // tree has changed, the elements whose contents differ are marked here
+    if (uses & SU_EMPTY) != 0 and y[root + R_TREE] != h[H_TREECHANGED] and not full { cu_textscan(h, y, doc) }
+    y[root + R_TREE] = h[H_TREECHANGED]
     if (uses & SU_HAS) != 0 and not full and dm_bit(h, doc, DB_BELOW) { cu_hasmarks(h, doc) }
     let w = cw_new()
     let mut done = 0
+
     // elements still to visit, and how: 1 compute it, 2 and everything below
     let todo: [i64] = []
     let how: [i64] = []

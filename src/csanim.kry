@@ -30,7 +30,9 @@ let AR_FROM = 12
 let AR_TO = 13
 let AR_FRAMES = 14   // vector of (offset * 1000 of a percent, style, declarations)
 let AR_FLAGS = 15    // 1 start event sent, 2 ended; above: the iteration told
-let AR_SIZE = 16
+let AR_REV = 16      // the style a change back to is a reversal
+let AR_SHORT = 17    // millionths of the duration a reversal gets
+let AR_SIZE = 18
 let CA_ONE = 1000000
 
 // events: 1 transitionrun 2 transitionend 3 animationstart 4 animationend
@@ -459,29 +461,84 @@ fn ca_transentry(h: [i64], y: [i64], list: i64, prop: i64) -> i64 {
     }
     return found
 }
+// millionths of the way a transition has gone, after its timing
+fn ca_progress(y: [i64], r: i64) -> i64 {
+    let t = max(0, y[cs_root(y) + R_NOW] - y[r + AR_START]) * 1000 - y[r + AR_DELAY]
+    let dur = y[r + AR_DUR]
+    let p = if t <= 0 or dur == 0 { 0 } elif t >= dur { CA_ONE } else { cn_round((t as f64) * 1000000.0 / (dur as f64)) }
+    return cs_ease(y, y[r + AR_TIMING], p)
+}
 // Starts, keeps or drops transitions when the style of e goes from old to new.
+// shown: what it showed. A change back to where a running one came from takes
+// only as long as that one has been going.
 fn ca_transitions(h: [i64], y: [i64], e: i64, old: i64, new: i64, shown: i64) {
     let list = y[new + SP_transition]
     let mut prop = 1
     while prop < SP_SIZE {
         if y[old + prop] != y[new + prop] {
             let at = ca_find(y, e, 0, prop)
-            if at >= 0 { ca_event(y, e, 6, prop)  ca_drop(y, at) }
+            let mut back = 0
+            let mut short = CA_ONE
+            let mut rev = shown
+            if at >= 0 {
+                let was = cv_at(y, y[cs_root(y) + R_ANIM], at)
+                if y[y[was + AR_REV] + prop] == y[new + prop] {
+                    let done = ca_progress(y, was)
+                    let before = y[was + AR_SHORT]
+                    short = min(CA_ONE, abs(done * before / CA_ONE + CA_ONE - before))
+                    rev = y[was + AR_TO]
+                    back = 1
+                }
+                ca_event(y, e, 6, prop)
+                ca_drop(y, at)
+            }
             let q = ca_transentry(h, y, list, prop)
             let kind = ca_kind(prop)
             let smooth = kind == "c" or kind == "n" or kind == "l" or kind == "p" or prop == SP_visibility
-            if q != 0 and y[q + 1] + y[q + 2] > 0 and (smooth or y[q + 4] != 0) and prop != SP_flags and prop != SP_nominal and prop != SP_transition and prop != SP_animation and prop != SP_customs {
-                let r = ca_new(y, e, 0, prop)
-                y[r + AR_DUR] = y[q + 1]
-                y[r + AR_DELAY] = y[q + 2]
-                y[r + AR_TIMING] = y[q + 3]
-                y[r + AR_ITER] = 1000
-                y[r + AR_FROM] = shown
-                y[r + AR_TO] = new
-                ca_event(y, e, 1, prop)
+            if q != 0 and y[shown + prop] != y[new + prop] and prop != SP_flags and prop != SP_nominal and prop != SP_transition and prop != SP_animation and prop != SP_customs {
+                let mut dur = y[q + 1]
+                let mut delay = y[q + 2]
+                if back == 1 {
+                    dur = dur * short / CA_ONE
+                    if delay < 0 { delay = delay * short / CA_ONE }
+                }
+                if dur + delay > 0 and (smooth or y[q + 4] != 0) {
+                    let r = ca_new(y, e, 0, prop)
+                    y[r + AR_DUR] = dur
+                    y[r + AR_DELAY] = delay
+                    y[r + AR_TIMING] = y[q + 3]
+                    y[r + AR_ITER] = 1000
+                    y[r + AR_FROM] = shown
+                    y[r + AR_TO] = new
+                    y[r + AR_REV] = rev
+                    y[r + AR_SHORT] = short
+                    ca_event(y, e, 1, prop)
+                }
             }
         }
         prop = prop + 1
+    }
+}
+// not rendered: e or something around it is display: none
+fn ca_hidden(h: [i64], y: [i64], e: i64, style: i64) -> bool {
+    if y[style + SP_display] == V_none { return true }
+    let mut u = dm_parent(h, e)
+    let mut n = 0
+    while u != 0 and dm_iselement(h, u) and n < 500 {
+        let s = h[u + DN_STYLE] >> 3
+        if s != 0 and y[s + SP_display] == V_none { return true }
+        u = dm_parent(h, u)
+        n = n + 1
+    }
+    return false
+}
+fn ca_cancel(y: [i64], e: i64) {
+    let v = y[cs_root(y) + R_ANIM]
+    let mut i = cv_len(y, v) - 1
+    while i >= 0 {
+        let r = cv_at(y, v, i)
+        if y[r + AR_NODE] == e and y[r + AR_KIND] == 0 { ca_event(y, e, 6, y[r + AR_NAME])  ca_drop(y, i) }
+        i = i - 1
     }
 }
 // The style e would have with these declarations of a keyframe added.
@@ -673,7 +730,9 @@ fn ca_update(h: [i64], y: [i64], w: Cw, e: i64, ps: i64, old: i64, base: i64) ->
     let running = was != 0
     if y[base + SP_animation] == 0 and y[base + SP_transition] == 0 and not running { return base }
     let from = if running { was } else { old }
-    if from != 0 and from != base { ca_transitions(h, y, e, from, base, old) }
+    // nothing moves in what is not rendered, or comes into view just now
+    if ca_hidden(h, y, e, base) { ca_cancel(y, e) }
+    elif from != 0 and from != base and y[from + SP_display] != V_none { ca_transitions(h, y, e, from, base, old) }
     if y[base + SP_animation] != 0 or running { ca_animations(h, y, w, e, ps, base) }
     // remember the style underneath while there is something to come back from
     y[rec + ER_BASE] = base
@@ -690,6 +749,7 @@ fn ca_mark(h: [i64], y: [i64]) {
             cm_mark(y, y[r + AR_TIMING])
             cm_mark(y, y[r + AR_FROM])
             cm_mark(y, y[r + AR_TO])
+            cm_mark(y, y[r + AR_REV])
             let f = y[r + AR_FRAMES]
             let mut k = 0
             while k < cv_len(y, f) { cm_mark(y, cv_at(y, f, k + 1))  k = k + 3 }

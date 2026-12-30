@@ -100,12 +100,23 @@ let EN_CONT = 5
 
 fn cr_tokblock(y: [i64], t: [i64], a: i64, z: i64) -> i64 {
     let n = max(0, z - a) / 3
-    let p = cs_alloc(y, 1 + n * 3)
+    // two spare words behind the tokens: the value of a declaration that needs
+    // no context, so that it is read from its text only once (ce_static)
+    let p = cs_alloc(y, 3 + n * 3)
     y[p] = n
-    let tmp: [i64] = []
-    ct_copy(t, a, z, tmp)
-    let mut i = 0
-    while i < len(tmp) { y[p + 1 + i] = tmp[i]  i = i + 1 }
+    // as ct_copy, straight into the style memory
+    let mut i = a
+    let mut q = p + 1
+    while i < z {
+        let m = t[i] >> 16
+        let mut w = t[i]
+        if m != 0 and i + m * 3 >= z { w = (w & 65535) | (((z - i) / 3) << 16) }
+        y[q] = w
+        y[q + 1] = t[i + 1]
+        y[q + 2] = t[i + 2]
+        q = q + 3
+        i = i + 3
+    }
     return p
 }
 fn cr_free(y: [i64], r: i64) {
@@ -118,6 +129,8 @@ fn cr_free(y: [i64], r: i64) {
     let kind = y[r + RL_TYPE]
     if kind == RT_STYLE or kind == RT_NESTED { sel_free(y, y[r + RL_SEL]) }
     elif kind == RT_KEYFRAME { cs_free(y, y[r + RL_SEL]) }
+    elif kind == RT_SCOPE { sel_free(y, y[r + RL_SEL])  sel_free(y, y[r + RL_NAME])  sel_free(y, y[r + RL_EXTRA]) }
+    if kind == RT_LAYERS and y[r + RL_EXTRA] != 0 { cv_free(y, y[r + RL_EXTRA]) }
     let d = y[r + RL_DECLS]
     if d != 0 {
         let mut i = 0
@@ -140,6 +153,11 @@ fn cr_rule(y: [i64], kind: i64, sheet: i64, parent: i64, layer: i64) -> i64 {
 // --- declarations ------------------------------------------------------------
 fn cr_wide(h: [i64], t: [i64], a: i64, z: i64) -> i64 {
     if a >= z or ct_next(t, a, z) != z or (t[a] & 255) != CSK_IDENT { return 0 }
+    let n = js_len(h, t[a + 2])
+    if n < 5 or n > 12 { return 0 }
+    let f = js_flat(h, t[a + 2])
+    let c = js_get(h, f, 0)
+    if c != 105 and c != 117 and c != 114 { return 0 }
     let s = cn_name(h, t[a + 2])
     if s == "inherit" { return 1 }
     if s == "initial" { return 2 }
@@ -153,7 +171,11 @@ fn cr_hasvar(h: [i64], t: [i64], a: i64, z: i64) -> bool {
     while i < z {
         if (t[i] & 255) == CSK_FUNC {
             let f = t[i + 2]
-            if js_len(h, f) == 3 { let s = js_str(h, f)  if s == "var" or s == "env" { return true } }
+            if js_len(h, f) == 3 {
+                let g = js_flat(h, f)
+                let c = js_get(h, g, 0)
+                if (c == 118 and cn_is(h, f, "var")) or (c == 101 and cn_is(h, f, "env")) { return true }
+            }
         }
         i = i + 3
     }
@@ -381,7 +403,7 @@ fn cr_body(h: [i64], y: [i64], st: [i64], cx: [i64], t: [i64], a: i64, z: i64, r
         if brace >= 0 {
             let next = ct_next(t, brace, z)
             if depth < 16 {
-                let s = sel_list(h, y, t, p, brace, 4, sel, 0)
+                let s = sel_list(h, y, t, p, brace, cr_selmode(y, rule), sel, 0)
                 if s != 0 {
                     cr_cutnested(h, y, later, rule)
                     let r = cr_rule(y, RT_STYLE, y[rule + RL_SHEET], rule, y[rule + RL_LAYER])
@@ -430,7 +452,7 @@ fn cr_rules(h: [i64], y: [i64], st: [i64], cx: [i64], t: [i64], a: i64, z: i64, 
         while e < z and (t[e] & 255) != CSK_LBRACE { e = ct_next(t, e, z) }
         if e >= z { break }
         let next = ct_next(t, e, z)
-        let s = sel_list(h, y, t, p, e, if sel != 0 { 4 } else { 0 }, sel, 0)
+        let s = sel_list(h, y, t, p, e, if sel != 0 { cr_selmode(y, parent) } else { 0 }, sel, 0)
         if s != 0 {
             let r = cr_rule(y, RT_STYLE, sheet, parent, layer)
             y[r + RL_SEL] = s
@@ -443,6 +465,46 @@ fn cr_rules(h: [i64], y: [i64], st: [i64], cx: [i64], t: [i64], a: i64, z: i64, 
         }
         p = next
     }
+}
+// @scope (roots) to (limits) { rules }. Inside, a selector without & or :scope
+// means ":where(:scope) selector"; bare declarations belong to the root.
+fn cr_scope(h: [i64], y: [i64], st: [i64], cx: [i64], t: [i64], a: i64, e: i64, from: i64, to: i64, into: i64, sheet: i64, parent: i64, layer: i64, depth: i64) {
+    let mut p = a + 3
+    let mut roots = 0
+    let mut limits = 0
+    if p < e and (t[p] & 255) == CSK_LPAREN {
+        let next = ct_next(t, p, e)
+        roots = sel_list(h, y, t, p + 3, next - 3, 1, 0, 0)
+        if roots == 0 { return }
+        p = next
+    }
+    if p < e and (t[p] & 255) == CSK_IDENT and cn_is(h, t[p + 2], "to") and p + 3 < e and (t[p + 3] & 255) == CSK_LPAREN {
+        let next = ct_next(t, p + 3, e)
+        limits = sel_list(h, y, t, p + 6, next - 3, 1, 0, 0)
+        p = next
+    }
+    if p < e { return }
+    let w: [i64] = []
+    ct_str(h, ":where(:scope)", w)
+    let me = sel_list(h, y, w, 0, len(w), 0, 0, 0)
+    let r = cr_rule(y, RT_SCOPE, sheet, parent, layer)
+    y[r + RL_NAME] = roots
+    y[r + RL_EXTRA] = limits
+    y[r + RL_SEL] = me
+    y[r + RL_PRE] = cr_tokblock(y, t, a + 3, e)
+    y[r + RL_KIDS] = cv_new(y)
+    cr_group(h, y, st, cx, t, from, to, r, me, depth + 1)
+    cv_push(y, into, r)
+}
+// how a nested selector is read: inside @scope, :scope counts as & does
+fn cr_selmode(y: [i64], parent: i64) -> i64 {
+    let mut r = parent
+    while r != 0 {
+        if y[r + RL_TYPE] == RT_SCOPE { return 12 }
+        if y[r + RL_TYPE] == RT_STYLE { return 4 }
+        r = y[r + RL_PARENT]
+    }
+    return 4
 }
 // a group rule's contents: rules, or inside a style rule declarations too
 fn cr_group(h: [i64], y: [i64], st: [i64], cx: [i64], t: [i64], a: i64, z: i64, r: i64, sel: i64, depth: i64) {
@@ -465,8 +527,12 @@ fn cr_atrule(h: [i64], y: [i64], st: [i64], cx: [i64], t: [i64], a: i64, z: i64,
     let block = e < z and (t[e] & 255) == CSK_LBRACE
     let from = e + 3
     let to = if block and (t[e] >> 16) != 0 and e + (t[e] >> 16) * 3 < z { ct_next(t, e, z) - 3 } else { z }
-    if name == "media" or name == "supports" or name == "container" or name == "scope" or name == "-moz-document" {
-        if not block or name == "-moz-document" or name == "scope" { return }
+    if name == "scope" {
+        if block { cr_scope(h, y, st, cx, t, a, e, from, to, into, sheet, parent, layer, depth) }
+        return
+    }
+    if name == "media" or name == "supports" or name == "container" or name == "-moz-document" {
+        if not block or name == "-moz-document" { return }
         let kind = if name == "media" { RT_MEDIA } elif name == "supports" { RT_SUPPORTS } else { RT_CONTAINER }
         let r = cr_rule(y, kind, sheet, parent, layer)
         y[r + RL_PRE] = cr_tokblock(y, t, a + 3, e)
@@ -479,17 +545,24 @@ fn cr_atrule(h: [i64], y: [i64], st: [i64], cx: [i64], t: [i64], a: i64, z: i64,
     if name == "layer" {
         if not block {
             if sel != 0 { return }
+            // one rule, as CSSOM counts it, with all the names
+            let names: [i64] = []
             let mut p = a + 3
             while p < e {
                 let q = pk_comma(t, p, e)
                 let s = cr_dotted(h, t, p, q)
                 if s == "" { return }
-                let r = cr_rule(y, RT_LAYERS, sheet, parent, layer)
-                y[r + RL_NAME] = cr_layername(h, y, layer, s)
-                y[r + RL_PRE] = cr_tokblock(y, t, p, q)
-                cv_push(y, into, r)
+                push(names, cr_layername(h, y, layer, s))
                 p = q + 3
             }
+            if len(names) == 0 { return }
+            let r = cr_rule(y, RT_LAYERS, sheet, parent, layer)
+            y[r + RL_NAME] = names[0]
+            y[r + RL_EXTRA] = cv_new(y)
+            let mut i = 0
+            while i < len(names) { cv_push(y, y[r + RL_EXTRA], names[i])  i = i + 1 }
+            y[r + RL_PRE] = cr_tokblock(y, t, a + 3, e)
+            cv_push(y, into, r)
             return
         }
         let mut s = cr_dotted(h, t, a + 3, e)
