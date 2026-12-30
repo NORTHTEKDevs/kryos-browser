@@ -76,6 +76,7 @@ let PM_FRAGMENT = 26   // go to this place of the page: text address
 let PM_SET = 27        // changes in a page of the browser itself: how many; id, what, value of each (iu_set)
 let PM_LEAVE = 28      // the page is left: its last chance to save something. It answers HM_LEFT
 let PM_FILES = 30      // for a field that wanted files: how many; size, when changed (seconds), name, type of each; all their bytes
+let PM_TRY = 31        // only the checks: runs this script text and prints what it gives
 let PM_ZOOM = 29       // scale * 1000: the same window, everything larger
 
 // From the page
@@ -93,6 +94,7 @@ let HM_LEFT = 10       // it may be ended now
 let PW: [Wire] = []
 let PS: [i64] = []
 let PX: [i64] = []         // the picture as numbers 0xRRGGBB
+let PSETS: [str] = []      // changes of our own page that came before it was read: id, what, value
 let PLATER: [i64] = []     // messages that came while something else was waited for
 let PFONTS: map<i64, i64> = {}   // fonts asked for: 1, came: 2
 let PMARKS: [i64] = []     // find: node, from, to of each place
@@ -273,6 +275,27 @@ fn pg_fonts(all: bool) {
         if ms_kind(m) == PM_FONT { pg_fontcame(m)  ms_free(m)  asked = asked - 1 } else { push(PLATER, m) }
     }
 }
+// A font file in memory as font_pack makes it: the size, then eight bytes a word with the first one highest.
+@capabilities(all)
+fn pg_packed(p: i64, n: i64) -> [i64] {
+    let out: [i64] = [max(n, 256)]
+    let a = 71777214294589695        // 00ff00ff00ff00ff
+    let b = 281470681808895          // 0000ffff0000ffff
+    let mut i = 0
+    while i + 8 <= n {
+        let mut v = read_i64(p + i)
+        v = ((v & a) << 8) | ((v >> 8) & a)
+        v = ((v & b) << 16) | ((v >> 16) & b)
+        push(out, (v << 32) | ((v >> 32) & 4294967295))
+        i = i + 8
+    }
+    let mut v = 0
+    let mut k = 0
+    while k < 8 { v = (v << 8) | (if i + k < n { ptr_byte_at(p, i + k) } else { 0 })  k = k + 1 }
+    push(out, v)
+    while len(out) < 34 { push(out, 0) }
+    return out
+}
 @capabilities(all)
 fn pg_fontcame(m: i64) {
     let no = ms_at(m, 0)
@@ -280,7 +303,7 @@ fn pg_fontcame(m: i64) {
     let mut bytes: [i64] = []
     if ms_at(m, 1) != 0 and size > 0 {
         let p = raw_calln(wn_k("MapViewOfFile"), [ms_at(m, 1), 4, 0, 0, 0])
-        if p != 0 { bytes = wn_bytes(p, size)  call1x("UnmapViewOfFile", p) }
+        if p != 0 { bytes = pg_packed(p, size)  call1x("UnmapViewOfFile", p) }
         wn_close(ms_at(m, 1))
     }
     PFONTS[no] = 2
@@ -378,7 +401,8 @@ fn pg_do(h: [i64], w: World, m: i64) {
         27 => {
             let at = [1]
             let mut i = 0
-            while i < ms_at(m, 0) and PS[PS_MODE] != 0 { let id = ms_text(m, at)  let what = ms_text(m, at)  iu_set(h, w, id, what, ms_text(m, at))  i = i + 1 }
+            while i < ms_at(m, 0) * 3 and PS[PS_MODE] != 0 { push(PSETS, ms_text(m, at))  i = i + 1 }
+            pg_sets(h, w)
         }
         28 => {
             w[WN][WN_FLAGS] = w[WN][WN_FLAGS] | 1
@@ -412,6 +436,15 @@ fn pg_do(h: [i64], w: World, m: i64) {
             w[WN][WN_WIDTH] = max(1, PS[PS_W] * 1000 / s)
             w[WN][WN_HEIGHT] = max(1, PS[PS_H] * 1000 / s)
             bl_put(h, PG_SHOWN, 8)
+        }
+        31 => {
+            let sp = h[H_SP]
+            let t = js_text(h, ms_text(m, [0]))
+            j_hold(h, t)
+            be_enter(w)
+            try { let v = jr_script(h, w, t, h[(h[H_DOC] >> 3) + DN_URL])  j_hold(h, v)  bp_console(h, w, 0, js_text(h, "= " + js_str(h, jr_str(h, w, v)))) } catch x { be_failed(h, w, x) }
+            be_leave(h, w)
+            h[H_SP] = sp
         }
         _ => {}
     }
@@ -466,6 +499,13 @@ fn pg_stored(h: [i64], w: World, what: i64, name: str, v: str) {
 // --- the loop ----------------------------------------------------------------
 
 @capabilities(all)
+// Changes that come before the page has been read wait for its end.
+fn pg_sets(h: [i64], w: World) {
+    if len(PSETS) == 0 or h[(h[H_DOC] >> 3) + DN_STATE] == 0 { return }
+    let mut i = 0
+    while i + 2 < len(PSETS) { iu_set(h, w, PSETS[i], PSETS[i + 1], PSETS[i + 2])  i = i + 3 }
+    while len(PSETS) > 0 { let x = pop(PSETS) }
+}
 fn pg_loop(h: [i64], w: World) {
     let mut active = true
     while not PW[0].bad {
@@ -480,12 +520,13 @@ fn pg_loop(h: [i64], w: World) {
         let hidden = (w[WN][WN_FLAGS] & 1) != 0
         let mut wait = bl_turn(h, w, 10)
         if wait == 0 { active = true }
+        if len(PSETS) > 0 { pg_sets(h, w)  active = true }
         if len(VWANT) > 0 { pg_fonts(false) }
         pg_say(w)
         let now = raw_ms()
         if PS[PS_ON] != 0 or PS[PS_CH] != 0 { if now >= PS[PS_BLINK] { PS[PS_ON] = 1 - PS[PS_ON]  PS[PS_BLINK] = now + 530  active = true } }
         let restless = not hidden and pg_restless(h, w)
-        if (active or restless or PS[PS_FULL] == 1) and not hidden {
+        if (active or restless or PS[PS_FULL] == 1) and not hidden and (PS[PS_MODE] == 0 or h[(h[H_DOC] >> 3) + DN_STATE] != 0) {
             let gone = now - PS[PS_LAST]
             // a picture nobody took within a second is lost
             if PS[PS_BUSY] == 1 and gone < 1000 { wait = pg_least(wait, 1000 - gone) }
