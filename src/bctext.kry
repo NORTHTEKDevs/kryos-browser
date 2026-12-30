@@ -1,0 +1,284 @@
+// Text for the canvas: the fonts are the ones the window's layout has (VX faces,
+// VF fonts), words are shaped as layout shapes them, at 1000 px, and scaled.
+use std::bits::{f64_to_bits, f64_from_bits}
+use jworld
+use la
+use font
+use latext
+use bview
+use path
+
+struct GtFont { ok: bool, size: f64, weight: i64, italic: bool, families: str, text: str }
+// path: outlines, baseline at y 0, starting at x 0. ascent, descent: of the font;
+// top, bottom: of the ink (up and down from the baseline); left, right: of the ink
+struct GtText { width: f64, path: [f64], left: f64, right: f64, top: f64, bottom: f64, ascent: f64, descent: f64, emup: f64, emdown: f64, hanging: f64 }
+
+// the font number for a family list and style in window i; -1 without fonts
+fn gt_face(i: i64, families: str, weight: i64, italic: bool) -> i64 {
+    if len(VF) == 0 { return -1 }
+    let names = split(families, ",")
+    push(names, "times new roman")
+    push(names, "arial")
+    for name_ in names {
+        let mut name = to_lower(trim(replace(replace(name_, "\"", ""), "'", "")))
+        if name == "serif" { name = "times new roman" }
+        elif name == "sans-serif" { name = "arial" }
+        elif name == "monospace" { name = "consolas" }
+        elif name == "cursive" { name = "comic sans ms" }
+        elif name == "system-ui" { name = "segoe ui" }
+        let n = la_face_of(VX[i], VF[0].list, name, weight, italic)
+        if n >= 0 { return n }
+    }
+    let mut k = 0
+    while k + LF_SIZE <= len(VX[i][0].faces) {
+        if VX[i][0].faces[k + 3] >= 0 and (VX[i][0].faces[k + 2] & 2) == 0 { return VX[i][0].faces[k + 3] }
+        k = k + LF_SIZE
+    }
+    return -1
+}
+// the font that has the letter: the chosen one, else any that is there
+fn gt_fontfor(i: i64, primary: i64, c: i64) -> i64 {
+    if c <= 32 or c == 160 or font_glyph(VF[0].list[primary], c) != 0 { return primary }
+    let mut k = 0
+    while k + LF_SIZE <= len(VX[i][0].faces) {
+        let n = VX[i][0].faces[k + 3]
+        if n >= 0 and (VX[i][0].faces[k + 2] & 2) == 0 { if font_glyph(VF[0].list[n], c) != 0 { return n } }
+        k = k + LF_SIZE
+    }
+    return primary
+}
+fn gt_rtlchar(c: i64) -> bool { return (c >= 1424 and c < 2304) or (c >= 64285 and c < 65024) or (c >= 65136 and c < 65280) }
+
+// --- laying out ----------------------------------------------------------------
+
+// one outline (font units, y up) at (x, y) scaled by k into the path
+fn gt_glyph(o: [f64], x: f64, y: f64, k: f64, out: [f64], ink: [f64]) {
+    let mut i = 0
+    let count = len(o)
+    while i < count {
+        let code = o[i] as i64
+        let n = if code == 3 { 2 } elif code == 4 { 3 } else { 1 }
+        if code < 1 or code > 4 or i + 1 + n * 2 > count { break }
+        let p: [f64] = []
+        let mut j = 0
+        while j < n {
+            let px = x + o[i + 1 + j * 2] * k
+            let py = y - o[i + 2 + j * 2] * k
+            push(p, px)
+            push(p, py)
+            ink[0] = min(ink[0], px)
+            ink[1] = max(ink[1], px)
+            ink[2] = max(ink[2], 0.0 - py)
+            ink[3] = max(ink[3], py)
+            j = j + 1
+        }
+        if code == 1 { pa_move(out, p[0], p[1]) }
+        elif code == 2 { pa_line(out, p[0], p[1]) }
+        elif code == 3 { pa_quad(out, p[0], p[1], p[2], p[3]) }
+        else { pa_cubic(out, p[0], p[1], p[2], p[3], p[4], p[5]) }
+        i = i + 1 + n * 2
+    }
+}
+fn gt_layout(h: [i64], w: World, cps: [i64], families: str, weight: i64, italic: bool, size: f64, letter: f64, word: f64, rtl: bool, kern: bool) -> GtText {
+    let out: [f64] = []
+    let view = bv_no(h, w)
+    let font = gt_face(view, families, weight, italic)
+    if font < 0 or len(cps) == 0 or not (size > 0.0 and size < 100000.0) {
+        let wide = if font < 0 { (len(cps) as f64) * size * 0.5 } else { 0.0 }
+        return GtText { width: wide, path: out, left: 0.0, right: wide, top: 0.0, bottom: 0.0, ascent: size * 0.9, descent: size * 0.23, emup: size * 0.8, emdown: size * 0.2, hanging: size * 0.72 }
+    }
+    let asc = gt_abs(VF[0].list[font].asc)
+    let desc = gt_abs(VF[0].list[font].desc)
+    // runs of one font: words, and the spaces between them
+    let starts: [i64] = []
+    let fonts_: [i64] = []
+    let mut last = -1
+    let mut space = false
+    let mut turned = false
+    let mut i = 0
+    while i < len(cps) {
+        let n = gt_fontfor(view, font, cps[i])
+        let sp = cps[i] == 32
+        if gt_rtlchar(cps[i]) { turned = true }
+        if n != last or sp or space or i - (if len(starts) > 0 { starts[len(starts) - 1] } else { 0 }) >= 200 {
+            push(starts, i)
+            push(fonts_, n)
+        }
+        last = n
+        space = sp
+        i = i + 1
+    }
+    push(starts, len(cps))
+    let ink: [f64] = [1.0e30, -1.0e30, -1.0e30, -1.0e30]
+    let mut x = 0.0
+    let runs = len(fonts_)
+    let mut r = 0
+    while r < runs {
+        let at = if turned and rtl { runs - 1 - r } else { r }
+        let a = starts[at]
+        let z = starts[at + 1]
+        let n = fonts_[at]
+        let mut back = false
+        let mut k = a
+        while k < z { if gt_rtlchar(cps[k]) { back = true }  k = k + 1 }
+        let kind = (if back { 1 } else { 0 }) | (if letter != 0.0 { 2 } else { 0 }) | (if kern { 0 } else { 4 })
+        let q = la_shape(VX[view], VF[0].list, n, 64000, kind, cps, a, z)
+        let count = VX[view][0].wpool[q]
+        let unit = size / 65536000.0
+        let k_ = size / (max(16, VF[0].list[n].upem) as f64)
+        let mut g = 0
+        while g < count {
+            let e = q + 2 + g * 5
+            let glyph = VX[view][0].wpool[e]
+            let adv = (VX[view][0].wpool[e + 1] as f64) * unit
+            let cluster = VX[view][0].wpool[e + 2]
+            let dx = (VX[view][0].wpool[e + 3] as f64) * unit
+            let dy = (VX[view][0].wpool[e + 4] as f64) * unit
+            gt_glyph(font_outline(VF[0].list[n], glyph), x + dx, 0.0 - dy, k_, out, ink)
+            x = x + adv + letter
+            if cluster >= 0 and a + cluster < z { if cps[a + cluster] == 32 { x = x + word } }
+            g = g + 1
+        }
+        r = r + 1
+    }
+    let none_ = ink[1] < ink[0]
+    let emup = if asc + desc > 0.0 { size * asc / (asc + desc) } else { size * 0.8 }
+    return GtText { width: x, path: out,
+        left: if none_ { 0.0 } else { ink[0] }, right: if none_ { 0.0 } else { ink[1] },
+        top: if none_ { 0.0 } else { ink[2] }, bottom: if none_ { 0.0 } else { ink[3] },
+        ascent: (size * asc + 0.5) as i64 as f64, descent: (size * desc + 0.5) as i64 as f64,
+        emup: emup, emdown: size - emup, hanging: size * asc * 0.8 }
+}
+fn gt_abs(v: f64) -> f64 { return if v < 0.0 { 0.0 - v } else { v } }
+
+// --- the font shorthand -----------------------------------------------------------
+
+fn gt_words(s: str) -> [str] {
+    let out: [str] = []
+    let n = len(s)
+    let mut i = 0
+    while i < n and len(out) < 40 {
+        while i < n and byte_at(s, i) <= 32 { i = i + 1 }
+        let a = i
+        let mut quote = 0
+        while i < n and (quote != 0 or byte_at(s, i) > 32) {
+            let c = byte_at(s, i)
+            if quote == 0 and (c == 34 or c == 39) { quote = c } elif c == quote { quote = 0 }
+            i = i + 1
+        }
+        if i > a { push(out, substr(s, a, i)) }
+    }
+    return out
+}
+// a size word in px; -1 when it is none
+fn gt_sizeword(s: str, base: f64) -> f64 {
+    let names = ["xx-small", "x-small", "small", "medium", "large", "x-large", "xx-large"]
+    let px = [9.0, 10.0, 13.0, 16.0, 18.0, 24.0, 32.0]
+    let mut i = 0
+    while i < 7 { if s == names[i] { return px[i] }  i = i + 1 }
+    if s == "larger" { return base * 1.2 }
+    if s == "smaller" { return base / 1.2 }
+    let n = len(s)
+    i = 0
+    while i < n {
+        let c = byte_at(s, i)
+        if (c >= 48 and c <= 57) or c == 46 or c == 43 { i = i + 1 }
+        elif c == 101 and i + 1 < n and byte_at(s, i + 1) >= 48 and byte_at(s, i + 1) <= 57 { i = i + 2 }
+        else { break }
+    }
+    if i == 0 { return -1.0 }
+    let v = pa_number(substr(s, 0, i))
+    if v != v { return -1.0 }
+    let u = substr(s, i, n)
+    let k = if u == "px" { 1.0 } elif u == "pt" { 4.0 / 3.0 } elif u == "pc" { 16.0 } elif u == "in" { 96.0 } elif u == "cm" { 96.0 / 2.54 } elif u == "mm" { 96.0 / 25.4 } elif u == "q" { 96.0 / 101.6 } elif u == "em" { base } elif u == "rem" { 16.0 } elif u == "%" { base / 100.0 } elif u == "ex" or u == "ch" { base * 0.5 } elif u == "vw" { 8.0 } elif u == "vh" { 6.0 } else { -1.0 }
+    if k < 0.0 { return if u == "" and v == 0.0 { 0.0 } else { -1.0 } }
+    return v * k
+}
+fn gt_number(v: f64) -> str {
+    let n = (v * 100.0 + 0.5) as i64
+    if n % 100 == 0 { return "{n / 100}" }
+    if n % 10 == 0 { return "{n / 100}.{(n % 100) / 10}" }
+    let two = n % 100
+    return if two < 10 { "{n / 100}.0{two}" } else { "{n / 100}.{two}" }
+}
+fn gt_font(s: str, base: f64) -> GtFont {
+    let bad = GtFont { ok: false, size: 0.0, weight: 400, italic: false, families: "", text: "" }
+    let words = gt_words(s)
+    let mut italic = false
+    let mut oblique = false
+    let mut small = false
+    let mut weight = 400
+    let mut size = -1.0
+    let mut i = 0
+    while i < len(words) and i < 6 {
+        let w = to_lower(words[i])
+        if w == "normal" { }
+        elif w == "italic" { italic = true }
+        elif w == "oblique" { italic = true  oblique = true }
+        elif w == "small-caps" { small = true }
+        elif w == "bold" { weight = 700 }
+        elif w == "bolder" { weight = 700 }
+        elif w == "lighter" { weight = 100 }
+        elif w == "condensed" or w == "expanded" or ends_with(w, "-condensed") or ends_with(w, "-expanded") { }
+        else {
+            // a bare number is a weight; anything else must be the size
+            let mut digits = len(w) > 0
+            let mut k = 0
+            while k < len(w) { if byte_at(w, k) < 48 or byte_at(w, k) > 57 { digits = false }  k = k + 1 }
+            if digits and len(w) <= 4 and parse_int(w) >= 1 and parse_int(w) <= 1000 { weight = parse_int(w) }
+            else { break }
+        }
+        i = i + 1
+    }
+    if i >= len(words) { return bad }
+    // size, maybe with /line-height, which canvas ignores
+    let mut word = to_lower(words[i])
+    i = i + 1
+    let cut = split(word, "/")
+    if len(cut) > 1 {
+        word = cut[0]
+        if cut[1] == "" { i = i + 1 }
+    } elif i < len(words) and starts_with(words[i], "/") {
+        if words[i] == "/" { i = i + 1 }
+        i = i + 1
+    }
+    size = gt_sizeword(word, base)
+    if size < 0.0 or size > 100000.0 { return bad }
+    // the families
+    let rest: [str] = []
+    while i < len(words) { push(rest, words[i])  i = i + 1 }
+    let list = join(rest, " ")
+    if len(list) == 0 { return bad }
+    let names: [str] = []
+    let shown: [str] = []
+    for part_ in split(list, ",") {
+        let part = trim(part_)
+        if part == "" { return bad }
+        let first = byte_at(part, 0)
+        if first == 34 or first == 39 {
+            if len(part) < 2 or byte_at(part, len(part) - 1) != first { return bad }
+            let name = substr(part, 1, len(part) - 1)
+            push(names, name)
+            push(shown, if contains(name, " ") { "\"{name}\"" } else { "\"{name}\"" })
+        } else {
+            let low = to_lower(part)
+            if low == "inherit" or low == "initial" or low == "unset" or low == "default" or low == "revert" { return bad }
+            let mut k = 0
+            while k < len(part) {
+                let c = byte_at(part, k)
+                if not (c == 32 or c == 45 or c == 95 or c >= 128 or (c >= 48 and c <= 57) or ((c | 32) >= 97 and (c | 32) <= 122)) { return bad }
+                k = k + 1
+            }
+            if first >= 48 and first <= 57 { return bad }
+            push(names, part)
+            push(shown, if contains(part, " ") { "\"{part}\"" } else { part })
+        }
+    }
+    let head: [str] = []
+    if italic { push(head, if oblique { "oblique" } else { "italic" }) }
+    if small { push(head, "small-caps") }
+    if weight == 700 { push(head, "bold") } elif weight != 400 { push(head, "{weight}") }
+    push(head, "{gt_number(size)}px")
+    push(head, join(shown, ", "))
+    return GtFont { ok: true, size: size, weight: weight, italic: italic, families: join(names, ","), text: join(head, " ") }
+}

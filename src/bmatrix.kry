@@ -1,0 +1,711 @@
+// DOMMatrix, DOMPoint.matrixTransform and DOMQuad (Geometry Interfaces).
+// A matrix is 16 doubles, m11 m12 m13 m14 m21 ... m44 (m[column * 4 + row]),
+// kept in words 6 to 21 of its object; word 22 says whether it is 2D.
+use std::bits::{f64_to_bits, f64_from_bits}
+use js
+use jsk
+use jval
+use jrun
+use jprop
+use jworld
+use btab
+use bweb
+use jtyped
+use jtbuffer
+use path
+
+let MX_WORDS = 24
+let MX_2D = 22
+
+fn mx_identity() -> [f64] { return [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0] }
+fn mx_from2d(a: f64, b: f64, c: f64, d: f64, e: f64, f: f64) -> [f64] { return [a, b, 0.0, 0.0, c, d, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, e, f, 0.0, 1.0] }
+// p times q: q happens first
+fn mx_mul(p: [f64], q: [f64]) -> [f64] {
+    let out: [f64] = []
+    let mut c = 0
+    while c < 4 {
+        let mut r = 0
+        while r < 4 {
+            let mut v = 0.0
+            let mut k = 0
+            while k < 4 {
+                // 0 times a NaN or infinity counts as 0 here, as in the 2D formulas
+                if p[k * 4 + r] != 0.0 and q[c * 4 + k] != 0.0 { v = v + p[k * 4 + r] * q[c * 4 + k] }
+                k = k + 1
+            }
+            push(out, v)
+            r = r + 1
+        }
+        c = c + 1
+    }
+    return out
+}
+fn mx_get(h: [i64], o: i64) -> [f64] {
+    let out: [f64] = []
+    let mut i = 0
+    while i < 16 { push(out, j_f64(h[o + 6 + i]))  i = i + 1 }
+    return out
+}
+fn mx_put(h: [i64], o: i64, m: [f64]) {
+    let mut i = 0
+    while i < 16 { h[o + 6 + i] = j_num(m[i])  i = i + 1 }
+}
+fn mx_flag(h: [i64], o: i64) -> bool { return h[o + MX_2D] == TRUE }
+fn mx_new(h: [i64], kind: i64, m: [f64], two: bool) -> i64 {
+    let o = bx_new(h, kind, MX_WORDS)
+    mx_put(h, o, m)
+    h[o + MX_2D] = j_bool(two)
+    return o * 8 + 1
+}
+
+// --- reading what a script gives ----------------------------------------------
+
+fn mx_member(h: [i64], w: World, d: i64, name: str) -> i64 {
+    if not j_isobj(d) { return UNDEF }
+    let key = js_atom(h, js_text(h, name))
+    return jp_get(h, w, d, key, d)
+}
+fn mx_number(h: [i64], w: World, v: i64) -> f64 { return j_f64(jr_num(h, w, v)) }
+fn mx_same(a: f64, b: f64) -> bool { return a == b or (a != a and b != b) }
+// DOMMatrixInit -> the matrix in m (16); gives 1 for 2D, 0 for 3D, -1 when it throws
+fn mx_init(h: [i64], w: World, d: i64, m: [f64]) -> i64 {
+    let names = ["m11", "m12", "m21", "m22", "m41", "m42"]
+    let short = ["a", "b", "c", "d", "e", "f"]
+    let at = [0, 1, 4, 5, 12, 13]
+    let mut i = 0
+    while i < 6 {
+        let l = mx_member(h, w, d, names[i])
+        let s = mx_member(h, w, d, short[i])
+        let mut v = if i == 0 or i == 3 { 1.0 } else { 0.0 }
+        if l != UNDEF {
+            v = mx_number(h, w, l)
+            if s != UNDEF and not mx_same(v, mx_number(h, w, s)) { jr_type(h, "Failed to read the '{short[i]}' property: it differs from '{names[i]}'.")  return -1 }
+        } elif s != UNDEF { v = mx_number(h, w, s) }
+        m[at[i]] = v
+        i = i + 1
+    }
+    let rest = ["m13", "m14", "m23", "m24", "m31", "m32", "m34", "m43", "m33", "m44"]
+    let place = [2, 3, 6, 7, 8, 9, 11, 14, 10, 15]
+    let mut three = false
+    i = 0
+    while i < 10 {
+        let v = mx_member(h, w, d, rest[i])
+        let unit = if i >= 8 { 1.0 } else { 0.0 }
+        if v != UNDEF {
+            let x = mx_number(h, w, v)
+            m[place[i]] = x
+            if not mx_same(x, unit) { three = true }
+        }
+        i = i + 1
+    }
+    let flat = mx_member(h, w, d, "is2D")
+    if flat != UNDEF and jr_bool(h, flat) and three { jr_type(h, "The matrix is not 2D.")  return -1 }
+    if flat != UNDEF and not jr_bool(h, flat) { three = true }
+    return if three { 0 } else { 1 }
+}
+// 6 or 16 numbers into m; gives 1 2D, 0 3D, -1 when thrown
+fn mx_numbers(h: [i64], w: World, list: i64, m: [f64]) -> i64 {
+    let l = list >> 3
+    let n = jl_len(h, l)
+    if n != 6 and n != 16 { jr_type(h, "The sequence must contain 6 elements for a 2D matrix or 16 elements for a 3D matrix.")  return -1 }
+    let at = [0, 1, 4, 5, 12, 13]
+    let mut i = 0
+    while i < n {
+        let v = mx_number(h, w, h[l + 2 + i])
+        m[if n == 6 { at[i] } else { i }] = v
+        i = i + 1
+    }
+    return if n == 6 { 1 } else { 0 }
+}
+// The CSS text of a transform list, lengths in px only. -1: not one.
+fn mx_parse(s: str, m: [f64]) -> i64 {
+    let t = to_lower(trim(s))
+    let mut two = 1
+    if t == "" or t == "none" { return two }
+    let n = len(t)
+    let mut i = 0
+    let mut out = mx_identity()
+    let mut count = 0
+    while i < n {
+        while i < n and byte_at(t, i) <= 32 { i = i + 1 }
+        if i >= n { break }
+        let a = i
+        while i < n and byte_at(t, i) != 40 { i = i + 1 }
+        if i >= n { return -1 }
+        let name = substr(t, a, i)
+        i = i + 1
+        let b = i
+        while i < n and byte_at(t, i) != 41 { i = i + 1 }
+        if i >= n { return -1 }
+        let body = split(substr(t, b, i), ",")
+        i = i + 1
+        let v: [f64] = []
+        let unit: [str] = []
+        for part in body {
+            let p = trim(part)
+            let k = len(p)
+            let mut j = 0
+            while j < k {
+                let c = byte_at(p, j)
+                if (c >= 48 and c <= 57) or c == 46 or c == 43 or c == 45 { j = j + 1 }
+                elif c == 101 and j + 1 < k and byte_at(p, j + 1) != 109 { j = j + 2 }
+                else { break }
+            }
+            if j == 0 { return -1 }
+            let one = pa_number(substr(p, 0, j))
+            if one != one { return -1 }
+            push(v, one)
+            push(unit, substr(p, j, k))
+        }
+        let c = len(v)
+        let mut step = mx_identity()
+        // lengths: px, or a bare 0; angles; plain numbers
+        let mut px = true
+        let mut plain = true
+        let mut angle = true
+        let rad: [f64] = []
+        let mut q = 0
+        while q < c {
+            if unit[q] != "px" and not (unit[q] == "" and v[q] == 0.0) { px = false }
+            if unit[q] != "" { plain = false }
+            if unit[q] == "deg" { push(rad, v[q] * 3.14159265358979323846 / 180.0) }
+            elif unit[q] == "rad" { push(rad, v[q]) }
+            elif unit[q] == "grad" { push(rad, v[q] * 3.14159265358979323846 / 200.0) }
+            elif unit[q] == "turn" { push(rad, v[q] * 6.28318530717958647692) }
+            elif unit[q] == "" and v[q] == 0.0 { push(rad, 0.0) }
+            else { angle = false  push(rad, 0.0) }
+            q = q + 1
+        }
+        if name == "matrix" and c == 6 and plain { step = mx_from2d(v[0], v[1], v[2], v[3], v[4], v[5]) }
+        elif name == "matrix3d" and c == 16 and plain { q = 0  while q < 16 { step[q] = v[q]  q = q + 1 }  two = 0 }
+        elif name == "translate" and (c == 1 or c == 2) and px { step[12] = v[0]  step[13] = if c == 2 { v[1] } else { 0.0 } }
+        elif name == "translatex" and c == 1 and px { step[12] = v[0] }
+        elif name == "translatey" and c == 1 and px { step[13] = v[0] }
+        elif name == "translatez" and c == 1 and px { step[14] = v[0]  two = 0 }
+        elif name == "translate3d" and c == 3 and px { step[12] = v[0]  step[13] = v[1]  step[14] = v[2]  two = 0 }
+        elif name == "scale" and (c == 1 or c == 2) and plain { step[0] = v[0]  step[5] = if c == 2 { v[1] } else { v[0] } }
+        elif name == "scalex" and c == 1 and plain { step[0] = v[0] }
+        elif name == "scaley" and c == 1 and plain { step[5] = v[0] }
+        elif name == "scalez" and c == 1 and plain { step[10] = v[0]  two = 0 }
+        elif name == "scale3d" and c == 3 and plain { step[0] = v[0]  step[5] = v[1]  step[10] = v[2]  two = 0 }
+        elif (name == "rotate" or name == "rotatez") and c == 1 and angle { step = mx_rotation(0.0, 0.0, 1.0, rad[0])  if name == "rotatez" { two = 0 } }
+        elif name == "rotatex" and c == 1 and angle { step = mx_rotation(1.0, 0.0, 0.0, rad[0])  two = 0 }
+        elif name == "rotatey" and c == 1 and angle { step = mx_rotation(0.0, 1.0, 0.0, rad[0])  two = 0 }
+        elif name == "skew" and (c == 1 or c == 2) and angle { step[4] = tan(rad[0])  step[1] = if c == 2 { tan(rad[1]) } else { 0.0 } }
+        elif name == "skewx" and c == 1 and angle { step[4] = tan(rad[0]) }
+        elif name == "skewy" and c == 1 and angle { step[1] = tan(rad[0]) }
+        elif name == "perspective" and c == 1 and px and v[0] >= 0.0 { step[11] = 0.0 - 1.0 / max(1.0, v[0])  two = 0 }
+        else { return -1 }
+        out = mx_mul(out, step)
+        count = count + 1
+        if count > 200 { return -1 }
+    }
+    let mut k = 0
+    while k < 16 { m[k] = out[k]  k = k + 1 }
+    return two
+}
+// about the axis x y z by a radians
+fn mx_rotation(x: f64, y: f64, z: f64, a: f64) -> [f64] {
+    let l = sqrt(x * x + y * y + z * z)
+    if not (l > 0.0) { return mx_identity() }
+    let ux = x / l
+    let uy = y / l
+    let uz = z / l
+    let mut c = cos(a)
+    let mut s = sin(a)
+    // whole quarter turns come out exact
+    if c < 0.0000000000000005 and c > -0.0000000000000005 { c = 0.0 }
+    if s < 0.0000000000000005 and s > -0.0000000000000005 { s = 0.0 }
+    let t = 1.0 - c
+    return [t * ux * ux + c, t * ux * uy + s * uz, t * ux * uz - s * uy, 0.0,
+        t * ux * uy - s * uz, t * uy * uy + c, t * uy * uz + s * ux, 0.0,
+        t * ux * uz + s * uy, t * uy * uz - s * ux, t * uz * uz + c, 0.0,
+        0.0, 0.0, 0.0, 1.0]
+}
+// The other matrix a method takes: DOMMatrixInit. two[0] = 1 when it is 2D.
+fn mx_other(h: [i64], w: World, at: i64, n: i64, two: [i64]) -> [f64] {
+    let m = mx_identity()
+    let r = mx_init(h, w, if n > 0 { h[at] } else { UNDEF }, m)
+    two[0] = r
+    return m
+}
+
+// --- DOMMatrix -----------------------------------------------------------------
+
+//web new DOMMatrixReadOnly #0
+//web new DOMMatrix #1
+fn b_newMatrix(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let kind = if bx_k(h, at) == 0 { IF_DOMMatrixReadOnly } else { IF_DOMMatrix }
+    let o = bx_made(h, w, at, kind, MX_WORDS)
+    j_hold(h, o * 8 + 1)
+    let v = if n > 0 { h[at] } else { UNDEF }
+    let m = mx_identity()
+    let mut two = 1
+    if v != UNDEF {
+        if j_isobj(v) { two = mx_numbers(h, w, bx_list(h, w, v), m) }
+        else {
+            two = mx_parse(js_str(h, jr_str(h, w, v)), m)
+            if two < 0 { return bx_error(h, at, "SyntaxError", "Failed to parse the transform list.") }
+        }
+    }
+    mx_put(h, o, m)
+    h[o + MX_2D] = j_bool(two == 1)
+    return o * 8 + 1
+}
+//web static DOMMatrixReadOnly.fromMatrix #0
+//web static DOMMatrix.fromMatrix #1
+fn b_mx_fromMatrix(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let two = [1]
+    let m = mx_other(h, w, at, n, two)
+    if two[0] < 0 { return UNDEF }
+    return mx_new(h, if bx_k(h, at) == 0 { IF_DOMMatrixReadOnly } else { IF_DOMMatrix }, m, two[0] == 1)
+}
+//web static DOMMatrixReadOnly.fromFloat32Array #0
+//web static DOMMatrix.fromFloat32Array #1
+//web static DOMMatrixReadOnly.fromFloat64Array #2
+//web static DOMMatrix.fromFloat64Array #3
+fn b_mx_fromArray(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let m = mx_identity()
+    let two = mx_numbers(h, w, bx_list(h, w, h[at]), m)
+    if two < 0 { return UNDEF }
+    return mx_new(h, if (bx_k(h, at) & 1) == 0 { IF_DOMMatrixReadOnly } else { IF_DOMMatrix }, m, two == 1)
+}
+fn mx_place(k: i64) -> i64 { return match k { 0 => 0, 1 => 1, 2 => 4, 3 => 5, 4 => 12, 5 => 13, _ => k - 6, } }
+//web get DOMMatrixReadOnly.a #0
+//web get DOMMatrixReadOnly.b #1
+//web get DOMMatrixReadOnly.c #2
+//web get DOMMatrixReadOnly.d #3
+//web get DOMMatrixReadOnly.e #4
+//web get DOMMatrixReadOnly.f #5
+//web get DOMMatrixReadOnly.m11 #6
+//web get DOMMatrixReadOnly.m12 #7
+//web get DOMMatrixReadOnly.m13 #8
+//web get DOMMatrixReadOnly.m14 #9
+//web get DOMMatrixReadOnly.m21 #10
+//web get DOMMatrixReadOnly.m22 #11
+//web get DOMMatrixReadOnly.m23 #12
+//web get DOMMatrixReadOnly.m24 #13
+//web get DOMMatrixReadOnly.m31 #14
+//web get DOMMatrixReadOnly.m32 #15
+//web get DOMMatrixReadOnly.m33 #16
+//web get DOMMatrixReadOnly.m34 #17
+//web get DOMMatrixReadOnly.m41 #18
+//web get DOMMatrixReadOnly.m42 #19
+//web get DOMMatrixReadOnly.m43 #20
+//web get DOMMatrixReadOnly.m44 #21
+//web get DOMMatrix.a #0
+//web get DOMMatrix.b #1
+//web get DOMMatrix.c #2
+//web get DOMMatrix.d #3
+//web get DOMMatrix.e #4
+//web get DOMMatrix.f #5
+//web get DOMMatrix.m11 #6
+//web get DOMMatrix.m12 #7
+//web get DOMMatrix.m13 #8
+//web get DOMMatrix.m14 #9
+//web get DOMMatrix.m21 #10
+//web get DOMMatrix.m22 #11
+//web get DOMMatrix.m23 #12
+//web get DOMMatrix.m24 #13
+//web get DOMMatrix.m31 #14
+//web get DOMMatrix.m32 #15
+//web get DOMMatrix.m33 #16
+//web get DOMMatrix.m34 #17
+//web get DOMMatrix.m41 #18
+//web get DOMMatrix.m42 #19
+//web get DOMMatrix.m43 #20
+//web get DOMMatrix.m44 #21
+fn b_mx_get(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let o = h[at - 5] >> 3
+    return h[o + 6 + mx_place(bx_k(h, at))]
+}
+//web set DOMMatrix.a #0
+//web set DOMMatrix.b #1
+//web set DOMMatrix.c #2
+//web set DOMMatrix.d #3
+//web set DOMMatrix.e #4
+//web set DOMMatrix.f #5
+//web set DOMMatrix.m11 #6
+//web set DOMMatrix.m12 #7
+//web set DOMMatrix.m13 #8
+//web set DOMMatrix.m14 #9
+//web set DOMMatrix.m21 #10
+//web set DOMMatrix.m22 #11
+//web set DOMMatrix.m23 #12
+//web set DOMMatrix.m24 #13
+//web set DOMMatrix.m31 #14
+//web set DOMMatrix.m32 #15
+//web set DOMMatrix.m33 #16
+//web set DOMMatrix.m34 #17
+//web set DOMMatrix.m41 #18
+//web set DOMMatrix.m42 #19
+//web set DOMMatrix.m43 #20
+//web set DOMMatrix.m44 #21
+fn b_mx_set(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let o = h[at - 5] >> 3
+    let p = mx_place(bx_k(h, at))
+    let v = mx_number(h, w, h[at])
+    h[o + 6 + p] = j_num(v)
+    // writing outside the 2D part with anything but its unit value makes it 3D for good
+    if p != 0 and p != 1 and p != 4 and p != 5 and p != 12 and p != 13 {
+        let unit = if p == 10 or p == 15 { 1.0 } else { 0.0 }
+        if not (v == unit) { h[o + MX_2D] = FALSE }
+    }
+    return UNDEF
+}
+//web get DOMMatrixReadOnly.is2D
+fn b_mx_is2D(h: [i64], w: World, at: i64, n: i64) -> i64 { return h[(h[at - 5] >> 3) + MX_2D] }
+//web get DOMMatrixReadOnly.isIdentity
+fn b_mx_isIdentity(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let m = mx_get(h, h[at - 5] >> 3)
+    let mut i = 0
+    while i < 16 { if m[i] != (if i % 5 == 0 { 1.0 } else { 0.0 }) { return FALSE }  i = i + 1 }
+    return TRUE
+}
+fn mx_arg(h: [i64], at: i64, n: i64, i: i64, other: f64) -> f64 { return if i < n and h[at + i] != UNDEF { j_f64(h[at + i]) } else { other } }
+// The work of a method: k names it; gives 2D after, -1 when thrown
+fn mx_apply(h: [i64], w: World, at: i64, n: i64, k: i64, m: [f64], two: bool) -> i64 {
+    let mut flat = two
+    let mut step = mx_identity()
+    if k == 0 {
+        // multiply
+        let t = [1]
+        step = mx_other(h, w, at, n, t)
+        if t[0] < 0 { return -1 }
+        flat = flat and t[0] == 1
+    } elif k == 1 {
+        step[12] = mx_arg(h, at, n, 0, 0.0)
+        step[13] = mx_arg(h, at, n, 1, 0.0)
+        step[14] = mx_arg(h, at, n, 2, 0.0)
+        if step[14] != 0.0 { flat = false }
+    } elif k == 2 or k == 3 or k == 4 {
+        // scale(x, y, z, ox, oy, oz); scaleNonUniform(x, y); scale3d(s, ox, oy, oz)
+        let sx = mx_arg(h, at, n, 0, 1.0)
+        let sy = if k == 4 { sx } else { mx_arg(h, at, n, 1, if k == 2 { sx } else { 1.0 }) }
+        let sz = if k == 4 { sx } elif k == 2 { mx_arg(h, at, n, 2, 1.0) } else { 1.0 }
+        let ox = mx_arg(h, at, n, if k == 4 { 1 } else { 3 }, 0.0)
+        let oy = mx_arg(h, at, n, if k == 4 { 2 } else { 4 }, 0.0)
+        let oz = mx_arg(h, at, n, if k == 4 { 3 } else { 5 }, 0.0)
+        step[0] = sx
+        step[5] = sy
+        step[10] = sz
+        step[12] = ox - sx * ox
+        step[13] = oy - sy * oy
+        step[14] = oz - sz * oz
+        if k == 3 { step[12] = 0.0  step[13] = 0.0  step[14] = 0.0 }
+        if sz != 1.0 or (oz != 0.0 and k != 3) { flat = false }
+    } elif k == 5 {
+        let mut rx = mx_arg(h, at, n, 0, 0.0)
+        let mut ry = 0.0
+        let mut rz = 0.0
+        if (n < 2 or h[at + 1] == UNDEF) and (n < 3 or h[at + 2] == UNDEF) { rz = rx  rx = 0.0 }
+        else { ry = mx_arg(h, at, n, 1, 0.0)  rz = mx_arg(h, at, n, 2, 0.0) }
+        if rx != 0.0 or ry != 0.0 { flat = false }
+        let d = 3.14159265358979323846 / 180.0
+        step = mx_mul(mx_mul(mx_rotation(0.0, 0.0, 1.0, rz * d), mx_rotation(0.0, 1.0, 0.0, ry * d)), mx_rotation(1.0, 0.0, 0.0, rx * d))
+    } elif k == 6 {
+        let x = mx_arg(h, at, n, 0, 0.0)
+        let y = mx_arg(h, at, n, 1, 0.0)
+        step = mx_rotation(0.0, 0.0, 1.0, if x == 0.0 and y == 0.0 { 0.0 } else { pa_atan2(y, x) })
+    } elif k == 7 {
+        let x = mx_arg(h, at, n, 0, 0.0)
+        let y = mx_arg(h, at, n, 1, 0.0)
+        step = mx_rotation(x, y, mx_arg(h, at, n, 2, 0.0), mx_arg(h, at, n, 3, 0.0) * 3.14159265358979323846 / 180.0)
+        if x != 0.0 or y != 0.0 { flat = false }
+    } elif k == 8 { step[4] = tan(mx_arg(h, at, n, 0, 0.0) * 3.14159265358979323846 / 180.0) }
+    elif k == 9 { step[1] = tan(mx_arg(h, at, n, 0, 0.0) * 3.14159265358979323846 / 180.0) }
+    elif k == 10 { step[0] = -1.0 }
+    elif k == 11 { step[5] = -1.0 }
+    let out = mx_mul(m, step)
+    let mut i = 0
+    while i < 16 { m[i] = out[i]  i = i + 1 }
+    return if flat { 1 } else { 0 }
+}
+//web DOMMatrixReadOnly.multiply #0
+//web DOMMatrixReadOnly.translate #1
+//web DOMMatrixReadOnly.scale #2
+//web DOMMatrixReadOnly.scaleNonUniform #3
+//web DOMMatrixReadOnly.scale3d #4
+//web DOMMatrixReadOnly.rotate #5
+//web DOMMatrixReadOnly.rotateFromVector #6
+//web DOMMatrixReadOnly.rotateAxisAngle #7
+//web DOMMatrixReadOnly.skewX #8
+//web DOMMatrixReadOnly.skewY #9
+//web DOMMatrixReadOnly.flipX #10
+//web DOMMatrixReadOnly.flipY #11
+fn b_mx_op(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let o = h[at - 5] >> 3
+    let m = mx_get(h, o)
+    let two = mx_apply(h, w, at, n, bx_k(h, at), m, mx_flag(h, o))
+    if two < 0 { return UNDEF }
+    return mx_new(h, IF_DOMMatrix, m, two == 1)
+}
+//web DOMMatrix.multiplySelf #0
+//web DOMMatrix.translateSelf #1
+//web DOMMatrix.scaleSelf #2
+//web DOMMatrix.scale3dSelf #4
+//web DOMMatrix.rotateSelf #5
+//web DOMMatrix.rotateFromVectorSelf #6
+//web DOMMatrix.rotateAxisAngleSelf #7
+//web DOMMatrix.skewXSelf #8
+//web DOMMatrix.skewYSelf #9
+fn b_mx_self(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let o = h[at - 5] >> 3
+    let m = mx_get(h, o)
+    let two = mx_apply(h, w, at, n, bx_k(h, at), m, mx_flag(h, o))
+    if two < 0 { return UNDEF }
+    mx_put(h, o, m)
+    h[o + MX_2D] = j_bool(two == 1)
+    return h[at - 5]
+}
+//web DOMMatrix.preMultiplySelf
+fn b_mx_pre(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let o = h[at - 5] >> 3
+    let t = [1]
+    let other = mx_other(h, w, at, n, t)
+    if t[0] < 0 { return UNDEF }
+    mx_put(h, o, mx_mul(other, mx_get(h, o)))
+    h[o + MX_2D] = j_bool(mx_flag(h, o) and t[0] == 1)
+    return h[at - 5]
+}
+// the inverse into m; false when there is none
+fn mx_invert(m: [f64]) -> bool {
+    let a: [f64] = []
+    let mut r = 0
+    while r < 4 {
+        let mut c = 0
+        while c < 4 { push(a, m[c * 4 + r])  c = c + 1 }
+        c = 0
+        while c < 4 { push(a, if c == r { 1.0 } else { 0.0 })  c = c + 1 }
+        r = r + 1
+    }
+    let mut col = 0
+    while col < 4 {
+        let mut best = col
+        r = col + 1
+        while r < 4 { if abs(a[r * 8 + col]) > abs(a[best * 8 + col]) { best = r }  r = r + 1 }
+        let p = a[best * 8 + col]
+        if not (abs(p) > 0.0 and abs(p) < 1.0e300) { return false }
+        let mut k = 0
+        while k < 8 { let t = a[col * 8 + k]  a[col * 8 + k] = a[best * 8 + k]  a[best * 8 + k] = t  k = k + 1 }
+        k = 0
+        while k < 8 { a[col * 8 + k] = a[col * 8 + k] / p  k = k + 1 }
+        r = 0
+        while r < 4 {
+            let f = a[r * 8 + col]
+            if r != col and f != 0.0 {
+                k = 0
+                while k < 8 { a[r * 8 + k] = a[r * 8 + k] - f * a[col * 8 + k]  k = k + 1 }
+            }
+            r = r + 1
+        }
+        col = col + 1
+    }
+    r = 0
+    while r < 4 {
+        let mut c = 0
+        while c < 4 { m[c * 4 + r] = a[r * 8 + 4 + c]  c = c + 1 }
+        r = r + 1
+    }
+    return true
+}
+fn mx_inverted(h: [i64], o: i64, into: i64) {
+    let m = mx_get(h, o)
+    let two = mx_flag(h, o)
+    if mx_invert(m) { mx_put(h, into, m)  h[into + MX_2D] = j_bool(two) }
+    else {
+        let bad: [f64] = []
+        let mut i = 0
+        while i < 16 { push(bad, 0.0 / 0.0)  i = i + 1 }
+        mx_put(h, into, bad)
+        h[into + MX_2D] = FALSE
+    }
+}
+//web DOMMatrix.invertSelf
+fn b_mx_invertSelf(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let o = h[at - 5] >> 3
+    mx_inverted(h, o, o)
+    return h[at - 5]
+}
+//web DOMMatrixReadOnly.inverse
+fn b_mx_inverse(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let o = bx_new(h, IF_DOMMatrix, MX_WORDS)
+    mx_inverted(h, h[at - 5] >> 3, o)
+    return o * 8 + 1
+}
+//web DOMMatrix.setMatrixValue
+fn b_mx_setValue(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let o = h[at - 5] >> 3
+    let m = mx_identity()
+    let two = mx_parse(js_str(h, h[at]), m)
+    if two < 0 { return bx_error(h, at, "SyntaxError", "Failed to parse the transform list.") }
+    mx_put(h, o, m)
+    h[o + MX_2D] = j_bool(two == 1)
+    return h[at - 5]
+}
+//web DOMMatrixReadOnly.toString
+fn b_mx_toString(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let o = h[at - 5] >> 3
+    let two = mx_flag(h, o)
+    let mut i = 0
+    while i < 16 {
+        let v = j_f64(h[o + 6 + i])
+        if not (v - v == 0.0) { return bx_error(h, at, "InvalidStateError", "DOMMatrix cannot be serialized with NaN or Infinity values.") }
+        i = i + 1
+    }
+    let mut s = if two { js_text(h, "matrix(") } else { js_text(h, "matrix3d(") }
+    let count = if two { 6 } else { 16 }
+    i = 0
+    while i < count {
+        if i > 0 { s = js_join(h, s, js_text(h, ", ")) }
+        s = js_join(h, s, jr_str(h, w, h[o + 6 + (if two { mx_place(i) } else { i })]))
+        i = i + 1
+    }
+    return js_join(h, s, js_text(h, ")"))
+}
+fn mx_set(h: [i64], w: World, o: i64, name: str, v: i64) {
+    let key = js_atom(h, js_text(h, name))
+    jp_setv(h, w, o, key, v)
+}
+//web DOMMatrixReadOnly.toJSON
+fn b_mx_toJSON(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let o = h[at - 5] >> 3
+    let out = jo_new(h, h[P_ObjectPrototype]) * 8 + 1
+    j_hold(h, out)
+    let names = ["a", "b", "c", "d", "e", "f", "m11", "m12", "m13", "m14", "m21", "m22", "m23", "m24", "m31", "m32", "m33", "m34", "m41", "m42", "m43", "m44"]
+    let mut i = 0
+    while i < 22 { mx_set(h, w, out, names[i], h[o + 6 + mx_place(i)])  i = i + 1 }
+    mx_set(h, w, out, "is2D", h[o + MX_2D])
+    mx_set(h, w, out, "isIdentity", b_mx_isIdentity(h, w, at, n))
+    return out
+}
+//web DOMMatrixReadOnly.toFloat32Array #0
+//web DOMMatrixReadOnly.toFloat64Array #1
+fn b_mx_toArray(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let o = h[at - 5] >> 3
+    let kind = if bx_k(h, at) == 0 { JT_F32 } else { JT_F64 }
+    let size = if kind == JT_F32 { 4 } else { 8 }
+    let b = jt_newbuffer(h, 16 * size)
+    j_hold(h, b)
+    let a = jt_newtyped(h, kind, b, 0, 16)
+    j_hold(h, a)
+    let mut i = 0
+    while i < 16 { jr_setelem(h, w, a, j_int(i), h[o + 6 + i], 0)  i = i + 1 }
+    return a
+}
+
+// --- points and quads ------------------------------------------------------------
+
+fn mx_point(h: [i64], x: f64, y: f64, z: f64, v: f64) -> i64 {
+    let o = bx_new(h, IF_DOMPoint, 10)
+    h[o + 6] = j_num(x)
+    h[o + 7] = j_num(y)
+    h[o + 8] = j_num(z)
+    h[o + 9] = j_num(v)
+    return o * 8 + 1
+}
+fn mx_times(h: [i64], m: [f64], x: f64, y: f64, z: f64, v: f64) -> i64 {
+    return mx_point(h, m[0] * x + m[4] * y + m[8] * z + m[12] * v, m[1] * x + m[5] * y + m[9] * z + m[13] * v,
+        m[2] * x + m[6] * y + m[10] * z + m[14] * v, m[3] * x + m[7] * y + m[11] * z + m[15] * v)
+}
+fn mx_part(h: [i64], w: World, d: i64, name: str, other: f64) -> f64 {
+    let v = mx_member(h, w, d, name)
+    return if v == UNDEF { other } else { mx_number(h, w, v) }
+}
+//web DOMMatrixReadOnly.transformPoint
+fn b_mx_transformPoint(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let m = mx_get(h, h[at - 5] >> 3)
+    let d = if n > 0 { h[at] } else { UNDEF }
+    return mx_times(h, m, mx_part(h, w, d, "x", 0.0), mx_part(h, w, d, "y", 0.0), mx_part(h, w, d, "z", 0.0), mx_part(h, w, d, "w", 1.0))
+}
+//web DOMPointReadOnly.matrixTransform
+fn b_mx_matrixTransform(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let p = h[at - 5] >> 3
+    let x = j_f64(h[p + 6])
+    let y = j_f64(h[p + 7])
+    let z = j_f64(h[p + 8])
+    let v = j_f64(h[p + 9])
+    let t = [1]
+    let m = mx_other(h, w, at, n, t)
+    if t[0] < 0 { return UNDEF }
+    return mx_times(h, m, x, y, z, v)
+}
+
+//web field DOMQuad p1=6 p2=7 p3=8 p4=9
+fn mx_quad(h: [i64], w: World, o: i64, x: [f64], y: [f64], z: [f64], v: [f64]) {
+    let mut i = 0
+    while i < 4 { h[o + 6 + i] = mx_point(h, x[i], y[i], z[i], v[i])  i = i + 1 }
+}
+//web new DOMQuad
+fn b_newQuad(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let o = bx_made(h, w, at, IF_DOMQuad, 10)
+    j_hold(h, o * 8 + 1)
+    let mut i = 0
+    while i < 4 {
+        let d = if i < n { h[at + i] } else { UNDEF }
+        h[o + 6 + i] = mx_point(h, mx_part(h, w, d, "x", 0.0), mx_part(h, w, d, "y", 0.0), mx_part(h, w, d, "z", 0.0), mx_part(h, w, d, "w", 1.0))
+        i = i + 1
+    }
+    return o * 8 + 1
+}
+//web static DOMQuad.fromRect #0
+//web static DOMQuad.fromQuad #1
+fn b_mx_fromQuad(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let d = if n > 0 { h[at] } else { UNDEF }
+    let o = bx_new(h, IF_DOMQuad, 10)
+    j_hold(h, o * 8 + 1)
+    if bx_k(h, at) == 0 {
+        let x = mx_part(h, w, d, "x", 0.0)
+        let y = mx_part(h, w, d, "y", 0.0)
+        let ww = mx_part(h, w, d, "width", 0.0)
+        let hh = mx_part(h, w, d, "height", 0.0)
+        mx_quad(h, w, o, [x, x + ww, x + ww, x], [y, y, y + hh, y + hh], [0.0, 0.0, 0.0, 0.0], [1.0, 1.0, 1.0, 1.0])
+    } else {
+        let names = ["p1", "p2", "p3", "p4"]
+        let mut i = 0
+        while i < 4 {
+            let p = mx_member(h, w, d, names[i])
+            h[o + 6 + i] = mx_point(h, mx_part(h, w, p, "x", 0.0), mx_part(h, w, p, "y", 0.0), mx_part(h, w, p, "z", 0.0), mx_part(h, w, p, "w", 1.0))
+            i = i + 1
+        }
+    }
+    return o * 8 + 1
+}
+//web DOMQuad.getBounds
+fn b_mx_getBounds(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let o = h[at - 5] >> 3
+    let mut x0 = 0.0
+    let mut y0 = 0.0
+    let mut x1 = 0.0
+    let mut y1 = 0.0
+    let mut bad = false
+    let mut i = 0
+    while i < 4 {
+        let p = h[o + 6 + i] >> 3
+        let x = j_f64(h[p + 6])
+        let y = j_f64(h[p + 7])
+        if x != x or y != y { bad = true }
+        if i == 0 or x < x0 { x0 = x }
+        if i == 0 or x > x1 { x1 = x }
+        if i == 0 or y < y0 { y0 = y }
+        if i == 0 or y > y1 { y1 = y }
+        i = i + 1
+    }
+    let r = bx_new(h, IF_DOMRect, 10)
+    let none_ = 0.0 / 0.0
+    h[r + 6] = j_num(if bad { none_ } else { x0 })
+    h[r + 7] = j_num(if bad { none_ } else { y0 })
+    h[r + 8] = j_num(if bad { none_ } else { x1 - x0 })
+    h[r + 9] = j_num(if bad { none_ } else { y1 - y0 })
+    return r * 8 + 1
+}
+//web DOMQuad.toJSON
+fn b_mx_quadJSON(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let o = h[at - 5] >> 3
+    let out = jo_new(h, h[P_ObjectPrototype]) * 8 + 1
+    j_hold(h, out)
+    let names = ["p1", "p2", "p3", "p4"]
+    let mut i = 0
+    while i < 4 { mx_set(h, w, out, names[i], h[o + 6 + i])  i = i + 1 }
+    return out
+}

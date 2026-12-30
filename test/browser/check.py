@@ -3,7 +3,8 @@
 A list is what src/htest.kry understands. A line `= text` says what the program has to print there,
 `~ pattern` the same as a regular expression, `! text` what must appear nowhere. $P is the port of the
 local server, $O a folder for what the case writes, $T this folder. name.1.txt, name.2.txt run one after
-the other with one folder for what the browser keeps."""
+the other with one folder for what the browser keeps. A first line `# proof`: every picture put together from
+parts is compared with one painted at once."""
 import concurrent.futures as cf, os, pathlib, re, shutil, subprocess, sys, tempfile, time
 here = pathlib.Path(__file__).resolve().parent; root = here.parents[1]
 sys.path.insert(0, str(here)); sys.dont_write_bytecode = True
@@ -20,19 +21,23 @@ prog = work / "browser.exe"; shutil.copy(exe, prog)
 def one(name, parts):
     out = work / name; out.mkdir(); keep = out / "keep"; keep.mkdir(); bad = []; t = time.time()
     for f in parts:
-        want, lines, never = [], [], []
+        want, lines, never = [], [], []; proof = f.read_text(encoding="utf-8").startswith("# proof")
         for l in f.read_text(encoding="utf-8").splitlines():
             l = l.replace("$P", str(port)).replace("$O", out.as_posix()).replace("$T", here.as_posix())
             if l[:2] in ("= ", "~ ") or l in ("=", "~"): want.append((l[0], l[2:]))
             elif l[:2] == "! ": never.append(l[2:])
             else: lines.append(l)
         (out / f.name).write_text("\n".join(lines), encoding="utf-8")
-        try: r = subprocess.run([str(prog), "--home", str(root / "out/browser"), "--folder", str(keep), "--test", str(out / f.name)], capture_output=True, timeout=120, creationflags=0x08000000, cwd=out)
+        try: r = subprocess.run([str(prog), "--home", str(root / "out/browser"), "--folder", str(keep), *(["--log", "1000000"] if proof else []), "--test", str(out / f.name)], capture_output=True, timeout=120, creationflags=0x08000000, cwd=out)
         except subprocess.TimeoutExpired as e: bad.append(f"{f.name}: did not end; so far: " + (e.stdout or b"").decode("utf-8", "replace")[-600:]); break
         got = [l.rstrip() for l in r.stdout.decode("utf-8", "replace").splitlines()]
         tail = got.pop() if got else ""
         if tail != "done" or r.returncode: bad.append(f"{f.name}: ended with {r.returncode}, last line {tail!r} {r.stderr.decode('utf-8', 'replace')[-300:]}")
         got = [l for l in got if not l.startswith("time ")]
+        if proof:
+            bad += [f"{f.name}: {l}"[:400] for l in got if "proof WRONG" in l][:6]
+            if sum("proof good" in l for l in got) < 5: bad.append(f"{f.name}: hardly any picture was compared")
+            got = [l for l in got if "proof " not in l]
         for i in range(max(len(want), len(got))):
             w, g = want[i] if i < len(want) else ("", None), got[i] if i < len(got) else None
             ok = g is not None and w[1] is not None and (g == w[1].rstrip() if w[0] == "=" else re.search(w[1], g) is not None)

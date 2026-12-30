@@ -12,8 +12,11 @@
 //   pt_selection(p, a, a_at, b, b_at)   highlight between two text places (0: none)
 //   pt_marks(p, list)                   find-in-page: list of node, from, to
 //   pt_caret(p, node, at, on)           the text caret
-//   pt_dirty(p, out)                    after pt_build: the page rectangle (1/64
-//     px: x, y, w, h) that looks different from the build before; [] nothing
+//   pt_dirty(p, out)                    after pt_build: rectangles that look
+//     different from the build before, five numbers each: x0 y0 x1 y1 in the page
+//     (1/64 px), 1 when it stays put while the page scrolls; [] nothing. Whatever
+//     changes how a box looks has to be in the numbers of its item (pt_look).
+//   pt_seldirty(h, b, p, old, out)      the same for another selection
 //   pt_fixed(p, out)                    boxes that stay put while the page
 //     scrolls, as device independent page rectangles (x, y, w, h repeated)
 //   pt_next(p) -> ms until a moving picture changes, -1 never
@@ -43,6 +46,7 @@ use font
 use dom
 use js
 use jsk
+use ptgroup
 
 // items of the display list, PT_ITEM numbers each:
 //   kind, box, x, y of its border box in the page (1/64 px), bounds x0 y0 x1 y1,
@@ -59,6 +63,8 @@ let PI_GROUP = 8     // drawn apart: opacity, blend, filter, transform, mask
 let PI_END = 9
 let PI_BARS = 10     // scrollbars
 let PF_FIXED = 1     // does not move with the page
+let PF_APART = 2     // of a group: turned or filtered, what is in it shows somewhere else
+let PF_BACK = 4      // of a group: filters what lies under it; the bits from 256 on: a number for its looks
 
 struct Pt {
     it: [i64], old: [i64], gfx: [Gfx], pics: [Pict], keys: map<i64, i64>,
@@ -148,6 +154,46 @@ fn pt_replaced(h: [i64], y: [i64], b: [i64], box: i64) -> bool {
     return pf_control(h, n) != 0
 }
 
+// How many pictures of style sheets have arrived so far.
+let PT_CAME: [i64] = [0]
+fn pt_came() { PT_CAME[0] = PT_CAME[0] + 1 }
+// What the style's number does not say about the looks of a box: whether its pictures are there, whose
+// borders a cell of a collapsed table shows.
+fn pt_look(y: [i64], b: [i64], box: i64, s: i64) -> i64 {
+    let mut r = 0
+    if y[s + SP_background] != 0 or y[s + SP_border_image] != 0 or y[s + SP_list_style_image] != 0 { r = PT_CAME[0] * 1009 }
+    if b[box + BX_KIND] == BK_CELL and y[s + SP_border_collapse] == V_collapse and b[box + BX_EDGES] != 0 {
+        let e = b[box + BX_EDGES]
+        let mut i = 0
+        while i < 4 { r = r * 31 + (b[e + i] & 3) + (if b[e + i] == 0 { 0 } else { b[(b[e + i] >> 2) + BX_STYLE] * 4 })  i = i + 1 }
+    }
+    return r
+}
+// The lines under a piece of text belong to the boxes around it.
+fn pt_lined(y: [i64], b: [i64], q: i64) -> i64 {
+    let mut box = b[q + BX_PARENT]
+    let mut r = 0
+    let mut guard = 0
+    while box != 0 and guard < 200 {
+        let s = b[box + BX_STYLE]
+        if y[s + SP_text_decoration_line] != 0 { r = r * 31 + s }
+        if (b[box + BX_FLAGS] & (BF_FLOAT | BF_OOF | BF_ATOMIC)) != 0 { break }
+        box = b[box + BX_PARENT]
+        guard = guard + 1
+    }
+    return r
+}
+// What a control, picture, canvas, frame or drawing shows.
+fn pt_shows(h: [i64], b: [i64], x: [La], box: i64) -> i64 {
+    let n = b[box + BX_NODE]
+    if n == 0 or not dm_iselement(h, n) { return 0 }
+    let name = la_tagname(h, n)
+    if name == "svg" { return sv_sign(h, n, 0) }
+    let mut r = pf_state(h, n) + bv_look(h, n)
+    if name == "select" { r = r * 31 + pf_picked(h, n) + la_scrolly(b, x, box) }
+    return r & 1125899906842623
+}
+
 // The box's own items: background and borders, content, marker.
 fn pt_self(h: [i64], y: [i64], b: [i64], x: [La], p: [Pt], box: i64, o: [i64], flags: i64) {
     let s = b[box + BX_STYLE]
@@ -158,13 +204,13 @@ fn pt_self(h: [i64], y: [i64], b: [i64], x: [La], p: [Pt], box: i64, o: [i64], f
     let hh = b[box + BX_H]
     let r = pt_reach(y, s)
     if box != p[0].v[4] and pt_decorated(y, b, box) {
-        pt_item(p[0].it, PI_BOX, box, o[0], o[1], o[0] - r, o[1] - r, o[0] + w + r, o[1] + hh + r, flags, s * 31 + w * 7 + hh)
+        pt_item(p[0].it, PI_BOX, box, o[0], o[1], o[0] - r, o[1] - r, o[0] + w + r, o[1] + hh + r, flags, s * 31 + w * 7 + hh + pt_look(y, b, box, s))
     }
     if pt_replaced(h, y, b, box) {
-        pt_item(p[0].it, PI_CONTENT, box, o[0], o[1], o[0] - 512, o[1] - 512, o[0] + w + 512, o[1] + hh + 512, flags, pf_state(h, b[box + BX_NODE]) * 31 + s)
+        pt_item(p[0].it, PI_CONTENT, box, o[0], o[1], o[0] - 512, o[1] - 512, o[0] + w + 512, o[1] + hh + 512, flags, pt_shows(h, b, x, box) * 31 + s)
     }
     if b[box + BX_MARKLEN] > 0 {
-        pt_item(p[0].it, PI_MARKER, box, o[0], o[1], o[0] - 16384, o[1], o[0] + w, o[1] + max(hh, 4096), flags, b[box + BX_MARK] * 31 + s)
+        pt_item(p[0].it, PI_MARKER, box, o[0], o[1], o[0] - 16384, o[1], o[0] + w, o[1] + max(hh, 4096), flags, b[box + BX_MARK] * 31 + s + pt_look(y, b, box, s))
     }
 }
 
@@ -196,14 +242,63 @@ fn pt_seal(it: [i64], at: i64) {
     if it[at] == PI_GROUP {
         let mut i = at + PT_ITEM
         while i < len(it) - PT_ITEM {
+            // of a group inside where it ends up, of a clip no more than the clip
+            let k = if it[i] == PI_GROUP { it[i + 9] - PT_ITEM } else { i }
             if it[i] != PI_END {
-                it[at + 4] = min(it[at + 4], it[i + 4])
-                it[at + 5] = min(it[at + 5], it[i + 5])
-                it[at + 6] = max(it[at + 6], it[i + 6])
-                it[at + 7] = max(it[at + 7], it[i + 7])
+                it[at + 4] = min(it[at + 4], it[k + 4])
+                it[at + 5] = min(it[at + 5], it[k + 5])
+                it[at + 6] = max(it[at + 6], it[k + 6])
+                it[at + 7] = max(it[at + 7], it[k + 7])
             }
-            i = i + PT_ITEM
+            i = if it[i] == PI_GROUP or it[i] == PI_CLIP { it[i + 9] } else { i + PT_ITEM }
         }
+    }
+}
+
+fn pt_groupflags(y: [i64], b: [i64], box: i64, s: i64) -> i64 {
+    let turned = la_hastransform(y, s)
+    let mut r = y[s + SP_opacity] + y[s + SP_filter] * 31 + y[s + SP_clip_path] * 961 + y[s + SP_mask] * 29791 + y[s + SP_mix_blend_mode] * 923521 + y[s + SP_backdrop_filter] * 1013
+    if y[s + SP_mask] != 0 { r = r + PT_CAME[0] }
+    if turned {
+        let m: [f64] = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]
+        la_matrix(y, s, b[box + BX_W], b[box + BX_H], m)
+        let mut i = 0
+        while i < 6 { r = ((r * 31) & 35184372088831) + (pa_floor(max(-100000000.0, min(100000000.0, m[i])) * 4096.0) & 1099511627775)  i = i + 1 }
+    }
+    return ((r & 35184372088831) << 8) | (if turned or y[s + SP_filter] != 0 { PF_APART } else { 0 }) | (if y[s + SP_backdrop_filter] != 0 { PF_BACK } else { 0 })
+}
+// Writes into the end of a group where the things in it show.
+fn pt_reached(y: [i64], b: [i64], it: [i64], at: i64) {
+    let e = it[at + 9] - PT_ITEM
+    let box = it[at + 1]
+    let s = b[box + BX_STYLE]
+    let more = if y[s + SP_filter] == 0 { 0 } else { pt_spread(y, y[s + SP_filter], 1.0) * 64 }
+    let x0 = it[at + 4] - more
+    let y0 = it[at + 5] - more
+    let x1 = it[at + 6] + more
+    let y1 = it[at + 7] + more
+    it[e + 4] = x0
+    it[e + 5] = y0
+    it[e + 6] = x1
+    it[e + 7] = y1
+    if not la_hastransform(y, s) { return }
+    let m: [f64] = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]
+    la_matrix(y, s, b[box + BX_W], b[box + BX_H], m)
+    let cx = (it[at + 2] + la_len(y, y[s + SP_transform_origin_x], b[box + BX_W], b[box + BX_W] / 2)) as f64
+    let cy = (it[at + 3] + la_len(y, y[s + SP_transform_origin_y], b[box + BX_H], b[box + BX_H] / 2)) as f64
+    let xs: [f64] = [x0 as f64, x1 as f64, x0 as f64, x1 as f64]
+    let ys: [f64] = [y0 as f64, y0 as f64, y1 as f64, y1 as f64]
+    let mut i = 0
+    while i < 4 {
+        let px = m[0] * (xs[i] - cx) + m[2] * (ys[i] - cy) + cx + m[4]
+        let py = m[1] * (xs[i] - cx) + m[3] * (ys[i] - cy) + cy + m[5]
+        let ix = pa_floor(max(-2000000000.0, min(2000000000.0, px)))
+        let iy = pa_floor(max(-2000000000.0, min(2000000000.0, py)))
+        it[e + 4] = if i == 0 { ix } else { min(it[e + 4], ix) }
+        it[e + 5] = if i == 0 { iy } else { min(it[e + 5], iy) }
+        it[e + 6] = if i == 0 { ix + 1 } else { max(it[e + 6], ix + 1) }
+        it[e + 7] = if i == 0 { iy + 1 } else { max(it[e + 7], iy + 1) }
+        i = i + 1
     }
 }
 
@@ -229,9 +324,9 @@ fn pt_unit(h: [i64], y: [i64], b: [i64], x: [La], p: [Pt], box: i64, flags0: i64
         pt_atoms(h, y, b, x, p, box, flags, depth + 1)
         return
     }
-    let group = if pt_grouped(y, s) and box != b[LA_ROOT] { pt_open(y, b, p, box, o, flags, PI_GROUP) } else { -1 }
+    let group = if pt_grouped(y, s) and box != b[LA_ROOT] { pt_open(y, b, p, box, o, flags | pt_groupflags(y, b, box, s), PI_GROUP) } else { -1 }
     pt_self(h, y, b, x, p, box, o, flags)
-    let clip = if pt_clips(y, b, box) { pt_open(y, b, p, box, o, flags, PI_CLIP) } else { -1 }
+    let clip = if pt_clips(y, b, box) { pt_open(y, b, p, box, o, flags | (s << 8), PI_CLIP) } else { -1 }
     let layers: [i64] = []
     let real = box == b[LA_ROOT] or la_stacking(y, b, box)
     if real { pt_collect(y, b, box, layers, 0) }
@@ -262,7 +357,7 @@ fn pt_unit(h: [i64], y: [i64], b: [i64], x: [La], p: [Pt], box: i64, flags0: i64
         pt_item(p[0].it, PI_BARS, box, o[0], o[1], o[0], o[1], o[0] + b[box + BX_W], o[1] + b[box + BX_H], flags, b[box + BX_SCW] * 31 + b[box + BX_SCH] + la_scrolly(b, x, box) * 7 + la_scrollx(b, x, box) * 13)
     }
     pt_outline(y, b, p, box, o, flags)
-    if group >= 0 { pt_close(p, group) }
+    if group >= 0 { pt_close(p, group)  pt_reached(y, b, p[0].it, group) }
 }
 
 // Is a child stacked above its normal place (painted by the stacking context)?
@@ -402,7 +497,7 @@ fn pt_lines(h: [i64], y: [i64], b: [i64], x: [La], p: [Pt], box: i64, flags: i64
                 let x0 = ox + b[r + BX_X]
                 let y0 = oy + b[r + BX_Y]
                 let m = pt_reach(y, s)
-                pt_item(p[0].it, PI_INLINE, r, x0, y0, x0 - m, y0 - m, x0 + b[r + BX_W] + m, y0 + b[r + BX_H] + m, flags, s * 31 + b[r + BX_W])
+                pt_item(p[0].it, PI_INLINE, r, x0, y0, x0 - m, y0 - m, x0 + b[r + BX_W] + m, y0 + b[r + BX_H] + m, flags, s * 31 + b[r + BX_W] + pt_look(y, b, r, s))
             }
             i = i + 1
         }
@@ -414,7 +509,7 @@ fn pt_lines(h: [i64], y: [i64], b: [i64], x: [La], p: [Pt], box: i64, flags: i64
                     let x0 = ox + b[q + BX_X]
                     let y0 = oy + b[q + BX_Y]
                     let m = b[q + BX_SIZE] * 3 / 4 + (if y[s + SP_text_shadow] != 0 { 2048 } else { 0 })
-                    pt_item(p[0].it, PI_TEXT, q, x0, y0, x0 - m, y0 - m, x0 + b[q + BX_W] + m, y0 + b[q + BX_H] + m, flags, pt_sig(b, q) * 31 + s)
+                    pt_item(p[0].it, PI_TEXT, q, x0, y0, x0 - m, y0 - m, x0 + b[q + BX_W] + m, y0 + b[q + BX_H] + m, flags, (pt_sig(b, q) * 31 + b[q + BX_FONT]) * 31 + s + pt_lined(y, b, q))
                 }
             }
             q = b[q + BX_NEXT]
@@ -509,16 +604,43 @@ fn pt_build(h: [i64], w: [[i64]], y: [i64], b: [i64], x: [La], p: [Pt], doc: i64
 
 // --- what changed ----------------------------------------------------------------
 
-fn pt_grow(out: [i64], it: [i64], i: i64) {
-    if it[i] == PI_END { return }
-    if len(out) == 0 {
-        push(out, it[i + 4])  push(out, it[i + 5])  push(out, it[i + 6])  push(out, it[i + 7])
+let PT_RECTS = 6        // most rectangles pt_dirty tells
+
+// Adds a rectangle to those in out; when there are many, to the one it fits best.
+fn pt_grow(out: [i64], x0: i64, y0: i64, x1: i64, y1: i64, fixed: i64) {
+    if x1 <= x0 or y1 <= y0 { return }
+    let mut best = -1
+    let mut least = 0.0
+    let mut i = 0
+    while i < len(out) {
+        if out[i + 4] == fixed {
+            let was = ((out[i + 2] - out[i]) as f64) * ((out[i + 3] - out[i + 1]) as f64)
+            let all = ((max(out[i + 2], x1) - min(out[i], x0)) as f64) * ((max(out[i + 3], y1) - min(out[i + 1], y0)) as f64)
+            let more = all - was - ((x1 - x0) as f64) * ((y1 - y0) as f64)
+            if best < 0 or more < least { best = i  least = more }
+        }
+        i = i + 5
+    }
+    // 80 x 80 px too many are cheaper than another round
+    if best < 0 or (least > 26214400.0 and len(out) < PT_RECTS * 5) {
+        push(out, x0)  push(out, y0)  push(out, x1)  push(out, y1)  push(out, fixed)
         return
     }
-    out[0] = min(out[0], it[i + 4])
-    out[1] = min(out[1], it[i + 5])
-    out[2] = max(out[2], it[i + 6])
-    out[3] = max(out[3], it[i + 7])
+    out[best] = min(out[best], x0)
+    out[best + 1] = min(out[best + 1], y0)
+    out[best + 2] = max(out[best + 2], x1)
+    out[best + 3] = max(out[best + 3], y1)
+}
+// Going through a list from the start: at[0], at[1]: the outermost group around the item that shows its
+// things elsewhere, and the item after it.
+fn pt_step(it: [i64], i: i64, at: [i64]) {
+    if i >= at[1] and it[i] == PI_GROUP and (it[i + 8] & PF_APART) != 0 { at[0] = i  at[1] = it[i + 9] }
+}
+fn pt_hurt(it: [i64], i: i64, at: [i64], out: [i64]) {
+    pt_step(it, i, at)
+    if it[i] == PI_END { return }
+    let k = if i < at[1] { at[1] - PT_ITEM } elif it[i] == PI_GROUP { it[i + 9] - PT_ITEM } else { i }
+    pt_grow(out, it[k + 4], it[k + 5], it[k + 6], it[k + 7], it[i + 8] & PF_FIXED)
 }
 fn pt_same(a: [i64], i: i64, b: [i64], j: i64) -> bool {
     if a[i] != b[j] { return false }
@@ -530,23 +652,82 @@ fn pt_same(a: [i64], i: i64, b: [i64], j: i64) -> bool {
     }
     return true
 }
-// out: x, y, w, h in the page of everything that differs from the build before.
-fn pt_dirty(p: [Pt], out: [i64]) {
-    let a = p[0].old
-    let b = p[0].it
+fn pt_dirty(p: [Pt], out: [i64]) { pt_differ(p[0].old, p[0].it, out) }
+fn pt_differ(a: [i64], b: [i64], out: [i64]) {
     let na = len(a)
     let nb = len(b)
-    let mut from = 0
-    while from < na and from < nb and pt_same(a, from, b, from) { from = from + PT_ITEM }
-    let mut back = 0
-    while back < na - from and back < nb - from and pt_same(a, na - PT_ITEM - back, b, nb - PT_ITEM - back) { back = back + PT_ITEM }
-    let r: [i64] = []
-    let mut i = from
-    while i < na - back { pt_grow(r, a, i)  i = i + PT_ITEM }
-    i = from
-    while i < nb - back { pt_grow(r, b, i)  i = i + PT_ITEM }
-    if len(r) == 0 { return }
-    push(out, r[0])  push(out, r[1])  push(out, r[2] - r[0])  push(out, r[3] - r[1])
+    let ga: [i64] = [0, 0]
+    let gb: [i64] = [0, 0]
+    let mut i = 0
+    let mut j = 0
+    while i < na and j < nb {
+        if pt_same(a, i, b, j) {
+            pt_step(a, i, ga)
+            pt_step(b, j, gb)
+            i = i + PT_ITEM
+            j = j + PT_ITEM
+            continue
+        }
+        // what is the least that was taken out, put in or changed here?
+        let mut da = 0
+        let mut db = 0
+        let mut k = PT_ITEM
+        while k <= 3000 {
+            if i + k < na and j + k < nb { if pt_twice(a, i + k, b, j + k) { da = k  db = k  break } }
+            if j + k < nb { if pt_twice(a, i, b, j + k) { db = k  break } }
+            if i + k < na { if pt_twice(a, i + k, b, j) { da = k  break } }
+            k = k + PT_ITEM
+        }
+        if da == 0 and db == 0 { da = min(na - i, PT_ITEM * 50)  db = min(nb - j, PT_ITEM * 50) }
+        k = i + da
+        while i < k { pt_hurt(a, i, ga, out)  i = i + PT_ITEM }
+        k = j + db
+        while j < k { pt_hurt(b, j, gb, out)  j = j + PT_ITEM }
+    }
+    while i < na { pt_hurt(a, i, ga, out)  i = i + PT_ITEM }
+    while j < nb { pt_hurt(b, j, gb, out)  j = j + PT_ITEM }
+    // what looks through to changed things changes as well
+    if len(out) == 0 { return }
+    j = 0
+    while j < nb {
+        if b[j] == PI_GROUP and (b[j + 8] & PF_BACK) != 0 {
+            let k = b[j + 9] - PT_ITEM
+            i = 0
+            while i < len(out) {
+                if (b[j + 8] & PF_FIXED) != out[i + 4] or (b[k + 4] < out[i + 2] and b[k + 6] > out[i] and b[k + 5] < out[i + 3] and b[k + 7] > out[i + 1]) {
+                    pt_grow(out, b[k + 4], b[k + 5], b[k + 6], b[k + 7], b[j + 8] & PF_FIXED)
+                    break
+                }
+                i = i + 5
+            }
+        }
+        j = j + PT_ITEM
+    }
+}
+// two items in a row are the same: not by chance
+fn pt_twice(a: [i64], i: i64, b: [i64], j: i64) -> bool {
+    if a[i] == PI_END or not pt_same(a, i, b, j) { return false }
+    if i + PT_ITEM >= len(a) or j + PT_ITEM >= len(b) { return true }
+    return pt_same(a, i + PT_ITEM, b, j + PT_ITEM)
+}
+// What looks different because the selection was old (node, place, node, place) before.
+fn pt_seldirty(h: [i64], b: [i64], p: [Pt], old: [i64], out: [i64]) {
+    let was: map<i64, i64> = {}
+    let is: map<i64, i64> = {}
+    pt_between(h, old[0], old[2], was)
+    pt_between(h, p[0].sel[0], p[0].sel[2], is)
+    pt_selhurt(b, p[0].it, was, is, [old[0], old[2], p[0].sel[0], p[0].sel[2]], out)
+}
+fn pt_selhurt(b: [i64], it: [i64], was: map<i64, i64>, is: map<i64, i64>, ends: [i64], out: [i64]) {
+    let at: [i64] = [0, 0]
+    let mut i = 0
+    while i < len(it) {
+        if it[i] == PI_TEXT or it[i] == PI_CONTENT {
+            let n = b[it[i + 1] + BX_NODE]
+            if contains(was, n) != contains(is, n) or (n != 0 and (n == ends[0] or n == ends[1] or n == ends[2] or n == ends[3])) { pt_hurt(it, i, at, out) } else { pt_step(it, i, at) }
+        } else { pt_step(it, i, at) }
+        i = i + PT_ITEM
+    }
 }
 fn pt_fixed(p: [Pt], out: [i64]) {
     let it = p[0].it

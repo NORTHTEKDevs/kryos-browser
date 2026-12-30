@@ -1,0 +1,2734 @@
+// <canvas> and the 2D context. Pixels are lists of the world (premultiplied
+// 0xAARRGGBB), everything else of a context lives in script memory:
+//   context object: 6 its canvas, 7 state block, 8 saved states, 9 path, 10 slot,
+//                   11 width, 12 height, 13 flags
+// The state block and paths are list blocks; numbers in them are script numbers.
+// Paths are kept in canvas pixels (browsers move each point as it is added).
+use std::bits::{f64_to_bits, f64_from_bits}
+use js
+use jsk
+use jval
+use jrun
+use jprop
+use jworld
+use jtyped
+use jtbuffer
+use dom
+use bnode
+use btab
+use bweb
+use bload
+use bwin
+use bevent
+use jbase
+use jgen
+use bhtml
+use bbytes
+use bmatrix
+use bpage
+use style
+use cstab
+use cssheet
+use cstok
+use csprop
+use url
+use path
+use pict
+use imgenc
+use svg
+use svgfile
+use bctext
+use bview
+
+let WCG = 63            // the list of the world with the canvas bookkeeping
+let CG_WORDS = 17
+let CG_SEEN = 16        // number * 8: how often its pixels changed (cg_touched)
+let CG_CANVAS = 6
+let CG_STATE = 7
+let CG_STACK = 8
+let CG_PATH = 9
+let CG_SLOT = 10        // lists of the world: slot pixels, +1 clip mask, +2 saved masks
+let CG_W = 11
+let CG_H = 12
+let CG_FLAGS = 13       // 1 not origin clean, 2 opaque, 4 reads often
+
+// the state block
+let ST_M = 0            // 6 numbers
+let ST_FILL = 6         // a number: colour 0xAARRGGBB; an object: gradient or pattern
+let ST_STROKE = 7
+let ST_LW = 8
+let ST_CAP = 9
+let ST_JOIN = 10
+let ST_MITER = 11
+let ST_DASHOFF = 12
+let ST_DASH = 13
+let ST_ALPHA = 14
+let ST_OP = 15
+let ST_SHX = 16
+let ST_SHY = 17
+let ST_SHBLUR = 18
+let ST_SHCOLOR = 19
+let ST_FILTER = 20      // text
+let ST_SMOOTH = 21
+let ST_QUALITY = 22     // text
+let ST_FONT = 23        // text as read back
+let ST_ALIGN = 24
+let ST_BASELINE = 25
+let ST_DIRECTION = 26
+let ST_LETTER = 27      // px
+let ST_WORD = 28        // px
+let ST_KERNING = 29
+let ST_STRETCH = 30
+let ST_CAPSV = 31
+let ST_RENDERING = 32
+let ST_LANG = 33
+let ST_LETTERTEXT = 34
+let ST_WORDTEXT = 35
+let ST_CLIP = 36        // 4 numbers: x0 y0 x1 y1
+let ST_SNAP = 40        // 1: the mask from before this level is saved
+let ST_SIZE = 41        // font size in px
+let ST_WEIGHT = 42
+let ST_ITALIC = 43
+let ST_FAMILY = 44      // text: families, comma separated
+let ST_COUNT = 45
+
+// ---------------------------------------------------------------- numbers, state
+
+fn cg_num(v: i64) -> f64 { return j_f64(v) }
+fn cg_int(v: i64) -> i64 { return j_toint(v) }
+fn cg_fin(x: f64) -> bool { return x - x == 0.0 }
+fn cg_st(h: [i64], c: i64) -> i64 { return (h[c + CG_STATE] >> 3) + 2 }
+fn cg_getf(h: [i64], c: i64, i: i64) -> f64 { return j_f64(h[cg_st(h, c) + i]) }
+fn cg_setf(h: [i64], c: i64, i: i64, v: f64) { h[cg_st(h, c) + i] = j_num(v) }
+fn cg_geti(h: [i64], c: i64, i: i64) -> i64 { return j_toint(h[cg_st(h, c) + i]) }
+fn cg_seti(h: [i64], c: i64, i: i64, v: i64) { h[cg_st(h, c) + i] = j_int(v) }
+fn cg_matrix(h: [i64], c: i64) -> [f64] {
+    let s = cg_st(h, c)
+    return [j_f64(h[s]), j_f64(h[s + 1]), j_f64(h[s + 2]), j_f64(h[s + 3]), j_f64(h[s + 4]), j_f64(h[s + 5])]
+}
+fn cg_setmatrix(h: [i64], c: i64, m: [f64]) {
+    let s = cg_st(h, c)
+    let mut i = 0
+    while i < 6 { h[s + i] = j_num(m[i])  i = i + 1 }
+}
+fn cg_argb_int(v: i64) -> i64 { return j_f64(v) as i64 }
+
+// ---------------------------------------------------------------- canvas, context
+
+fn cg_iscanvas(h: [i64], v: i64) -> bool { return bx_is(h, v, IF_HTMLCanvasElement, IT_HTMLCanvasElement) }
+fn cg_isoff(h: [i64], v: i64) -> bool { return bx_is(h, v, IF_OffscreenCanvas, IT_OffscreenCanvas) }
+// the size a <canvas> element asks for
+fn cg_dim(h: [i64], e: i64, name: i64, missing: i64) -> i64 {
+    let a = dm_attr(h, e, name)
+    if a == 0 { return missing }
+    let v = bx_parseint(h, a)
+    if v == BX_NONE or v < 0 or v > 2147483647 { return missing }
+    return v
+}
+fn cg_room(wide: i64, high: i64) -> bool { return wide > 0 and high > 0 and wide <= 32767 and high <= 32767 and wide * high <= 16777216 }
+fn cg_fill(l: [i64], n: i64, v: i64) {
+    while len(l) > n { pop(l) }
+    let k = len(l)
+    let mut i = 0
+    while i < k { l[i] = v  i = i + 1 }
+    while i < n { push(l, v)  i = i + 1 }
+}
+// The first of three new lists of the world, or of three given back.
+fn cg_newslot(w: World) -> i64 {
+    while len(w) < 64 { push(w, []) }
+    if len(w[WCG]) == 0 { push(w[WCG], 0) }
+    if len(w[WCG]) > 1 { return pop(w[WCG]) }
+    let at = len(w)
+    push(w, [])
+    push(w, [])
+    push(w, [])
+    return at
+}
+fn cg_freeslot(w: World, slot: i64) {
+    w[slot] = []
+    w[slot + 1] = []
+    w[slot + 2] = []
+    push(w[WCG], slot)
+}
+// Pixels of all canvases together; more than this stays empty.
+fn cg_resize(h: [i64], w: World, c: i64, wide: i64, high: i64) {
+    let slot = cg_int(h[c + CG_SLOT])
+    let old = len(w[slot])
+    let opaque = (cg_int(h[c + CG_FLAGS]) & 2) != 0
+    let mut n = if cg_room(wide, high) { wide * high } else { 0 }
+    if w[WCG][0] - old + n > 67108864 { n = 0 }
+    w[WCG][0] = w[WCG][0] - old + n
+    w[slot] = pc_zeros(n)
+    if opaque { cg_fill(w[slot], n, 4278190080) }
+    w[slot + 1] = []
+    w[slot + 2] = []
+    h[c + CG_W] = j_int(wide)
+    h[c + CG_H] = j_int(high)
+    cg_touched(h, c)
+}
+// everything back to how it starts
+fn cg_reset(h: [i64], w: World, c: i64, wide: i64, high: i64) {
+    cg_resize(h, w, c, wide, high)
+    let st = jl_new(h, ST_COUNT)
+    h[c + CG_STATE] = j_ref(st)
+    h[st + 1] = ST_COUNT * 8
+    let s = st + 2
+    let mut i = 0
+    while i < ST_COUNT { h[s + i] = j_int(0)  i = i + 1 }
+    h[s] = j_int(1)
+    h[s + 3] = j_int(1)
+    h[s + ST_FILL] = j_num(4278190080.0)
+    h[s + ST_STROKE] = j_num(4278190080.0)
+    h[s + ST_LW] = j_int(1)
+    h[s + ST_MITER] = j_int(10)
+    h[s + ST_ALPHA] = j_int(1)
+    h[s + ST_SMOOTH] = j_int(1)
+    h[s + ST_DASH] = 0
+    h[s + ST_FILTER] = js_text(h, "none")
+    h[s + ST_QUALITY] = js_text(h, "low")
+    h[s + ST_FONT] = js_text(h, "10px sans-serif")
+    h[s + ST_ALIGN] = js_text(h, "start")
+    h[s + ST_BASELINE] = js_text(h, "alphabetic")
+    h[s + ST_DIRECTION] = js_text(h, "inherit")
+    h[s + ST_KERNING] = js_text(h, "auto")
+    h[s + ST_STRETCH] = js_text(h, "normal")
+    h[s + ST_CAPSV] = js_text(h, "normal")
+    h[s + ST_RENDERING] = js_text(h, "auto")
+    h[s + ST_LANG] = js_text(h, "inherit")
+    h[s + ST_LETTERTEXT] = js_text(h, "0px")
+    h[s + ST_WORDTEXT] = js_text(h, "0px")
+    h[s + ST_CLIP + 2] = j_int(wide)
+    h[s + ST_CLIP + 3] = j_int(high)
+    h[s + ST_SIZE] = j_int(10)
+    h[s + ST_WEIGHT] = j_int(400)
+    h[s + ST_FAMILY] = js_text(h, "sans-serif")
+    h[c + CG_STACK] = j_ref(jl_new(h, 4))
+    h[c + CG_PATH] = j_ref(cg_newpath(h))
+    h[c + CG_FLAGS] = j_int(cg_int(h[c + CG_FLAGS]) & 6)
+}
+// A context for canvas object v (element or OffscreenCanvas) of this size.
+fn cg_context(h: [i64], w: World, v: i64, kind: i64, wide: i64, high: i64, flags: i64) -> i64 {
+    let c = bx_new(h, kind, CG_WORDS)
+    j_hold(h, c * 8 + 1)
+    h[c + CG_CANVAS] = v
+    h[c + CG_SLOT] = j_int(cg_newslot(w))
+    h[c + CG_FLAGS] = j_int(flags)
+    h[c + CG_W] = j_int(0)
+    h[c + CG_H] = j_int(0)
+    cg_reset(h, w, c, wide, high)
+    return c
+}
+// The context of a <canvas> element, 0 when it has none yet.
+fn cg_of(h: [i64], e: i64) -> i64 {
+    let v = bn_extra(h, e, EX_CANVAS)
+    return if v == 0 { 0 } else { v >> 3 }
+}
+// Its pixels are others now: the window needs a new picture.
+fn cg_touched(h: [i64], c: i64) {
+    h[c + CG_SEEN] = h[c + CG_SEEN] + 8
+    bl_put(h, PG_SHOWN, 8)
+}
+// width or height was set on a canvas with a context (bhtml calls this)
+fn cg_attr(h: [i64], w: World, e: i64) {
+    let c = cg_of(h, e)
+    if c == 0 or ((h[c + 1] >> 19) & 65535) != IF_CanvasRenderingContext2D { return }
+    cg_reset(h, w, c, cg_dim(h, e, h[K_width], 300), cg_dim(h, e, h[K_height], 150))
+}
+// For the painter: [list of the world, width, height] of a canvas element's
+// pixels; empty when nothing was ever drawn.
+fn cg_pixels(h: [i64], e: i64) -> [i64] {
+    let out: [i64] = []
+    let c = cg_of(h, e)
+    if c == 0 { return out }
+    push(out, cg_int(h[c + CG_SLOT]))
+    push(out, cg_int(h[c + CG_W]))
+    push(out, cg_int(h[c + CG_H]))
+    return out
+}
+
+// ---------------------------------------------------------------- paths
+// A path: list block [has point, x, y, start x, start y, commands ...]; a command
+// is its kind (0 move, 1 line, 2 quad, 3 cubic, 4 close) and its points.
+fn cg_newpath(h: [i64]) -> i64 {
+    let l = jl_new(h, 24)
+    let mut i = 0
+    while i < 5 { jl_push(h, l, j_int(0))  i = i + 1 }
+    return l
+}
+// adds values to the path held in word at of an object
+fn cg_add(h: [i64], at: i64, v: i64) {
+    let l = h[at] >> 3
+    if jl_len(h, l) > 600000 { return }
+    let q = jl_push(h, l, v)
+    if q != l { h[at] = j_ref(q) }
+}
+fn cg_point(h: [i64], at: i64, i: i64) -> f64 { return j_f64(h[(h[at] >> 3) + 2 + i]) }
+fn cg_setpoint(h: [i64], at: i64, i: i64, v: f64) { h[(h[at] >> 3) + 2 + i] = j_num(v) }
+fn cg_has(h: [i64], at: i64) -> bool { return h[(h[at] >> 3) + 2] == j_int(1) }
+fn cg_mark(h: [i64], at: i64, x: f64, y: f64) {
+    h[(h[at] >> 3) + 2] = j_int(1)
+    cg_setpoint(h, at, 1, x)
+    cg_setpoint(h, at, 2, y)
+}
+// device coordinates from here on
+fn cg_move(h: [i64], at: i64, x: f64, y: f64) {
+    cg_add(h, at, j_int(0))
+    cg_add(h, at, j_num(x))
+    cg_add(h, at, j_num(y))
+    cg_mark(h, at, x, y)
+    cg_setpoint(h, at, 3, x)
+    cg_setpoint(h, at, 4, y)
+}
+fn cg_line(h: [i64], at: i64, x: f64, y: f64) {
+    if not cg_has(h, at) { cg_move(h, at, x, y)  return }
+    cg_add(h, at, j_int(1))
+    cg_add(h, at, j_num(x))
+    cg_add(h, at, j_num(y))
+    cg_mark(h, at, x, y)
+}
+fn cg_quad(h: [i64], at: i64, a: f64, b: f64, x: f64, y: f64) {
+    if not cg_has(h, at) { cg_move(h, at, a, b) }
+    cg_add(h, at, j_int(2))
+    cg_add(h, at, j_num(a))
+    cg_add(h, at, j_num(b))
+    cg_add(h, at, j_num(x))
+    cg_add(h, at, j_num(y))
+    cg_mark(h, at, x, y)
+}
+fn cg_cubic(h: [i64], at: i64, a: f64, b: f64, c: f64, d: f64, x: f64, y: f64) {
+    if not cg_has(h, at) { cg_move(h, at, a, b) }
+    cg_add(h, at, j_int(3))
+    cg_add(h, at, j_num(a))
+    cg_add(h, at, j_num(b))
+    cg_add(h, at, j_num(c))
+    cg_add(h, at, j_num(d))
+    cg_add(h, at, j_num(x))
+    cg_add(h, at, j_num(y))
+    cg_mark(h, at, x, y)
+}
+fn cg_close(h: [i64], at: i64) {
+    if not cg_has(h, at) { return }
+    cg_add(h, at, j_int(4))
+    let x = cg_point(h, at, 3)
+    let y = cg_point(h, at, 4)
+    cg_mark(h, at, x, y)
+}
+fn cg_tx(m: [f64], x: f64, y: f64) -> f64 { return m[0] * x + m[2] * y + m[4] }
+fn cg_ty(m: [f64], x: f64, y: f64) -> f64 { return m[1] * x + m[3] * y + m[5] }
+// Appends a path of path.kry (user units) through m. join: its first move is a
+// line from where the path is.
+fn cg_append(h: [i64], at: i64, p: [f64], m: [f64], join: bool) {
+    let mut i = 0
+    let mut first = true
+    while i < len(p) {
+        let word = pa_word(p[i])
+        if word < 0 { i = i + 1  continue }
+        let kind = word % 8
+        let size = if kind == 2 { 5 } elif kind == 3 { 7 } else { 3 }
+        if i + size > len(p) { break }
+        if kind == 0 {
+            let x = cg_tx(m, p[i + 1], p[i + 2])
+            let y = cg_ty(m, p[i + 1], p[i + 2])
+            if first and join { cg_line(h, at, x, y) } else { cg_move(h, at, x, y) }
+        } elif kind == 1 { cg_line(h, at, cg_tx(m, p[i + 1], p[i + 2]), cg_ty(m, p[i + 1], p[i + 2])) }
+        elif kind == 2 { cg_quad(h, at, cg_tx(m, p[i + 1], p[i + 2]), cg_ty(m, p[i + 1], p[i + 2]), cg_tx(m, p[i + 3], p[i + 4]), cg_ty(m, p[i + 3], p[i + 4])) }
+        elif kind == 3 { cg_cubic(h, at, cg_tx(m, p[i + 1], p[i + 2]), cg_ty(m, p[i + 1], p[i + 2]), cg_tx(m, p[i + 3], p[i + 4]), cg_ty(m, p[i + 3], p[i + 4]), cg_tx(m, p[i + 5], p[i + 6]), cg_ty(m, p[i + 5], p[i + 6])) }
+        else { cg_close(h, at) }
+        first = false
+        i = i + size
+    }
+}
+// the path block l as a path of path.kry, through m
+fn cg_read(h: [i64], l: i64, m: [f64]) -> [f64] {
+    let out: [f64] = []
+    let n = jl_len(h, l)
+    let mut i = 5
+    while i < n {
+        let kind = cg_int(h[l + 2 + i])
+        let count = if kind == 2 { 2 } elif kind == 3 { 3 } elif kind == 4 { 0 } else { 1 }
+        if i + 1 + count * 2 > n { break }
+        let p: [f64] = []
+        let mut k = 0
+        while k < count {
+            let x = j_f64(h[l + 3 + i + k * 2])
+            let y = j_f64(h[l + 4 + i + k * 2])
+            push(p, cg_tx(m, x, y))
+            push(p, cg_ty(m, x, y))
+            k = k + 1
+        }
+        if kind == 0 { pa_move(out, p[0], p[1]) }
+        elif kind == 1 { pa_line(out, p[0], p[1]) }
+        elif kind == 2 { pa_quad(out, p[0], p[1], p[2], p[3]) }
+        elif kind == 3 { pa_cubic(out, p[0], p[1], p[2], p[3], p[4], p[5]) }
+        else { pa_close(out) }
+        i = i + 1 + count * 2
+    }
+    return out
+}
+// ---------------------------------------------------------------- the path methods
+// They work on a context (its current transform) or a Path2D (none).
+fn cg_target(h: [i64], this: i64) -> i64 {
+    let o = this >> 3
+    return if ((h[o + 1] >> 19) & 65535) == IF_Path2D { o + 6 } else { o + CG_PATH }
+}
+fn cg_ctm(h: [i64], this: i64) -> [f64] {
+    let o = this >> 3
+    if ((h[o + 1] >> 19) & 65535) == IF_Path2D { return pa_identity() }
+    return cg_matrix(h, o)
+}
+fn cg_args(h: [i64], at: i64, n: i64, count: i64, v: [f64]) -> bool {
+    let mut i = 0
+    let mut good = true
+    while i < count {
+        let x = if i < n { j_f64(h[at + i]) } else { 0.0 }
+        if not cg_fin(x) { good = false }
+        push(v, x)
+        i = i + 1
+    }
+    return good
+}
+//web CanvasPath.closePath
+//web Path2D.closePath
+fn b_cg_closePath(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    cg_close(h, cg_target(h, h[at - 5]))
+    return UNDEF
+}
+//web CanvasPath.moveTo #0
+//web CanvasPath.lineTo #1
+//web CanvasPath.quadraticCurveTo #2
+//web CanvasPath.bezierCurveTo #3
+//web CanvasPath.rect #4
+//web Path2D.moveTo #0
+//web Path2D.lineTo #1
+//web Path2D.quadraticCurveTo #2
+//web Path2D.bezierCurveTo #3
+//web Path2D.rect #4
+fn b_cg_to(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let k = bx_k(h, at)
+    let v: [f64] = []
+    if not cg_args(h, at, n, match k { 2 => 4, 3 => 6, 4 => 4, _ => 2, }, v) { return UNDEF }
+    let p = cg_target(h, h[at - 5])
+    let m = cg_ctm(h, h[at - 5])
+    if k == 0 { cg_move(h, p, cg_tx(m, v[0], v[1]), cg_ty(m, v[0], v[1])) }
+    elif k == 1 { cg_line(h, p, cg_tx(m, v[0], v[1]), cg_ty(m, v[0], v[1])) }
+    elif k == 2 {
+        if not cg_has(h, p) { cg_move(h, p, cg_tx(m, v[0], v[1]), cg_ty(m, v[0], v[1])) }
+        cg_quad(h, p, cg_tx(m, v[0], v[1]), cg_ty(m, v[0], v[1]), cg_tx(m, v[2], v[3]), cg_ty(m, v[2], v[3]))
+    } elif k == 3 {
+        if not cg_has(h, p) { cg_move(h, p, cg_tx(m, v[0], v[1]), cg_ty(m, v[0], v[1])) }
+        cg_cubic(h, p, cg_tx(m, v[0], v[1]), cg_ty(m, v[0], v[1]), cg_tx(m, v[2], v[3]), cg_ty(m, v[2], v[3]), cg_tx(m, v[4], v[5]), cg_ty(m, v[4], v[5]))
+    } else {
+        let x = v[0]
+        let y = v[1]
+        let ww = v[2]
+        let hh = v[3]
+        cg_move(h, p, cg_tx(m, x, y), cg_ty(m, x, y))
+        cg_line(h, p, cg_tx(m, x + ww, y), cg_ty(m, x + ww, y))
+        cg_line(h, p, cg_tx(m, x + ww, y + hh), cg_ty(m, x + ww, y + hh))
+        cg_line(h, p, cg_tx(m, x, y + hh), cg_ty(m, x, y + hh))
+        cg_close(h, p)
+        cg_move(h, p, cg_tx(m, x, y), cg_ty(m, x, y))
+    }
+    return UNDEF
+}
+//web CanvasPath.arc #0
+//web CanvasPath.ellipse #1
+//web Path2D.arc #0
+//web Path2D.ellipse #1
+fn b_cg_arc(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let k = bx_k(h, at)
+    let count = if k == 0 { 5 } else { 7 }
+    let v: [f64] = []
+    if not cg_args(h, at, n, count, v) { return UNDEF }
+    let ccw = n > count and h[at + count] == TRUE
+    let rx = v[2]
+    let ry = if k == 0 { v[2] } else { v[3] }
+    if rx < 0.0 or ry < 0.0 { return bx_error(h, at, "IndexSizeError", "The radius provided is negative.") }
+    let p = cg_target(h, h[at - 5])
+    let m = cg_ctm(h, h[at - 5])
+    let arc: [f64] = []
+    if k == 0 { pa_ellipse(arc, v[0], v[1], rx, ry, 0.0, v[3], v[4], ccw) }
+    else { pa_ellipse(arc, v[0], v[1], rx, ry, v[4], v[5], v[6], ccw) }
+    cg_append(h, p, arc, m, cg_has(h, p))
+    return UNDEF
+}
+//web CanvasPath.arcTo
+//web Path2D.arcTo
+fn b_cg_arcTo(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let v: [f64] = []
+    if not cg_args(h, at, n, 5, v) { return UNDEF }
+    let p = cg_target(h, h[at - 5])
+    let m = cg_ctm(h, h[at - 5])
+    if not cg_has(h, p) { cg_move(h, p, cg_tx(m, v[0], v[1]), cg_ty(m, v[0], v[1])) }
+    if v[4] < 0.0 { return bx_error(h, at, "IndexSizeError", "The radius provided is negative.") }
+    let inv = pa_invert(m)
+    let px = cg_point(h, p, 1)
+    let py = cg_point(h, p, 2)
+    let arc: [f64] = []
+    pa_move(arc, cg_tx(inv, px, py), cg_ty(inv, px, py))
+    pa_arc_to(arc, v[0], v[1], v[2], v[3], v[4])
+    cg_append(h, p, arc, m, true)
+    return UNDEF
+}
+// what is no object has no members
+fn cg_obj(v: i64) -> i64 { return if j_isobj(v) { v } else { UNDEF } }
+// one corner radius: a number or a point; gives false to stop
+fn cg_radius(h: [i64], w: World, at: i64, v: i64, out: [f64]) -> bool {
+    let mut x = 0.0
+    let mut y = 0.0
+    if j_isobj(v) {
+        let xv = bd_get(h, w, v, h[K_x])
+        let yv = bd_get(h, w, v, h[K_y])
+        x = if xv == UNDEF { 0.0 } else { jr_f64(h, w, xv) }
+        y = if yv == UNDEF { 0.0 } else { jr_f64(h, w, yv) }
+    } else { x = jr_f64(h, w, v)  y = x }
+    if not cg_fin(x) or not cg_fin(y) { return false }
+    if x < 0.0 or y < 0.0 { jr_range(h, "Radius value is negative.")  return false }
+    push(out, x)
+    push(out, y)
+    return true
+}
+//web CanvasPath.roundRect
+//web Path2D.roundRect
+fn b_cg_roundRect(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let v: [f64] = []
+    if not cg_args(h, at, n, 4, v) { return UNDEF }
+    let given = if n > 4 { h[at + 4] } else { UNDEF }
+    let list: [i64] = []
+    let mut many = false
+    if j_isobj(given) {
+        let f = jp_get(h, w, given, h[Y_iterator], given)
+        many = f != UNDEF and f != NULL
+    }
+    if many {
+        let l = bx_list(h, w, given) >> 3
+        let c = jl_len(h, l)
+        if c < 1 or c > 4 { return jr_range(h, "{c} radii provided. Between one and four radii are necessary.") }
+        let mut i = 0
+        while i < c { push(list, h[l + 2 + i])  i = i + 1 }
+    } else { push(list, if given == UNDEF { j_int(0) } else { given }) }
+    let r: [f64] = []
+    for one in list { if not cg_radius(h, w, at, one, r) { return UNDEF } }
+    let count = len(r) / 2
+    // 1: all; 2: tl/br, tr/bl; 3: tl, tr/bl, br; 4: tl tr br bl
+    let tl = 0
+    let tr = if count > 1 { 1 } else { 0 }
+    let br = if count > 2 { 2 } else { 0 }
+    let bl = if count > 3 { 3 } else { tr }
+    let mut x = v[0]
+    let mut y = v[1]
+    let mut ww = v[2]
+    let mut hh = v[3]
+    let mut rad: [f64] = [r[tl * 2], r[tl * 2 + 1], r[tr * 2], r[tr * 2 + 1], r[br * 2], r[br * 2 + 1], r[bl * 2], r[bl * 2 + 1]]
+    let flipx = ww < 0.0
+    let flipy = hh < 0.0
+    if flipx { x = x + ww  ww = 0.0 - ww  rad = [rad[2], rad[3], rad[0], rad[1], rad[6], rad[7], rad[4], rad[5]] }
+    if flipy { y = y + hh  hh = 0.0 - hh  rad = [rad[6], rad[7], rad[4], rad[5], rad[2], rad[3], rad[0], rad[1]] }
+    let p = cg_target(h, h[at - 5])
+    let m = cg_ctm(h, h[at - 5])
+    let box: [f64] = []
+    pa_round_rect(box, x, y, ww, hh, rad)
+    cg_append(h, p, box, m, false)
+    cg_move(h, p, cg_tx(m, v[0], v[1]), cg_ty(m, v[0], v[1]))
+    return UNDEF
+}
+//web new Path2D
+fn b_cg_newPath(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let o = bx_made(h, w, at, IF_Path2D, 8)
+    j_hold(h, o * 8 + 1)
+    h[o + 6] = j_ref(cg_newpath(h))
+    if n > 0 and h[at] != UNDEF {
+        let v = h[at]
+        if bx_is(h, v, IF_Path2D, IT_Path2D) {
+            let from = cg_read(h, h[(v >> 3) + 6] >> 3, pa_identity())
+            cg_append(h, o + 6, from, pa_identity(), false)
+        } else {
+            let p: [f64] = []
+            sv_d(sv_cps(h, jr_str(h, w, v), 1000000), p)
+            cg_append(h, o + 6, p, pa_identity(), false)
+        }
+    }
+    return o * 8 + 1
+}
+// a DOMMatrix2DInit argument as 6 numbers; empty when it threw or is not finite
+fn cg_init(h: [i64], w: World, d: i64) -> [f64] {
+    let m = mx_identity()
+    let out: [f64] = []
+    if mx_init(h, w, d, m) < 0 { return out }
+    for i in [0, 1, 4, 5, 12, 13] { if not cg_fin(m[i]) { return out }  push(out, m[i]) }
+    return out
+}
+//web Path2D.addPath
+fn b_cg_addPath(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let v = h[at]
+    let m = cg_init(h, w, if n > 1 { h[at + 1] } else { UNDEF })
+    if len(m) != 6 { return UNDEF }
+    let o = h[at - 5] >> 3
+    let from = cg_read(h, h[(v >> 3) + 6] >> 3, pa_identity())
+    cg_append(h, o + 6, from, m, false)
+    return UNDEF
+}
+//web CanvasDrawPath.beginPath
+fn b_cg_beginPath(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let c = h[at - 5] >> 3
+    h[c + CG_PATH] = j_ref(cg_newpath(h))
+    return UNDEF
+}
+
+// ---------------------------------------------------------------- transforms
+
+fn cg_apply(h: [i64], c: i64, step: [f64]) {
+    for x in step { if not cg_fin(x) { return } }
+    cg_setmatrix(h, c, pa_mul(cg_matrix(h, c), step))
+}
+//web CanvasTransform.scale #0
+//web CanvasTransform.rotate #1
+//web CanvasTransform.translate #2
+//web CanvasTransform.transform #3
+fn b_cg_transform(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let k = bx_k(h, at)
+    let c = h[at - 5] >> 3
+    let v: [f64] = []
+    if not cg_args(h, at, n, match k { 1 => 1, 3 => 6, _ => 2, }, v) { return UNDEF }
+    let m = cg_matrix(h, c)
+    if k == 0 { cg_setmatrix(h, c, pa_scale(m, v[0], v[1])) }
+    elif k == 1 { cg_setmatrix(h, c, pa_rotate(m, v[0])) }
+    elif k == 2 { cg_setmatrix(h, c, pa_translate(m, v[0], v[1])) }
+    else { cg_apply(h, c, v) }
+    return UNDEF
+}
+//web CanvasTransform.setTransform
+fn b_cg_setTransform(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let c = h[at - 5] >> 3
+    if n > 1 {
+        if n < 6 { return bx_type(h, at, "Valid arities are: [0, 1, 6].") }
+        let v: [f64] = []
+        if cg_args(h, at, n, 6, v) { cg_setmatrix(h, c, v) }
+        return UNDEF
+    }
+    let v = if n > 0 { h[at] } else { UNDEF }
+    if v != UNDEF and v != NULL and not j_isobj(v) { return bx_type(h, at, "The provided value is not of type 'DOMMatrix2DInit'.") }
+    let m = cg_init(h, w, v)
+    if len(m) == 6 { cg_setmatrix(h, c, m) }
+    return UNDEF
+}
+//web CanvasTransform.resetTransform
+fn b_cg_resetTransform(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    cg_setmatrix(h, h[at - 5] >> 3, pa_identity())
+    return UNDEF
+}
+//web CanvasTransform.getTransform
+fn b_cg_getTransform(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let m = cg_matrix(h, h[at - 5] >> 3)
+    return mx_new(h, IF_DOMMatrix, mx_from2d(m[0], m[1], m[2], m[3], m[4], m[5]), true)
+}
+
+// ---------------------------------------------------------------- save, restore
+
+//web CanvasState.save
+fn b_cg_save(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let c = h[at - 5] >> 3
+    let stack = h[c + CG_STACK] >> 3
+    if jl_len(h, stack) >= 2000 { return UNDEF }
+    let copy = jl_new(h, ST_COUNT)
+    let st = cg_st(h, c)
+    let mut i = 0
+    while i < ST_COUNT { h[copy + 2 + i] = h[st + i]  i = i + 1 }
+    h[copy + 1] = ST_COUNT * 8
+    j_hold(h, j_ref(copy))
+    let q = jl_push(h, stack, j_ref(copy))
+    h[c + CG_STACK] = j_ref(q)
+    // nothing clipped at this level yet
+    h[st + ST_SNAP] = j_int(0)
+    return UNDEF
+}
+//web CanvasState.restore
+fn b_cg_restore(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let c = h[at - 5] >> 3
+    let stack = h[c + CG_STACK] >> 3
+    let count = jl_len(h, stack)
+    if count == 0 { return UNDEF }
+    if cg_geti(h, c, ST_SNAP) == 1 {
+        // the mask from before: it lies on top of the saved ones, its length last
+        let slot = cg_int(h[c + CG_SLOT])
+        if len(w[slot + 2]) > 0 {
+            let size = pop(w[slot + 2])
+            let from = len(w[slot + 2]) - size
+            let mask: [i64] = []
+            let mut i = 0
+            while i < size { push(mask, w[slot + 2][from + i])  i = i + 1 }
+            i = 0
+            while i < size { pop(w[slot + 2])  i = i + 1 }
+            w[slot + 1] = mask
+        }
+    }
+    h[c + CG_STATE] = h[stack + 2 + count - 1]
+    h[stack + 1] = (count - 1) * 8
+    return UNDEF
+}
+//web CanvasState.reset
+fn b_cg_reset(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let c = h[at - 5] >> 3
+    cg_reset(h, w, c, cg_int(h[c + CG_W]), cg_int(h[c + CG_H]))
+    return UNDEF
+}
+//web CanvasState.isContextLost
+fn b_cg_lost(h: [i64], w: World, at: i64, n: i64) -> i64 { return FALSE }
+//web CanvasSettings.getContextAttributes
+fn b_cg_attributes(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let c = h[at - 5] >> 3
+    let flags = cg_int(h[c + CG_FLAGS])
+    let o = jo_new(h, h[P_ObjectPrototype]) * 8 + 1
+    j_hold(h, o)
+    mx_set(h, w, o, "alpha", j_bool((flags & 2) == 0))
+    mx_set(h, w, o, "colorSpace", js_text(h, "srgb"))
+    mx_set(h, w, o, "colorType", js_text(h, "unorm8"))
+    mx_set(h, w, o, "desynchronized", FALSE)
+    mx_set(h, w, o, "toneMapping", UNDEF)
+    mx_set(h, w, o, "willReadFrequently", j_bool((flags & 4) != 0))
+    return o
+}
+
+// ---------------------------------------------------------------- colours
+
+fn cg_hexdigit(c: i64) -> i64 {
+    if c >= 48 and c <= 57 { return c - 48 }
+    let l = c | 32
+    if l >= 97 and l <= 102 { return l - 87 }
+    return -1
+}
+// A CSS colour as 0xAARRGGBB, -1 when it is none. current: what currentcolor is.
+fn cg_colour(h: [i64], w: World, s: i64, current: i64) -> i64 {
+    let n = js_len(h, s)
+    if n == 0 or n > 500 { return -1 }
+    let f = js_flat(h, s)
+    // hex colours, the common ones
+    if (n == 7 or n == 4 or n == 5 or n == 9) and js_get(h, f, 0) == 35 {
+        let mut v = 0
+        let mut i = 1
+        while i < n {
+            let d = cg_hexdigit(js_get(h, f, i))
+            if d < 0 { return -1 }
+            v = if n < 7 { (v << 8) | (d * 17) } else { (v << 4) | d }
+            i = i + 1
+        }
+        if n == 7 or n == 4 { return v | 4278190080 }
+        return ((v & 255) << 24) | (v >> 8)
+    }
+    let u: [i64] = []
+    let mut i = 0
+    let mut z = n
+    while i < z and js_get(h, f, i) <= 32 { i = i + 1 }
+    while z > i and js_get(h, f, z - 1) <= 32 { z = z - 1 }
+    let word: [i64] = []
+    while i < z { let c = js_get(h, f, i)  push(u, c)  push(word, if c >= 65 and c <= 90 { c + 32 } else { c })  i = i + 1 }
+    if len(word) == 12 and cg_iscurrent(word) { return current }
+    // the list is handed on as it is: a name of its own would copy all the styles
+    if len(w[WY]) == 0 { return -1 }
+    let t: [i64] = []
+    ct_tokens(h, u, t)
+    if len(t) == 0 or ct_next(t, 0, len(t)) != len(t) { return -1 }
+    let st: [i64] = []
+    let cx: [i64] = []
+    cr_scratch(w[WY], st, cx)
+    let v = pk_color(h, w[WY], cx, t, 0, len(t))
+    return if v < 0 { -1 } else { v & 4294967295 }
+}
+fn cg_iscurrent(u: [i64]) -> bool {
+    let name = "currentcolor"
+    let mut i = 0
+    while i < 12 { if u[i] != byte_at(name, i) { return false }  i = i + 1 }
+    return true
+}
+// the colour of the canvas element, what currentcolor means here
+fn cg_current(h: [i64], w: World, c: i64) -> i64 {
+    let v = h[c + CG_CANVAS]
+    if not cg_iscanvas(h, v) { return 4278190080 }
+    let e = v >> 3
+    if not dm_bit(h, e, DB_IN) { return 4278190080 }
+    bv_flush(h, w)
+    let s = h[e + DN_STYLE] >> 3
+    if s == 0 or len(w[WY]) <= s + SP_color { return 4278190080 }
+    return w[WY][s + SP_color] & 4294967295
+}
+fn cg_colourtext(h: [i64], c: i64) -> i64 {
+    let a = (c >> 24) & 255
+    let r = (c >> 16) & 255
+    let g = (c >> 8) & 255
+    let b = c & 255
+    if a == 255 {
+        let hex = "0123456789abcdef"
+        let mut s = "#"
+        for v in [r, g, b] { s = s + substr(hex, v >> 4, (v >> 4) + 1) + substr(hex, v & 15, (v & 15) + 1) }
+        return js_text(h, s)
+    }
+    // as few decimals as give the same byte back
+    let two = (a * 100 + 127) / 255
+    let text = if (two * 255 + 50) / 100 == a {
+        if two % 10 == 0 { "0.{two / 10}" } elif two < 10 { "0.0{two}" } else { "0.{two}" }
+    } else {
+        let t = (a * 1000 + 127) / 255
+        if t < 10 { "0.00{t}" } elif t < 100 { "0.0{t}" } else { "0.{t}" }
+    }
+    let alpha = if a == 0 { "0" } else { text }
+    return js_text(h, "rgba({r}, {g}, {b}, {alpha})")
+}
+fn cg_style(h: [i64], at: i64, i: i64) -> i64 {
+    let c = h[at - 5] >> 3
+    let v = h[cg_st(h, c) + i]
+    if j_isobj(v) { return v }
+    return cg_colourtext(h, j_f64(v) as i64)
+}
+fn cg_setstyle(h: [i64], w: World, at: i64, i: i64) {
+    let c = h[at - 5] >> 3
+    let v = h[at]
+    if j_isobj(v) and (bx_is(h, v, IF_CanvasGradient, IT_CanvasGradient) or bx_is(h, v, IF_CanvasPattern, IT_CanvasPattern)) {
+        h[cg_st(h, c) + i] = v
+        if bx_is(h, v, IF_CanvasPattern, IT_CanvasPattern) and h[(v >> 3) + 12] == TRUE { h[c + CG_FLAGS] = j_int(cg_int(h[c + CG_FLAGS]) | 1) }
+        return
+    }
+    if j_isobj(v) { return }
+    let text = jr_str(h, w, v)
+    j_hold(h, text)
+    // the element's style is only asked for when the word can be currentcolor
+    let current = if js_len(h, text) >= 12 { cg_current(h, w, c) } else { 4278190080 }
+    let col = cg_colour(h, w, text, current)
+    if col >= 0 { h[cg_st(h, c) + i] = j_num(col as f64) }
+}
+//web get CanvasFillStrokeStyles.fillStyle
+fn b_cg_fillStyle(h: [i64], w: World, at: i64, n: i64) -> i64 { return cg_style(h, at, ST_FILL) }
+//web set CanvasFillStrokeStyles.fillStyle
+fn b_cg_setFillStyle(h: [i64], w: World, at: i64, n: i64) -> i64 { cg_setstyle(h, w, at, ST_FILL)  return UNDEF }
+//web get CanvasFillStrokeStyles.strokeStyle
+fn b_cg_strokeStyle(h: [i64], w: World, at: i64, n: i64) -> i64 { return cg_style(h, at, ST_STROKE) }
+//web set CanvasFillStrokeStyles.strokeStyle
+fn b_cg_setStrokeStyle(h: [i64], w: World, at: i64, n: i64) -> i64 { cg_setstyle(h, w, at, ST_STROKE)  return UNDEF }
+
+// ---------------------------------------------------------------- simple attributes
+
+fn cg_word(h: [i64], v: i64, words: [str]) -> i64 {
+    let mut i = 0
+    while i < len(words) {
+        if js_len(h, v) == len(words[i]) {
+            let f = js_flat(h, v)
+            let mut j = 0
+            while j < len(words[i]) and js_get(h, f, j) == byte_at(words[i], j) { j = j + 1 }
+            if j == len(words[i]) { return i }
+        }
+        i = i + 1
+    }
+    return -1
+}
+fn cg_ops() -> [str] { return ["source-over", "source-in", "source-out", "source-atop", "destination-over", "destination-in", "destination-out", "destination-atop", "lighter", "copy", "xor", "multiply", "screen", "overlay", "darken", "lighten", "color-dodge", "color-burn", "hard-light", "soft-light", "difference", "exclusion", "hue", "saturation", "color", "luminosity", "clear"] }
+//web get CanvasPathDrawingStyles.lineWidth #8
+//web get CanvasPathDrawingStyles.miterLimit #11
+//web get CanvasPathDrawingStyles.lineDashOffset #12
+//web get CanvasCompositing.globalAlpha #14
+//web get CanvasShadowStyles.shadowOffsetX #16
+//web get CanvasShadowStyles.shadowOffsetY #17
+//web get CanvasShadowStyles.shadowBlur #18
+//web get CanvasFilters.filter #20
+//web get CanvasImageSmoothing.imageSmoothingQuality #22
+//web get CanvasTextDrawingStyles.font #23
+//web get CanvasTextDrawingStyles.textAlign #24
+//web get CanvasTextDrawingStyles.textBaseline #25
+//web get CanvasTextDrawingStyles.fontKerning #29
+//web get CanvasTextDrawingStyles.fontStretch #30
+//web get CanvasTextDrawingStyles.fontVariantCaps #31
+//web get CanvasTextDrawingStyles.textRendering #32
+//web get CanvasTextDrawingStyles.lang #33
+//web get CanvasTextDrawingStyles.letterSpacing #34
+//web get CanvasTextDrawingStyles.wordSpacing #35
+fn b_cg_get(h: [i64], w: World, at: i64, n: i64) -> i64 { return h[cg_st(h, h[at - 5] >> 3) + bx_k(h, at)] }
+//web get CanvasPathDrawingStyles.lineCap
+fn b_cg_lineCap(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let k = cg_geti(h, h[at - 5] >> 3, ST_CAP)
+    return js_text(h, if k == 1 { "round" } elif k == 2 { "square" } else { "butt" })
+}
+//web get CanvasPathDrawingStyles.lineJoin
+fn b_cg_lineJoin(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let k = cg_geti(h, h[at - 5] >> 3, ST_JOIN)
+    return js_text(h, if k == 1 { "round" } elif k == 2 { "bevel" } else { "miter" })
+}
+//web get CanvasCompositing.globalCompositeOperation
+fn b_cg_composite(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let k = cg_geti(h, h[at - 5] >> 3, ST_OP)
+    return js_text(h, cg_ops()[k])
+}
+//web get CanvasImageSmoothing.imageSmoothingEnabled
+fn b_cg_smoothing(h: [i64], w: World, at: i64, n: i64) -> i64 { return j_bool(cg_geti(h, h[at - 5] >> 3, ST_SMOOTH) == 1) }
+//web set CanvasImageSmoothing.imageSmoothingEnabled
+fn b_cg_setSmoothing(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    cg_seti(h, h[at - 5] >> 3, ST_SMOOTH, if jr_bool(h, h[at]) { 1 } else { 0 })
+    return UNDEF
+}
+//web get CanvasShadowStyles.shadowColor
+fn b_cg_shadowColor(h: [i64], w: World, at: i64, n: i64) -> i64 { return cg_colourtext(h, j_f64(h[cg_st(h, h[at - 5] >> 3) + ST_SHCOLOR]) as i64) }
+//web set CanvasShadowStyles.shadowColor
+fn b_cg_setShadowColor(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let c = h[at - 5] >> 3
+    let col = cg_colour(h, w, jr_str(h, w, h[at]), cg_current(h, w, c))
+    if col >= 0 { h[cg_st(h, c) + ST_SHCOLOR] = j_num(col as f64) }
+    return UNDEF
+}
+//web set CanvasPathDrawingStyles.lineWidth #8
+//web set CanvasPathDrawingStyles.miterLimit #11
+//web set CanvasPathDrawingStyles.lineDashOffset #12
+//web set CanvasCompositing.globalAlpha #14
+//web set CanvasShadowStyles.shadowOffsetX #16
+//web set CanvasShadowStyles.shadowOffsetY #17
+//web set CanvasShadowStyles.shadowBlur #18
+fn b_cg_setNumber(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let k = bx_k(h, at)
+    let c = h[at - 5] >> 3
+    let v = jr_f64(h, w, h[at])
+    if not cg_fin(v) { return UNDEF }
+    if (k == ST_LW or k == ST_MITER) and not (v > 0.0) { return UNDEF }
+    if k == ST_ALPHA and not (v >= 0.0 and v <= 1.0) { return UNDEF }
+    if k == ST_SHBLUR and not (v >= 0.0) { return UNDEF }
+    cg_setf(h, c, k, v)
+    return UNDEF
+}
+//web set CanvasPathDrawingStyles.lineCap #0
+//web set CanvasPathDrawingStyles.lineJoin #1
+//web set CanvasCompositing.globalCompositeOperation #2
+//web set CanvasTextDrawingStyles.textAlign #3
+//web set CanvasTextDrawingStyles.textBaseline #4
+//web set CanvasTextDrawingStyles.direction #5
+//web set CanvasImageSmoothing.imageSmoothingQuality #6
+//web set CanvasTextDrawingStyles.fontKerning #7
+//web set CanvasTextDrawingStyles.fontStretch #8
+//web set CanvasTextDrawingStyles.fontVariantCaps #9
+//web set CanvasTextDrawingStyles.textRendering #10
+fn b_cg_setWord(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let k = bx_k(h, at)
+    let c = h[at - 5] >> 3
+    // an unknown word of an enumeration arrives as 0 and is ignored
+    if h[at] == 0 { return UNDEF }
+    let v = jr_str(h, w, h[at])
+    j_hold(h, v)
+    let words: [str] = match k {
+        0 => ["butt", "round", "square"],
+        1 => ["miter", "round", "bevel"],
+        2 => cg_ops(),
+        3 => ["start", "end", "left", "right", "center"],
+        4 => ["top", "hanging", "middle", "alphabetic", "ideographic", "bottom"],
+        5 => ["ltr", "rtl", "inherit"],
+        6 => ["low", "medium", "high"],
+        7 => ["auto", "normal", "none"],
+        8 => ["ultra-condensed", "extra-condensed", "condensed", "semi-condensed", "normal", "semi-expanded", "expanded", "extra-expanded", "ultra-expanded"],
+        9 => ["normal", "small-caps", "all-small-caps", "petite-caps", "all-petite-caps", "unicase", "titling-caps"],
+        _ => ["auto", "optimizeSpeed", "optimizeLegibility", "geometricPrecision"],
+    }
+    let i = cg_word(h, v, words)
+    if i < 0 { return UNDEF }
+    if k == 0 { cg_seti(h, c, ST_CAP, i) }
+    elif k == 1 { cg_seti(h, c, ST_JOIN, i) }
+    elif k == 2 { cg_seti(h, c, ST_OP, i) }
+    else {
+        let slot = match k { 3 => ST_ALIGN, 4 => ST_BASELINE, 5 => ST_DIRECTION, 6 => ST_QUALITY, 7 => ST_KERNING, 8 => ST_STRETCH, 9 => ST_CAPSV, _ => ST_RENDERING, }
+        h[cg_st(h, c) + slot] = v
+    }
+    return UNDEF
+}
+//web get CanvasTextDrawingStyles.direction
+fn b_cg_direction(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let c = h[at - 5] >> 3
+    return js_text(h, if cg_rtl(h, c) { "rtl" } else { "ltr" })
+}
+fn cg_rtl(h: [i64], c: i64) -> bool {
+    let v = h[cg_st(h, c) + ST_DIRECTION]
+    let k = cg_word(h, v, ["ltr", "rtl", "inherit"])
+    if k != 2 { return k == 1 }
+    let e = h[c + CG_CANVAS]
+    if not cg_iscanvas(h, e) { return false }
+    let mut u = e >> 3
+    let mut steps = 0
+    while u != 0 and dm_iselement(h, u) and steps < 200 {
+        let a = dm_attr(h, u, h[K_dir])
+        if a != 0 {
+            let d = cg_word(h, a, ["ltr", "rtl"])
+            if d >= 0 { return d == 1 }
+        }
+        u = dm_parent(h, u)
+        steps = steps + 1
+    }
+    return false
+}
+//web set CanvasTextDrawingStyles.lang
+fn b_cg_setLang(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let c = h[at - 5] >> 3
+    let v = jr_str(h, w, h[at])
+    h[cg_st(h, c) + ST_LANG] = v
+    return UNDEF
+}
+//web set CanvasFilters.filter
+fn b_cg_setFilter(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let c = h[at - 5] >> 3
+    let v = jr_str(h, w, h[at])
+    j_hold(h, v)
+    let s = js_str(h, v)
+    if len(s) > 2000 { return UNDEF }
+    let out: [f64] = []
+    if not cg_filters(h, w, s, cg_getf(h, c, ST_SIZE), out) { return UNDEF }
+    h[cg_st(h, c) + ST_FILTER] = v
+    return UNDEF
+}
+//web set CanvasTextDrawingStyles.letterSpacing #0
+//web set CanvasTextDrawingStyles.wordSpacing #1
+fn b_cg_setSpacing(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let k = bx_k(h, at)
+    let c = h[at - 5] >> 3
+    let v = jr_str(h, w, h[at])
+    j_hold(h, v)
+    let s = to_lower(trim(js_str(h, v)))
+    let px: [f64] = []
+    if not cg_length(s, cg_getf(h, c, ST_SIZE), px) { return UNDEF }
+    cg_setf(h, c, if k == 0 { ST_LETTER } else { ST_WORD }, px[0])
+    h[cg_st(h, c) + (if k == 0 { ST_LETTERTEXT } else { ST_WORDTEXT })] = js_text(h, s)
+    return UNDEF
+}
+// "12px", "0.5em": px into out
+fn cg_length(s: str, em: f64, out: [f64]) -> bool {
+    let n = len(s)
+    let mut i = 0
+    while i < n {
+        let c = byte_at(s, i)
+        if (c >= 48 and c <= 57) or c == 46 or c == 45 or c == 43 { i = i + 1 }
+        elif c == 101 and i + 1 < n and byte_at(s, i + 1) >= 48 and byte_at(s, i + 1) <= 57 { i = i + 2 }
+        else { break }
+    }
+    if i == 0 { return false }
+    let v = pa_number(substr(s, 0, i))
+    if v != v { return false }
+    let unit = substr(s, i, n)
+    let k = if unit == "px" { 1.0 } elif unit == "em" { em } elif unit == "rem" { 16.0 } elif unit == "pt" { 4.0 / 3.0 } elif unit == "pc" { 16.0 } elif unit == "in" { 96.0 } elif unit == "cm" { 96.0 / 2.54 } elif unit == "mm" { 96.0 / 25.4 } elif unit == "q" { 96.0 / 101.6 } elif unit == "ex" { em * 0.5 } elif unit == "ch" { em * 0.5 } else { -1.0 }
+    if k < 0.0 and not (unit == "" and v == 0.0) { return false }
+    push(out, v * k)
+    return true
+}
+//web CanvasPathDrawingStyles.setLineDash
+fn b_cg_setLineDash(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let c = h[at - 5] >> 3
+    let l = h[at] >> 3
+    let count = jl_len(h, l)
+    if count > 1000 { return UNDEF }
+    let v: [f64] = []
+    let mut i = 0
+    while i < count {
+        let x = j_f64(h[l + 2 + i])
+        if not (x >= 0.0 and cg_fin(x)) { return UNDEF }
+        push(v, x)
+        i = i + 1
+    }
+    let total = if count % 2 == 1 { count * 2 } else { count }
+    let out = jl_new(h, total + 1)
+    i = 0
+    while i < total { jl_push(h, out, j_num(v[i % count]))  i = i + 1 }
+    h[cg_st(h, c) + ST_DASH] = j_ref(out)
+    return UNDEF
+}
+//web CanvasPathDrawingStyles.getLineDash
+fn b_cg_getLineDash(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let c = h[at - 5] >> 3
+    let v = h[cg_st(h, c) + ST_DASH]
+    let empty = jl_new(h, 1)
+    return by_array(h, if v == 0 { empty } else { v >> 3 })
+}
+fn cg_dashes(h: [i64], c: i64) -> [f64] {
+    let out: [f64] = []
+    let v = h[cg_st(h, c) + ST_DASH]
+    if v == 0 { return out }
+    let l = v >> 3
+    let n = jl_len(h, l)
+    let mut i = 0
+    while i < n { push(out, j_f64(h[l + 2 + i]))  i = i + 1 }
+    return out
+}
+
+// ---------------------------------------------------------------- filters
+
+// The filter functions of a CSS filter text: [kind, amount, x, y, colour] each.
+// kind 0..7 as pa_filter, 8 blur (amount sigma), 9 drop shadow. False: not valid.
+fn cg_filters(h: [i64], w: World, s: str, em: f64, out: [f64]) -> bool {
+    let t = trim(s)
+    if to_lower(t) == "none" { return true }
+    let n = len(t)
+    let mut i = 0
+    let mut count = 0
+    while i < n {
+        while i < n and byte_at(t, i) <= 32 { i = i + 1 }
+        if i >= n { break }
+        let a = i
+        while i < n and byte_at(t, i) != 40 { i = i + 1 }
+        if i >= n { return false }
+        let name = to_lower(substr(t, a, i))
+        i = i + 1
+        let b = i
+        let mut deep = 0
+        while i < n and (deep > 0 or byte_at(t, i) != 41) {
+            if byte_at(t, i) == 40 { deep = deep + 1 }
+            if byte_at(t, i) == 41 { deep = deep - 1 }
+            i = i + 1
+        }
+        if i >= n { return false }
+        let arg = trim(substr(t, b, i))
+        i = i + 1
+        count = count + 1
+        if count > 16 { return false }
+        if name == "url" { continue }
+        if name == "drop-shadow" {
+            // two or three lengths and perhaps a colour, the colour first or last
+            let parts: [str] = []
+            let mut from = 0
+            let mut k = 0
+            let mut d = 0
+            let m = len(arg)
+            while k <= m {
+                if k == m or (byte_at(arg, k) <= 32 and d == 0) {
+                    if k > from { push(parts, substr(arg, from, k)) }
+                    from = k + 1
+                } elif byte_at(arg, k) == 40 { d = d + 1 }
+                elif byte_at(arg, k) == 41 { d = d - 1 }
+                k = k + 1
+            }
+            let len_: [f64] = []
+            let mut colour = 4278190080
+            let mut colours = 0
+            for p in parts {
+                if not cg_length(to_lower(p), em, len_) {
+                    colour = cg_colour(h, w, js_text(h, p), 4278190080)
+                    colours = colours + 1
+                    if colour < 0 { return false }
+                }
+            }
+            if len(len_) < 2 or len(len_) > 3 or colours > 1 { return false }
+            push(out, 9.0)
+            push(out, if len(len_) > 2 { len_[2] } else { 0.0 })
+            push(out, len_[0])
+            push(out, len_[1])
+            push(out, colour as f64)
+            continue
+        }
+        if name == "blur" {
+            let len_: [f64] = []
+            if arg != "" and not (cg_length(to_lower(arg), em, len_) and len_[0] >= 0.0) { return false }
+            push(out, 8.0)
+            push(out, if len(len_) > 0 { len_[0] } else { 0.0 })
+            push(out, 0.0)
+            push(out, 0.0)
+            push(out, 0.0)
+            continue
+        }
+        let kind = if name == "grayscale" { 0 } elif name == "sepia" { 1 } elif name == "saturate" { 2 } elif name == "hue-rotate" { 3 } elif name == "invert" { 4 } elif name == "brightness" { 5 } elif name == "contrast" { 6 } elif name == "opacity" { 7 } else { -1 }
+        if kind < 0 { return false }
+        let mut v = if kind == 3 { 0.0 } else { 1.0 }
+        if arg != "" {
+            let low = to_lower(arg)
+            let m = len(low)
+            let mut k = 0
+            while k < m and ((byte_at(low, k) >= 48 and byte_at(low, k) <= 57) or byte_at(low, k) == 46 or byte_at(low, k) == 45 or byte_at(low, k) == 43) { k = k + 1 }
+            if k == 0 { return false }
+            v = pa_number(substr(low, 0, k))
+            if v != v { return false }
+            let unit = substr(low, k, m)
+            if kind == 3 {
+                if unit == "deg" { v = v * 3.14159265358979323846 / 180.0 } elif unit == "turn" { v = v * 6.28318530717958647692 } elif unit == "grad" { v = v * 3.14159265358979323846 / 200.0 } elif unit != "rad" and not (unit == "" and v == 0.0) { return false }
+            } else {
+                if unit == "%" { v = v / 100.0 } elif unit != "" { return false }
+                if v < 0.0 { return false }
+            }
+        }
+        push(out, kind as f64)
+        push(out, v)
+        push(out, 0.0)
+        push(out, 0.0)
+        push(out, 0.0)
+    }
+    return count > 0
+}
+// runs the filter list over a picture
+fn cg_filter(list: [f64], px: [i64], bw: i64, bh: i64) {
+    let mut i = 0
+    while i + 4 < len(list) {
+        let kind = list[i] as i64
+        let v = list[i + 1]
+        if kind == 8 { if v > 0.0 { pa_blur(px, bw, bh, min(v, 500.0)) } }
+        elif kind == 9 {
+            let shade = cg_tinted(px, list[i + 4] as i64)
+            if v > 0.0 { pa_blur(shade, bw, bh, min(v / 2.0, 500.0)) }
+            let dx = (pa_safe(list[i + 2]) + 100000000.5) as i64 - 100000000
+            let dy = (pa_safe(list[i + 3]) + 100000000.5) as i64 - 100000000
+            // the picture over its moved shadow
+            let mut y = 0
+            while y < bh {
+                let mut x = 0
+                while x < bw {
+                    let sx = x - dx
+                    let sy = y - dy
+                    if sx >= 0 and sy >= 0 and sx < bw and sy < bh {
+                        let at = y * bw + x
+                        let p = px[at]
+                        let k = 255 - (p >> 24)
+                        if k > 0 { px[at] = p + cg_fade(shade[sy * bw + sx], k) }
+                    }
+                    x = x + 1
+                }
+                y = y + 1
+            }
+        } else { pa_filter(px, kind, v) }
+        i = i + 5
+    }
+}
+fn cg_fade(c: i64, k: i64) -> i64 {
+    let a = (((c >> 24) & 255) * k + 127) / 255
+    let r = (((c >> 16) & 255) * k + 127) / 255
+    let g = (((c >> 8) & 255) * k + 127) / 255
+    let b = ((c & 255) * k + 127) / 255
+    return (a << 24) | (r << 16) | (g << 8) | b
+}
+// the colour (straight ARGB) where the picture is, as strong as the picture
+fn cg_tinted(px: [i64], colour: i64) -> [i64] {
+    let base = pc_ink((colour >> 24) & 255, (colour >> 16) & 255, (colour >> 8) & 255, colour & 255)
+    let out: [i64] = []
+    let n = len(px)
+    let mut i = 0
+    while i < n {
+        let a = (px[i] >> 24) & 255
+        push(out, if a == 0 { 0 } elif a == 255 { base } else { cg_fade(base, a) })
+        i = i + 1
+    }
+    return out
+}
+
+// ---------------------------------------------------------------- the drawing core
+// A shape is drawn into a box of its own (only its part of the canvas), which
+// costs as much as the shape is big.
+
+// ops that change pixels the shape does not cover
+fn cg_wide(op: i64) -> bool { return op == PA_SOURCE_IN or op == PA_SOURCE_OUT or op == PA_DEST_IN or op == PA_DEST_ATOP or op == PA_COPY }
+
+struct CgBox { x: i64, y: i64, w: i64, h: i64, extra: i64, shadow: bool, filtered: bool }
+
+fn cg_shadowed(h: [i64], c: i64) -> bool {
+    let col = j_f64(h[cg_st(h, c) + ST_SHCOLOR]) as i64
+    if (col >> 24) == 0 { return false }
+    return cg_getf(h, c, ST_SHBLUR) != 0.0 or cg_getf(h, c, ST_SHX) != 0.0 or cg_getf(h, c, ST_SHY) != 0.0
+}
+// the part of the canvas a shape with these bounds (device) can change
+fn cg_box(h: [i64], c: i64, x0: f64, y0: f64, x1: f64, y1: f64, filters: [f64]) -> CgBox {
+    let s = cg_st(h, c)
+    let cx0 = cg_int(h[s + ST_CLIP])
+    let cy0 = cg_int(h[s + ST_CLIP + 1])
+    let cx1 = cg_int(h[s + ST_CLIP + 2])
+    let cy1 = cg_int(h[s + ST_CLIP + 3])
+    let op = cg_geti(h, c, ST_OP)
+    let shadow = cg_shadowed(h, c) and op != PA_COPY
+    let mut extra = 0
+    let mut i = 0
+    while i + 4 < len(filters) {
+        let kind = filters[i] as i64
+        if kind == 8 { extra = extra + min(1500, (pa_safe(filters[i + 1]) * 3.0) as i64 + 2) }
+        if kind == 9 { extra = extra + min(1500, (pa_safe(filters[i + 1]) * 2.0 + pa_absf(pa_safe(filters[i + 2])) + pa_absf(pa_safe(filters[i + 3]))) as i64 + 2) }
+        i = i + 5
+    }
+    let mut ax = max(cx0, min(cx1, (pa_floor(pa_safe(x0)) - 1) - extra))
+    let mut ay = max(cy0, min(cy1, (pa_floor(pa_safe(y0)) - 1) - extra))
+    let mut bx = max(ax, min(cx1, pa_floor(pa_safe(x1)) + 2 + extra))
+    let mut by = max(ay, min(cy1, pa_floor(pa_safe(y1)) + 2 + extra))
+    if shadow {
+        let blur = min(1000, (pa_safe(cg_getf(h, c, ST_SHBLUR)) * 1.5) as i64 + 3)
+        let dx = pa_floor(pa_safe(cg_getf(h, c, ST_SHX)))
+        let dy = pa_floor(pa_safe(cg_getf(h, c, ST_SHY)))
+        extra = extra + blur + max(pa_absf(dx as f64) as i64, pa_absf(dy as f64) as i64) + 1
+        ax = max(cx0, min(ax, (pa_floor(pa_safe(x0)) - 1) - extra))
+        ay = max(cy0, min(ay, (pa_floor(pa_safe(y0)) - 1) - extra))
+        bx = min(cx1, max(bx, pa_floor(pa_safe(x1)) + 2 + extra))
+        by = min(cy1, max(by, pa_floor(pa_safe(y1)) + 2 + extra))
+    }
+    if cg_wide(op) { ax = cx0  ay = cy0  bx = cx1  by = cy1 }
+    return CgBox { x: ax, y: ay, w: max(0, bx - ax), h: max(0, by - ay), extra: extra, shadow: shadow, filtered: len(filters) > 0 }
+}
+// pixels of the canvas in the box
+fn cg_cut(src: [i64], wide: i64, x: i64, y: i64, bw: i64, bh: i64) -> [i64] {
+    let out: [i64] = []
+    let mut j = 0
+    while j < bh {
+        let row = (y + j) * wide + x
+        let mut i = 0
+        while i < bw { push(out, src[row + i])  i = i + 1 }
+        j = j + 1
+    }
+    return out
+}
+fn cg_paste(dst: [i64], wide: i64, x: i64, y: i64, part: [i64], bw: i64, bh: i64, opaque: bool) {
+    let mut j = 0
+    while j < bh {
+        let row = (y + j) * wide + x
+        let mut i = 0
+        while i < bw {
+            let p = part[j * bw + i]
+            // a canvas without alpha keeps every pixel solid
+            dst[row + i] = if opaque { (p & 16777215) | 4278190080 } else { p }
+            i = i + 1
+        }
+        j = j + 1
+    }
+}
+// a canvas of the box with the clip and state of the context
+fn cg_gfx(w: World, slot: i64, wide: i64, box: CgBox) -> [Gfx] {
+    let g = pa_new(box.w, box.h, true)
+    pa_mask_use(g, w[slot + 1], box.x, box.y)
+    return g
+}
+fn cg_shadowpad(h: [i64], c: i64) -> i64 {
+    let blur = pa_safe(cg_getf(h, c, ST_SHBLUR))
+    return if blur > 0.0 { min(1000, (blur * 1.5) as i64 + 3) } else { 0 }
+}
+// The part of the plane whose shadow falls into the box, with a rim for the blur.
+// The shape there may lie outside the canvas, its shadow inside.
+fn cg_castbox(h: [i64], c: i64, box: CgBox) -> CgBox {
+    let pad = cg_shadowpad(h, c)
+    let ix = pa_floor(pa_safe(cg_getf(h, c, ST_SHX)) + 0.5)
+    let iy = pa_floor(pa_safe(cg_getf(h, c, ST_SHY)) + 0.5)
+    return CgBox { x: box.x - ix - pad, y: box.y - iy - pad, w: box.w + pad * 2, h: box.h + pad * 2, extra: 0, shadow: false, filtered: false }
+}
+// Puts the finished shape (drawn alone, at full strength) onto the canvas with
+// filter, shadow, alpha, composite operation and clip.
+// cast: the shape drawn once more where its shadow comes from (cg_castbox);
+// empty without a shadow.
+fn cg_lay(h: [i64], w: World, c: i64, box: CgBox, shape: [i64], cast: [i64], filters: [f64]) {
+    let slot = cg_int(h[c + CG_SLOT])
+    let wide = cg_int(h[c + CG_W])
+    if len(w[slot]) == 0 { return }
+    cg_touched(h, c)
+    let alpha = (cg_getf(h, c, ST_ALPHA) * 255.0 + 0.5) as i64
+    let op = cg_geti(h, c, ST_OP)
+    if box.filtered { cg_filter(filters, shape, box.w, box.h) }
+    let under = cg_cut(w[slot], wide, box.x, box.y, box.w, box.h)
+    let g = cg_gfx(w, slot, wide, box)
+    g[0].op = op
+    if box.shadow {
+        let col = j_f64(h[cg_st(h, c) + ST_SHCOLOR]) as i64
+        let from = cg_castbox(h, c, box)
+        if len(cast) == from.w * from.h and len(cast) > 0 {
+            if box.filtered { cg_filter(filters, cast, from.w, from.h) }
+            let shade = cg_tinted(cast, col)
+            let blur = cg_getf(h, c, ST_SHBLUR)
+            if blur > 0.0 { pa_blur(shade, from.w, from.h, min(blur / 2.0, 500.0)) }
+            let moved = cg_cut(shade, from.w, cg_shadowpad(h, c), cg_shadowpad(h, c), box.w, box.h)
+            g[0].alpha = alpha
+            pa_composite(g, under, moved, box.w, box.h, 0, 0)
+        }
+    }
+    g[0].alpha = alpha
+    pa_composite(g, under, shape, box.w, box.h, 0, 0)
+    cg_paste(w[slot], wide, box.x, box.y, under, box.w, box.h, (cg_int(h[c + CG_FLAGS]) & 2) != 0)
+}
+fn cg_filterlist(h: [i64], w: World, c: i64) -> [f64] {
+    let out: [f64] = []
+    let v = h[cg_st(h, c) + ST_FILTER]
+    if js_len(h, v) == 4 and cg_word(h, v, ["none"]) == 0 { return out }
+    cg_filters(h, w, js_str(h, v), cg_getf(h, c, ST_SIZE), out)
+    return out
+}
+
+// The paint of a fill or stroke style. m: user units to the box.
+fn cg_paint(h: [i64], c: i64, which: i64, m: [f64]) -> Paint {
+    let v = h[cg_st(h, c) + which]
+    if not j_isobj(v) { return pa_solid(j_f64(v) as i64) }
+    let o = v >> 3
+    if bx_is(h, v, IF_CanvasGradient, IT_CanvasGradient) {
+        let kind = cg_int(h[o + 6])
+        let l = h[o + 7] >> 3
+        let n = jl_len(h, l)
+        let stops: [f64] = []
+        let mut i = 0
+        while i < n { push(stops, j_f64(h[l + 2 + i]))  i = i + 1 }
+        if n == 0 { return pa_solid(0) }
+        let a = j_f64(h[o + 8])
+        let b = j_f64(h[o + 9])
+        let d = j_f64(h[o + 10])
+        let e = j_f64(h[o + 11])
+        if kind == 0 { return pa_linear(a, b, d, e, stops, PA_PLAIN, m) }
+        if kind == 2 { return pa_conic(a, b, d, stops, PA_PLAIN, m) }
+        return pa_radial(a, b, d, e, j_f64(h[o + 12]), j_f64(h[o + 13]), stops, PA_PLAIN, m)
+    }
+    // a pattern: its pixels are a byte block, four bytes each
+    let pw = cg_int(h[o + 6])
+    let ph = cg_int(h[o + 7])
+    let pic = Pict { w: pw, h: ph, px: cg_unpack(h, h[o + 8] >> 3, pw * ph), clear: true }
+    let pm: [f64] = [j_f64(h[o + 14]), j_f64(h[o + 15]), j_f64(h[o + 16]), j_f64(h[o + 17]), j_f64(h[o + 18]), j_f64(h[o + 19])]
+    let rep = cg_int(h[o + 9])
+    return pa_pattern(pic, rep, cg_geti(h, c, ST_SMOOTH) == 1, pa_mul(m, pm))
+}
+// premultiplied pixels kept in script memory, two to a word
+fn cg_pack(h: [i64], px: [i64]) -> i64 {
+    let n = len(px)
+    let d = jt_block(h, n * 4, 0)
+    let mut i = 0
+    while i + 1 < n { h[d + i / 2] = px[i] | (px[i + 1] << 32)  i = i + 2 }
+    if i < n { h[d + i / 2] = px[i] }
+    return d
+}
+fn cg_unpack(h: [i64], d: i64, n: i64) -> [i64] {
+    let out: [i64] = []
+    let mut i = 0
+    // d: the block; its words begin two further on
+    while i < n { push(out, (h[d + 2 + i / 2] >> ((i % 2) * 32)) & 4294967295)  i = i + 1 }
+    return out
+}
+// bounds of the points of a path (control points too)
+fn cg_bounds(p: [f64]) -> [f64] {
+    let out: [f64] = [1.0e30, 1.0e30, -1.0e30, -1.0e30]
+    let mut i = 0
+    while i < len(p) {
+        let word = pa_word(p[i])
+        if word < 0 { i = i + 1  continue }
+        let kind = word % 8
+        let size = if kind == 2 { 5 } elif kind == 3 { 7 } else { 3 }
+        let mut k = 1
+        while k + 1 < size and i + k + 1 < len(p) {
+            out[0] = min(out[0], p[i + k])
+            out[1] = min(out[1], p[i + k + 1])
+            out[2] = max(out[2], p[i + k])
+            out[3] = max(out[3], p[i + k + 1])
+            k = k + 2
+        }
+        i = i + size
+    }
+    return out
+}
+fn cg_pen(h: [i64], c: i64) -> Pen {
+    return Pen { width: cg_getf(h, c, ST_LW), cap: cg_geti(h, c, ST_CAP), join: cg_geti(h, c, ST_JOIN), limit: cg_getf(h, c, ST_MITER), dash: cg_dashes(h, c), offset: cg_getf(h, c, ST_DASHOFF), dots: false }
+}
+fn cg_move_by(m: [f64], x: i64, y: i64) -> [f64] { return [m[0], m[1], m[2], m[3], m[4] - (x as f64), m[5] - (y as f64)] }
+// Fills (stroke: draws along) a path given in device pixels.
+fn cg_draw(h: [i64], w: World, c: i64, path: [f64], stroke: bool, odd: bool) {
+    let slot = cg_int(h[c + CG_SLOT])
+    let op = cg_geti(h, c, ST_OP)
+    if len(w[slot]) == 0 or (len(path) == 0 and not cg_wide(op)) { return }
+    let m = cg_matrix(h, c)
+    let det = m[0] * m[3] - m[1] * m[2]
+    if not (det != 0.0 and cg_fin(det)) { return }
+    let b = cg_bounds(path)
+    let mut reach = 0.0
+    if stroke {
+        let grow = sqrt(m[0] * m[0] + m[1] * m[1] + m[2] * m[2] + m[3] * m[3])
+        reach = cg_getf(h, c, ST_LW) * grow * max(1.0, if cg_geti(h, c, ST_JOIN) == 0 { cg_getf(h, c, ST_MITER) } else { 1.5 })
+    }
+    let filters = cg_filterlist(h, w, c)
+    let box = cg_box(h, c, b[0] - reach, b[1] - reach, b[2] + reach, b[3] + reach, filters)
+    if box.w <= 0 or box.h <= 0 { return }
+    let which = if stroke { ST_STROKE } else { ST_FILL }
+    let paint = cg_paint(h, c, which, cg_move_by(m, box.x, box.y))
+    let alpha = cg_getf(h, c, ST_ALPHA)
+    // a plain fill goes straight onto the canvas pixels of the box
+    if not box.shadow and not box.filtered and not cg_wide(op) {
+        let wide = cg_int(h[c + CG_W])
+        let under = cg_cut(w[slot], wide, box.x, box.y, box.w, box.h)
+        let g = cg_gfx(w, slot, wide, box)
+        cg_touched(h, c)
+        g[0].op = op
+        g[0].alpha = (alpha * 255.0 + 0.5) as i64
+        cg_put(g, under, path, m, box, paint, stroke, odd, cg_pen(h, c))
+        cg_paste(w[slot], wide, box.x, box.y, under, box.w, box.h, (cg_int(h[c + CG_FLAGS]) & 2) != 0)
+        return
+    }
+    let g = pa_new(box.w, box.h, true)
+    let shape = pa_layer(g)
+    cg_put(g, shape, path, m, box, paint, stroke, odd, cg_pen(h, c))
+    let mut cast: [i64] = []
+    if box.shadow {
+        let from = cg_castbox(h, c, box)
+        let g2 = pa_new(from.w, from.h, true)
+        cast = pa_layer(g2)
+        cg_put(g2, cast, path, m, from, cg_paint(h, c, which, cg_move_by(m, from.x, from.y)), stroke, odd, cg_pen(h, c))
+    }
+    cg_lay(h, w, c, box, shape, cast, filters)
+}
+fn cg_put(g: [Gfx], px: [i64], path: [f64], m: [f64], box: CgBox, paint: Paint, stroke: bool, odd: bool, pen: Pen) {
+    let shift: [f64] = [1.0, 0.0, 0.0, 1.0, 0.0 - (box.x as f64), 0.0 - (box.y as f64)]
+    if not stroke { pa_fill(g, px, path, shift, paint, odd)  return }
+    // the pen is round in the units of the transform in force now
+    let inv = pa_invert(m)
+    let user: [f64] = []
+    cg_through(path, inv, user)
+    pa_stroke(g, px, user, pa_mul(shift, m), pen, paint)
+}
+fn cg_through(p: [f64], m: [f64], out: [f64]) {
+    let mut i = 0
+    while i < len(p) {
+        let word = pa_word(p[i])
+        if word < 0 { i = i + 1  continue }
+        let kind = word % 8
+        let size = if kind == 2 { 5 } elif kind == 3 { 7 } else { 3 }
+        if i + size > len(p) { break }
+        let q: [f64] = []
+        let mut k = 1
+        while k + 1 < size {
+            push(q, cg_tx(m, p[i + k], p[i + k + 1]))
+            push(q, cg_ty(m, p[i + k], p[i + k + 1]))
+            k = k + 2
+        }
+        if kind == 0 { pa_move(out, q[0], q[1]) }
+        elif kind == 1 { pa_line(out, q[0], q[1]) }
+        elif kind == 2 { pa_quad(out, q[0], q[1], q[2], q[3]) }
+        elif kind == 3 { pa_cubic(out, q[0], q[1], q[2], q[3], q[4], q[5]) }
+        else { pa_close(out) }
+        i = i + size
+    }
+}
+// the path argument of fill, stroke, clip and the hit tests: at most one, first
+fn cg_argpath(h: [i64], at: i64, n: i64, c: i64, first: [i64]) -> [f64] {
+    if n > 0 and bx_is(h, h[at], IF_Path2D, IT_Path2D) {
+        first[0] = 1
+        return cg_read(h, h[(h[at] >> 3) + 6] >> 3, cg_matrix(h, c))
+    }
+    first[0] = 0
+    return cg_read(h, h[c + CG_PATH] >> 3, pa_identity())
+}
+fn cg_isodd(h: [i64], w: World, at: i64, n: i64, i: i64) -> i64 {
+    if i >= n or h[at + i] == UNDEF { return 0 }
+    let k = cg_word(h, jr_str(h, w, h[at + i]), ["nonzero", "evenodd"])
+    if k < 0 { bx_type(h, at, "The provided value is not a valid enum value of type CanvasFillRule.")  return -1 }
+    return k
+}
+//web CanvasDrawPath.fill #0
+//web CanvasDrawPath.stroke #1
+//web CanvasDrawPath.clip #2
+fn b_cg_paintPath(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let k = bx_k(h, at)
+    let c = h[at - 5] >> 3
+    let first = [0]
+    let path = cg_argpath(h, at, n, c, first)
+    if k == 1 { cg_draw(h, w, c, path, true, false)  return UNDEF }
+    let odd = cg_isodd(h, w, at, n, first[0])
+    if odd < 0 { return UNDEF }
+    if k == 0 { cg_draw(h, w, c, path, false, odd == 1)  return UNDEF }
+    cg_clip(h, w, c, path, odd == 1)
+    return UNDEF
+}
+fn cg_clip(h: [i64], w: World, c: i64, path: [f64], odd: bool) {
+    let slot = cg_int(h[c + CG_SLOT])
+    let wide = cg_int(h[c + CG_W])
+    let high = cg_int(h[c + CG_H])
+    if not cg_room(wide, high) { return }
+    let st = cg_st(h, c)
+    // keep the mask from before for restore
+    if jl_len(h, h[c + CG_STACK] >> 3) > 0 and cg_geti(h, c, ST_SNAP) != 1 and len(w[slot + 2]) < 33554432 {
+        let size = len(w[slot + 1])
+        let mut i = 0
+        while i < size { push(w[slot + 2], w[slot + 1][i])  i = i + 1 }
+        push(w[slot + 2], size)
+        h[st + ST_SNAP] = j_int(1)
+    }
+    let g = pa_new(wide, high, true)
+    pa_clip_rect(g, cg_int(h[st + ST_CLIP]), cg_int(h[st + ST_CLIP + 1]), cg_int(h[st + ST_CLIP + 2]) - cg_int(h[st + ST_CLIP]), cg_int(h[st + ST_CLIP + 3]) - cg_int(h[st + ST_CLIP + 1]))
+    pa_mask_use(g, w[slot + 1], 0, 0)
+    pa_clip_path(g, path, pa_identity(), odd)
+    h[st + ST_CLIP] = j_int(g[0].x0)
+    h[st + ST_CLIP + 1] = j_int(g[0].y0)
+    h[st + ST_CLIP + 2] = j_int(max(g[0].x0, g[0].x1))
+    h[st + ST_CLIP + 3] = j_int(max(g[0].y0, g[0].y1))
+    w[slot + 1] = pa_mask_own(g)
+}
+//web CanvasDrawPath.isPointInPath #0
+//web CanvasDrawPath.isPointInStroke #1
+fn b_cg_isPointIn(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let k = bx_k(h, at)
+    let c = h[at - 5] >> 3
+    let first = [0]
+    let path = cg_argpath(h, at, n, c, first)
+    let a = first[0]
+    if n < a + 2 { return bx_type(h, at, "2 arguments required, but only {n} present.") }
+    let x = jr_f64(h, w, h[at + a])
+    let y = jr_f64(h, w, h[at + a + 1])
+    if not cg_fin(x) or not cg_fin(y) { return FALSE }
+    if k == 0 {
+        let odd = cg_isodd(h, w, at, n, a + 2)
+        if odd < 0 { return UNDEF }
+        let pts: [f64] = []
+        let subs: [i64] = []
+        pa_flat(path, pa_identity(), 0.05, pts, subs)
+        if sv_inside(pts, subs, x, y, odd == 1) { return TRUE }
+        // a point on the outline counts
+        return j_bool(cg_on(pts, subs, x, y))
+    }
+    // one pixel of the stroke, with the point in its middle
+    let g = pa_new(1, 1, true)
+    let dot = pa_layer(g)
+    let box = CgBox { x: 0, y: 0, w: 1, h: 1, extra: 0, shadow: false, filtered: false }
+    let m = cg_matrix(h, c)
+    let det = m[0] * m[3] - m[1] * m[2]
+    if not (det != 0.0 and cg_fin(det)) { return FALSE }
+    let inv = pa_invert(m)
+    let user: [f64] = []
+    cg_through(path, inv, user)
+    let shift: [f64] = [1.0, 0.0, 0.0, 1.0, 0.5 - x, 0.5 - y]
+    pa_stroke(g, dot, user, pa_mul(shift, m), cg_pen(h, c), pa_solid(4278190080))
+    return j_bool((dot[0] >> 24) >= 128)
+}
+fn cg_on(pts: [f64], subs: [i64], px: f64, py: f64) -> bool {
+    let mut s = 0
+    while s + 3 < len(subs) {
+        let from = subs[s] * 2
+        let count = subs[s + 1]
+        let mut i = 0
+        while i < count {
+            let ax = pts[from + i * 2]
+            let ay = pts[from + i * 2 + 1]
+            let k = (i + 1) % count
+            let dx = pts[from + k * 2] - ax
+            let dy = pts[from + k * 2 + 1] - ay
+            let l = dx * dx + dy * dy
+            let mut t = if l > 0.0 { ((px - ax) * dx + (py - ay) * dy) / l } else { 0.0 }
+            t = max(0.0, min(1.0, t))
+            let ex = px - ax - t * dx
+            let ey = py - ay - t * dy
+            if ex * ex + ey * ey < 0.0000001 { return true }
+            i = i + 1
+        }
+        s = s + 4
+    }
+    return false
+}
+//web CanvasUserInterface.drawFocusIfNeeded
+fn b_cg_focus(h: [i64], w: World, at: i64, n: i64) -> i64 { return UNDEF }
+
+// ---------------------------------------------------------------- rectangles
+
+// Solid colour, no turn, nothing else going on: written straight into the pixels.
+fn cg_quick(h: [i64], w: World, c: i64, x: f64, y: f64, ww: f64, hh: f64, clear: bool) -> bool {
+    let st = cg_st(h, c)
+    if h[st + 1] != j_int(0) or h[st + 2] != j_int(0) { return false }
+    let slot = cg_int(h[c + CG_SLOT])
+    if len(w[slot + 1]) > 0 { return false }
+    let mut colour = 0
+    if not clear {
+        let v = h[st + ST_FILL]
+        if j_isobj(v) or cg_geti(h, c, ST_OP) != 0 or cg_shadowed(h, c) { return false }
+        let f = h[st + ST_FILTER]
+        if js_len(h, f) != 4 { return false }
+        let straight = j_f64(v) as i64
+        let a = (((straight >> 24) as f64) * j_f64(h[st + ST_ALPHA]) + 0.5) as i64
+        colour = pc_ink(a, (straight >> 16) & 255, (straight >> 8) & 255, straight & 255)
+    }
+    let a = j_f64(h[st])
+    let d = j_f64(h[st + 3])
+    let mut x0 = a * x + j_f64(h[st + 4])
+    let mut y0 = d * y + j_f64(h[st + 5])
+    let mut x1 = a * (x + ww) + j_f64(h[st + 4])
+    let mut y1 = d * (y + hh) + j_f64(h[st + 5])
+    if x0 > x1 { let t = x0  x0 = x1  x1 = t }
+    if y0 > y1 { let t = y0  y0 = y1  y1 = t }
+    x0 = max(j_f64(h[st + ST_CLIP]), min(j_f64(h[st + ST_CLIP + 2]), x0))
+    y0 = max(j_f64(h[st + ST_CLIP + 1]), min(j_f64(h[st + ST_CLIP + 3]), y0))
+    x1 = max(j_f64(h[st + ST_CLIP]), min(j_f64(h[st + ST_CLIP + 2]), x1))
+    y1 = max(j_f64(h[st + ST_CLIP + 1]), min(j_f64(h[st + ST_CLIP + 3]), y1))
+    if not (x1 > x0 and y1 > y0) or len(w[slot]) == 0 { return true }
+    let wide = cg_int(h[c + CG_W])
+    let opaque = (cg_int(h[c + CG_FLAGS]) & 2) != 0
+    let ix = x0 as i64
+    let iy = y0 as i64
+    let ex = min(wide, ((x1 + 0.99999) as i64))
+    let ey = (y1 + 0.99999) as i64
+    let solid = (colour >> 24) == 255
+    cg_touched(h, c)
+    let mut j = iy
+    while j < ey {
+        let cy = min(y1, (j + 1) as f64) - max(y0, j as f64)
+        let row = j * wide
+        let mut i = ix
+        while i < ex {
+            let cx = min(x1, (i + 1) as f64) - max(x0, i as f64)
+            let cover = cx * cy
+            let at = row + i
+            if cover >= 0.998 {
+                if clear { w[slot][at] = if opaque { 4278190080 } else { 0 } }
+                elif solid { w[slot][at] = colour }
+                else {
+                    let under = w[slot][at]
+                    w[slot][at] = colour + cg_fade(under, 255 - (colour >> 24))
+                }
+            } elif cover > 0.002 {
+                let k = (cover * 255.0 + 0.5) as i64
+                let under = w[slot][at]
+                if clear {
+                    let left = cg_fade(under, 255 - k)
+                    w[slot][at] = if opaque { left | 4278190080 } else { left }
+                } else {
+                    let ink = cg_fade(colour, k)
+                    w[slot][at] = ink + cg_fade(under, 255 - (ink >> 24))
+                }
+            }
+            i = i + 1
+        }
+        j = j + 1
+    }
+    return true
+}
+//web CanvasRect.clearRect #0
+//web CanvasRect.fillRect #1
+//web CanvasRect.strokeRect #2
+fn b_cg_rect(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let k = bx_k(h, at)
+    let c = h[at - 5] >> 3
+    let x = j_f64(h[at])
+    let y = j_f64(h[at + 1])
+    let ww = j_f64(h[at + 2])
+    let hh = j_f64(h[at + 3])
+    if not (cg_fin(x) and cg_fin(y) and cg_fin(ww) and cg_fin(hh)) { return UNDEF }
+    if k == 2 {
+        if ww == 0.0 and hh == 0.0 { return UNDEF }
+    } elif ww == 0.0 or hh == 0.0 { return UNDEF }
+    if k != 2 and cg_quick(h, w, c, x, y, ww, hh, k == 0) { return UNDEF }
+    let m = cg_matrix(h, c)
+    let p: [f64] = []
+    pa_move(p, cg_tx(m, x, y), cg_ty(m, x, y))
+    if k == 2 and (ww == 0.0 or hh == 0.0) {
+        pa_line(p, cg_tx(m, x + ww, y + hh), cg_ty(m, x + ww, y + hh))
+    } else {
+        pa_line(p, cg_tx(m, x + ww, y), cg_ty(m, x + ww, y))
+        pa_line(p, cg_tx(m, x + ww, y + hh), cg_ty(m, x + ww, y + hh))
+        pa_line(p, cg_tx(m, x, y + hh), cg_ty(m, x, y + hh))
+    }
+    pa_close(p)
+    if k == 0 {
+        // rubbed out: what the rectangle covers goes, inside the clip
+        let slot = cg_int(h[c + CG_SLOT])
+        if len(w[slot]) == 0 { return UNDEF }
+        let b = cg_bounds(p)
+        let none_: [f64] = []
+        let st = cg_st(h, c)
+        let ax = max(cg_int(h[st + ST_CLIP]), min(cg_int(h[st + ST_CLIP + 2]), pa_floor(pa_safe(b[0]))))
+        let ay = max(cg_int(h[st + ST_CLIP + 1]), min(cg_int(h[st + ST_CLIP + 3]), pa_floor(pa_safe(b[1]))))
+        let bx = max(ax, min(cg_int(h[st + ST_CLIP + 2]), pa_floor(pa_safe(b[2])) + 2))
+        let by = max(ay, min(cg_int(h[st + ST_CLIP + 3]), pa_floor(pa_safe(b[3])) + 2))
+        let box = CgBox { x: ax, y: ay, w: bx - ax, h: by - ay, extra: 0, shadow: false, filtered: false }
+        if box.w <= 0 or box.h <= 0 { return UNDEF }
+        let wide = cg_int(h[c + CG_W])
+        let under = cg_cut(w[slot], wide, box.x, box.y, box.w, box.h)
+        let g = cg_gfx(w, slot, wide, box)
+        cg_touched(h, c)
+        g[0].op = PA_DEST_OUT
+        cg_put(g, under, p, m, box, pa_solid(4278190080), false, false, cg_pen(h, c))
+        cg_paste(w[slot], wide, box.x, box.y, under, box.w, box.h, (cg_int(h[c + CG_FLAGS]) & 2) != 0)
+        return UNDEF
+    }
+    cg_draw(h, w, c, p, k == 2, false)
+    return UNDEF
+}
+
+// ---------------------------------------------------------------- gradients, patterns
+
+fn cg_gradient(h: [i64], kind: i64, v: [f64]) -> i64 {
+    let o = bx_new(h, IF_CanvasGradient, 14)
+    j_hold(h, o * 8 + 1)
+    h[o + 6] = j_int(kind)
+    h[o + 7] = j_ref(jl_new(h, 6))
+    let mut i = 0
+    while i < len(v) { h[o + 8 + i] = j_num(v[i])  i = i + 1 }
+    return o * 8 + 1
+}
+//web CanvasFillStrokeStyles.createLinearGradient #0
+//web CanvasFillStrokeStyles.createRadialGradient #1
+//web CanvasFillStrokeStyles.createConicGradient #2
+fn b_cg_createGradient(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let k = bx_k(h, at)
+    let count = if k == 0 { 4 } elif k == 1 { 6 } else { 3 }
+    let v: [f64] = []
+    if not cg_args(h, at, n, count, v) { return bx_type(h, at, "The provided double value is non-finite.") }
+    if k == 1 and (v[2] < 0.0 or v[5] < 0.0) { return bx_error(h, at, "IndexSizeError", "The radius provided is less than 0.") }
+    return cg_gradient(h, k, v)
+}
+//web CanvasGradient.addColorStop
+fn b_cg_addColorStop(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let o = h[at - 5] >> 3
+    let off = j_f64(h[at])
+    if not (off >= 0.0 and off <= 1.0) { return bx_error(h, at, "IndexSizeError", "The provided value is outside the range (0.0, 1.0).") }
+    let col = cg_colour(h, w, h[at + 1], 4278190080)
+    if col < 0 { return bx_error(h, at, "SyntaxError", "The value provided could not be parsed as a color.") }
+    let mut l = h[o + 7] >> 3
+    let count = jl_len(h, l)
+    if count >= 8000 { return UNDEF }
+    l = jl_push(h, l, j_int(0))
+    h[o + 7] = j_ref(l)
+    l = jl_push(h, l, j_int(0))
+    h[o + 7] = j_ref(l)
+    // after every stop that is not further along
+    let mut i = count
+    while i > 0 and j_f64(h[l + 2 + i - 2]) > off {
+        h[l + 2 + i] = h[l + i]
+        h[l + 2 + i + 1] = h[l + i + 1]
+        i = i - 2
+    }
+    h[l + 2 + i] = j_num(off)
+    h[l + 2 + i + 1] = j_num(col as f64)
+    return UNDEF
+}
+
+// ---------------------------------------------------------------- picture sources
+
+// A source for drawImage and createPattern.
+struct CgSource { state: i64, x: i64, y: i64, w: i64, h: i64, tainted: bool, slot: i64, list: i64, natw: f64, nath: f64 }
+// state: 0 good, 1 broken, 2 nothing to draw yet, -1 not a source. The pixels are
+// in w[slot] (slot >= 0), or in the byte block list, or come from a picture file.
+fn cg_nosource(state: i64) -> CgSource { return CgSource { state: state, x: 0, y: 0, w: 0, h: 0, tainted: false, slot: -1, list: 0, natw: 0.0, nath: 0.0 } }
+fn cg_foreign(h: [i64], url: i64) -> bool {
+    let u = js_str(h, url)
+    if starts_with(u, "data:") or starts_with(u, "blob:") { return false }
+    return url_origin(url_parse(u, "")) != url_origin(url_parse(js_str(h, bw_origin(h)), ""))
+}
+fn cg_keep(w: World, key: i64, pic: Pict) -> i64 {
+    // decoded pictures, at most 16; the oldest goes
+    let slot = cg_newslot(w)
+    while len(w) < 64 { push(w, []) }
+    w[slot] = pic.px
+    push(w[slot + 1], key)
+    push(w[slot + 1], pic.w)
+    push(w[slot + 1], pic.h)
+    return slot
+}
+// the decoded pixels of the picture record p, decoded once
+fn cg_decoded(h: [i64], w: World, p: i64) -> CgSource {
+    let key = h[p + PI_SLOT] >> 3
+    while len(w) < 63 { push(w, []) }
+    if len(w) < 64 { push(w, []) }
+    let count = len(w[62])
+    let mut j = 0
+    while j + 1 < count {
+        if w[62][j] == key {
+            let slot = w[62][j + 1]
+            return CgSource { state: 0, x: 0, y: 0, w: w[slot + 1][1], h: w[slot + 1][2], tainted: false, slot: slot, list: 0, natw: w[slot + 1][1] as f64, nath: w[slot + 1][2] as f64 }
+        }
+        j = j + 2
+    }
+    if key < 0 or key >= len(w) { return cg_nosource(1) }
+    let mut pic = pict_read(w[key])
+    if pic.w == 0 {
+        let size = sv_size(w[key])
+        if not sv_issvg(w[key]) { return cg_nosource(1) }
+        if size[0] < 0 or size[1] < 0 { return cg_nosource(0) }
+        pic = sv_pict(w[key], if size[0] > 0 { size[0] } else { 300 }, if size[1] > 0 { size[1] } else { 150 })
+        if pic.w == 0 { return cg_nosource(1) }
+    }
+    if len(w[62]) >= 32 {
+        cg_freeslot(w, w[62][1])
+        let rest: [i64] = []
+        let mut k = 2
+        while k < len(w[62]) { push(rest, w[62][k])  k = k + 1 }
+        w[62] = rest
+    }
+    let slot = cg_keep(w, key, pic)
+    push(w[62], key)
+    push(w[62], slot)
+    return CgSource { state: 0, x: 0, y: 0, w: pic.w, h: pic.h, tainted: false, slot: slot, list: 0, natw: pic.w as f64, nath: pic.h as f64 }
+}
+fn cg_source(h: [i64], w: World, v: i64) -> CgSource {
+    if not j_isobj(v) { return cg_nosource(-1) }
+    let o = v >> 3
+    let isimg = bx_is(h, v, IF_HTMLImageElement, IT_HTMLImageElement)
+    if isimg {
+        let p = bn_extra(h, o, EX_IMAGE) >> 3
+        if p == 0 or h[p + PI_STATE] == 0 { return cg_nosource(2) }
+        if h[p + PI_STATE] != 8 { return cg_nosource(1) }
+        let got = cg_decoded(h, w, p)
+        if got.state != 0 { return got }
+        return CgSource { state: 0, x: 0, y: 0, w: got.w, h: got.h, tainted: cg_foreign(h, h[p + PI_URL]), slot: got.slot, list: 0, natw: got.natw, nath: got.nath }
+    }
+    if cg_iscanvas(h, v) {
+        let c = cg_of(h, o)
+        let wide = cg_dim(h, o, h[K_width], 300)
+        let high = cg_dim(h, o, h[K_height], 150)
+        if wide == 0 or high == 0 { return cg_nosource(-2) }
+        // a canvas nobody drew on is a clear picture of its size
+        if c == 0 and cg_room(wide, high) {
+            let blank = cg_pack(h, pc_zeros(wide * high)) - 2
+            return CgSource { state: 0, x: 0, y: 0, w: wide, h: high, tainted: false, slot: -1, list: blank, natw: wide as f64, nath: high as f64 }
+        }
+        if c == 0 or ((h[c + 1] >> 19) & 65535) != IF_CanvasRenderingContext2D { return cg_nosource(2) }
+        return cg_fromcontext(h, c)
+    }
+    if cg_isoff(h, v) {
+        if cg_int(h[o + 6]) == 0 or cg_int(h[o + 7]) == 0 { return cg_nosource(-2) }
+        if h[o + 8] == 0 { return cg_nosource(2) }
+        let c = h[o + 8] >> 3
+        if ((h[c + 1] >> 19) & 65535) != IF_OffscreenCanvasRenderingContext2D { return cg_nosource(2) }
+        return cg_fromcontext(h, c)
+    }
+    if bx_is(h, v, IF_ImageBitmap, IT_ImageBitmap) {
+        if h[o + 8] == 0 { return cg_nosource(-2) }
+        let bw = cg_int(h[o + 6])
+        let bh = cg_int(h[o + 7])
+        return CgSource { state: 0, x: 0, y: 0, w: bw, h: bh, tainted: h[o + 9] == TRUE, slot: -1, list: h[o + 8] >> 3, natw: bw as f64, nath: bh as f64 }
+    }
+    if bx_is(h, v, IF_HTMLVideoElement, IT_HTMLVideoElement) { return cg_nosource(2) }
+    return cg_nosource(-1)
+}
+fn cg_fromcontext(h: [i64], c: i64) -> CgSource {
+    let wide = cg_int(h[c + CG_W])
+    let high = cg_int(h[c + CG_H])
+    if not cg_room(wide, high) { return cg_nosource(2) }
+    return CgSource { state: 0, x: 0, y: 0, w: wide, h: high, tainted: (cg_int(h[c + CG_FLAGS]) & 1) != 0, slot: cg_int(h[c + CG_SLOT]), list: 0, natw: wide as f64, nath: high as f64 }
+}
+// the pixels of a part of a source
+fn cg_part(h: [i64], w: World, s: CgSource, x: i64, y: i64, bw: i64, bh: i64) -> [i64] {
+    let out: [i64] = []
+    let mut j = 0
+    while j < bh {
+        let row = (y + j) * s.w + x
+        let mut i = 0
+        while i < bw {
+            if s.slot >= 0 { push(out, if row + i < len(w[s.slot]) { w[s.slot][row + i] } else { 0 }) }
+            else { let at = row + i  push(out, (h[s.list + 2 + at / 2] >> ((at % 2) * 32)) & 4294967295) }
+            i = i + 1
+        }
+        j = j + 1
+    }
+    return out
+}
+fn cg_thrown(h: [i64], at: i64, s: CgSource) -> bool {
+    if s.state == -1 { bx_type(h, at, "The provided value is not of type '(CSSImageValue or HTMLCanvasElement or HTMLImageElement or HTMLVideoElement or ImageBitmap or OffscreenCanvas or SVGImageElement or VideoFrame)'.")  return true }
+    if s.state == 1 { bx_error(h, at, "InvalidStateError", "The image argument is in the broken state.")  return true }
+    if s.state == -2 { bx_error(h, at, "InvalidStateError", "The image argument is a canvas element with a width or height of 0.")  return true }
+    return false
+}
+fn cg_whole(x: f64) -> bool { return x > -1000000.0 and x < 1000000.0 and ((x as i64) as f64) == x }
+// False: something needs the whole way (alpha, operation, shadow, filter, clip path).
+fn cg_blit(h: [i64], w: World, c: i64, part: Pict, dx: f64, dy: f64, sx: f64, sy: f64, sw: f64, sh: f64) -> bool {
+    if not (cg_whole(dx) and cg_whole(dy) and cg_whole(sx) and cg_whole(sy) and cg_whole(sw) and cg_whole(sh)) { return false }
+    let st = cg_st(h, c)
+    let slot = cg_int(h[c + CG_SLOT])
+    if cg_geti(h, c, ST_OP) != 0 or cg_getf(h, c, ST_ALPHA) != 1.0 or cg_shadowed(h, c) or len(w[slot + 1]) > 0 or js_len(h, h[st + ST_FILTER]) != 4 { return false }
+    let ix = dx as i64
+    let iy = dy as i64
+    let wide = cg_int(h[c + CG_W])
+    let opaque = (cg_int(h[c + CG_FLAGS]) & 2) != 0
+    let x0 = max(ix, cg_int(h[st + ST_CLIP]))
+    let y0 = max(iy, cg_int(h[st + ST_CLIP + 1]))
+    let x1 = min(ix + part.w, cg_int(h[st + ST_CLIP + 2]))
+    let y1 = min(iy + part.h, cg_int(h[st + ST_CLIP + 3]))
+    let n = len(w[slot])
+    cg_touched(h, c)
+    let mut y = y0
+    while y < y1 {
+        let mut from = (y - iy) * part.w + (x0 - ix)
+        let mut to = y * wide + x0
+        let mut x = x0
+        while x < x1 and to < n {
+            let p = part.px[from]
+            let a = p >> 24
+            if a == 255 { w[slot][to] = p }
+            elif a != 0 {
+                let v = p + cg_fade(w[slot][to], 255 - a)
+                w[slot][to] = if opaque { v | 4278190080 } else { v }
+            }
+            from = from + 1
+            to = to + 1
+            x = x + 1
+        }
+        y = y + 1
+    }
+    return true
+}
+//web CanvasDrawImage.drawImage
+fn b_cg_drawImage(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let c = h[at - 5] >> 3
+    if n != 3 and n != 5 and n != 9 { return bx_type(h, at, "Valid arities are: [3, 5, 9].") }
+    let v: [f64] = []
+    let mut good = true
+    let mut i = 1
+    while i < n {
+        let x = jr_f64(h, w, h[at + i])
+        if not cg_fin(x) { good = false }
+        push(v, x)
+        i = i + 1
+    }
+    let s = cg_source(h, w, h[at])
+    if cg_thrown(h, at, s) { return UNDEF }
+    if s.state != 0 or not good { return UNDEF }
+    let mut sx = 0.0
+    let mut sy = 0.0
+    let mut sw = s.natw
+    let mut sh = s.nath
+    let mut dx = 0.0
+    let mut dy = 0.0
+    let mut dw = s.natw
+    let mut dh = s.nath
+    if n == 3 { dx = v[0]  dy = v[1] }
+    elif n == 5 { dx = v[0]  dy = v[1]  dw = v[2]  dh = v[3] }
+    else {
+        sx = v[0]  sy = v[1]  sw = v[2]  sh = v[3]
+        dx = v[4]  dy = v[5]  dw = v[6]  dh = v[7]
+    }
+    if sw < 0.0 { sx = sx + sw  sw = 0.0 - sw }
+    if sh < 0.0 { sy = sy + sh  sh = 0.0 - sh }
+    if dw < 0.0 { dx = dx + dw  dw = 0.0 - dw }
+    if dh < 0.0 { dy = dy + dh  dh = 0.0 - dh }
+    if not (sw > 0.0 and sh > 0.0) { return UNDEF }
+    // the source rectangle cut to the picture, the destination by as much
+    if sx < 0.0 { dx = dx - sx * dw / sw  dw = dw + sx * dw / sw  sw = sw + sx  sx = 0.0 }
+    if sy < 0.0 { dy = dy - sy * dh / sh  dh = dh + sy * dh / sh  sh = sh + sy  sy = 0.0 }
+    if sx + sw > s.natw { let cut = sx + sw - s.natw  dw = dw - cut * dw / sw  sw = sw - cut }
+    if sy + sh > s.nath { let cut = sy + sh - s.nath  dh = dh - cut * dh / sh  sh = sh - cut }
+    if s.tainted { h[c + CG_FLAGS] = j_int(cg_int(h[c + CG_FLAGS]) | 1) }
+    if not (sw > 0.0 and sh > 0.0 and dw > 0.0 and dh > 0.0) { return UNDEF }
+    let px0 = pa_floor(pa_safe(sx))
+    let py0 = pa_floor(pa_safe(sy))
+    let px1 = min(s.w, pa_floor(pa_safe(sx + sw) + 0.999))
+    let py1 = min(s.h, pa_floor(pa_safe(sy + sh) + 0.999))
+    if px1 <= px0 or py1 <= py0 { return UNDEF }
+    let part = Pict { w: px1 - px0, h: py1 - py0, px: cg_part(h, w, s, px0, py0, px1 - px0, py1 - py0), clear: true }
+    let slot = cg_int(h[c + CG_SLOT])
+    if len(w[slot]) == 0 { return UNDEF }
+    let m = cg_matrix(h, c)
+    let det = m[0] * m[3] - m[1] * m[2]
+    if not (det != 0.0 and cg_fin(det)) { return UNDEF }
+    // a picture at its own size on whole pixels is copied straight over
+    if m[0] == 1.0 and m[1] == 0.0 and m[2] == 0.0 and m[3] == 1.0 and dw == sw and dh == sh and cg_blit(h, w, c, part, m[4] + dx, m[5] + dy, sx, sy, sw, sh) { return UNDEF }
+    let q: [f64] = []
+    pa_move(q, cg_tx(m, dx, dy), cg_ty(m, dx, dy))
+    pa_line(q, cg_tx(m, dx + dw, dy), cg_ty(m, dx + dw, dy))
+    pa_line(q, cg_tx(m, dx + dw, dy + dh), cg_ty(m, dx + dw, dy + dh))
+    pa_line(q, cg_tx(m, dx, dy + dh), cg_ty(m, dx, dy + dh))
+    let b = cg_bounds(q)
+    let filters = cg_filterlist(h, w, c)
+    let box = cg_box(h, c, b[0], b[1], b[2], b[3], filters)
+    if box.w <= 0 or box.h <= 0 { return UNDEF }
+    let g = pa_new(box.w, box.h, true)
+    let shape = pa_layer(g)
+    pa_image(g, shape, part, sx - (px0 as f64), sy - (py0 as f64), sw, sh, dx, dy, dw, dh, cg_move_by(m, box.x, box.y), cg_geti(h, c, ST_SMOOTH) == 1)
+    let mut cast: [i64] = []
+    if box.shadow {
+        let from = cg_castbox(h, c, box)
+        let g2 = pa_new(from.w, from.h, true)
+        cast = pa_layer(g2)
+        pa_image(g2, cast, part, sx - (px0 as f64), sy - (py0 as f64), sw, sh, dx, dy, dw, dh, cg_move_by(m, from.x, from.y), cg_geti(h, c, ST_SMOOTH) == 1)
+    }
+    cg_lay(h, w, c, box, shape, cast, filters)
+    return UNDEF
+}
+//web CanvasFillStrokeStyles.createPattern
+fn b_cg_createPattern(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let s = cg_source(h, w, h[at])
+    if cg_thrown(h, at, s) { return UNDEF }
+    let rv = h[at + 1]
+    let r = if rv == NULL { h[H_BASE] } else { jr_str(h, w, rv) }
+    let k = cg_word(h, r, ["repeat", "repeat-x", "repeat-y", "no-repeat"])
+    if k < 0 and js_len(h, r) != 0 { return bx_error(h, at, "SyntaxError", "The provided type is not one of 'repeat', 'no-repeat', 'repeat-x', or 'repeat-y'.") }
+    if s.state != 0 or s.w * s.h > 4194304 { return NULL }
+    let o = bx_new(h, IF_CanvasPattern, 20)
+    j_hold(h, o * 8 + 1)
+    h[o + 6] = j_int(s.w)
+    h[o + 7] = j_int(s.h)
+    let part = cg_part(h, w, s, 0, 0, s.w, s.h)
+    h[o + 8] = j_ref(cg_pack(h, part) - 2)
+    h[o + 9] = j_int(max(0, k))
+    h[o + 12] = j_bool(s.tainted)
+    h[o + 14] = j_int(1)
+    h[o + 17] = j_int(1)
+    return o * 8 + 1
+}
+//web CanvasPattern.setTransform
+fn b_cg_patternTransform(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let o = h[at - 5] >> 3
+    let m = cg_init(h, w, if n > 0 { h[at] } else { UNDEF })
+    if len(m) != 6 { return UNDEF }
+    let mut i = 0
+    while i < 6 { h[o + 14 + i] = j_num(m[i])  i = i + 1 }
+    return UNDEF
+}
+
+// ---------------------------------------------------------------- ImageData
+
+// ImageData: 6 width, 7 height, 8 data (Uint8ClampedArray), 9 colour space
+fn cg_imagedata(h: [i64], o: i64, wide: i64, high: i64, data: i64, space: i64) {
+    h[o + 6] = j_int(wide)
+    h[o + 7] = j_int(high)
+    h[o + 8] = data
+    h[o + 9] = space
+}
+fn cg_bytes(h: [i64], n: i64) -> i64 {
+    let b = jt_newbuffer(h, n)
+    j_hold(h, b)
+    let a = jt_newtyped(h, JT_U8C, b, 0, n)
+    j_hold(h, a)
+    return a
+}
+fn cg_newdata(h: [i64], wide: i64, high: i64, space: i64) -> i64 {
+    let o = bx_new(h, IF_ImageData, 12)
+    j_hold(h, o * 8 + 1)
+    cg_imagedata(h, o, wide, high, UNDEF, space)
+    h[o + 8] = cg_bytes(h, wide * high * 4)
+    return o * 8 + 1
+}
+fn cg_space(h: [i64], w: World, settings: i64) -> i64 {
+    if settings != UNDEF and settings != NULL and not j_isobj(settings) { jr_type(h, "The settings are not an object.") }
+    let v = bd_str(h, w, cg_obj(settings), js_atom(h, js_text(h, "colorSpace")), UNDEF)
+    return if v == UNDEF { js_text(h, "srgb") } else { v }
+}
+//web new ImageData
+fn b_cg_newImageData(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let o = bx_made(h, w, at, IF_ImageData, 12)
+    j_hold(h, o * 8 + 1)
+    let a = h[at]
+    if j_isobj(a) {
+        // (data, sw [, sh, settings])
+        if not (((h[(a >> 3) + 1] >> 3) & 255) == C_TYPED and (h[(a >> 3) + JTA_KIND] >> 3) == JT_U8C) { return bx_type(h, at, "parameter 1 is not of type 'Uint8ClampedArray'.") }
+        let bytes = jt_len(h, a >> 3)
+        if bytes == 0 or bytes % 4 != 0 { return bx_error(h, at, if bytes == 0 { "InvalidStateError" } else { "InvalidStateError" }, "The input data length is not a multiple of 4.") }
+        let wide = (jr_f64(h, w, h[at + 1]) as i64) & 4294967295
+        if wide == 0 or (bytes / 4) % wide != 0 { return bx_error(h, at, "IndexSizeError", "The input data length is not a multiple of (4 * width).") }
+        let mut high = bytes / 4 / wide
+        if n > 2 and h[at + 2] != UNDEF {
+            let want = (jr_f64(h, w, h[at + 2]) as i64) & 4294967295
+            if want != high { return bx_error(h, at, "IndexSizeError", "The input data length is not equal to (4 * width * height).") }
+        }
+        cg_imagedata(h, o, wide, high, a, cg_space(h, w, if n > 3 { h[at + 3] } else { UNDEF }))
+        return o * 8 + 1
+    }
+    let wide = (jr_f64(h, w, a) as i64) & 4294967295
+    let high = (jr_f64(h, w, h[at + 1]) as i64) & 4294967295
+    if wide == 0 or high == 0 { return bx_error(h, at, "IndexSizeError", "The source width or height is zero.") }
+    if wide > 32767 or high > 32767 or wide * high > 16777216 { return jr_range(h, "Out of memory at ImageData creation.") }
+    let space = cg_space(h, w, if n > 2 { h[at + 2] } else { UNDEF })
+    cg_imagedata(h, o, wide, high, UNDEF, space)
+    h[o + 8] = cg_bytes(h, wide * high * 4)
+    return o * 8 + 1
+}
+//web get ImageData.width #6
+//web get ImageData.height #7
+//web get ImageData.data #8
+//web get ImageData.colorSpace #9
+fn b_cg_imageData(h: [i64], w: World, at: i64, n: i64) -> i64 { return h[(h[at - 5] >> 3) + bx_k(h, at)] }
+//web get ImageData.pixelFormat
+fn b_cg_pixelFormat(h: [i64], w: World, at: i64, n: i64) -> i64 { return js_text(h, "rgba-unorm8") }
+fn cg_size(h: [i64], w: World, v: i64) -> i64 {
+    let x = jr_f64(h, w, v)
+    if not cg_fin(x) { return 9999999999 }
+    return (max(-2147483648.0, min(2147483647.0, x))) as i64
+}
+//web CanvasImageData.createImageData
+fn b_cg_createImageData(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let a = h[at]
+    if n == 1 or (j_isobj(a)) {
+        if not bx_is(h, a, IF_ImageData, IT_ImageData) { return bx_type(h, at, "parameter 1 is not of type 'ImageData'.") }
+        let o = a >> 3
+        return cg_newdata(h, cg_int(h[o + 6]), cg_int(h[o + 7]), h[o + 9])
+    }
+    let mut wide = cg_size(h, w, a)
+    let mut high = cg_size(h, w, h[at + 1])
+    if wide == 9999999999 or high == 9999999999 { return bx_type(h, at, "The provided value is not of type 'long'.") }
+    if wide == 0 or high == 0 { return bx_error(h, at, "IndexSizeError", "The source width or height is zero.") }
+    if wide < 0 { wide = 0 - wide }
+    if high < 0 { high = 0 - high }
+    if wide > 32767 or high > 32767 or wide * high > 16777216 { return jr_range(h, "Out of memory at ImageData creation.") }
+    return cg_newdata(h, wide, high, cg_space(h, w, if n > 2 { h[at + 2] } else { UNDEF }))
+}
+//web CanvasImageData.getImageData
+fn b_cg_getImageData(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let c = h[at - 5] >> 3
+    let mut x = cg_size(h, w, h[at])
+    let mut y = cg_size(h, w, h[at + 1])
+    let mut ww = cg_size(h, w, h[at + 2])
+    let mut hh = cg_size(h, w, h[at + 3])
+    if x == 9999999999 or y == 9999999999 or ww == 9999999999 or hh == 9999999999 { return bx_type(h, at, "The provided value is not of type 'long'.") }
+    if ww == 0 or hh == 0 { return bx_error(h, at, "IndexSizeError", "The source width or height is zero.") }
+    if (cg_int(h[c + CG_FLAGS]) & 1) != 0 { return bx_error(h, at, "SecurityError", "The canvas has been tainted by cross-origin data.") }
+    if ww < 0 { x = x + ww  ww = 0 - ww }
+    if hh < 0 { y = y + hh  hh = 0 - hh }
+    if ww > 32767 or hh > 32767 or ww * hh > 16777216 { return jr_range(h, "Out of memory at ImageData creation.") }
+    let out = cg_newdata(h, ww, hh, cg_space(h, w, if n > 4 { h[at + 4] } else { UNDEF }))
+    let slot = cg_int(h[c + CG_SLOT])
+    let wide = cg_int(h[c + CG_W])
+    let high = cg_int(h[c + CG_H])
+    if len(w[slot]) == 0 { return out }
+    let d = jt_data(h, h[(out >> 3) + 8] >> 3)
+    let mut j = max(0, 0 - y)
+    while j < hh and y + j < high {
+        let mut i = max(0, 0 - x)
+        while i < ww and x + i < wide {
+            let p = w[slot][(y + j) * wide + x + i]
+            if p != 0 {
+                let a = p >> 24
+                let mut r = (p >> 16) & 255
+                let mut g = (p >> 8) & 255
+                let mut b = p & 255
+                if a != 255 and a != 0 {
+                    r = min(255, (r * 255 + a / 2) / a)
+                    g = min(255, (g * 255 + a / 2) / a)
+                    b = min(255, (b * 255 + a / 2) / a)
+                }
+                let v = r | (g << 8) | (b << 16) | (a << 24)
+                let k = j * ww + i
+                let q = d + (k >> 1)
+                h[q] = if (k & 1) == 0 { (h[q] & -4294967296) | v } else { (h[q] & 4294967295) | (v << 32) }
+            }
+            i = i + 1
+        }
+        j = j + 1
+    }
+    return out
+}
+//web CanvasImageData.putImageData
+fn b_cg_putImageData(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let c = h[at - 5] >> 3
+    let img = h[at]
+    if not bx_is(h, img, IF_ImageData, IT_ImageData) { return bx_type(h, at, "parameter 1 is not of type 'ImageData'.") }
+    if n != 3 and n < 7 { return bx_type(h, at, "Valid arities are: [3, 7].") }
+    let o = img >> 3
+    let iw = cg_int(h[o + 6])
+    let ih = cg_int(h[o + 7])
+    let dx = cg_size(h, w, h[at + 1])
+    let dy = cg_size(h, w, h[at + 2])
+    let mut sx = 0
+    let mut sy = 0
+    let mut sw = iw
+    let mut sh = ih
+    if n >= 7 {
+        sx = cg_size(h, w, h[at + 3])
+        sy = cg_size(h, w, h[at + 4])
+        sw = cg_size(h, w, h[at + 5])
+        sh = cg_size(h, w, h[at + 6])
+    }
+    if dx == 9999999999 or dy == 9999999999 or sx == 9999999999 or sy == 9999999999 or sw == 9999999999 or sh == 9999999999 { return bx_type(h, at, "The provided value is not of type 'long'.") }
+    let a = h[o + 8] >> 3
+    if jt_len(h, a) < iw * ih * 4 { return bx_error(h, at, "InvalidStateError", "The source data has been detached.") }
+    if sw < 0 { sx = sx + sw  sw = 0 - sw }
+    if sh < 0 { sy = sy + sh  sh = 0 - sh }
+    if sx < 0 { sw = sw + sx  sx = 0 }
+    if sy < 0 { sh = sh + sy  sy = 0 }
+    if sx + sw > iw { sw = iw - sx }
+    if sy + sh > ih { sh = ih - sy }
+    if sw <= 0 or sh <= 0 { return UNDEF }
+    let slot = cg_int(h[c + CG_SLOT])
+    let wide = cg_int(h[c + CG_W])
+    let high = cg_int(h[c + CG_H])
+    if len(w[slot]) == 0 { return UNDEF }
+    let bytes = jt_bytes(h, h[o + 8])
+    let d = bytes[0]
+    let from = bytes[1]
+    let opaque = (cg_int(h[c + CG_FLAGS]) & 2) != 0
+    cg_touched(h, c)
+    let mut j = 0
+    while j < sh {
+        let ty = dy + sy + j
+        if ty >= 0 and ty < high {
+            let mut i = 0
+            while i < sw {
+                let tx = dx + sx + i
+                if tx >= 0 and tx < wide {
+                    let at_ = from + ((sy + j) * iw + sx + i) * 4
+                    let v = if (at_ & 7) <= 4 { (h[d + (at_ >> 3)] >> ((at_ & 7) * 8)) & 4294967295 } else { jt_getbyte(h, d, at_) | (jt_getbyte(h, d, at_ + 1) << 8) | (jt_getbyte(h, d, at_ + 2) << 16) | (jt_getbyte(h, d, at_ + 3) << 24) }
+                    let al = (v >> 24) & 255
+                    let mut r = v & 255
+                    let mut g = (v >> 8) & 255
+                    let mut b = (v >> 16) & 255
+                    if al != 255 {
+                        r = (r * al + 127) / 255
+                        g = (g * al + 127) / 255
+                        b = (b * al + 127) / 255
+                    }
+                    let p = (al << 24) | (r << 16) | (g << 8) | b
+                    w[slot][ty * wide + tx] = if opaque { p | 4278190080 } else { p }
+                }
+                i = i + 1
+            }
+        }
+        j = j + 1
+    }
+    return UNDEF
+}
+
+// ---------------------------------------------------------------- the elements
+
+//web get CanvasRenderingContext2D.canvas
+//web get OffscreenCanvasRenderingContext2D.canvas
+//web get ImageBitmapRenderingContext.canvas
+fn b_cg_canvas(h: [i64], w: World, at: i64, n: i64) -> i64 { return h[(h[at - 5] >> 3) + CG_CANVAS] }
+//web get HTMLCanvasElement.width #0
+//web get HTMLCanvasElement.height #1
+fn b_cg_width(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let e = h[at - 5] >> 3
+    return j_int(if bx_k(h, at) == 0 { cg_dim(h, e, h[K_width], 300) } else { cg_dim(h, e, h[K_height], 150) })
+}
+//web set HTMLCanvasElement.width #0
+//web set HTMLCanvasElement.height #1
+fn b_cg_setWidth(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let e = h[at - 5] >> 3
+    let k = bx_k(h, at)
+    let mut v = (jr_f64(h, w, h[at]) as i64) & 4294967295
+    if v > 2147483647 { v = if k == 0 { 300 } else { 150 } }
+    bh_setattr(h, w, e, if k == 0 { h[K_width] } else { h[K_height] }, js_text(h, "{v}"))
+    return UNDEF
+}
+fn cg_settings(h: [i64], w: World, v: i64) -> i64 {
+    if not j_isobj(v) { return 0 }
+    let mut flags = 0
+    if not bd_bool(h, w, v, js_atom(h, js_text(h, "alpha")), true) { flags = flags | 2 }
+    if bd_bool(h, w, v, js_atom(h, js_text(h, "willReadFrequently")), false) { flags = flags | 4 }
+    return flags
+}
+//web HTMLCanvasElement.getContext
+fn b_cg_getContext(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let e = h[at - 5] >> 3
+    let kind = cg_word(h, jr_str(h, w, h[at]), ["2d", "bitmaprenderer"])
+    // WebGL and WebGPU are not here
+    if kind < 0 { return NULL }
+    let want = if kind == 0 { IF_CanvasRenderingContext2D } else { IF_ImageBitmapRenderingContext }
+    let c = cg_of(h, e)
+    if c != 0 { return if ((h[c + 1] >> 19) & 65535) == want { c * 8 + 1 } else { NULL } }
+    let flags = cg_settings(h, w, if n > 1 { h[at + 1] } else { UNDEF })
+    let made = cg_context(h, w, h[at - 5], want, cg_dim(h, e, h[K_width], 300), cg_dim(h, e, h[K_height], 150), flags)
+    bn_setextra(h, e, EX_CANVAS, made * 8 + 1)
+    return made * 8 + 1
+}
+// [pixels, width, height, tainted] of a canvas element or OffscreenCanvas
+fn cg_snapshot(h: [i64], w: World, v: i64, size: [i64]) -> [i64] {
+    let mut c = 0
+    let mut wide = 0
+    let mut high = 0
+    if cg_iscanvas(h, v) {
+        let e = v >> 3
+        c = cg_of(h, e)
+        wide = cg_dim(h, e, h[K_width], 300)
+        high = cg_dim(h, e, h[K_height], 150)
+    } else {
+        let o = v >> 3
+        c = if h[o + 8] == 0 { 0 } else { h[o + 8] >> 3 }
+        wide = cg_int(h[o + 6])
+        high = cg_int(h[o + 7])
+    }
+    push(size, wide)
+    push(size, high)
+    push(size, if c != 0 and (cg_int(h[c + CG_FLAGS]) & 1) != 0 { 1 } else { 0 })
+    if not cg_room(wide, high) { let none_: [i64] = []  return none_ }
+    if c != 0 {
+        let slot = cg_int(h[c + CG_SLOT])
+        if len(w[slot]) == wide * high {
+            let out: [i64] = []
+            let mut i = 0
+            while i < wide * high { push(out, w[slot][i])  i = i + 1 }
+            return out
+        }
+    }
+    return pc_zeros(wide * high)
+}
+// the file for toDataURL and toBlob; kind gets the type that came out
+fn cg_encode(h: [i64], w: World, px: [i64], wide: i64, high: i64, type_: i64, quality: i64, kind: [str]) -> [i64] {
+    let t = if type_ == UNDEF { "image/png" } else { to_lower(js_str(h, jr_str(h, w, type_))) }
+    if t == "image/jpeg" {
+        let mut q = 92
+        if j_isnum(quality) { let x = j_f64(quality)  if x >= 0.0 and x <= 1.0 { q = (x * 100.0 + 0.5) as i64 } }
+        push(kind, "image/jpeg")
+        return ie_jpeg(px, wide, high, q)
+    }
+    push(kind, "image/png")
+    return ie_png(px, wide, high)
+}
+//web HTMLCanvasElement.toDataURL
+fn b_cg_toDataURL(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let size: [i64] = []
+    let px = cg_snapshot(h, w, h[at - 5], size)
+    if size[2] == 1 { return bx_error(h, at, "SecurityError", "Tainted canvases may not be exported.") }
+    if len(px) == 0 { return js_text(h, "data:,") }
+    let kind: [str] = []
+    let bytes = cg_encode(h, w, px, size[0], size[1], if n > 0 { h[at] } else { UNDEF }, if n > 1 { h[at + 1] } else { UNDEF }, kind)
+    let head = js_text(h, "data:{kind[0]};base64,")
+    j_hold(h, head)
+    let body = by_base(h, bytes)
+    j_hold(h, body)
+    return js_join(h, head, body)
+}
+// a Blob of the bytes
+fn cg_blob(h: [i64], bytes: [i64], kind: str) -> i64 {
+    let n = len(bytes)
+    let d = jt_block(h, n, 0)
+    j_hold(h, j_ref(d - 2))
+    let mut i = 0
+    while i < n { jt_putbyte(h, d, i, bytes[i])  i = i + 1 }
+    let t = js_text(h, kind)
+    j_hold(h, t)
+    return by_blob(h, d, 0, n, t) * 8 + 1
+}
+//web HTMLCanvasElement.toBlob
+fn b_cg_toBlob(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let size: [i64] = []
+    let px = cg_snapshot(h, w, h[at - 5], size)
+    if size[2] == 1 { return bx_error(h, at, "SecurityError", "Tainted canvases may not be exported.") }
+    let mut blob = NULL
+    if len(px) > 0 {
+        let kind: [str] = []
+        let bytes = cg_encode(h, w, px, size[0], size[1], if n > 1 { h[at + 1] } else { UNDEF }, if n > 2 { h[at + 2] } else { UNDEF }, kind)
+        blob = cg_blob(h, bytes, kind[0])
+    }
+    j_hold(h, blob)
+    bl_task(h, TK_INTERNAL, BT_CANVAS * 8, h[at], blob)
+    return UNDEF
+}
+let BT_CANVAS = 15      // bp_task: the callback a of toBlob gets the blob b
+fn cg_task(h: [i64], w: World, f: i64, v: i64) {
+    try { jc_call1(h, w, f, UNDEF, v) } catch e {
+        if e != "js" { throw e }
+        let x = h[H_EXC]
+        h[H_EXC] = 0
+        be_report(h, w, x)
+    }
+}
+
+// ---------------------------------------------------------------- OffscreenCanvas, ImageBitmap
+
+// OffscreenCanvas: 6 width, 7 height, 8 context
+//web new OffscreenCanvas
+fn b_cg_newOffscreen(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let o = bx_made(h, w, at, IF_OffscreenCanvas, 14)
+    j_hold(h, o * 8 + 1)
+    h[o + 6] = j_int(cg_dimension(h, w, h[at]))
+    h[o + 7] = j_int(cg_dimension(h, w, h[at + 1]))
+    h[o + 8] = 0
+    return o * 8 + 1
+}
+fn cg_dimension(h: [i64], w: World, v: i64) -> i64 {
+    let x = jr_f64(h, w, v)
+    if not (x >= 0.0 and x < 4294967296.0) { jr_type(h, "Value is outside the 'unsigned long long' value range.")  return 0 }
+    return x as i64
+}
+//web get OffscreenCanvas.width #6
+//web get OffscreenCanvas.height #7
+fn b_cg_offWidth(h: [i64], w: World, at: i64, n: i64) -> i64 { return h[(h[at - 5] >> 3) + bx_k(h, at)] }
+//web set OffscreenCanvas.width #6
+//web set OffscreenCanvas.height #7
+fn b_cg_setOffWidth(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let o = h[at - 5] >> 3
+    h[o + bx_k(h, at)] = j_int(cg_dimension(h, w, h[at]))
+    if h[o + 8] != 0 { cg_reset(h, w, h[o + 8] >> 3, cg_int(h[o + 6]), cg_int(h[o + 7])) }
+    return UNDEF
+}
+//web OffscreenCanvas.getContext
+fn b_cg_offContext(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let o = h[at - 5] >> 3
+    let kind = cg_word(h, jr_str(h, w, h[at]), ["2d", "bitmaprenderer"])
+    if kind < 0 { return if cg_word(h, jr_str(h, w, h[at]), ["webgl", "webgl2", "webgpu"]) >= 0 { NULL } else { bx_type(h, at, "The provided value is not a valid enum value of type OffscreenRenderingContextType.") } }
+    let want = if kind == 0 { IF_OffscreenCanvasRenderingContext2D } else { IF_ImageBitmapRenderingContext }
+    if h[o + 8] != 0 {
+        let c = h[o + 8] >> 3
+        return if ((h[c + 1] >> 19) & 65535) == want { h[o + 8] } else { NULL }
+    }
+    let flags = cg_settings(h, w, if n > 1 { h[at + 1] } else { UNDEF })
+    let c = cg_context(h, w, h[at - 5], want, cg_int(h[o + 6]), cg_int(h[o + 7]), flags)
+    h[o + 8] = c * 8 + 1
+    return c * 8 + 1
+}
+//web OffscreenCanvas.convertToBlob
+fn b_cg_convertToBlob(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let size: [i64] = []
+    let px = cg_snapshot(h, w, h[at - 5], size)
+    if size[2] == 1 { return bx_error(h, at, "SecurityError", "Tainted canvases may not be exported.") }
+    if len(px) == 0 { return bx_error(h, at, "IndexSizeError", "The size of the canvas is zero.") }
+    let o = if n > 0 { cg_obj(h[at]) } else { UNDEF }
+    let t = bd_get(h, w, o, h[K_type])
+    let q = bd_get(h, w, o, js_atom(h, js_text(h, "quality")))
+    let kind: [str] = []
+    let bytes = cg_encode(h, w, px, size[0], size[1], t, q, kind)
+    let blob = cg_blob(h, bytes, kind[0])
+    j_hold(h, blob)
+    let p = jq_new(h)
+    j_hold(h, p * 8 + 1)
+    jq_fulfill(h, p, blob)
+    return p * 8 + 1
+}
+// ImageBitmap: 6 width, 7 height, 8 byte block of pixels (0: closed), 9 tainted
+fn cg_bitmap(h: [i64], px: [i64], wide: i64, high: i64, tainted: bool) -> i64 {
+    let o = bx_new(h, IF_ImageBitmap, 12)
+    j_hold(h, o * 8 + 1)
+    h[o + 6] = j_int(wide)
+    h[o + 7] = j_int(high)
+    h[o + 8] = j_ref(cg_pack(h, px) - 2)
+    h[o + 9] = j_bool(tainted)
+    // the list block form: a bitmap without pixels is closed
+    return o * 8 + 1
+}
+//web OffscreenCanvas.transferToImageBitmap
+fn b_cg_transferToImageBitmap(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let o = h[at - 5] >> 3
+    if h[o + 8] == 0 { return bx_error(h, at, "InvalidStateError", "Cannot transfer an ImageBitmap from an OffscreenCanvas with no context.") }
+    let size: [i64] = []
+    let px = cg_snapshot(h, w, h[at - 5], size)
+    if len(px) == 0 { return bx_error(h, at, "IndexSizeError", "The size of the canvas is zero.") }
+    let b = cg_bitmap(h, px, size[0], size[1], size[2] == 1)
+    let c = h[o + 8] >> 3
+    let slot = cg_int(h[c + CG_SLOT])
+    let n_ = len(w[slot])
+    cg_fill(w[slot], n_, if (cg_int(h[c + CG_FLAGS]) & 2) != 0 { 4278190080 } else { 0 })
+    return b
+}
+//web get ImageBitmap.width #6
+//web get ImageBitmap.height #7
+fn b_cg_bitmapSize(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let o = h[at - 5] >> 3
+    return if h[o + 8] == 0 { j_int(0) } else { h[o + bx_k(h, at)] }
+}
+//web ImageBitmap.close
+fn b_cg_close(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    h[(h[at - 5] >> 3) + 8] = 0
+    return UNDEF
+}
+//web ImageBitmapRenderingContext.transferFromImageBitmap
+fn b_cg_transferFrom(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let c = h[at - 5] >> 3
+    let v = h[at]
+    let slot = cg_int(h[c + CG_SLOT])
+    if v == NULL {
+        cg_resize(h, w, c, cg_int(h[c + CG_W]), cg_int(h[c + CG_H]))
+        return UNDEF
+    }
+    if not bx_is(h, v, IF_ImageBitmap, IT_ImageBitmap) { return bx_type(h, at, "parameter 1 is not of type 'ImageBitmap'.") }
+    let o = v >> 3
+    if h[o + 8] == 0 { return bx_error(h, at, "InvalidStateError", "The input ImageBitmap has been detached.") }
+    let wide = cg_int(h[o + 6])
+    let high = cg_int(h[o + 7])
+    let px = cg_unpack(h, h[o + 8] >> 3, wide * high)
+    h[c + CG_W] = j_int(wide)
+    h[c + CG_H] = j_int(high)
+    w[slot] = px
+    cg_touched(h, c)
+    if h[o + 9] == TRUE { h[c + CG_FLAGS] = j_int(cg_int(h[c + CG_FLAGS]) | 1) }
+    h[o + 8] = 0
+    return UNDEF
+}
+//web Window.createImageBitmap
+fn b_cg_createImageBitmap(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let v = h[at]
+    let mut sx = 0
+    let mut sy = 0
+    let mut sw = 0
+    let mut sh = 0
+    let cropped = n >= 5
+    let options = if cropped { if n > 5 { h[at + 5] } else { UNDEF } } elif n > 1 { h[at + 1] } else { UNDEF }
+    if cropped {
+        sx = jr_int32(h, w, h[at + 1])
+        sy = jr_int32(h, w, h[at + 2])
+        sw = jr_int32(h, w, h[at + 3])
+        sh = jr_int32(h, w, h[at + 4])
+        if sw == 0 or sh == 0 { return jr_range(h, "Failed to execute 'createImageBitmap' on 'Window': The crop rect width or height is 0.") }
+    }
+    let mut pic: [i64] = []
+    let mut wide = 0
+    let mut high = 0
+    let mut tainted = false
+    if bx_is(h, v, IF_ImageData, IT_ImageData) {
+        let o = v >> 3
+        wide = cg_int(h[o + 6])
+        high = cg_int(h[o + 7])
+        let bytes = jt_bytes(h, h[o + 8])
+        if len(bytes) != 3 or bytes[2] < wide * high * 4 { return bx_error(h, at, "InvalidStateError", "The source data has been detached.") }
+        let mut i = 0
+        while i < wide * high {
+            let p = bytes[1] + i * 4
+            let a = jt_getbyte(h, bytes[0], p + 3)
+            push(pic, pc_ink(a, jt_getbyte(h, bytes[0], p), jt_getbyte(h, bytes[0], p + 1), jt_getbyte(h, bytes[0], p + 2)))
+            i = i + 1
+        }
+    } elif bx_is(h, v, IF_Blob, IT_Blob) {
+        let o = v >> 3
+        let d = by_place(h, o)
+        let from = h[o + BB_FROM] >> 3
+        let size = h[o + BB_SIZE] >> 3
+        let bytes: [i64] = []
+        let mut i = 0
+        while i < size and i < 50000000 { push(bytes, jt_getbyte(h, d, from + i))  i = i + 1 }
+        let got = pict_read(bytes)
+        if got.w == 0 { return bx_error(h, at, "InvalidStateError", "The source image could not be decoded.") }
+        wide = got.w
+        high = got.h
+        pic = got.px
+    } else {
+        let s = cg_source(h, w, v)
+        if cg_thrown(h, at, s) { return UNDEF }
+        if s.state != 0 { return bx_error(h, at, "InvalidStateError", "The source image is not ready.") }
+        wide = s.w
+        high = s.h
+        tainted = s.tainted
+        pic = cg_part(h, w, s, 0, 0, wide, high)
+    }
+    if cropped {
+        if sw < 0 { sx = sx + sw  sw = 0 - sw }
+        if sh < 0 { sy = sy + sh  sh = 0 - sh }
+        if sw > 32767 or sh > 32767 or sw * sh > 16777216 { return jr_range(h, "The crop rect is too large.") }
+        let cut = pc_zeros(sw * sh)
+        let mut j = 0
+        while j < sh {
+            let mut i = 0
+            while i < sw {
+                let x = sx + i
+                let y = sy + j
+                if x >= 0 and y >= 0 and x < wide and y < high { cut[j * sw + i] = pic[y * wide + x] }
+                i = i + 1
+            }
+            j = j + 1
+        }
+        pic = cut
+        wide = sw
+        high = sh
+    }
+    let rw = bd_num(h, w, cg_obj(options), js_atom(h, js_text(h, "resizeWidth")), 0.0) as i64
+    let rh = bd_num(h, w, cg_obj(options), js_atom(h, js_text(h, "resizeHeight")), 0.0) as i64
+    if rw > 0 or rh > 0 {
+        let nw = if rw > 0 { rw } else { max(1, (wide * rh + high - 1) / high) }
+        let nh = if rh > 0 { rh } else { max(1, (high * rw + wide - 1) / wide) }
+        if nw > 32767 or nh > 32767 or nw * nh > 16777216 { return bx_error(h, at, "InvalidStateError", "The size asked for is too large.") }
+        let quality = bd_str(h, w, cg_obj(options), js_atom(h, js_text(h, "resizeQuality")), UNDEF)
+        if quality != UNDEF and cg_word(h, quality, ["pixelated"]) == 0 {
+            // the nearest pixel, nothing mixed
+            let near: [i64] = []
+            let mut j = 0
+            while j < nh {
+                let row = ((j * 2 + 1) * high / (nh * 2)) * wide
+                let mut i = 0
+                while i < nw { push(near, pic[row + (i * 2 + 1) * wide / (nw * 2)])  i = i + 1 }
+                j = j + 1
+            }
+            pic = near
+            wide = nw
+            high = nh
+        } else {
+            let small = pict_size(Pict { w: wide, h: high, px: pic, clear: true }, nw, nh)
+            pic = small.px
+            wide = small.w
+            high = small.h
+        }
+    }
+    let flip = bd_str(h, w, cg_obj(options), js_atom(h, js_text(h, "imageOrientation")), UNDEF)
+    if flip != UNDEF and cg_word(h, flip, ["flipY"]) == 0 {
+        let turned: [i64] = []
+        let mut j = high - 1
+        while j >= 0 {
+            let mut i = 0
+            while i < wide { push(turned, pic[j * wide + i])  i = i + 1 }
+            j = j - 1
+        }
+        pic = turned
+    }
+    let b = cg_bitmap(h, pic, wide, high, tainted)
+    j_hold(h, b)
+    let p = jq_new(h)
+    j_hold(h, p * 8 + 1)
+    jq_fulfill(h, p, b)
+    return p * 8 + 1
+}
+
+// ---------------------------------------------------------------- text
+
+//web set CanvasTextDrawingStyles.font
+fn b_cg_setFont(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let c = h[at - 5] >> 3
+    let v = jr_str(h, w, h[at])
+    j_hold(h, v)
+    if js_len(h, v) > 2000 { return UNDEF }
+    // what em and % refer to: the size of the canvas element's text
+    let mut base = 10.0
+    let e = h[c + CG_CANVAS]
+    let y = w[WY]
+    if cg_iscanvas(h, e) and dm_bit(h, e >> 3, DB_IN) {
+        let s = h[(e >> 3) + DN_STYLE] >> 3
+        if s != 0 and len(y) > s + SP_font_size { base = ((y[s + SP_font_size] >> 4) as f64) / 64.0 }
+    }
+    let f = gt_font(js_str(h, v), base)
+    if not f.ok { return UNDEF }
+    let st = cg_st(h, c)
+    h[st + ST_SIZE] = j_num(f.size)
+    h[st + ST_WEIGHT] = j_int(f.weight)
+    h[st + ST_ITALIC] = j_int(if f.italic { 1 } else { 0 })
+    h[st + ST_FAMILY] = js_text(h, f.families)
+    h[st + ST_FONT] = js_text(h, f.text)
+    return UNDEF
+}
+// the text laid out as the state says
+fn cg_text(h: [i64], w: World, c: i64, v: i64) -> GtText {
+    let cps: [i64] = []
+    let n = js_len(h, v)
+    let f = js_flat(h, v)
+    let mut i = 0
+    while i < n and len(cps) < 4000 {
+        let mut u = js_get(h, f, i)
+        if u >= 55296 and u < 56320 and i + 1 < n {
+            let d = js_get(h, f, i + 1)
+            if d >= 56320 and d < 57344 { u = 65536 + ((u - 55296) << 10) + (d - 56320)  i = i + 1 }
+        }
+        // every kind of space is one blank
+        push(cps, if u == 9 or u == 10 or u == 11 or u == 12 or u == 13 { 32 } else { u })
+        i = i + 1
+    }
+    let st = cg_st(h, c)
+    let kern = cg_word(h, h[st + ST_KERNING], ["none"]) != 0
+    return gt_layout(h, w, cps, js_str(h, h[st + ST_FAMILY]), cg_int(h[st + ST_WEIGHT]), cg_int(h[st + ST_ITALIC]) == 1, j_f64(h[st + ST_SIZE]), j_f64(h[st + ST_LETTER]), j_f64(h[st + ST_WORD]), cg_rtl(h, c), kern)
+}
+// where the text starts relative to the point given, and how far the baseline is below
+fn cg_anchor(h: [i64], c: i64, t: GtText) -> [f64] {
+    let st = cg_st(h, c)
+    let align = cg_word(h, h[st + ST_ALIGN], ["start", "end", "left", "right", "center"])
+    let rtl = cg_rtl(h, c)
+    let right = align == 3 or (align == 1 and not rtl) or (align == 0 and rtl)
+    let x = if align == 4 { 0.0 - t.width / 2.0 } elif right { 0.0 - t.width } else { 0.0 }
+    let base = cg_word(h, h[st + ST_BASELINE], ["top", "hanging", "middle", "alphabetic", "ideographic", "bottom"])
+    let y = if base == 0 { t.emup } elif base == 1 { t.hanging } elif base == 2 { (t.emup - t.emdown) / 2.0 } elif base == 4 { 0.0 - t.descent } elif base == 5 { 0.0 - t.emdown } else { 0.0 }
+    return [x, y]
+}
+//web CanvasText.fillText #0
+//web CanvasText.strokeText #1
+fn b_cg_fillText(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let k = bx_k(h, at)
+    let c = h[at - 5] >> 3
+    let v = h[at]
+    let x = j_f64(h[at + 1])
+    let y = j_f64(h[at + 2])
+    let mut most = 1.0e30
+    if n > 3 and h[at + 3] != UNDEF { most = jr_f64(h, w, h[at + 3]) }
+    if not (cg_fin(x) and cg_fin(y) and most > 0.0) { return UNDEF }
+    let t = cg_text(h, w, c, v)
+    if len(t.path) == 0 { return UNDEF }
+    let squeeze = if t.width > most { most / t.width } else { 1.0 }
+    let a = cg_anchor(h, c, t)
+    let m = pa_mul(cg_matrix(h, c), [squeeze, 0.0, 0.0, 1.0, x + a[0] * squeeze, y + a[1]])
+    let device: [f64] = []
+    cg_through(t.path, m, device)
+    cg_draw(h, w, c, device, k == 1, false)
+    return UNDEF
+}
+//web CanvasText.measureText
+fn b_cg_measureText(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let c = h[at - 5] >> 3
+    let t = cg_text(h, w, c, h[at])
+    let a = cg_anchor(h, c, t)
+    let o = bx_new(h, IF_TextMetrics, 18)
+    j_hold(h, o * 8 + 1)
+    let ay = a[1]
+    let ax = a[0]
+    h[o + 6] = j_num(t.width)
+    h[o + 7] = j_num(0.0 - (ax + t.left))
+    h[o + 8] = j_num(ax + t.right)
+    h[o + 9] = j_num(t.ascent - ay)
+    h[o + 10] = j_num(t.descent + ay)
+    h[o + 11] = j_num(t.top - ay)
+    h[o + 12] = j_num(t.bottom + ay)
+    h[o + 13] = j_num(t.emup - ay)
+    h[o + 14] = j_num(t.emdown + ay)
+    h[o + 15] = j_num(t.hanging - ay)
+    h[o + 16] = j_num(0.0 - ay)
+    h[o + 17] = j_num(0.0 - t.descent - ay)
+    return o * 8 + 1
+}
+//web get TextMetrics.width #6
+//web get TextMetrics.actualBoundingBoxLeft #7
+//web get TextMetrics.actualBoundingBoxRight #8
+//web get TextMetrics.fontBoundingBoxAscent #9
+//web get TextMetrics.fontBoundingBoxDescent #10
+//web get TextMetrics.actualBoundingBoxAscent #11
+//web get TextMetrics.actualBoundingBoxDescent #12
+//web get TextMetrics.emHeightAscent #13
+//web get TextMetrics.emHeightDescent #14
+//web get TextMetrics.hangingBaseline #15
+//web get TextMetrics.alphabeticBaseline #16
+//web get TextMetrics.ideographicBaseline #17
+fn b_cg_metric(h: [i64], w: World, at: i64, n: i64) -> i64 { return h[(h[at - 5] >> 3) + bx_k(h, at)] }
