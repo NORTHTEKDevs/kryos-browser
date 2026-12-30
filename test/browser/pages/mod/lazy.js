@@ -1,1 +1,1 @@
-export const name = "lazy"; export default () => new.target === undefined;
+export const name = "lazy"; export default () => this === undefined;
