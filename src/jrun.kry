@@ -58,6 +58,7 @@ fn jr_prepare(h: [i64], w: World, src: i64, goal: i64, strict: bool, flags: i64,
         bad = true
         if e == "toobig" { h[H_TMP] = js_text(h, "Script is nested too deeply") }
     }
+    if goal == 2 and not bad { bad = jr_noprivate(h, a, w[WT], b, info) }
     let s = j_alloc(h, SC_SIZE, T_VALS)
     h[s + SC_SRC] = src
     h[s + SC_GOAL] = goal * 8
@@ -78,6 +79,23 @@ fn jr_prepare(h: [i64], w: World, src: i64, goal: i64, strict: bool, flags: i64,
     }
     if bad { jr_syntax(h, s, js_text(h, "Script is too large"), 0) }
     return t
+}
+// An eval may use the #names of the classes around it, but no others.
+fn jr_noprivate(h: [i64], a: [i64], s: [i64], b: i64, info: i64) -> bool {
+    let mut r = a[a[b + 2] + 3]
+    let mut bad = 0
+    while r != 0 {
+        let f = a[r + 2] >> 3
+        if (h[f + 1] >> 8) > 1 and (h[f + 3] & 65535) == 35 {
+            s[G_INFO] = info
+            if g_seek(h, s, a[r + 2]) == 0 { bad = r }
+        }
+        r = a[r + 3]
+    }
+    if bad == 0 { return false }
+    a[A_ERRPOS] = a[bad] >> 8
+    h[H_TMP] = js_text(h, "Private field '" + js_str(h, a[bad + 2]) + "' must be declared in an enclosing class")
+    return true
 }
 fn jr_syntax(h: [i64], script: i64, msg: i64, pos: i64) {
     let e = jr_error(h, h[P_SyntaxErrorPrototype], msg)
@@ -481,7 +499,7 @@ fn jr_getname(h: [i64], w: World, env: i64, name: i64, how: i64) -> i64 {
     }
     let o = h[e + 3]
     let kind = h[(h[e + 2] >> 3) + 3] >> 3
-    if kind == 1 { if not jp_has(h, w, o, name) { if how == 1 { return UNDEF }  jr_err(h, 3, js_str(h, name) + " is not defined") } }
+    if kind == 1 { if not jp_has(h, w, o, name) { if how == 1 or not jr_strict(h, h[H_FP]) { return UNDEF }  jr_err(h, 3, js_str(h, name) + " is not defined") } }
     let v = jp_get(h, w, o, name, o)
     h[H_DS] = if kind == 1 { o } else { UNDEF }
     return v
@@ -501,6 +519,40 @@ fn jr_setname(h: [i64], w: World, env: i64, name: i64, v: i64, strict: bool) {
     let o = h[e + 3]
     if strict { if not jp_has(h, w, o, name) { jr_err(h, 3, js_str(h, name) + " is not defined") } }
     if not jp_set(h, w, o, name, v, o) and strict { jr_type(h, "Cannot assign to read only property '" + js_str(h, name) + "' of object") }
+}
+// The same in two steps, for x = v where v may change who has x. The holder is an
+// object, a place in an env block * 4 + bits as a number, or UNDEF for a global.
+fn jr_findname(h: [i64], w: World, env: i64, name: i64) -> i64 {
+    let e = jr_lookup(h, w, env, name)
+    if e == 0 { return UNDEF }
+    let p = h[H_DV] >> 3
+    if p != 0 { return j_int(p * 4 + (h[H_DA] >> 3)) }
+    return h[e + 3]
+}
+fn jr_takename(h: [i64], w: World, who: i64, name: i64) -> i64 {
+    if who == UNDEF { return jr_global(h, w, name, false, -1) }
+    if j_isint(who) {
+        let v = h[(who & 4294967295) >> 2]
+        if v == 0 { jr_early(h, name) }
+        if (v & 7) == 5 and (v >> 49) == 0 { return jm_cell(h, v, name) }
+        return v
+    }
+    if not jp_has(h, w, who, name) { if not jr_strict(h, h[H_FP]) { return UNDEF }  jr_err(h, 3, js_str(h, name) + " is not defined") }
+    return jp_get(h, w, who, name, who)
+}
+fn jr_putname(h: [i64], w: World, who: i64, name: i64, v: i64, strict: bool) {
+    if who == UNDEF { jr_setglobal(h, w, name, v, strict, -1)  return }
+    if j_isint(who) {
+        let p = (who & 4294967295) >> 2
+        let bits = who & 3
+        if h[p] == 0 { jr_early(h, name) }
+        if bits == 3 and not strict { return }
+        if bits != 0 { jr_type(h, "Assignment to constant variable.") }
+        h[p] = v
+        return
+    }
+    if not jp_has(h, w, who, name) and strict { jr_err(h, 3, js_str(h, name) + " is not defined") }
+    if not jp_set(h, w, who, name, v, who) and strict { jr_type(h, "Cannot assign to read only property '" + js_str(h, name) + "' of object") }
 }
 // A global: first let, const and class, then the global object. q: cache or -1.
 fn jr_global(h: [i64], w: World, name: i64, soft: bool, q: i64) -> i64 {
@@ -587,8 +639,18 @@ fn jr_varglobal(h: [i64], w: World, name: i64, kind: i64, eval: bool) {
     if not have { jp_define(h, w, o, name, 23, UNDEF, 0, if eval { 7 } else { 3 }) } elif kind == 3 and (at & 4) != 0 { jp_define(h, w, o, name, 23, UNDEF, 0, if eval { 7 } else { 3 }) }
 }
 // var and function names of a loose eval.
-fn jr_evalvars(h: [i64], w: World, env: i64, l: i64) {
+fn jr_evalvars(h: [i64], w: World, env: i64, l: i64, seen: i64) {
     let n = jl_len(h, l)
+    if seen != 0 {
+        if h[seen + 3] == 24 {
+            // between the parameters of a function: their names are taken
+            let mut i = 0
+            while i < n {
+                if sh_find(h, h[seen + 2] >> 3, h[l + 2 + i]) >= 0 { jr_err(h, 4, "Identifier '" + js_str(h, h[l + 2 + i]) + "' has already been declared") }
+                i = i + 2
+            }
+        }
+    }
     // no let in between may have the same name
     let mut e = env >> 3
     while e != 0 {
@@ -1175,15 +1237,19 @@ fn jr_defelem(h: [i64], w: World, o: i64, key: i64, v: i64, bits: i64) {
 }
 fn jr_getsuper(h: [i64], w: World, f: i64, k: i64, this: i64) -> i64 {
     let home = h[(f >> 3) + FX_HOME]
-    let key = jr_key(h, w, k)
     let p = if j_isobj(home) { jp_proto(h, w, home >> 3) } else { NULL }
+    j_hold(h, p)
+    let key = jr_key(h, w, k)
+    h[H_SP] = h[H_SP] - 1
     if not j_isobj(p) { return jr_type(h, "Cannot read properties of null (reading '" + jr_showkey(h, key) + "')") }
     return jp_get(h, w, p, key, this)
 }
 fn jr_setsuper(h: [i64], w: World, f: i64, k: i64, this: i64, v: i64, strict: bool) {
     let home = h[(f >> 3) + FX_HOME]
-    let key = jr_key(h, w, k)
     let p = if j_isobj(home) { jp_proto(h, w, home >> 3) } else { NULL }
+    j_hold(h, p)
+    let key = jr_key(h, w, k)
+    h[H_SP] = h[H_SP] - 1
     if not j_isobj(p) { jr_type(h, "Cannot set properties of null (setting '" + jr_showkey(h, key) + "')") }
     if not jp_set(h, w, p, key, v, this) and strict { jr_noset(h, w, this, key) }
 }
@@ -1306,6 +1372,7 @@ fn jr_loop(h: [i64], w: World) -> i64 {
     if depth > 2500 { throw "stack" }
     h[H_DEPTH] = depth
     let mut ic = (h[(h[(h[base - 6] >> 3) + 6] >> 3) + 3] >> 3) + 1
+    let mut deaf = false   // the next error is not for the handlers of this function
     while true {
         try {
             if h[H_RAISE] != 0 { h[H_RAISE] = 0  throw "js" }
@@ -1326,7 +1393,7 @@ fn jr_loop(h: [i64], w: World) -> i64 {
                         let mut n = (i >> 24) & 65535
                         while n > 0 { e = h[e + 1] >> 3  n = n - 1 }
                         let v = h[e + 3 + (i >> 40)]
-                        if v == 0 { jr_early(h, h[pc]) }
+                        if v == 0 and h[pc] != 0 { jr_early(h, h[pc]) }
                         h[a] = v
                         pc = pc + 1
                     }
@@ -1368,13 +1435,13 @@ fn jr_loop(h: [i64], w: World) -> i64 {
                     16 => {
                         let q = ic + ((i >> 24) & 65535) * 4
                         let g = h[H_GLOBALGEN]
-                        if h[q] == g * 16 and h[q + 1] != 0 { h[a] = h[(h[(h[H_GLOBAL] >> 3) + 3] >> 3) + 1 + (h[q + 1] >> 3)] } elif h[q] == g * 16 + 8 { h[a] = h[(h[H_GLEXV] >> 3) + 2 + (h[q + 1] >> 3)] } else { h[a] = jr_global(h, w, h[pc], (i >> 40) == 1, q) }
+                        if h[q] == g * 16 and h[q + 1] != 0 { h[a] = h[(h[(h[H_GLOBAL] >> 3) + 3] >> 3) + 1 + (h[q + 1] >> 3)] } elif h[q] == g * 16 + 8 { h[a] = h[(h[H_GLEXV] >> 3) + 2 + (h[q + 1] >> 3)] } else { h[H_FP] = base  h[H_PC] = pc  h[a] = jr_global(h, w, h[pc], (i >> 40) == 1, q) }
                         pc = pc + 1
                     }
                     17 => {
                         let q = ic + ((i >> 24) & 65535) * 4
                         let g = h[H_GLOBALGEN] * 16
-                        if h[q] == g and h[q + 1] != 0 { h[(h[(h[H_GLOBAL] >> 3) + 3] >> 3) + 1 + (h[q + 1] >> 3)] = h[a] } elif h[q] == g + 8 { h[(h[H_GLEXV] >> 3) + 2 + (h[q + 1] >> 3)] = h[a] } else { jr_setglobal(h, w, h[pc], h[a], jr_strict(h, base), q) }
+                        if h[q] == g and h[q + 1] != 0 { h[(h[(h[H_GLOBAL] >> 3) + 3] >> 3) + 1 + (h[q + 1] >> 3)] = h[a] } elif h[q] == g + 8 { h[(h[H_GLEXV] >> 3) + 2 + (h[q + 1] >> 3)] = h[a] } else { h[H_FP] = base  h[H_PC] = pc  jr_setglobal(h, w, h[pc], h[a], jr_strict(h, base), q) }
                         pc = pc + 1
                     }
                     18 => { jr_globals(h, w, jr_konst(h, base, i >> 40) >> 3) }
@@ -1384,13 +1451,15 @@ fn jr_loop(h: [i64], w: World) -> i64 {
                         pc = pc + 1
                     }
                     20 => {
+                        h[H_FP] = base
+                        h[H_PC] = pc
                         let v = jr_getname(h, w, h[base - 4], h[pc], i >> 40)
                         h[a] = v
                         if (i >> 40) == 2 { h[a + 1] = h[H_DS] }
                         pc = pc + 1
                     }
-                    21 => { jr_setname(h, w, h[base - 4], h[pc], h[a], jr_strict(h, base))  pc = pc + 1 }
-                    22 => { h[a] = jr_delname(h, w, h[base - 4], h[pc])  pc = pc + 1 }
+                    21 => { h[H_FP] = base  h[H_PC] = pc  jr_setname(h, w, h[base - 4], h[pc], h[a], jr_strict(h, base))  pc = pc + 1 }
+                    22 => { h[H_FP] = base  h[H_PC] = pc  h[a] = jr_delname(h, w, h[base - 4], h[pc])  pc = pc + 1 }
                     23 => {
                         let v = h[base + ((i >> 24) & 65535)]
                         let q = ic + (i >> 40) * 4
@@ -1936,9 +2005,11 @@ fn jr_loop(h: [i64], w: World) -> i64 {
                         let mut v = h[a]
                         if not j_isobj(v) {
                             let two = ((i >> 24) & 1) != 0
+                            deaf = true
                             if two and v != 8 { jr_type(h, "Derived constructors may only return object or undefined") }
                             v = if two { h[a + 1] } else { h[base - 5] }
                             if v == 0 { jr_early(h, 0) }
+                            deaf = false
                         }
                         let d = h[base - 1] >> 3
                         if ((d >> 20) & 2) != 0 { h[H_DEPTH] = depth - 1  return v }
@@ -1959,7 +2030,7 @@ fn jr_loop(h: [i64], w: World) -> i64 {
                         h[a] = if (v & -562949953421305) == 5 { jm_cell(h, v, h[pc]) } else { v }
                         pc = pc + 1
                     }
-                    162 => { h[H_FP] = base  h[H_PC] = pc  jr_evalvars(h, w, h[base - 4], jr_konst(h, base, i >> 40) >> 3) }
+                    162 => { h[H_FP] = base  h[H_PC] = pc  jr_evalvars(h, w, h[base - 4], jr_konst(h, base, i >> 40) >> 3, h[(h[(h[base - 6] >> 3) + FX_TPL] >> 3) + TP_INFO] >> 3) }
                     163 => { h[H_FP] = base  h[H_PC] = pc  jr_ystar(h, w, a, base + ((i >> 24) & 65535)) }
                     165 => { if not j_isobj(h[a]) { jr_type(h, jr_show(h, h[a]) + " is not an object") } }
                     166 => {
@@ -1990,6 +2061,9 @@ fn jr_loop(h: [i64], w: World) -> i64 {
                         } elif h[a] != 0 { jr_err(h, 3, "Super constructor may only be called once") }
                     }
                     169 => { h[H_FP] = base  h[H_PC] = pc  h[a] = jp_proto(h, w, h[a] >> 3) }
+                    170 => { h[H_FP] = base  h[H_PC] = pc  h[a] = jr_findname(h, w, h[base - 4], h[pc])  pc = pc + 1 }
+                    171 => { h[H_FP] = base  h[H_PC] = pc  jr_putname(h, w, h[base + ((i >> 24) & 65535)], h[pc], h[a], jr_strict(h, base))  pc = pc + 1 }
+                    172 => { h[H_FP] = base  h[H_PC] = pc  h[a] = jr_takename(h, w, h[base + ((i >> 24) & 65535)], h[pc])  pc = pc + 1 }
                     _ => { throw "op {i & 255}" }
                 }
             }
@@ -2008,7 +2082,7 @@ fn jr_loop(h: [i64], w: World) -> i64 {
                 let g = h[t + 13] >> 3
                 let at = pc - 1 - ((h[t + 1] >> 3) + 1)
                 let mut hit = 0
-                if g != 0 and caught {
+                if g != 0 and caught and not deaf {
                     let n = h[g] >> 8
                     let mut k = g + 1
                     while k < g + n { if at >= h[k] and at < h[k + 1] { hit = k  break }  k = k + 5 }
@@ -2022,6 +2096,7 @@ fn jr_loop(h: [i64], w: World) -> i64 {
                     ic = (h[t + 3] >> 3) + 1
                     break
                 }
+                deaf = false
                 let d = h[base - 1] >> 3
                 let kind = d >> 20
                 if (kind & 4) != 0 and caught {
