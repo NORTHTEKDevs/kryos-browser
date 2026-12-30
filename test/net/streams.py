@@ -54,7 +54,7 @@ def sockets(d):
     out = []
 
     def go(mode, orders, ms=8000, most=0, ack=1, protocols=""):
-        try: x = run(d, ["wsopen\t%s?mode=%s\t%s" % (u, mode, protocols)] + orders + ["wrun\t%d\t%d\t%d" % (ms, most, ack)], timeout=40)
+        try: x = run(d, ["wsopen\t%s?mode=%s\t%s" % (u, mode, protocols)] + orders + ["wrun\t%d\t%d\t%d" % (ms, most, ack), "wend"], timeout=40)
         except Exception as e: out.append(("ends: " + mode, False, (e.stdout or b"")[-600:])); return [], {"code": 1, "err": "hung"}
         return lines(x, "W"), x
 
