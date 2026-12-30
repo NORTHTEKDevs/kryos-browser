@@ -40,7 +40,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if p == "/page": return self.give("<!doctype html><title>" + q.get("t", "Page") + "</title>" + q.get("b", ""))
         f = here / p.lstrip("/")
         if ".." in p or not f.is_file(): return self.give("<!doctype html><title>Not found</title>No such page.", 404)
-        self.give(f.read_bytes(), type_=types.get(f.suffix, "application/octet-stream"), more=cors + ([("Cache-Control", "max-age=60")] if q.get("keep") else []))
+        self.give(f.read_bytes(), type_=q.get("ct") or types.get(f.suffix, "application/octet-stream"), more=cors + ([("Cache-Control", "max-age=60")] if q.get("keep") else []))
     do_GET = do_POST = do_PUT = do_DELETE = do_HEAD = do
 
     def do_OPTIONS(self):
