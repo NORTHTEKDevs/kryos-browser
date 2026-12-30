@@ -1,0 +1,311 @@
+// The painter: boxes drawn apart and put down as one: opacity, blend, filter,
+// transform, clip-path and mask.
+use paint
+use ptrun
+use ptbox
+use ptimg
+use pttext
+use la
+use laquery
+use style
+use path
+use pict
+use font
+
+// The transform of a box as a matrix of the canvas, around its origin. false:
+// there is none.
+fn pt_matrix(y: [i64], b: [i64], box: i64, ox: i64, oy: i64, v: [f64], out: [f64]) -> bool {
+    let s = b[box + BX_STYLE]
+    if not la_hastransform(y, s) { return false }
+    let wx = b[box + BX_W]
+    let wh = b[box + BX_H]
+    let m: [f64] = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]
+    la_matrix(y, s, wx, wh, m)
+    let k = v[0] / 64.0
+    let cx = ((ox + la_len(y, y[s + SP_transform_origin_x], wx, wx / 2)) as f64) * k - v[1] - v[3]
+    let cy = ((oy + la_len(y, y[s + SP_transform_origin_y], wh, wh / 2)) as f64) * k - v[2] - v[4]
+    // m turns points around the origin; its shift is in 1/64 CSS px
+    push(out, m[0])
+    push(out, m[1])
+    push(out, m[2])
+    push(out, m[3])
+    push(out, cx + m[4] * k - (m[0] * cx + m[2] * cy))
+    push(out, cy + m[5] * k - (m[1] * cx + m[3] * cy))
+    return true
+}
+
+fn pt_group(h: [i64], w: [[i64]], y: [i64], b: [i64], x: [La], fs: Fonts, p: [Pt], g: [Gfx], px: [i64], v: [f64], i: i64, stop: i64, chosen: map<i64, i64>, depth: i64) {
+    if depth > 60 { return }
+    let it = p[0].it
+    let box = it[i + 1]
+    let ox = it[i + 2]
+    let oy = it[i + 3]
+    let s = b[box + BX_STYLE]
+    let k = v[0] / 64.0
+    let m: [f64] = []
+    let turned = pt_matrix(y, b, box, ox, oy, v, m)
+    let alpha = max(0, min(255, (y[s + SP_opacity] * 255 + 500) / 1000))
+    if alpha == 0 { return }
+    let filter = y[s + SP_filter]
+    let clip = y[s + SP_clip_path]
+    let mask = y[s + SP_mask]
+    let mix = y[s + SP_mix_blend_mode]
+    let op = if mix != 0 and mix != V_normal { pt_blendop(mix) } else { PA_OVER }
+    let back = y[s + SP_backdrop_filter]
+    let saved = pa_clip_save(g)
+    if clip != 0 { pt_shape(y, b, g, clip, box, ox, oy, v, turned, m) }
+    // a shift by whole pixels needs no drawing apart
+    if turned and m[0] == 1.0 and m[1] == 0.0 and m[2] == 0.0 and m[3] == 1.0 and alpha == 255 and filter == 0 and mask == 0 and op == PA_OVER and back == 0 {
+        let ax = v[3]
+        let ay = v[4]
+        v[3] = ax - (pa_floor(m[4] + 0.5) as f64)
+        v[4] = ay - (pa_floor(m[5] + 0.5) as f64)
+        pt_run(h, w, y, b, x, fs, p, g, px, v, i + PT_ITEM, stop, chosen, depth + 1)
+        v[3] = ax
+        v[4] = ay
+        pa_clip_back(g, saved)
+        return
+    }
+    if back != 0 { pt_backdrop(y, b, g, px, back, box, ox, oy, v) }
+    if not turned and alpha == 255 and filter == 0 and mask == 0 and op == PA_OVER and back == 0 {
+        pt_run(h, w, y, b, x, fs, p, g, px, v, i + PT_ITEM, stop, chosen, depth + 1)
+        pa_clip_back(g, saved)
+        return
+    }
+    // the pixels the content reaches, in canvas pixels before any transform
+    let mut x0 = px_devx(v, it[i + 4])
+    let mut y0 = px_devy(v, it[i + 5])
+    let mut x1 = px_devx(v, it[i + 6]) + 1
+    let mut y1 = px_devy(v, it[i + 7]) + 1
+    let spread = if filter == 0 { 0 } else { pt_spread(y, filter, v[0]) }
+    x0 = x0 - spread
+    y0 = y0 - spread
+    x1 = x1 + spread
+    y1 = y1 + spread
+    if not turned {
+        x0 = max(x0, g[0].x0 - spread)
+        y0 = max(y0, g[0].y0 - spread)
+        x1 = min(x1, g[0].x1 + spread)
+        y1 = min(y1, g[0].y1 + spread)
+    } else {
+        x0 = max(x0, -4096)
+        y0 = max(y0, -4096)
+        x1 = min(x1, g[0].w + 4096)
+        y1 = min(y1, g[0].h + 4096)
+    }
+    let gw = x1 - x0
+    let gh = y1 - y0
+    if gw > 0 and gh > 0 and gw * gh <= 8388608 {
+        let layer = pa_new(gw, gh, true)
+        let lp = pa_layer(layer)
+        let lv: [f64] = [v[0], v[1], v[2], v[3] + (x0 as f64), v[4] + (y0 as f64), v[5], v[6]]
+        pt_run(h, w, y, b, x, fs, p, layer, lp, lv, i + PT_ITEM, stop, chosen, depth + 1)
+        if filter != 0 { pt_filter(y, filter, lp, gw, gh, v[0]) }
+        if mask != 0 {
+            let other = pa_new(gw, gh, true)
+            let mp = pa_layer(other)
+            let bx0 = px_devx(lv, ox)
+            let by0 = px_devy(lv, oy)
+            let area: [i64] = [bx0, by0, px_devx(lv, ox + b[box + BX_W]), px_devy(lv, oy + b[box + BX_H]), pt_width(v, b[box + BX_BT]), pt_width(v, b[box + BX_BR]), pt_width(v, b[box + BX_BB]), pt_width(v, b[box + BX_BL]), pt_width(v, b[box + BX_PT]), pt_width(v, b[box + BX_PR]), pt_width(v, b[box + BX_PB]), pt_width(v, b[box + BX_PL])]
+            let radii: [f64] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+            let view: [i64] = [0, 0, gw, gh]
+            pi_mask(h, w, y, p, other, mp, s, b[box + BX_NODE], area, radii, v[0], view)
+            let mut n = 0
+            while n < gw * gh {
+                let a = mp[n] >> 24
+                if a != 255 { lp[n] = pa_fade(lp[n], a) }
+                n = n + 1
+            }
+        }
+        g[0].alpha = alpha
+        g[0].op = op
+        if turned {
+            let place: [f64] = [m[0], m[1], m[2], m[3], m[0] * (x0 as f64) + m[2] * (y0 as f64) + m[4], m[1] * (x0 as f64) + m[3] * (y0 as f64) + m[5]]
+            let shown = Pict { w: gw, h: gh, px: lp, clear: true }
+            pa_image(g, px, shown, 0.0, 0.0, gw as f64, gh as f64, 0.0, 0.0, gw as f64, gh as f64, place, true)
+        } else { pa_composite(g, px, lp, gw, gh, x0, y0) }
+        g[0].alpha = 255
+        g[0].op = PA_OVER
+    }
+    pa_clip_back(g, saved)
+}
+
+fn pt_spread(y: [i64], list: i64, scale: f64) -> i64 {
+    let mut at = list + 1
+    let mut r = 0
+    let mut i = 0
+    while i < min(16, y[list]) {
+        let f = y[at]
+        if f == 1 { r = max(r, pa_ceil((sp_amount(y[at + 1]) as f64) * scale / 64.0 * 3.0)) }
+        if f == 10 { r = max(r, pa_ceil(((abs(sp_amount(y[at + 1])) + abs(sp_amount(y[at + 2])) + sp_amount(y[at + 3]) * 2) as f64) * scale / 64.0)) }
+        at = at + 5
+        i = i + 1
+    }
+    return min(400, r)
+}
+
+fn pt_filter(y: [i64], list: i64, lp: [i64], w: i64, hh: i64, scale: f64) {
+    let mut at = list + 1
+    let mut i = 0
+    while i < min(16, y[list]) {
+        let f = y[at]
+        let a = y[at + 1]
+        let n = (a as f64) / 1000.0
+        if f == 1 { pa_blur(lp, w, hh, (sp_amount(a) as f64) * scale / 64.0) }
+        elif f == 2 { pa_filter(lp, PA_BRIGHTNESS, n) }
+        elif f == 3 { pa_filter(lp, PA_CONTRAST, n) }
+        elif f == 4 { pa_filter(lp, PA_GRAYSCALE, n) }
+        elif f == 5 { pa_filter(lp, PA_INVERT, n) }
+        elif f == 6 { pa_filter(lp, PA_OPACITY, n) }
+        elif f == 7 { pa_filter(lp, PA_SATURATE, n) }
+        elif f == 8 { pa_filter(lp, PA_SEPIA, n) }
+        elif f == 9 { pa_filter(lp, PA_HUE_ROTATE, (a as f64) / 1000.0 * 0.017453292519943295) }
+        elif f == 10 {
+            let dx = pa_floor((sp_amount(a) as f64) * scale / 64.0 + 0.5)
+            let dy = pa_floor((sp_amount(y[at + 2]) as f64) * scale / 64.0 + 0.5)
+            let soft = (sp_amount(y[at + 3]) as f64) * scale / 64.0
+            let ink = y[at + 4]
+            let alpha = pc_zeros(w * hh)
+            let mut j = 0
+            while j < hh {
+                let mut q = 0
+                while q < w {
+                    let sx = q - dx
+                    let sy = j - dy
+                    if sx >= 0 and sx < w and sy >= 0 and sy < hh { alpha[j * w + q] = lp[sy * w + sx] >> 24 }
+                    q = q + 1
+                }
+                j = j + 1
+            }
+            if soft > 0.0 { pa_blur_mask(alpha, w, hh, soft) }
+            let colour = pa_premul(ink)
+            j = 0
+            while j < w * hh {
+                let top = lp[j]
+                if (top >> 24) < 255 and alpha[j] > 0 {
+                    let under = pa_fade(colour, alpha[j])
+                    lp[j] = top + pa_fade(under, 255 - (top >> 24))
+                }
+                j = j + 1
+            }
+        }
+        at = at + 5
+        i = i + 1
+    }
+}
+
+// backdrop-filter: what is already there, inside the box, filtered.
+fn pt_backdrop(y: [i64], b: [i64], g: [Gfx], px: [i64], list: i64, box: i64, ox: i64, oy: i64, v: [f64]) {
+    let x0 = max(g[0].x0, px_devx(v, ox))
+    let y0 = max(g[0].y0, px_devy(v, oy))
+    let x1 = min(g[0].x1, px_devx(v, ox + b[box + BX_W]))
+    let y1 = min(g[0].y1, px_devy(v, oy + b[box + BX_H]))
+    let w = x1 - x0
+    let hh = y1 - y0
+    if w <= 0 or hh <= 0 { return }
+    let part: [i64] = []
+    let mut j = y0
+    while j < y1 {
+        let mut i = x0
+        while i < x1 { push(part, px[j * g[0].w + i] | 4278190080)  i = i + 1 }
+        j = j + 1
+    }
+    pt_filter(y, list, part, w, hh, v[0])
+    let saved = pa_clip_save(g)
+    let radii: [f64] = []
+    pb_radii(y, b[box + BX_STYLE], b[box + BX_W], b[box + BX_H], v[0], radii)
+    if not pb_square(radii) {
+        let path: [f64] = []
+        pa_round_rect(path, x0 as f64, y0 as f64, w as f64, hh as f64, radii)
+        pa_clip_path(g, path, pa_identity(), false)
+    }
+    pa_composite(g, px, part, w, hh, x0, y0)
+    pa_clip_back(g, saved)
+}
+
+// clip-path: cuts the canvas to the shape.
+fn pt_shape(y: [i64], b: [i64], g: [Gfx], at: i64, box: i64, ox: i64, oy: i64, v: [f64], turned: bool, m: [f64]) {
+    let type_ = y[at]
+    if type_ == 1 or type_ == 6 { return }
+    let ref_ = y[at + 1]
+    let mut bx = ox
+    let mut by = oy
+    let mut bw = b[box + BX_W]
+    let mut bh = b[box + BX_H]
+    if ref_ == V_padding_box or ref_ == V_content_box {
+        bx = bx + b[box + BX_BL]
+        by = by + b[box + BX_BT]
+        bw = bw - b[box + BX_BL] - b[box + BX_BR]
+        bh = bh - b[box + BX_BT] - b[box + BX_BB]
+    }
+    if ref_ == V_content_box {
+        bx = bx + b[box + BX_PL]
+        by = by + b[box + BX_PT]
+        bw = bw - b[box + BX_PL] - b[box + BX_PR]
+        bh = bh - b[box + BX_PT] - b[box + BX_PB]
+    }
+    if ref_ == V_margin_box {
+        bx = bx - b[box + BX_ML]
+        by = by - b[box + BX_MT]
+        bw = bw + b[box + BX_ML] + b[box + BX_MR]
+        bh = bh + b[box + BX_MT] + b[box + BX_MB]
+    }
+    let k = v[0] / 64.0
+    let lx = (bx as f64) * k - v[1] - v[3]
+    let ly = (by as f64) * k - v[2] - v[4]
+    let fw = (bw as f64) * k
+    let fh = (bh as f64) * k
+    let path: [f64] = []
+    let mut odd = false
+    if type_ == 2 {
+        let t = (sp_len(y, y[at + 2], bh) as f64) * k
+        let r = (sp_len(y, y[at + 3], bw) as f64) * k
+        let bb = (sp_len(y, y[at + 4], bh) as f64) * k
+        let l = (sp_len(y, y[at + 5], bw) as f64) * k
+        let radii: [f64] = []
+        let mut i = 0
+        while i < 8 { push(radii, (sp_len(y, y[at + 6 + i], if (i & 1) == 0 { bw } else { bh }) as f64) * k)  i = i + 1 }
+        let iw = fw - l - r
+        let ih = fh - t - bb
+        pa_round_rect(path, lx + l, ly + t, if iw > 0.0 { iw } else { 0.0 }, if ih > 0.0 { ih } else { 0.0 }, pa_fit(iw, ih, radii))
+    } elif type_ == 3 or type_ == 4 {
+        let cx = (sp_len(y, y[at + (if type_ == 3 { 3 } else { 4 })], bw) as f64) * k
+        let cy = (sp_len(y, y[at + (if type_ == 3 { 4 } else { 5 })], bh) as f64) * k
+        let mut rx = 0.0
+        let mut ry = 0.0
+        let nx = if cx < fw - cx { cx } else { fw - cx }
+        let ny = if cy < fh - cy { cy } else { fh - cy }
+        let farx = if cx > fw - cx { cx } else { fw - cx }
+        let fary = if cy > fh - cy { cy } else { fh - cy }
+        if type_ == 3 {
+            let r = y[at + 2]
+            if (r & 15) == LK_WORD {
+                rx = if (r >> 4) == V_farthest_side { if farx > fary { farx } else { fary } } else { if nx < ny { nx } else { ny } }
+            } else {
+                let diag = (sqrt(((bw as f64) * (bw as f64) + (bh as f64) * (bh as f64)) / 2.0)) as i64
+                rx = (sp_len(y, r, diag) as f64) * k
+            }
+            ry = rx
+        } else {
+            let a = y[at + 2]
+            let c = y[at + 3]
+            rx = if (a & 15) == LK_WORD { if (a >> 4) == V_farthest_side { farx } else { nx } } else { (sp_len(y, a, bw) as f64) * k }
+            ry = if (c & 15) == LK_WORD { if (c >> 4) == V_farthest_side { fary } else { ny } } else { (sp_len(y, c, bh) as f64) * k }
+        }
+        pa_ellipse(path, lx + cx, ly + cy, rx, ry, 0.0, 0.0, 6.283185307179586, false)
+    } elif type_ == 5 {
+        odd = y[at + 2] == V_evenodd
+        let n = min(2000, y[at + 3])
+        let mut i = 0
+        while i < n {
+            let qx = lx + (sp_len(y, y[at + 4 + i * 2], bw) as f64) * k
+            let qy = ly + (sp_len(y, y[at + 5 + i * 2], bh) as f64) * k
+            if i == 0 { pa_move(path, qx, qy) } else { pa_line(path, qx, qy) }
+            i = i + 1
+        }
+        pa_close(path)
+    } elif type_ == 7 {
+        pa_rect(path, lx, ly, fw, fh)
+    } else { return }
+    pa_clip_path(g, path, if turned { m } else { pa_identity() }, odd)
+}

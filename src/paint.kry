@@ -1,0 +1,550 @@
+// The painter: finished styles and boxes become pixels. No capabilities.
+//
+//   let p = pt_new()                                   one per window
+//   pt_build(h, w, y, b, x, fs, p, doc)                after every layout
+//   pt_draw(h, w, y, b, x, fs, p, px, pw, ph, scale, sx, sy, rx, ry, rw, rh)
+//     paints the device rectangle rx ry rw rh of the window into px (pw * ph
+//     numbers 0xRRGGBB); the page is scrolled by sx, sy (1/64 CSS px); scale =
+//     device pixels per CSS pixel
+//   pt_selection(p, a, a_at, b, b_at)   highlight between two text places (0: none)
+//   pt_marks(p, list)                   find-in-page: list of node, from, to
+//   pt_caret(p, node, at, on)           the text caret
+//   pt_dirty(p, out)                    after pt_build: the page rectangle (1/64
+//     px: x, y, w, h) that looks different from the build before; [] nothing
+//   pt_fixed(p, out)                    boxes that stay put while the page
+//     scrolls, as device independent page rectangles (x, y, w, h repeated)
+//   pt_next(p) -> ms until a moving picture changes, -1 never
+//
+// What the painter does not know it asks the host file (src/bview.kry):
+//   bv_picture(h, w, node) -> i64           world list with the file of the picture
+//                                           node shows (0 not yet, -1 broken)
+//   bv_background(h, w, node, url) -> i64   the same for a picture named in CSS
+//   bv_canvas(h, w, node) -> i64            world list of a canvas's pixels
+//   bv_framed(h, w, node) -> i64            view inside an iframe, 0 none
+//   bv_paintframe(h, w, view, px, pw, ph, scale, at)  paints it; at: x, y, w, h of
+//                                           the frame and x0 y0 x1 y1 of the clip
+// and src/svg.kry: sv_draw(h, w, y, fs, node, px, pw, ph, m, clip), sv_pict(bytes, w, h)
+use ptbox
+use pttext
+use ptform
+use ptrun
+use bview
+use svg
+use la
+use laquery
+use style
+use lagen
+use path
+use pict
+use font
+use dom
+use js
+use jsk
+
+// items of the display list, PT_ITEM numbers each:
+//   kind, box, x, y of its border box in the page (1/64 px), bounds x0 y0 x1 y1,
+//   flags, extra
+let PT_ITEM = 10
+let PI_BOX = 1       // background, border, shadow of a box
+let PI_TEXT = 2      // a text piece
+let PI_INLINE = 3    // an inline box on one line
+let PI_CONTENT = 4   // picture, control, frame
+let PI_MARKER = 5    // the marker of a list item
+let PI_OUTLINE = 6
+let PI_CLIP = 7      // extra: the item after the matching PI_END
+let PI_GROUP = 8     // drawn apart: opacity, blend, filter, transform, mask
+let PI_END = 9
+let PI_BARS = 10     // scrollbars
+let PF_FIXED = 1     // does not move with the page
+
+struct Pt {
+    it: [i64], old: [i64], gfx: [Gfx], pics: [Pict], keys: map<i64, i64>,
+    sel: [i64], marks: [i64], caret: [i64], v: [i64]
+}
+// v: 0 canvas colour, 1 pixels held, 2 ms to the next frame, 3 root box, 4 box
+// whose background went to the canvas, 5 dark scheme
+
+fn pt_new() -> [Pt] {
+    let it: [i64] = []
+    let old: [i64] = []
+    let pics: [Pict] = []
+    let keys: map<i64, i64> = {}
+    let sel: [i64] = [0, 0, 0, 0]
+    let marks: [i64] = []
+    let caret: [i64] = [0, 0, 0]
+    let v: [i64] = [4294967295, 0, -1, 0, 0, 0]
+    return [Pt { it: it, old: old, gfx: pa_new(1, 1, false), pics: pics, keys: keys, sel: sel, marks: marks, caret: caret, v: v }]
+}
+
+fn pt_selection(p: [Pt], a: i64, a_at: i64, z: i64, z_at: i64) {
+    p[0].sel[0] = a
+    p[0].sel[1] = a_at
+    p[0].sel[2] = z
+    p[0].sel[3] = z_at
+}
+fn pt_marks(p: [Pt], list: [i64]) {
+    while len(p[0].marks) > 0 { pop(p[0].marks) }
+    let mut i = 0
+    while i < len(list) { push(p[0].marks, list[i])  i = i + 1 }
+}
+fn pt_caret(p: [Pt], node: i64, at: i64, on: bool) {
+    p[0].caret[0] = node
+    p[0].caret[1] = at
+    p[0].caret[2] = if on { 1 } else { 0 }
+}
+fn pt_next(p: [Pt]) -> i64 { return p[0].v[2] }
+
+// --- building ------------------------------------------------------------------
+
+fn pt_item(it: [i64], kind: i64, box: i64, ox: i64, oy: i64, x0: i64, y0: i64, x1: i64, y1: i64, flags: i64, extra: i64) {
+    push(it, kind)  push(it, box)  push(it, ox)  push(it, oy)
+    push(it, x0)  push(it, y0)  push(it, x1)  push(it, y1)
+    push(it, flags)  push(it, extra)
+}
+
+// Where the border box of a box is in the page. o: x, y.
+fn pt_place(y: [i64], b: [i64], x: [La], box: i64, o: [i64]) {
+    la_origin(y, b, x, b[box + BX_REL], o)
+    o[0] = o[0] + b[box + BX_X]
+    o[1] = o[1] + b[box + BX_Y]
+    if y[b[box + BX_STYLE] + SP_position] == V_sticky { o[1] = o[1] + la_sticky(y, b, x, box) }
+}
+
+// Is there anything to paint for the box itself?
+fn pt_decorated(y: [i64], b: [i64], box: i64) -> bool {
+    let s = b[box + BX_STYLE]
+    if (y[s + SP_background_color] >> 24) != 0 or y[s + SP_background] != 0 or y[s + SP_box_shadow] != 0 or y[s + SP_border_image] != 0 { return true }
+    return (b[box + BX_BT] | b[box + BX_BR] | b[box + BX_BB] | b[box + BX_BL]) != 0
+}
+
+// How far shadows and outlines reach outside the border box.
+fn pt_reach(y: [i64], s: i64) -> i64 {
+    let mut r = 0
+    let list = y[s + SP_box_shadow]
+    if list != 0 {
+        let mut i = 0
+        while i < min(32, y[list]) {
+            let at = list + 1 + i * 6
+            if y[at + 5] == 0 { r = max(r, max(abs(y[at] >> 4), abs(y[at + 1] >> 4)) + (y[at + 2] >> 4) * 2 + abs(y[at + 3] >> 4)) }
+            i = i + 1
+        }
+    }
+    if y[s + SP_outline_style] != V_none and y[s + SP_outline_style] != 0 { r = max(r, (y[s + SP_outline_width] >> 4) + max(0, y[s + SP_outline_offset] >> 4) + 128) }
+    return r
+}
+
+fn pt_replaced(h: [i64], y: [i64], b: [i64], box: i64) -> bool {
+    let n = b[box + BX_NODE]
+    if n == 0 { return b[box + BX_KIND] == BK_REPLACED }
+    if b[box + BX_KIND] == BK_REPLACED { return true }
+    return pf_control(h, n) != 0
+}
+
+// The box's own items: background and borders, content, marker.
+fn pt_self(h: [i64], y: [i64], b: [i64], x: [La], p: [Pt], box: i64, o: [i64], flags: i64) {
+    let s = b[box + BX_STYLE]
+    if y[s + SP_visibility] != V_visible and y[s + SP_visibility] != 0 { return }
+    let kind = b[box + BX_KIND]
+    if kind == BK_INLINE or kind == BK_TEXT or kind == BK_BR or kind == BK_WBR { return }
+    let w = b[box + BX_W]
+    let hh = b[box + BX_H]
+    let r = pt_reach(y, s)
+    if box != p[0].v[4] and pt_decorated(y, b, box) {
+        pt_item(p[0].it, PI_BOX, box, o[0], o[1], o[0] - r, o[1] - r, o[0] + w + r, o[1] + hh + r, flags, s * 31 + w * 7 + hh)
+    }
+    if pt_replaced(h, y, b, box) {
+        pt_item(p[0].it, PI_CONTENT, box, o[0], o[1], o[0] - 512, o[1] - 512, o[0] + w + 512, o[1] + hh + 512, flags, pf_state(h, b[box + BX_NODE]) * 31 + s)
+    }
+    if b[box + BX_MARKLEN] > 0 {
+        pt_item(p[0].it, PI_MARKER, box, o[0], o[1], o[0] - 16384, o[1], o[0] + w, o[1] + max(hh, 4096), flags, b[box + BX_MARK] * 31 + s)
+    }
+}
+
+fn pt_outline(y: [i64], b: [i64], p: [Pt], box: i64, o: [i64], flags: i64) {
+    let s = b[box + BX_STYLE]
+    let st = y[s + SP_outline_style]
+    if st == V_none or st == 0 or y[s + SP_visibility] == V_hidden { return }
+    let r = pt_reach(y, s)
+    pt_item(p[0].it, PI_OUTLINE, box, o[0], o[1], o[0] - r, o[1] - r, o[0] + b[box + BX_W] + r, o[1] + b[box + BX_H] + r, flags, s)
+}
+
+// Do the items of a box's inside need cutting off at its padding box?
+fn pt_clips(y: [i64], b: [i64], box: i64) -> bool {
+    return (b[box + BX_FLAGS] & BF_CLIP) != 0 and box != b[LA_ROOT]
+}
+fn pt_open(y: [i64], b: [i64], p: [Pt], box: i64, o: [i64], flags: i64, kind: i64) -> i64 {
+    let at = len(p[0].it)
+    pt_item(p[0].it, kind, box, o[0], o[1], o[0], o[1], o[0] + b[box + BX_W], o[1] + b[box + BX_H], flags, 0)
+    return at
+}
+fn pt_close(p: [Pt], at: i64) {
+    pt_item(p[0].it, PI_END, 0, 0, 0, 0, 0, 0, 0, 0, at)
+    pt_seal(p[0].it, at)
+}
+// (a list in a struct is only shared when it is handed on as it is)
+fn pt_seal(it: [i64], at: i64) {
+    it[at + 9] = len(it)
+    // a group reaches as far as what is in it
+    if it[at] == PI_GROUP {
+        let mut i = at + PT_ITEM
+        while i < len(it) - PT_ITEM {
+            if it[i] != PI_END {
+                it[at + 4] = min(it[at + 4], it[i + 4])
+                it[at + 5] = min(it[at + 5], it[i + 5])
+                it[at + 6] = max(it[at + 6], it[i + 6])
+                it[at + 7] = max(it[at + 7], it[i + 7])
+            }
+            i = i + PT_ITEM
+        }
+    }
+}
+
+fn pt_grouped(y: [i64], s: i64) -> bool {
+    return y[s + SP_opacity] < 1000 or y[s + SP_transform] != 0 or y[s + SP_translate] != 0 or y[s + SP_rotate] != 0 or y[s + SP_scale] != 0 or y[s + SP_filter] != 0 or y[s + SP_mix_blend_mode] != V_normal and y[s + SP_mix_blend_mode] != 0 or y[s + SP_clip_path] != 0 or y[s + SP_mask] != 0 or y[s + SP_backdrop_filter] != 0 or y[s + SP_isolation] == V_isolate
+}
+
+fn pt_fixedness(y: [i64], b: [i64], box: i64, flags: i64) -> i64 {
+    return if (b[box + BX_FLAGS] & BF_FIXED) != 0 { flags | PF_FIXED } else { flags }
+}
+
+// A box painted as one unit: the root, a float, an atomic inline, a flex item,
+// a positioned or otherwise stacked box.
+fn pt_unit(h: [i64], y: [i64], b: [i64], x: [La], p: [Pt], box: i64, flags0: i64, depth: i64) {
+    if depth > 250 { return }
+    let s = b[box + BX_STYLE]
+    if y[s + SP_opacity] == 0 and y[s + SP_animation] == 0 { return }
+    let flags = pt_fixedness(y, b, box, flags0)
+    let o: [i64] = [0, 0]
+    pt_place(y, b, x, box, o)
+    if b[box + BX_KIND] == BK_INLINE {
+        // a positioned inline box: what is in it, in tree order
+        pt_atoms(h, y, b, x, p, box, flags, depth + 1)
+        return
+    }
+    let group = if pt_grouped(y, s) and box != b[LA_ROOT] { pt_open(y, b, p, box, o, flags, PI_GROUP) } else { -1 }
+    pt_self(h, y, b, x, p, box, o, flags)
+    let clip = if pt_clips(y, b, box) { pt_open(y, b, p, box, o, flags, PI_CLIP) } else { -1 }
+    let layers: [i64] = []
+    let real = box == b[LA_ROOT] or la_stacking(y, b, box)
+    if real { pt_collect(y, b, box, layers, 0) }
+    // highest z last, the order of the tree among equals
+    let order: [i64] = []
+    let zs: [i64] = []
+    let mut i = 0
+    while i < len(layers) {
+        let z = la_zindex(y, b[layers[i] + BX_STYLE])
+        let mut j = len(order) - 1
+        push(order, layers[i])
+        push(zs, z)
+        while j >= 0 and zs[j] > z { order[j + 1] = order[j]  zs[j + 1] = zs[j]  j = j - 1 }
+        order[j + 1] = layers[i]
+        zs[j + 1] = z
+        i = i + 1
+    }
+    i = 0
+    while i < len(order) and zs[i] < 0 { pt_layer(h, y, b, x, p, order[i], box, flags, depth)  i = i + 1 }
+    pt_blocks(h, y, b, x, p, box, flags, depth + 1)
+    pt_floats(h, y, b, x, p, box, flags, depth + 1)
+    pt_inline(h, y, b, x, p, box, flags, depth + 1)
+    while i < len(order) { pt_layer(h, y, b, x, p, order[i], box, flags, depth)  i = i + 1 }
+    if clip >= 0 { pt_close(p, clip) }
+    if (b[box + BX_FLAGS] & BF_SCROLL) != 0 and box != b[LA_ROOT] and b[box + BX_SBW] + b[box + BX_SBH] > 0 {
+        pt_item(p[0].it, PI_BARS, box, o[0], o[1], o[0], o[1], o[0] + b[box + BX_W], o[1] + b[box + BX_H], flags, b[box + BX_SCW] * 31 + b[box + BX_SCH] + la_scrolly(b, x, box) * 7 + la_scrollx(b, x, box) * 13)
+    }
+    pt_outline(y, b, p, box, o, flags)
+    if group >= 0 { pt_close(p, group) }
+}
+
+// Is a child stacked above its normal place (painted by the stacking context)?
+fn pt_above(y: [i64], b: [i64], box: i64, c: i64) -> bool {
+    if b[c + BX_KIND] == BK_TEXT { return false }
+    if la_layered(y, b, c) { return true }
+    let k = b[box + BX_KIND]
+    return (k == BK_FLEX or k == BK_GRID) and (y[b[c + BX_STYLE] + SP_z_index] & 15) == LK_NUM
+}
+
+fn pt_collect(y: [i64], b: [i64], box: i64, out: [i64], depth: i64) {
+    if depth > 500 { return }
+    let mut c = b[box + BX_FIRST]
+    while c != 0 {
+        if b[c + BX_KIND] != BK_TEXT {
+            if pt_above(y, b, box, c) { push(out, c) }
+            if not la_stacking(y, b, c) { pt_collect(y, b, c, out, depth + 1) }
+        }
+        c = b[c + BX_NEXT]
+    }
+}
+
+// A stacked box, with the overflow clips of the boxes around it.
+fn pt_layer(h: [i64], y: [i64], b: [i64], x: [La], p: [Pt], box: i64, context: i64, flags0: i64, depth: i64) {
+    let chain: [i64] = []
+    let mut flags = flags0
+    let mut a = b[box + BX_REL]
+    let mut guard = 0
+    while a != 0 and a != context and guard < 1000 {
+        if pt_clips(y, b, a) { push(chain, a) }
+        flags = pt_fixedness(y, b, a, flags)
+        a = b[a + BX_REL]
+        guard = guard + 1
+    }
+    let opened: [i64] = []
+    let o: [i64] = [0, 0]
+    let mut i = len(chain) - 1
+    while i >= 0 {
+        pt_place(y, b, x, chain[i], o)
+        push(opened, pt_open(y, b, p, chain[i], o, flags, PI_CLIP))
+        i = i - 1
+    }
+    pt_unit(h, y, b, x, p, box, flags, depth + 1)
+    i = len(opened) - 1
+    while i >= 0 { pt_close(p, opened[i])  i = i - 1 }
+}
+
+// Is c painted as a unit among the inline content of box?
+fn pt_atomic(y: [i64], b: [i64], box: i64, c: i64) -> bool {
+    if (b[c + BX_FLAGS] & BF_ATOMIC) != 0 { return true }
+    let k = b[box + BX_KIND]
+    return k == BK_FLEX or k == BK_GRID
+}
+
+// Backgrounds and borders of the blocks in the flow.
+fn pt_blocks(h: [i64], y: [i64], b: [i64], x: [La], p: [Pt], box: i64, flags: i64, depth: i64) {
+    if depth > 500 { return }
+    let mut c = b[box + BX_FIRST]
+    while c != 0 {
+        let k = b[c + BX_KIND]
+        if k != BK_TEXT and k != BK_INLINE and (b[c + BX_FLAGS] & (BF_FLOAT | BF_OOF)) == 0 and not pt_above(y, b, box, c) and not pt_atomic(y, b, box, c) {
+            let o: [i64] = [0, 0]
+            pt_place(y, b, x, c, o)
+            let f = pt_fixedness(y, b, c, flags)
+            pt_self(h, y, b, x, p, c, o, f)
+            let clip = if pt_clips(y, b, c) { pt_open(y, b, p, c, o, f, PI_CLIP) } else { -1 }
+            pt_blocks(h, y, b, x, p, c, f, depth + 1)
+            if clip >= 0 { pt_close(p, clip) }
+        }
+        c = b[c + BX_NEXT]
+    }
+}
+
+fn pt_floats(h: [i64], y: [i64], b: [i64], x: [La], p: [Pt], box: i64, flags: i64, depth: i64) {
+    if depth > 500 { return }
+    let mut c = b[box + BX_FIRST]
+    while c != 0 {
+        if b[c + BX_KIND] != BK_TEXT and not pt_above(y, b, box, c) {
+            if (b[c + BX_FLAGS] & BF_FLOAT) != 0 { pt_unit(h, y, b, x, p, c, flags, depth + 1) }
+            elif not pt_atomic(y, b, box, c) {
+                let o: [i64] = [0, 0]
+                let mut clip = -1
+                if pt_clips(y, b, c) { pt_place(y, b, x, c, o)  clip = pt_open(y, b, p, c, o, flags, PI_CLIP) }
+                pt_floats(h, y, b, x, p, c, flags, depth + 1)
+                if clip >= 0 {
+                    // nothing was in it
+                    if len(p[0].it) == clip + PT_ITEM { pt_drop(p, clip) } else { pt_close(p, clip) }
+                }
+            }
+        }
+        c = b[c + BX_NEXT]
+    }
+}
+fn pt_drop(p: [Pt], at: i64) {
+    while len(p[0].it) > at { pop(p[0].it) }
+}
+
+// The lines of a block, then what stands in them, then the blocks inside.
+fn pt_inline(h: [i64], y: [i64], b: [i64], x: [La], p: [Pt], box: i64, flags: i64, depth: i64) {
+    if depth > 500 { return }
+    if b[box + BX_LINES] != 0 { pt_lines(h, y, b, x, p, box, flags) }
+    pt_atoms(h, y, b, x, p, box, flags, depth)
+}
+
+fn pt_lines(h: [i64], y: [i64], b: [i64], x: [La], p: [Pt], box: i64, flags: i64) {
+    let o: [i64] = [0, 0]
+    pt_place(y, b, x, box, o)
+    let ox = o[0] - la_scrollx(b, x, box)
+    let oy = o[1] - la_scrolly(b, x, box)
+    let inl: [i64] = []
+    let deep: [i64] = []
+    let mut line = b[box + BX_LINES]
+    let mut guard = 0
+    while line != 0 and guard < 200000 {
+        // the boxes first, outer ones below inner ones, then the letters
+        while len(inl) > 0 { pop(inl)  pop(deep) }
+        let mut q = b[line + BX_FIRST]
+        while q != 0 {
+            if b[q + BX_KIND] == BK_INLINE_PIECE {
+                let mut d = 0
+                let mut a = b[q + BX_PARENT]
+                while a != 0 and a != box and d < 500 { a = b[a + BX_PARENT]  d = d + 1 }
+                let mut j = len(inl) - 1
+                push(inl, q)
+                push(deep, d)
+                while j >= 0 and deep[j] > d { inl[j + 1] = inl[j]  deep[j + 1] = deep[j]  j = j - 1 }
+                inl[j + 1] = q
+                deep[j + 1] = d
+            }
+            q = b[q + BX_NEXT]
+        }
+        let mut i = 0
+        while i < len(inl) {
+            let r = inl[i]
+            let s = b[r + BX_STYLE]
+            if y[s + SP_visibility] != V_hidden and (pt_decorated_piece(y, s)) {
+                let x0 = ox + b[r + BX_X]
+                let y0 = oy + b[r + BX_Y]
+                let m = pt_reach(y, s)
+                pt_item(p[0].it, PI_INLINE, r, x0, y0, x0 - m, y0 - m, x0 + b[r + BX_W] + m, y0 + b[r + BX_H] + m, flags, s * 31 + b[r + BX_W])
+            }
+            i = i + 1
+        }
+        q = b[line + BX_FIRST]
+        while q != 0 {
+            if b[q + BX_KIND] == BK_TEXT_PIECE {
+                let s = b[q + BX_STYLE]
+                if y[s + SP_visibility] != V_hidden {
+                    let x0 = ox + b[q + BX_X]
+                    let y0 = oy + b[q + BX_Y]
+                    let m = b[q + BX_SIZE] * 3 / 4 + (if y[s + SP_text_shadow] != 0 { 2048 } else { 0 })
+                    pt_item(p[0].it, PI_TEXT, q, x0, y0, x0 - m, y0 - m, x0 + b[q + BX_W] + m, y0 + b[q + BX_H] + m, flags, pt_sig(b, q) * 31 + s)
+                }
+            }
+            q = b[q + BX_NEXT]
+        }
+        line = b[line + BX_NEXT]
+        guard = guard + 1
+    }
+}
+fn pt_decorated_piece(y: [i64], s: i64) -> bool {
+    if (y[s + SP_background_color] >> 24) != 0 or y[s + SP_background] != 0 or y[s + SP_box_shadow] != 0 { return true }
+    return y[s + SP_border_top_width] >= 16 or y[s + SP_border_right_width] >= 16 or y[s + SP_border_bottom_width] >= 16 or y[s + SP_border_left_width] >= 16
+}
+// What the letters of a piece are, as one number.
+fn pt_sig(b: [i64], q: i64) -> i64 {
+    let g = b[q + BX_GLYPHS]
+    if g == 0 { return b[q + BX_W] }
+    let n = min(b[g], 4000)
+    let mut r = n
+    let mut i = 0
+    while i < n {
+        r = (r * 131 + b[g + 1 + i * 4] + b[g + 2 + i * 4] * 7) % 1000000007
+        i = i + 1
+    }
+    return r
+}
+
+// Atomic inline boxes (and flex and grid items) in order, then the lines of the
+// blocks inside.
+fn pt_atoms(h: [i64], y: [i64], b: [i64], x: [La], p: [Pt], box: i64, flags: i64, depth: i64) {
+    if depth > 500 { return }
+    let mut c = b[box + BX_FIRST]
+    while c != 0 {
+        let k = b[c + BX_KIND]
+        if k != BK_TEXT and not pt_above(y, b, box, c) and (b[c + BX_FLAGS] & (BF_FLOAT | BF_OOF)) == 0 {
+            if pt_atomic(y, b, box, c) { pt_unit(h, y, b, x, p, c, flags, depth + 1) }
+            elif k == BK_INLINE { pt_atoms(h, y, b, x, p, c, flags, depth + 1) }
+            else {
+                let o: [i64] = [0, 0]
+                let mut clip = -1
+                if pt_clips(y, b, c) { pt_place(y, b, x, c, o)  clip = pt_open(y, b, p, c, o, flags, PI_CLIP) }
+                pt_inline(h, y, b, x, p, c, flags, depth + 1)
+                if clip >= 0 { if len(p[0].it) == clip + PT_ITEM { pt_drop(p, clip) } else { pt_close(p, clip) } }
+                pt_outline_of(y, b, x, p, c, flags)
+            }
+        }
+        c = b[c + BX_NEXT]
+    }
+}
+fn pt_outline_of(y: [i64], b: [i64], x: [La], p: [Pt], box: i64, flags: i64) {
+    let st = y[b[box + BX_STYLE] + SP_outline_style]
+    if st == V_none or st == 0 { return }
+    let o: [i64] = [0, 0]
+    pt_place(y, b, x, box, o)
+    pt_outline(y, b, p, box, o, flags)
+}
+
+// The canvas takes the background of the root element, or of body when the root
+// has none.
+fn pt_canvas(h: [i64], y: [i64], b: [i64], p: [Pt]) {
+    let root = b[LA_ROOT]
+    let s = b[root + BX_STYLE]
+    let mut from = root
+    if (y[s + SP_background_color] >> 24) == 0 and y[s + SP_background] == 0 {
+        let mut c = b[root + BX_FIRST]
+        while c != 0 {
+            let n = b[c + BX_NODE]
+            if n != 0 and dm_is(h, n, h[K_body]) { from = c  break }
+            c = b[c + BX_NEXT]
+        }
+    }
+    p[0].v[4] = from
+    let dark = y[s + SP_color_scheme] == V_dark
+    p[0].v[5] = if dark { 1 } else { 0 }
+    let base = if dark { 4279374354 } else { 4294967295 }
+    let c = y[b[from + BX_STYLE] + SP_background_color]
+    p[0].v[0] = pb_over(base, c)
+}
+
+// Makes the display list again from the boxes.
+fn pt_build(h: [i64], w: [[i64]], y: [i64], b: [i64], x: [La], fs: Fonts, p: [Pt], doc: i64) {
+    let before = p[0].it
+    p[0].old = before
+    let fresh: [i64] = []
+    p[0].it = fresh
+    p[0].v[3] = 0
+    if len(b) <= LB_SIZE or b[LA_ROOT] == 0 { return }
+    let root = b[LA_ROOT]
+    p[0].v[3] = root
+    pt_canvas(h, y, b, p)
+    pt_unit(h, y, b, x, p, root, 0, 0)
+}
+
+// --- what changed ----------------------------------------------------------------
+
+fn pt_grow(out: [i64], it: [i64], i: i64) {
+    if it[i] == PI_END { return }
+    if len(out) == 0 {
+        push(out, it[i + 4])  push(out, it[i + 5])  push(out, it[i + 6])  push(out, it[i + 7])
+        return
+    }
+    out[0] = min(out[0], it[i + 4])
+    out[1] = min(out[1], it[i + 5])
+    out[2] = max(out[2], it[i + 6])
+    out[3] = max(out[3], it[i + 7])
+}
+fn pt_same(a: [i64], i: i64, b: [i64], j: i64) -> bool {
+    if a[i] != b[j] { return false }
+    if a[i] == PI_END { return true }
+    let mut k = 2
+    while k < PT_ITEM {
+        if a[i + k] != b[j + k] and not (k == 9 and (a[i] == PI_CLIP or a[i] == PI_GROUP)) { return false }
+        k = k + 1
+    }
+    return true
+}
+// out: x, y, w, h in the page of everything that differs from the build before.
+fn pt_dirty(p: [Pt], out: [i64]) {
+    let a = p[0].old
+    let b = p[0].it
+    let na = len(a)
+    let nb = len(b)
+    let mut from = 0
+    while from < na and from < nb and pt_same(a, from, b, from) { from = from + PT_ITEM }
+    let mut back = 0
+    while back < na - from and back < nb - from and pt_same(a, na - PT_ITEM - back, b, nb - PT_ITEM - back) { back = back + PT_ITEM }
+    let r: [i64] = []
+    let mut i = from
+    while i < na - back { pt_grow(r, a, i)  i = i + PT_ITEM }
+    i = from
+    while i < nb - back { pt_grow(r, b, i)  i = i + PT_ITEM }
+    if len(r) == 0 { return }
+    push(out, r[0])  push(out, r[1])  push(out, r[2] - r[0])  push(out, r[3] - r[1])
+}
+fn pt_fixed(p: [Pt], out: [i64]) {
+    let it = p[0].it
+    let mut i = 0
+    while i < len(it) {
+        if it[i] != PI_END and (it[i + 8] & PF_FIXED) != 0 {
+            push(out, it[i + 4])  push(out, it[i + 5])  push(out, it[i + 6] - it[i + 4])  push(out, it[i + 7] - it[i + 5])
+        }
+        i = i + PT_ITEM
+    }
+}

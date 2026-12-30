@@ -1,0 +1,212 @@
+// Paints pages without a window.  paint <jobs file> <Ahem.ttf>
+// A job is a line: page|out.bmp|width|height|scale*100|scrollx|scrolly
+use raw
+use js
+use jsk
+use dom
+use hread
+use style
+use csmem
+use cshost
+use la
+use lagen
+use laquery
+use font
+use pict
+use paint
+use field
+use bview
+
+@capabilities(all)
+fn t_face(fs: Fonts, faces: [i64], have: [str], path: str, name: str, weight: i64, italic: bool) {
+    let b = raw_load(path)
+    if len(b) == 0 { return }
+    let f = font_read(b)
+    if not f.ok { return }
+    push(faces, fonts_add(fs, f))
+    push(have, "{name}|{weight}|{if italic { 1 } else { 0 }}")
+}
+fn t_utf8(b: [i64]) -> [i64] {
+    let u: [i64] = []
+    let n = len(b)
+    let mut i = if n >= 3 and b[0] == 239 and b[1] == 187 and b[2] == 191 { 3 } else { 0 }
+    while i < n {
+        let c = b[i]
+        let mut cp = c
+        let mut more = 0
+        if c >= 240 { cp = c & 7  more = 3 }
+        elif c >= 224 { cp = c & 15  more = 2 }
+        elif c >= 192 { cp = c & 31  more = 1 }
+        elif c >= 128 { cp = 65533 }
+        i = i + 1
+        while more > 0 and i < n and (b[i] & 192) == 128 {
+            cp = cp * 64 + (b[i] & 63)
+            i = i + 1
+            more = more - 1
+        }
+        if cp > 65535 { push(u, 55296 + ((cp - 65536) >> 10))  push(u, 56320 + ((cp - 65536) & 1023)) }
+        else { push(u, cp) }
+    }
+    return u
+}
+fn t_next(h: [i64], n: i64, root: i64) -> i64 {
+    let first = dm_first(h, n)
+    if first != 0 { return first }
+    let mut up = n
+    while up != 0 and up != root {
+        let next = dm_next(h, up)
+        if next != 0 { return next }
+        up = dm_parent(h, up)
+    }
+    return 0
+}
+fn t_textof(h: [i64], e: i64) -> i64 {
+    let u: [i64] = []
+    fd_text(h, e, u, 0)
+    return js_from(h, u, 0, len(u))
+}
+
+@capabilities(all)
+fn t_page(h: [i64], fs: Fonts, faces: [i64], have: [str], job: [str], x_keep: [i64]) {
+    let page = job[0]
+    let wide = parse_int(job[2])
+    let high = parse_int(job[3])
+    let scale100 = parse_int(job[4])
+    let scrollx = parse_int(job[5])
+    let scrolly = parse_int(job[6])
+    let scale = (scale100 as f64) / 100.0
+    let bytes = raw_load(page)
+    if len(bytes) == 0 { println("@missing " + page)  return }
+    let t0 = raw_ms()
+    let data = t_utf8(bytes)
+    let doc = dm_document(h, js_atomof(h, "about:blank"))
+    let r = hr_new(h, doc, false)
+    hr_feed(h, r, data, 0, len(data))
+    hr_end(h, r)
+    let mut guard = 0
+    while guard < 10000 {
+        let got = hr_run(h, r, 1000000000)
+        if got == -1 or got == 0 { break }
+        guard = guard + 1
+    }
+    let folder = substr(page, 0, t_slash(page))
+    let fb: [i64] = []
+    let mut i = 0
+    while i < len(folder) { push(fb, byte_at(substr(folder, i, i + 1), 0))  i = i + 1 }
+    let pairs: [i64] = []
+    let w: [[i64]] = [fb, pairs]
+    let y = cs_new(h)
+    cs_env(y, wide, high, scale100 * 10, 0, 0, 2, 1)
+    let x = la_new()
+    i = 0
+    while i < len(faces) {
+        let part = split(have[i], "|")
+        la_face(x, part[0], parse_int(part[1]), part[2] == "1", faces[i])
+        i = i + 1
+    }
+    la_viewport(x, wide * 64, high * 64)
+    let mut n = t_next(h, doc, doc)
+    let pictures: [i64] = []
+    while n != 0 {
+        if dm_iselement(h, n) {
+            let name = la_tagname(h, n)
+            if name == "style" { cs_sheet(h, y, t_textof(h, n), 2, la_attrstr(h, n, "media"), 0, n) }
+            elif name == "link" and la_lower(la_attrstr(h, n, "rel")) == "stylesheet" {
+                let at = bt_file(w, la_attrstr(h, n, "href"))
+                if at > 0 {
+                    let css = t_utf8(w[at])
+                    cs_sheet(h, y, js_from(h, css, 0, len(css)), 2, la_attrstr(h, n, "media"), 0, n)
+                }
+            } elif name == "img" { push(pictures, n) }
+        }
+        n = t_next(h, n, doc)
+    }
+    let changed: [i64] = []
+    cs_update(h, y, doc, changed)
+    for e in pictures {
+        let at = bv_picture(h, w, e)
+        if at > 0 {
+            let p = pict_read(w[at])
+            if p.w > 0 { la_natural(h, x, e, p.w, p.h) }
+        }
+    }
+    let b: [i64] = []
+    let t1 = raw_ms()
+    la_layout(h, y, b, x, fs, doc)
+    let p = pt_new()
+    let t2 = raw_ms()
+    pt_build(h, w, y, b, x, fs, p, doc)
+    let t3 = raw_ms()
+    let pw = (wide * scale100 + 50) / 100
+    let ph = (high * scale100 + 50) / 100
+    let px = pc_zeros(pw * ph)
+    pt_draw(h, w, y, b, x, fs, p, px, pw, ph, scale, scrollx * 64, scrolly * 64, 0, 0, pw, ph)
+    let t4 = raw_ms()
+    raw_save(job[1], px, pw, ph)
+    println("page {page}: read {t1 - t0} layout {t2 - t1} list {t3 - t2} ({len(p[0].it) / PT_ITEM} items) paint {t4 - t3} ms")
+    if len(job) > 7 and job[7] == "speed" { t_speed(h, w, y, b, x, fs, p, doc, px, pw, ph, scale) }
+}
+@capabilities(all)
+fn t_speed(h: [i64], w: [[i64]], y: [i64], b: [i64], x: [La], fs: Fonts, p: [Pt], doc: i64, px: [i64], pw: i64, ph: i64, scale: f64) {
+    let mut best = [1000000, 1000000, 1000000, 1000000]
+    let mut k = 0
+    while k < 5 {
+        let a = raw_us()
+        pt_build(h, w, y, b, x, fs, p, doc)
+        let c = raw_us()
+        pt_draw(h, w, y, b, x, fs, p, px, pw, ph, scale, 0, 0, 0, 0, pw, ph)
+        let d = raw_us()
+        pt_draw(h, w, y, b, x, fs, p, px, pw, ph, scale, 0, 64 * 100, 0, ph - 100, pw, 100)
+        let e = raw_us()
+        pt_draw(h, w, y, b, x, fs, p, px, pw, ph, scale, 0, 0, 200, 200, 200, 40)
+        let f = raw_us()
+        best = [min(best[0], c - a), min(best[1], d - c), min(best[2], e - d), min(best[3], f - e)]
+        k = k + 1
+    }
+    println("speed: list {best[0]} us, full {best[1]} us, strip {best[2]} us, hover {best[3]} us")
+}
+fn t_slash(s: str) -> i64 {
+    let mut i = len(s) - 1
+    while i > 0 and substr(s, i, i + 1) != "/" { i = i - 1 }
+    return i
+}
+
+@capabilities(all)
+fn main() {
+    let a = args()
+    let h = j_new_heap(100000000)
+    js_words(h)
+    dm_words(h)
+    jk_init(h)
+    let fs = fonts_new([])
+    let faces: [i64] = []
+    let have: [str] = []
+    let win = "C:/Windows/Fonts/"
+    t_face(fs, faces, have, win + "times.ttf", "times new roman", 400, false)
+    t_face(fs, faces, have, win + "timesbd.ttf", "times new roman", 700, false)
+    t_face(fs, faces, have, win + "timesi.ttf", "times new roman", 400, true)
+    t_face(fs, faces, have, win + "timesbi.ttf", "times new roman", 700, true)
+    t_face(fs, faces, have, win + "arial.ttf", "arial", 400, false)
+    t_face(fs, faces, have, win + "arialbd.ttf", "arial", 700, false)
+    t_face(fs, faces, have, win + "ariali.ttf", "arial", 400, true)
+    t_face(fs, faces, have, win + "consola.ttf", "consolas", 400, false)
+    t_face(fs, faces, have, win + "consolab.ttf", "consolas", 700, false)
+    t_face(fs, faces, have, win + "segoeui.ttf", "segoe ui", 400, false)
+    t_face(fs, faces, have, win + "segoeuib.ttf", "segoe ui", 700, false)
+    t_face(fs, faces, have, win + "verdana.ttf", "verdana", 400, false)
+    t_face(fs, faces, have, win + "georgia.ttf", "georgia", 400, false)
+    t_face(fs, faces, have, win + "seguisym.ttf", "segoe ui symbol", 400, false)
+    t_face(fs, faces, have, a[2], "ahem", 400, false)
+    let jobs = raw_load(a[1])
+    let mut text = ""
+    let mut i = 0
+    let keep: [i64] = []
+    while i <= len(jobs) {
+        if i == len(jobs) or jobs[i] == 10 {
+            let job = split(trim(text), "|")
+            if len(job) >= 7 { t_page(h, fs, faces, have, job, keep) }
+            text = ""
+        } else { text = text + char_from(jobs[i]) }
+        i = i + 1
+    }
+}

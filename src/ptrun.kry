@@ -1,0 +1,513 @@
+// The painter: carries out the display list on a canvas.
+use paint
+use ptbox
+use ptimg
+use pttext
+use ptform
+use ptgroup
+use lagen
+use bview
+use svg
+use la
+use latext
+use laquery
+use style
+use path
+use pict
+use font
+use dom
+use js
+use jsk
+
+// v: 0 scale, 1 2 scroll in device px, 3 4 where the layer begins, 5 6 window size
+
+fn pt_draw(h: [i64], w: [[i64]], y: [i64], b: [i64], x: [La], fs: Fonts, p: [Pt], px: [i64], pw: i64, ph: i64, scale: f64, sx: i64, sy: i64, rx: i64, ry: i64, rw: i64, rh: i64) {
+    if pw <= 0 or ph <= 0 or pw * ph > 16777216 or len(px) < pw * ph or not (scale > 0.05 and scale < 20.0) { return }
+    if p[0].gfx[0].w != pw or p[0].gfx[0].h != ph {
+        let fresh = pa_new(pw, ph, false)
+        p[0].gfx = fresh
+    }
+    pt_paint(h, w, y, b, x, fs, p, p[0].gfx, px, pw, ph, scale, sx, sy, rx, ry, rw, rh)
+}
+
+// (the canvas state is handed on as it is, so that it is not copied)
+fn pt_paint(h: [i64], w: [[i64]], y: [i64], b: [i64], x: [La], fs: Fonts, p: [Pt], g: [Gfx], px: [i64], pw: i64, ph: i64, scale: f64, sx: i64, sy: i64, rx: i64, ry: i64, rw: i64, rh: i64) {
+    let ax = max(0, rx)
+    let ay = max(0, ry)
+    let zx = min(pw, rx + rw)
+    let zy = min(ph, ry + rh)
+    if zx <= ax or zy <= ay { return }
+    g[0].x0 = ax
+    g[0].y0 = ay
+    g[0].x1 = zx
+    g[0].y1 = zy
+    g[0].op = PA_OVER
+    g[0].alpha = 255
+    let empty_mask: [i64] = []
+    g[0].mask = empty_mask
+    pa_box(g, px, ax, ay, zx - ax, zy - ay, p[0].v[0])
+    if p[0].v[3] == 0 or len(b) <= LB_SIZE { return }
+    let v: [f64] = [scale, pa_floor((sx as f64) * scale / 64.0 + 0.5) as f64, pa_floor((sy as f64) * scale / 64.0 + 0.5) as f64, 0.0, 0.0, pw as f64, ph as f64]
+    let chosen: map<i64, i64> = {}
+    pt_chosen(h, p, chosen)
+    let root = p[0].v[3]
+    let from = p[0].v[4]
+    if y[b[from + BX_STYLE] + SP_background] != 0 {
+        let o: [i64] = [0, 0]
+        pt_place(y, b, x, root, o)
+        let box: [i64] = [px_devx(v, o[0]), px_devy(v, o[1]), px_devx(v, o[0] + b[root + BX_W]), px_devy(v, o[1] + max(b[root + BX_H], 64)), 0, 0, 0, 0, 0, 0, 0, 0]
+        let view: [i64] = [0, 0, pw, ph, 1]
+        let radii: [f64] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+        pi_background(h, w, y, p, g, px, b[from + BX_STYLE], b[from + BX_NODE], box, radii, scale, view, 0)
+    }
+    pt_run(h, w, y, b, x, fs, p, g, px, v, 0, len(p[0].it), chosen, 0)
+}
+
+fn pt_chosen(h: [i64], p: [Pt], out: map<i64, i64>) {
+    let a = p[0].sel[0]
+    let z = p[0].sel[2]
+    if a == 0 or z == 0 { return }
+    let mut n = a
+    let mut guard = 0
+    while n != 0 and guard < 200000 {
+        out[n] = 1
+        if n == z { break }
+        let mut next = dm_first(h, n)
+        let mut up = n
+        while next == 0 and up != 0 {
+            next = dm_next(h, up)
+            up = dm_parent(h, up)
+        }
+        n = next
+        guard = guard + 1
+    }
+}
+
+// Items from i up to stop.
+fn pt_run(h: [i64], w: [[i64]], y: [i64], b: [i64], x: [La], fs: Fonts, p: [Pt], g: [Gfx], px: [i64], v: [f64], start: i64, stop: i64, chosen: map<i64, i64>, depth: i64) {
+    let it = p[0].it
+    let k = v[0] / 64.0
+    let mut i = start
+    while i < stop {
+        let kind = it[i]
+        if kind == PI_END { i = i + PT_ITEM  continue }
+        let box = it[i + 1]
+        let ox = it[i + 2]
+        let oy = it[i + 3]
+        let flags = it[i + 8]
+        // things that stay put do not move with the scroll
+        let keep1 = v[1]
+        let keep2 = v[2]
+        if (flags & PF_FIXED) != 0 { v[1] = 0.0  v[2] = 0.0 }
+        let dx = v[1] + v[3]
+        let dy = v[2] + v[4]
+        let seen = ((it[i + 6] as f64) * k - dx) > (g[0].x0 as f64) - 1.0 and ((it[i + 4] as f64) * k - dx) < (g[0].x1 as f64) + 1.0 and ((it[i + 7] as f64) * k - dy) > (g[0].y0 as f64) - 1.0 and ((it[i + 5] as f64) * k - dy) < (g[0].y1 as f64) + 1.0
+        let mut next = i + PT_ITEM
+        if kind == PI_CLIP {
+            next = it[i + 9]
+            let saved = pa_clip_save(g)
+            pt_clipto(y, b, g, box, ox, oy, v)
+            if g[0].x1 > g[0].x0 and g[0].y1 > g[0].y0 { pt_run(h, w, y, b, x, fs, p, g, px, v, i + PT_ITEM, next - PT_ITEM, chosen, depth + 1) }
+            pa_clip_back(g, saved)
+        } elif kind == PI_GROUP {
+            next = it[i + 9]
+            pt_group(h, w, y, b, x, fs, p, g, px, v, i, next - PT_ITEM, chosen, depth)
+        } elif seen {
+            if kind == PI_TEXT { px_piece(h, y, b, x, fs, p, g, px, box, ox, oy, v, chosen) }
+            elif kind == PI_BOX { pt_box(h, w, y, b, p, g, px, box, ox, oy, v) }
+            elif kind == PI_INLINE { pt_inlinebox(h, w, y, b, p, g, px, box, ox, oy, v) }
+            elif kind == PI_CONTENT { pt_content(h, w, y, b, x, fs, p, g, px, box, ox, oy, v) }
+            elif kind == PI_MARKER { px_marker(h, y, b, x, fs, g, px, box, ox, oy, v) }
+            elif kind == PI_OUTLINE { pt_ring(y, b, g, px, box, ox, oy, v) }
+            elif kind == PI_BARS { pt_bars(y, b, x, g, px, box, ox, oy, v) }
+        }
+        v[1] = keep1
+        v[2] = keep2
+        i = next
+    }
+}
+
+fn pt_width(v: [f64], w: i64) -> i64 {
+    if w <= 0 { return 0 }
+    return max(1, pa_floor((w as f64) * v[0] / 64.0 + 0.02))
+}
+
+// Cuts the canvas to the padding box of a box.
+fn pt_clipto(y: [i64], b: [i64], g: [Gfx], box: i64, ox: i64, oy: i64, v: [f64]) {
+    let s = b[box + BX_STYLE]
+    let wx = b[box + BX_W]
+    let wh = b[box + BX_H]
+    let x0 = px_devx(v, ox + b[box + BX_BL])
+    let y0 = px_devy(v, oy + b[box + BX_BT])
+    let x1 = px_devx(v, ox + wx - b[box + BX_BR] - b[box + BX_SBW])
+    let y1 = px_devy(v, oy + wh - b[box + BX_BB] - b[box + BX_SBH])
+    let radii: [f64] = []
+    pb_radii(y, s, wx, wh, v[0], radii)
+    if pb_square(radii) { pa_clip_rect(g, x0, y0, max(0, x1 - x0), max(0, y1 - y0))  return }
+    let inner: [f64] = []
+    pb_inner(radii, pt_width(v, b[box + BX_BT]), pt_width(v, b[box + BX_BR]), pt_width(v, b[box + BX_BB]), pt_width(v, b[box + BX_BL]), inner)
+    pa_clip_rect(g, x0, y0, max(0, x1 - x0), max(0, y1 - y0))
+    let path: [f64] = []
+    pa_round_rect(path, x0 as f64, y0 as f64, max(0, x1 - x0) as f64, max(0, y1 - y0) as f64, inner)
+    pa_clip_path(g, path, pa_identity(), false)
+}
+
+fn pt_box(h: [i64], w: [[i64]], y: [i64], b: [i64], p: [Pt], g: [Gfx], px: [i64], box: i64, ox: i64, oy: i64, v: [f64]) {
+    let s = b[box + BX_STYLE]
+    let wx = b[box + BX_W]
+    let wh = b[box + BX_H]
+    let x0 = px_devx(v, ox)
+    let y0 = px_devy(v, oy)
+    let x1 = px_devx(v, ox + wx)
+    let y1 = px_devy(v, oy + wh)
+    let bt = pt_width(v, b[box + BX_BT])
+    let br = pt_width(v, b[box + BX_BR])
+    let bb = pt_width(v, b[box + BX_BB])
+    let bl = pt_width(v, b[box + BX_BL])
+    let radii: [f64] = []
+    pb_radii(y, s, wx, wh, v[0], radii)
+    let shadow = y[s + SP_box_shadow] != 0
+    if shadow { pb_shadows(g, px, y, s, x0, y0, x1, y1, radii, v[0], false) }
+    let colour = y[s + SP_background_color]
+    if y[s + SP_background] != 0 {
+        let area: [i64] = [x0, y0, x1, y1, bt, br, bb, bl, pt_width(v, b[box + BX_PT]), pt_width(v, b[box + BX_PR]), pt_width(v, b[box + BX_PB]), pt_width(v, b[box + BX_PL])]
+        let view: [i64] = [0, 0, v[5] as i64, v[6] as i64]
+        pi_background(h, w, y, p, g, px, s, b[box + BX_NODE], area, radii, v[0], view, colour)
+    } elif (colour >> 24) != 0 { pb_round(g, px, x0, y0, x1, y1, radii, colour) }
+    if shadow {
+        let inner: [f64] = []
+        pb_inner(radii, bt, br, bb, bl, inner)
+        pb_shadows(g, px, y, s, x0 + bl, y0 + bt, x1 - br, y1 - bb, inner, v[0], true)
+    }
+    if (bt | br | bb | bl) != 0 {
+        let wd: [i64] = [bt, br, bb, bl]
+        let col: [i64] = [y[s + SP_border_top_color], y[s + SP_border_right_color], y[s + SP_border_bottom_color], y[s + SP_border_left_color]]
+        let st: [i64] = [y[s + SP_border_top_style], y[s + SP_border_right_style], y[s + SP_border_bottom_style], y[s + SP_border_left_style]]
+        // cells of collapsed tables have borders their own style does not say
+        if st[0] == V_none and st[1] == V_none and st[2] == V_none and st[3] == V_none { st[0] = V_solid  st[1] = V_solid  st[2] = V_solid  st[3] = V_solid }
+        if y[s + SP_border_image] == 0 or not pt_borderimage(h, w, y, b, p, g, px, box, x0, y0, x1, y1, wd, v[0]) { pb_borders(g, px, x0, y0, x1, y1, radii, wd, col, st) }
+    }
+    if y[s + SP_resize] != V_none and y[s + SP_resize] != 0 and y[s + SP_overflow_x] != V_visible { pf_grip(g, px, x1 - br, y1 - bb, v[0]) }
+}
+
+// border-image: nine parts of a picture or gradient around the box.
+fn pt_borderimage(h: [i64], w: [[i64]], y: [i64], b: [i64], p: [Pt], g: [Gfx], px: [i64], box: i64, x0: i64, y0: i64, x1: i64, y1: i64, wd: [i64], scale: f64) -> bool {
+    let s = b[box + BX_STYLE]
+    let at = y[s + SP_border_image]
+    let image = y[at]
+    if image == 0 { return false }
+    // outset, then widths
+    let out: [i64] = []
+    let wide: [i64] = []
+    let slice: [f64] = []
+    let tall = y1 - y0
+    let long = x1 - x0
+    let mut i = 0
+    while i < 4 {
+        let o = y[at + 10 + i]
+        push(out, if (o & 15) == LK_NUM { (o >> 4) * wd[i] / 1000 } else { max(0, o >> 4) / 64 })
+        i = i + 1
+    }
+    let ax = x0 - out[3]
+    let ay = y0 - out[0]
+    let zx = x1 + out[1]
+    let zy = y1 + out[2]
+    let bw = zx - ax
+    let bh = zy - ay
+    if bw <= 0 or bh <= 0 { return true }
+    let mut pic = -1
+    if y[image] == 1 {
+        let n = bv_background(h, w, b[box + BX_NODE], js_str(h, y[image + 2]))
+        pic = pi_get(w, p, n, bw, bh)
+        if pic < 0 or p[0].pics[pic].w <= 0 { return false }
+    }
+    let iw = if pic >= 0 { p[0].pics[pic].w } else { bw }
+    let ih = if pic >= 0 { p[0].pics[pic].h } else { bh }
+    i = 0
+    while i < 4 {
+        let c = y[at + 1 + i]
+        let base = if i == 0 or i == 2 { ih } else { iw }
+        let val = if (c & 15) == LK_PCT { ((c >> 4) as f64) / 1000000.0 * (base as f64) } else { ((c >> 4) as f64) / 1000.0 }
+        push(slice, if val > (base as f64) { base as f64 } else { val })
+        let ww = y[at + 6 + i]
+        let size = if i == 0 or i == 2 { bh } else { bw }
+        let mut wv = wd[i]
+        if (ww & 15) == LK_NUM { wv = (ww >> 4) * wd[i] / 1000 }
+        elif (ww & 15) == LK_PCT { wv = (ww >> 4) * size / 1000000 }
+        elif (ww & 15) == LK_PX { wv = (ww >> 4) / 64 }
+        else { wv = if pic >= 0 { pa_floor(slice[i]) } else { wd[i] } }
+        push(wide, max(0, wv))
+        i = i + 1
+    }
+    // a gradient is made into a picture of the area first
+    if pic < 0 {
+        if bw * bh > 4194304 { return false }
+        let layer = pa_new(bw, bh, true)
+        let lp = pa_layer(layer)
+        pb_gradient(layer, lp, y, image, 0.0, 0.0, bw as f64, bh as f64, scale, 0, 0, bw, bh)
+        pic = pi_keep(p, 0 - (box * 16777216 + bw * 4096 + bh), Pict { w: bw, h: bh, px: lp, clear: true })
+    }
+    let sx: [f64] = [0.0, slice[3], (iw as f64) - slice[1], iw as f64]
+    let sy: [f64] = [0.0, slice[0], (ih as f64) - slice[2], ih as f64]
+    let dx: [i64] = [ax, ax + wide[3], zx - wide[1], zx]
+    let dy: [i64] = [ay, ay + wide[0], zy - wide[2], zy]
+    let rx = y[at + 14]
+    let ry = y[at + 15]
+    let mut row = 0
+    while row < 3 {
+        let mut col = 0
+        while col < 3 {
+            let sw = sx[col + 1] - sx[col]
+            let sh = sy[row + 1] - sy[row]
+            let dw = dx[col + 1] - dx[col]
+            let dh = dy[row + 1] - dy[row]
+            let middle = row == 1 and col == 1
+            if sw > 0.0 and sh > 0.0 and dw > 0 and dh > 0 and (not middle or y[at + 5] != 0) {
+                // the size of one tile of this part
+                let mut tw = dw as f64
+                let mut th = dh as f64
+                let mode_x = if col == 1 { rx } else { V_stretch }
+                let mode_y = if row == 1 { ry } else { V_stretch }
+                if col == 1 and mode_x != V_stretch { let f = if row != 1 { (dh as f64) / sh } elif slice[0] > 0.0 { (wide[0] as f64) / slice[0] } else { 1.0 }  tw = sw * f }
+                if row == 1 and mode_y != V_stretch { let f = if col != 1 { (dw as f64) / sw } elif slice[3] > 0.0 { (wide[3] as f64) / slice[3] } else { 1.0 }  th = sh * f }
+                if tw < 1.0 { tw = 1.0 }
+                if th < 1.0 { th = 1.0 }
+                if mode_x == V_round { tw = (dw as f64) / (max(1, pa_floor((dw as f64) / tw + 0.5)) as f64) }
+                if mode_y == V_round { th = (dh as f64) / (max(1, pa_floor((dh as f64) / th + 0.5)) as f64) }
+                let xs: [f64] = []
+                let ys: [f64] = []
+                pi_tiles(xs, dx[col] as f64, dw as f64, tw, ((dw as f64) - tw) / 2.0, if mode_x == V_stretch or mode_x == V_round { V_repeat } else { mode_x }, dx[col] as f64, dx[col + 1] as f64)
+                pi_tiles(ys, dy[row] as f64, dh as f64, th, ((dh as f64) - th) / 2.0, if mode_y == V_stretch or mode_y == V_round { V_repeat } else { mode_y }, dy[row] as f64, dy[row + 1] as f64)
+                let saved = pa_clip_save(g)
+                pa_clip_rect(g, dx[col], dy[row], dw, dh)
+                let mut j = 0
+                while j < len(ys) and j < 500 {
+                    let mut m = 0
+                    while m < len(xs) and m < 500 {
+                        pa_image(g, px, p[0].pics[pic], sx[col], sy[row], sw, sh, xs[m], ys[j], tw, th, pa_identity(), true)
+                        m = m + 1
+                    }
+                    j = j + 1
+                }
+                pa_clip_back(g, saved)
+            }
+            col = col + 1
+        }
+        row = row + 1
+    }
+    return true
+}
+
+fn pt_inlinebox(h: [i64], w: [[i64]], y: [i64], b: [i64], p: [Pt], g: [Gfx], px: [i64], r: i64, ox: i64, oy: i64, v: [f64]) {
+    let s = b[r + BX_STYLE]
+    let wx = b[r + BX_W]
+    let wh = b[r + BX_H]
+    let x0 = px_devx(v, ox)
+    let y0 = px_devy(v, oy)
+    let x1 = px_devx(v, ox + wx)
+    let y1 = px_devy(v, oy + wh)
+    let open = (b[r + BX_FLAGS] & BF_OPEN) != 0
+    let close = (b[r + BX_FLAGS] & BF_CLOSE) != 0
+    let rtl = y[s + SP_direction] == V_rtl
+    let left = if rtl { close } else { open }
+    let right = if rtl { open } else { close }
+    let wd: [i64] = [pt_width(v, sp_amount(y[s + SP_border_top_width])), if right { pt_width(v, sp_amount(y[s + SP_border_right_width])) } else { 0 }, pt_width(v, sp_amount(y[s + SP_border_bottom_width])), if left { pt_width(v, sp_amount(y[s + SP_border_left_width])) } else { 0 }]
+    let radii: [f64] = []
+    pb_radii(y, s, wx, wh, v[0], radii)
+    if not left { radii[0] = 0.0  radii[1] = 0.0  radii[6] = 0.0  radii[7] = 0.0 }
+    if not right { radii[2] = 0.0  radii[3] = 0.0  radii[4] = 0.0  radii[5] = 0.0 }
+    let shadow = y[s + SP_box_shadow] != 0
+    if shadow { pb_shadows(g, px, y, s, x0, y0, x1, y1, radii, v[0], false) }
+    let colour = y[s + SP_background_color]
+    if y[s + SP_background] != 0 {
+        let area: [i64] = [x0, y0, x1, y1, wd[0], wd[1], wd[2], wd[3], 0, 0, 0, 0]
+        let view: [i64] = [0, 0, v[5] as i64, v[6] as i64]
+        pi_background(h, w, y, p, g, px, s, b[r + BX_NODE], area, radii, v[0], view, colour)
+    } elif (colour >> 24) != 0 { pb_round(g, px, x0, y0, x1, y1, radii, colour) }
+    if shadow { pb_shadows(g, px, y, s, x0 + wd[3], y0 + wd[0], x1 - wd[1], y1 - wd[2], radii, v[0], true) }
+    let col: [i64] = [y[s + SP_border_top_color], y[s + SP_border_right_color], y[s + SP_border_bottom_color], y[s + SP_border_left_color]]
+    let st: [i64] = [y[s + SP_border_top_style], y[s + SP_border_right_style], y[s + SP_border_bottom_style], y[s + SP_border_left_style]]
+    pb_borders(g, px, x0, y0, x1, y1, radii, wd, col, st)
+}
+
+fn pt_ring(y: [i64], b: [i64], g: [Gfx], px: [i64], box: i64, ox: i64, oy: i64, v: [f64]) {
+    let s = b[box + BX_STYLE]
+    let style = y[s + SP_outline_style]
+    let auto = style == V_auto
+    let mut wide = pt_width(v, sp_amount(y[s + SP_outline_width]))
+    let off = pa_floor((sp_amount(y[s + SP_outline_offset]) as f64) * v[0] / 64.0 + 0.5)
+    let mut colour = y[s + SP_outline_color]
+    if auto { wide = max(wide, pa_floor(2.0 * v[0]))  colour = 4278214604 }
+    if wide <= 0 { return }
+    let grow = off + wide
+    let x0 = px_devx(v, ox) - grow
+    let y0 = px_devy(v, oy) - grow
+    let x1 = px_devx(v, ox + b[box + BX_W]) + grow
+    let y1 = px_devy(v, oy + b[box + BX_H]) + grow
+    let radii: [f64] = []
+    pb_radii(y, s, b[box + BX_W], b[box + BX_H], v[0], radii)
+    let mut i = 0
+    while i < 8 {
+        if radii[i] > 0.0 { let r = radii[i] + (grow as f64)  radii[i] = if r > 0.0 { r } else { 0.0 } }
+        i = i + 1
+    }
+    let wd: [i64] = [wide, wide, wide, wide]
+    let col: [i64] = [colour, colour, colour, colour]
+    let kind = if auto { V_solid } else { style }
+    let st: [i64] = [kind, kind, kind, kind]
+    pb_borders(g, px, x0, y0, x1, y1, radii, wd, col, st)
+}
+
+fn pt_bars(y: [i64], b: [i64], x: [La], g: [Gfx], px: [i64], box: i64, ox: i64, oy: i64, v: [f64]) {
+    let s = b[box + BX_STYLE]
+    let x0 = px_devx(v, ox + b[box + BX_BL])
+    let y0 = px_devy(v, oy + b[box + BX_BT])
+    let x1 = px_devx(v, ox + b[box + BX_W] - b[box + BX_BR])
+    let y1 = px_devy(v, oy + b[box + BX_H] - b[box + BX_BB])
+    let wide = pt_width(v, b[box + BX_SBW])
+    let tall = pt_width(v, b[box + BX_SBH])
+    if wide > 0 { pf_bar(g, px, y, s, x1 - wide, y0, x1, y1 - tall, false, b[box + BX_H] - b[box + BX_BT] - b[box + BX_BB] - b[box + BX_SBH], b[box + BX_SCH], la_scrolly(b, x, box), v[0]) }
+    if tall > 0 { pf_bar(g, px, y, s, x0, y1 - tall, x1 - wide, y1, true, b[box + BX_W] - b[box + BX_BL] - b[box + BX_BR] - b[box + BX_SBW], b[box + BX_SCW], la_scrollx(b, x, box), v[0]) }
+}
+
+// The size a picture is shown with in a room cw x ch (object-fit).
+fn pt_fit(y: [i64], s: i64, nw: f64, nh: f64, cw: f64, ch: f64, scale: f64, out: [f64]) {
+    let fit = y[s + SP_object_fit]
+    let mut w = cw
+    let mut hh = ch
+    if nw > 0.0 and nh > 0.0 {
+        let kx = cw / nw
+        let ky = ch / nh
+        let small = if kx < ky { kx } else { ky }
+        if fit == V_contain { w = nw * small  hh = nh * small }
+        elif fit == V_cover { let big = if kx > ky { kx } else { ky }  w = nw * big  hh = nh * big }
+        elif fit == V_none { w = nw * scale  hh = nh * scale }
+        elif fit == V_scale_down { let f = if small < scale { small } else { scale }  w = nw * f  hh = nh * f }
+    }
+    let px_ = y[s + SP_object_position_x]
+    let py_ = y[s + SP_object_position_y]
+    let ex = if px_ == 0 { (cw - w) / 2.0 } else { pb_len(y, px_, cw - w, scale) }
+    let ey = if py_ == 0 { (ch - hh) / 2.0 } else { pb_len(y, py_, ch - hh, scale) }
+    push(out, ex)
+    push(out, ey)
+    push(out, w)
+    push(out, hh)
+}
+
+fn pt_content(h: [i64], w: [[i64]], y: [i64], b: [i64], x: [La], fs: Fonts, p: [Pt], g: [Gfx], px: [i64], box: i64, ox: i64, oy: i64, v: [f64]) {
+    let s = b[box + BX_STYLE]
+    let n = b[box + BX_NODE]
+    let x0 = px_devx(v, ox + b[box + BX_BL] + b[box + BX_PL])
+    let y0 = px_devy(v, oy + b[box + BX_BT] + b[box + BX_PT])
+    let x1 = px_devx(v, ox + b[box + BX_W] - b[box + BX_BR] - b[box + BX_PR])
+    let y1 = px_devy(v, oy + b[box + BX_H] - b[box + BX_BB] - b[box + BX_PB])
+    let cw = x1 - x0
+    let ch = y1 - y0
+    let control = pf_control(h, n)
+    if control != 0 {
+        pf_draw(h, y, g, px, s, n, control, px_devx(v, ox), px_devy(v, oy), px_devx(v, ox + b[box + BX_W]) - px_devx(v, ox), px_devy(v, oy + b[box + BX_H]) - px_devy(v, oy), v[0])
+        return
+    }
+    if cw <= 0 or ch <= 0 { return }
+    if n == 0 {
+        // the triangle of a summary
+        let d = (cw as f64) * 0.62
+        let path: [f64] = []
+        let top = (y0 as f64) + ((ch as f64) - d) / 2.0
+        pa_move(path, x0 as f64, top)
+        pa_line(path, (x0 as f64) + d, top + d / 2.0)
+        pa_line(path, x0 as f64, top + d)
+        pa_close(path)
+        pa_fill(g, px, path, pa_identity(), pa_solid(y[s + SP_color]), false)
+        return
+    }
+    let name = la_tagname(h, n)
+    let saved = pa_clip_save(g)
+    pa_clip_rect(g, x0, y0, cw, ch)
+    let radii: [f64] = []
+    pb_radii(y, s, b[box + BX_W], b[box + BX_H], v[0], radii)
+    if not pb_square(radii) {
+        let inner: [f64] = []
+        pb_inner(radii, y0 - px_devy(v, oy), px_devx(v, ox + b[box + BX_W]) - x1, px_devy(v, oy + b[box + BX_H]) - y1, x0 - px_devx(v, ox), inner)
+        let path: [f64] = []
+        pa_round_rect(path, x0 as f64, y0 as f64, cw as f64, ch as f64, inner)
+        pa_clip_path(g, path, pa_identity(), false)
+    }
+    if name == "img" or name == "input" or name == "video" or name == "object" or name == "embed" {
+        let list = bv_picture(h, w, n)
+        let pic = pi_get(w, p, list, (cw * 64) / max(1, pa_floor(v[0] * 64.0)), (ch * 64) / max(1, pa_floor(v[0] * 64.0)))
+        if pic >= 0 and p[0].pics[pic].w > 0 {
+            let at: [f64] = []
+            pt_fit(y, s, p[0].pics[pic].w as f64, p[0].pics[pic].h as f64, cw as f64, ch as f64, v[0], at)
+            let dx = x0 + pa_floor(at[0] + 0.5)
+            let dy = y0 + pa_floor(at[1] + 0.5)
+            pi_draw(p, g, px, pic, dx, dy, pa_floor(at[2] + 0.5), pa_floor(at[3] + 0.5), y[s + SP_image_rendering] != V_pixelated and y[s + SP_image_rendering] != V_crisp_edges)
+        } elif name != "video" and (list != 0 or name == "img") {
+            pt_broken(h, y, b, x, fs, g, px, s, n, x0, y0, cw, ch, v, list)
+        }
+    } elif name == "canvas" {
+        let list = bv_canvas(h, w, n)
+        let nw = max(0, min(32767, la_attrnum(h, n, "width", 300)))
+        let nh = max(0, min(32767, la_attrnum(h, n, "height", 150)))
+        if list > 0 and list < len(w) and nw > 0 and nh > 0 and len(w[list]) >= nw * nh {
+            let at: [f64] = []
+            pt_fit(y, s, nw as f64, nh as f64, cw as f64, ch as f64, v[0], at)
+            let dx = x0 + pa_floor(at[0] + 0.5)
+            let dy = y0 + pa_floor(at[1] + 0.5)
+            let dw = pa_floor(at[2] + 0.5)
+            let dh = pa_floor(at[3] + 0.5)
+            if dw == nw and dh == nh { pa_composite(g, px, w[list], nw, nh, dx, dy) }
+            else { pa_image(g, px, Pict { w: nw, h: nh, px: w[list], clear: true }, 0.0, 0.0, nw as f64, nh as f64, dx as f64, dy as f64, dw as f64, dh as f64, pa_identity(), true) }
+        }
+    } elif name == "iframe" or name == "frame" {
+        let view = bv_framed(h, w, n)
+        if view != 0 {
+            let at: [i64] = [x0, y0, cw, ch, max(g[0].x0, x0) + (v[3] as i64), max(g[0].y0, y0) + (v[4] as i64), min(g[0].x1, x1) + (v[3] as i64), min(g[0].y1, y1) + (v[4] as i64)]
+            bv_paintframe(h, w, view, px, g[0].w, g[0].h, v[0], at)
+        }
+    } elif name == "svg" {
+        let m: [f64] = [v[0], 0.0, 0.0, v[0], x0 as f64, y0 as f64]
+        let clip: [i64] = [g[0].x0, g[0].y0, g[0].x1, g[0].y1]
+        sv_draw(h, w, y, fs, n, px, g[0].w, g[0].h, m, clip)
+    }
+    pa_clip_back(g, saved)
+}
+
+// A picture that is not there: its alternative text, and a mark when there is room.
+fn pt_broken(h: [i64], y: [i64], b: [i64], x: [La], fs: Fonts, g: [Gfx], px: [i64], s: i64, n: i64, x0: i64, y0: i64, cw: i64, ch: i64, v: [f64], list: i64) {
+    let alt = la_attrstr(h, n, "alt")
+    if len(alt) == 0 and list >= 0 { return }
+    let k = v[0]
+    let grey = 4290822336
+    if list < 0 or len(alt) > 0 {
+        let size = pa_floor(16.0 * k)
+        if cw >= size and ch >= size {
+            pb_rect(g, px, x0, y0, x0 + size, y0 + 1, grey)
+            pb_rect(g, px, x0, y0 + size - 1, x0 + size, y0 + size, grey)
+            pb_rect(g, px, x0, y0, x0 + 1, y0 + size, grey)
+            pb_rect(g, px, x0 + size - 1, y0, x0 + size, y0 + size, grey)
+            pf_line(g, px, [(x0 + 2) as f64, (y0 + size - 3) as f64, (x0 + size / 3) as f64, (y0 + size / 2) as f64, (x0 + size - 3) as f64, (y0 + size - 3) as f64], k, 4284790064, false)
+        }
+    }
+    if len(alt) == 0 { return }
+    let cps: [i64] = []
+    let mut i = 0
+    while i < len(alt) and i < 200 { push(cps, byte_at(substr(alt, i, i + 1), 0))  i = i + 1 }
+    let font = la_font(h, y, x, fs.list, s)
+    let size = la_fontsize(y, s)
+    let sh = la_shape(x, fs.list, font, size, 0, cps, 0, len(cps))
+    let count = x[0].wpool[sh]
+    let em = (size as f64) / 64.0 * k
+    let base = y0 + pa_floor(fs.list[font].asc * em + 0.5)
+    let mut pen = (x0 + pa_floor(18.0 * k)) * 4
+    let mut adv = 0
+    i = 0
+    while i < count {
+        let gid = x[0].wpool[sh + 2 + i * 5]
+        let qx = pen + pa_floor((adv as f64) * k / 16384.0)
+        adv = adv + x[0].wpool[sh + 3 + i * 5]
+        let t = fonts_get(fs, font, gid % 65536, em, qx & 3, 0)
+        px_blit(g, px, fs.glyphs[t], qx >> 2, base, y[s + SP_color])
+        i = i + 1
+    }
+}
