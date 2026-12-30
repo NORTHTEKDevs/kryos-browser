@@ -1,0 +1,1022 @@
+// Selectors: reading them into y and matching them against elements.
+//
+// A list: [n, place of each selector]. A selector: [specificity, pseudo element,
+// compounds, three ancestor hashes, words, then the compounds right to left:
+// (combinator to the next one, simple count, 4 words for each simple)].
+use js
+use jsk
+use dom
+use style
+use csmem
+use cstok
+
+let SL_SPEC = 0
+let SL_PE = 1
+let SL_NCOMP = 2
+let SL_HASH = 3
+let SL_WORDS = 6
+let SL_BODY = 7
+
+let CB_NONE = 0
+let CB_DESC = 1
+let CB_CHILD = 2
+let CB_NEXT = 3
+let CB_SUB = 4
+
+let SS_TAG = 1
+let SS_ID = 2
+let SS_CLASS = 3
+let SS_ATTR = 4
+let SS_PSEUDO = 5
+let SS_IS = 6
+let SS_NOT = 7
+let SS_WHERE = 8
+let SS_HAS = 9
+let SS_NTH = 10
+let SS_ANY = 11
+let SS_NEVER = 12
+
+// sheet-wide things the selectors need watched
+let SU_STRUCT = 1    // neighbours and positions matter
+let SU_HAS = 2
+let SU_EMPTY = 4
+let SU_STATE = 8
+
+fn sel_pseudo(s: str) -> i64 {
+    if s == "root" { return 1 }
+    if s == "empty" { return 2 }
+    if s == "first-child" { return 3 }
+    if s == "last-child" { return 4 }
+    if s == "only-child" { return 5 }
+    if s == "first-of-type" { return 6 }
+    if s == "last-of-type" { return 7 }
+    if s == "only-of-type" { return 8 }
+    if s == "link" or s == "any-link" or s == "-webkit-any-link" { return 9 }
+    if s == "visited" { return 10 }
+    if s == "hover" { return 11 }
+    if s == "active" { return 12 }
+    if s == "focus" { return 13 }
+    if s == "focus-visible" { return 14 }
+    if s == "focus-within" { return 15 }
+    if s == "target" { return 16 }
+    if s == "checked" { return 17 }
+    if s == "disabled" { return 18 }
+    if s == "enabled" { return 19 }
+    if s == "required" { return 20 }
+    if s == "optional" { return 21 }
+    if s == "valid" { return 22 }
+    if s == "invalid" { return 23 }
+    if s == "placeholder-shown" { return 24 }
+    if s == "read-only" { return 25 }
+    if s == "read-write" { return 26 }
+    if s == "default" { return 27 }
+    if s == "indeterminate" { return 28 }
+    if s == "defined" { return 31 }
+    if s == "open" { return 32 }
+    if s == "modal" { return 33 }
+    if s == "scope" { return 34 }
+    if s == "autofill" or s == "-webkit-autofill" or s == "fullscreen" or s == "-webkit-full-screen" or s == "popover-open" or s == "playing" or s == "paused" or s == "picture-in-picture" or s == "-internal-autofill-selected" or s == "host" or s == "past" or s == "future" { return 35 }
+    if s == "in-range" { return 37 }
+    if s == "out-of-range" { return 38 }
+    if s == "user-valid" { return 39 }
+    if s == "user-invalid" { return 40 }
+    return 0
+}
+fn sel_element(s: str) -> i64 {
+    if s == "before" { return PE_BEFORE }
+    if s == "after" { return PE_AFTER }
+    if s == "marker" { return PE_MARKER }
+    if s == "placeholder" or s == "-webkit-input-placeholder" { return PE_PLACEHOLDER }
+    if s == "first-line" { return PE_FIRST_LINE }
+    if s == "first-letter" { return PE_FIRST_LETTER }
+    if s == "selection" { return PE_SELECTION }
+    if s == "backdrop" { return PE_BACKDROP }
+    if s == "file-selector-button" or s == "-webkit-file-upload-button" { return PE_FILE_BUTTON }
+    if s == "-webkit-scrollbar" { return PE_SCROLLBAR }
+    if s == "-webkit-scrollbar-thumb" { return PE_SCROLLBAR_THUMB }
+    if s == "-webkit-scrollbar-track" { return PE_SCROLLBAR_TRACK }
+    if starts_with(s, "-webkit-") or s == "slotted" or s == "part" or s == "cue" or s == "grammar-error" or s == "spelling-error" or s == "target-text" or s == "details-content" { return 100 }
+    return 0
+}
+
+fn sel_free(y: [i64], list: i64) {
+    if list == 0 { return }
+    let n = y[list]
+    let mut i = 0
+    while i < n {
+        let s = y[list + 1 + i]
+        let mut p = s + SL_BODY
+        let mut c = 0
+        while c < y[s + SL_NCOMP] {
+            let ns = y[p + 1]
+            let mut k = 0
+            while k < ns {
+                let q = p + 2 + k * 4
+                let op = y[q] & 15
+                if op >= SS_IS and op <= SS_HAS { sel_free(y, y[q + 1]) }
+                if op == SS_NTH { sel_free(y, y[q + 3]) }
+                k = k + 1
+            }
+            p = p + 2 + ns * 4
+            c = c + 1
+        }
+        cs_free(y, s)
+        i = i + 1
+    }
+    cs_free(y, list)
+}
+fn sel_clone(y: [i64], list: i64) -> i64 {
+    if list == 0 { return 0 }
+    let n = y[list]
+    let q = cs_alloc(y, n + 1)
+    y[q] = n
+    let mut i = 0
+    while i < n {
+        let s = y[list + 1 + i]
+        let words = y[s + SL_WORDS]
+        let d = cs_alloc(y, words)
+        let mut k = 0
+        while k < words { y[d + k] = y[s + k]  k = k + 1 }
+        let mut p = d + SL_BODY
+        let mut c = 0
+        while c < y[d + SL_NCOMP] {
+            let ns = y[p + 1]
+            let mut j = 0
+            while j < ns {
+                let at = p + 2 + j * 4
+                let op = y[at] & 15
+                if op >= SS_IS and op <= SS_HAS { y[at + 1] = sel_clone(y, y[at + 1]) }
+                if op == SS_NTH { y[at + 3] = sel_clone(y, y[at + 3]) }
+                j = j + 1
+            }
+            p = p + 2 + ns * 4
+            c = c + 1
+        }
+        y[q + 1 + i] = d
+        i = i + 1
+    }
+    return q
+}
+fn sel_hash(atom: i64, kind: i64) -> i64 { return ((wrapping_mul(atom + kind, 2654435761) >> 11) & 4095) + 1 }
+fn sel_maxspec(y: [i64], list: i64) -> i64 {
+    if list == 0 { return 0 }
+    let mut m = 0
+    let mut i = 0
+    while i < y[list] { m = max(m, y[y[list + 1 + i] + SL_SPEC])  i = i + 1 }
+    return m
+}
+fn sel_addspec(a: i64, b: i64) -> i64 {
+    let x = min(1023, (a >> 20) + (b >> 20))
+    let yy = min(1023, ((a >> 10) & 1023) + ((b >> 10) & 1023))
+    let z = min(1023, (a & 1023) + (b & 1023))
+    return (x << 20) | (yy << 10) | z
+}
+
+// A selector list from tokens a..z. 0 when it is not valid. mode: bit 1 forgiving
+// (:is, :where), bit 2 relative (:has), bit 4 nested (a leading combinator or a
+// missing & means "inside the parent"). parent: the list & stands for, or 0.
+fn sel_list(h: [i64], y: [i64], t: [i64], a: i64, z: i64, mode: i64, parent: i64, depth: i64) -> i64 {
+    if depth > 8 { return 0 }
+    let got: [i64] = []
+    let mut p = a
+    while p <= z {
+        let mut e = p
+        while e < z and (t[e] & 255) != CSK_COMMA { e = ct_next(t, e, z) }
+        let s = sel_one(h, y, t, p, e, mode, parent, depth)
+        if s != 0 { push(got, s) }
+        elif (mode & 1) == 0 {
+            let q = cs_alloc(y, len(got) + 1)
+            y[q] = len(got)
+            let mut i = 0
+            while i < len(got) { y[q + 1 + i] = got[i]  i = i + 1 }
+            sel_free(y, q)
+            return 0
+        }
+        if len(got) > 4000 { break }
+        p = e + 3
+        if e >= z { break }
+    }
+    if len(got) == 0 and (mode & 1) == 0 { return 0 }
+    let q = cs_alloc(y, len(got) + 1)
+    y[q] = len(got)
+    let mut i = 0
+    while i < len(got) { y[q + 1 + i] = got[i]  i = i + 1 }
+    return q
+}
+// One complex selector. Simples are read left to right, stored right to left.
+fn sel_one(h: [i64], y: [i64], t: [i64], a: i64, z: i64, mode: i64, parent: i64, depth: i64) -> i64 {
+    let simple: [i64] = []       // 4 words each
+    let start: [i64] = []        // first simple of every compound
+    let comb: [i64] = []         // combinator in front of every compound
+    let mut p = a
+    let mut lead = 0
+    let mut pe = 0
+    let mut spec = 0
+    let mut pending = 0
+    let mut open = false
+    let mut hasamp = false
+    let mut bad = false
+    while p < z and not bad {
+        let w = t[p]
+        let k = w & 255
+        let space = (w & 256) != 0
+        let d = if k == CSK_DELIM { t[p + 1] } else { 0 }
+        if d == 62 or d == 43 or d == 126 {
+            let c = if d == 62 { CB_CHILD } elif d == 43 { CB_NEXT } else { CB_SUB }
+            if pending != 0 { bad = true  break }
+            if len(start) == 0 {
+                if (mode & 6) == 0 { bad = true  break }
+                lead = c
+            } else { pending = c }
+            open = false
+            p = p + 3
+            continue
+        }
+        if open and space and pending == 0 { pending = CB_DESC  open = false }
+        if not open {
+            if len(start) >= 40 or pe != 0 { bad = true  break }
+            push(start, len(simple) / 4)
+            push(comb, if len(start) == 1 { 0 } elif pending == 0 { CB_DESC } else { pending })
+            pending = 0
+            open = true
+        }
+        let n = len(simple)
+        if len(simple) > 800 { bad = true  break }
+        if pe != 0 and k != CSK_COLON { bad = true  break }
+        if k == CSK_IDENT {
+            if n / 4 != start[len(start) - 1] { bad = true  break }
+            sel_push(simple, SS_TAG, t[p + 2], t[p + 1], 0)
+            spec = sel_addspec(spec, 1)
+            p = p + 3
+        } elif d == 42 and p + 3 < z and (t[p + 3] & 255) == CSK_DELIM and t[p + 4] == 124 {
+            p = p + 6      // "*|": any namespace
+        } elif d == 42 {
+            if n / 4 != start[len(start) - 1] { bad = true  break }
+            sel_push(simple, SS_ANY, 0, 0, 0)
+            p = p + 3
+        } elif d == 38 {
+            hasamp = true
+            if parent != 0 {
+                let c = sel_clone(y, parent)
+                sel_push(simple, SS_IS, c, 0, 0)
+                spec = sel_addspec(spec, sel_maxspec(y, c))
+            } else { sel_push(simple, SS_PSEUDO, 34, 0, 0) }
+            p = p + 3
+        } elif d == 124 {
+            // "|x": an element in no namespace, which no element of a page is
+            if p + 3 < z and (t[p + 3] & 255) == CSK_IDENT and len(simple) / 4 == start[len(start) - 1] {
+                sel_push(simple, SS_TAG, t[p + 5], t[p + 4], 0)
+                spec = sel_addspec(spec, 1)
+                p = p + 3
+            }
+            sel_push(simple, SS_PSEUDO, 999, 0, 0)
+            p = p + 3
+        } elif d == 46 {
+            let q = p + 3
+            if q >= z or (t[q] & 255) != CSK_IDENT or (t[q] & 256) != 0 { bad = true  break }
+            sel_push(simple, SS_CLASS, t[q + 1], 0, 0)
+            spec = sel_addspec(spec, 1 << 10)
+            p = p + 6
+        } elif k == CSK_HASH {
+            if (t[p] & 512) == 0 { bad = true  break }
+            sel_push(simple, SS_ID, t[p + 1], 0, 0)
+            spec = sel_addspec(spec, 1 << 20)
+            p = p + 3
+        } elif k == CSK_LBRACK {
+            // a bracket still open at the end of the text closes there
+            let end = if (t[p] >> 16) == 0 { z } else { ct_next(t, p, z) }
+            let inner = if end - 3 > p and (t[end - 3] & 255) == CSK_RBRACK { end - 3 } else { end }
+            let mut q = p + 3
+            if q < inner and (t[q] & 255) == CSK_DELIM and t[q + 1] == 42 { q = q + 3 }
+            if q < inner and (t[q] & 255) == CSK_DELIM and t[q + 1] == 124 and not (q + 3 < inner and (t[q + 3] & 255) == CSK_DELIM and t[q + 4] == 61) { q = q + 3 }
+            if q >= inner or (t[q] & 255) != CSK_IDENT { bad = true  break }
+            let low = t[q + 2]
+            let orig = t[q + 1]
+            q = q + 3
+            let mut m = 0
+            let mut val = 0
+            let mut flags = 0
+            if q < inner {
+                if (t[q] & 255) != CSK_DELIM { bad = true  break }
+                let c = t[q + 1]
+                if c == 61 { m = 1  q = q + 3 }
+                elif (c == 126 or c == 124 or c == 94 or c == 36 or c == 42) and q + 3 < inner and (t[q + 3] & 255) == CSK_DELIM and t[q + 4] == 61 {
+                    m = if c == 126 { 2 } elif c == 124 { 3 } elif c == 94 { 4 } elif c == 36 { 5 } else { 6 }
+                    q = q + 6
+                } else { bad = true  break }
+                if q >= inner or ((t[q] & 255) != CSK_STR and (t[q] & 255) != CSK_IDENT) { bad = true  break }
+                val = t[q + 1]
+                q = q + 3
+                if q < inner {
+                    if (t[q] & 255) != CSK_IDENT { bad = true  break }
+                    if js_len(h, t[q + 2]) != 1 { bad = true  break }
+                    let c2 = cs_at(h, t[q + 2], 0)
+                    if c2 == 105 { flags = 1 } elif c2 == 115 { flags = 2 } else { bad = true  break }
+                    q = q + 3
+                }
+                if q < inner { bad = true  break }
+            }
+            sel_push(simple, SS_ATTR + m * 16 + flags * 256, low, orig, val)
+            spec = sel_addspec(spec, 1 << 10)
+            p = end
+        } elif k == CSK_COLON {
+            let mut q = p + 3
+            if q >= z { bad = true  break }
+            let mut element = false
+            if (t[q] & 255) == CSK_COLON { element = true  q = q + 3 }
+            if q >= z or (t[q] & 256) != 0 { bad = true  break }
+            let tk = t[q] & 255
+            if tk != CSK_IDENT and tk != CSK_FUNC { bad = true  break }
+            let name = js_str(h, t[q + 2])
+            let e = sel_element(name)
+            if element or (tk == CSK_IDENT and (e == PE_BEFORE or e == PE_AFTER or e == PE_FIRST_LINE or e == PE_FIRST_LETTER)) {
+                if pe != 0 {
+                    // ::-webkit-x::y is allowed only for unknown inner parts
+                    pe = 100
+                } else {
+                    if e == 0 or (mode & 3) != 0 { bad = true  break }
+                    pe = e
+                    spec = sel_addspec(spec, 1)
+                }
+                p = ct_next(t, q, z)
+                continue
+            }
+            if tk == CSK_IDENT {
+                let c = sel_pseudo(name)
+                if c == 0 { bad = true  break }
+                // states after a pseudo element are read and never match
+                if pe != 0 { pe = 100 }
+                if c == 35 or c == 10 { sel_push(simple, SS_NEVER, 0, 0, 0) } else { sel_push(simple, SS_PSEUDO, c, 0, 0) }
+                spec = sel_addspec(spec, 1 << 10)
+                p = q + 3
+                continue
+            }
+            let end = ct_next(t, q, z)
+            let inner = if (t[q] >> 16) != 0 and end <= z { end - 3 } else { end }
+            let from = q + 3
+            if name == "is" or name == "where" or name == "-webkit-any" or name == "matches" {
+                let l = sel_list(h, y, t, from, inner, 1, parent, depth + 1)
+                if l == 0 { bad = true  break }
+                sel_push(simple, if name == "where" { SS_WHERE } else { SS_IS }, l, 0, 0)
+                if name != "where" { spec = sel_addspec(spec, sel_maxspec(y, l)) }
+            } elif name == "not" {
+                let l = sel_list(h, y, t, from, inner, 0, parent, depth + 1)
+                if l == 0 { bad = true  break }
+                sel_push(simple, SS_NOT, l, 0, 0)
+                spec = sel_addspec(spec, sel_maxspec(y, l))
+            } elif name == "has" {
+                if (mode & 2) != 0 { bad = true  break }
+                let l = sel_list(h, y, t, from, inner, 2, parent, depth + 1)
+                if l == 0 { bad = true  break }
+                sel_push(simple, SS_HAS, l, 0, 0)
+                spec = sel_addspec(spec, sel_maxspec(y, l))
+            } elif name == "nth-child" or name == "nth-last-child" or name == "nth-of-type" or name == "nth-last-of-type" {
+                let ab: [i64] = [0, 0]
+                let mut of = from
+                while of < inner and not ((t[of] & 255) == CSK_IDENT and js_str(h, t[of + 2]) == "of" and of > from) { of = ct_next(t, of, inner) }
+                if not sel_anb(h, t, from, of, ab) { bad = true  break }
+                let mut l = 0
+                if of < inner {
+                    if name == "nth-of-type" or name == "nth-last-of-type" { bad = true  break }
+                    l = sel_list(h, y, t, of + 3, inner, 0, parent, depth + 1)
+                    if l == 0 { bad = true  break }
+                }
+                let v = if name == "nth-child" { 0 } elif name == "nth-last-child" { 1 } elif name == "nth-of-type" { 2 } else { 3 }
+                sel_push(simple, SS_NTH + v * 16, ab[0], ab[1], l)
+                spec = sel_addspec(spec, sel_addspec(1 << 10, sel_maxspec(y, l)))
+            } elif name == "lang" or name == "dir" {
+                if from >= inner or ((t[from] & 255) != CSK_IDENT and (t[from] & 255) != CSK_STR) { bad = true  break }
+                sel_push(simple, SS_PSEUDO, if name == "lang" { 29 } else { 30 }, if (t[from] & 255) == CSK_IDENT { t[from + 2] } else { t[from + 1] }, 0)
+                spec = sel_addspec(spec, 1 << 10)
+            } elif name == "host" or name == "host-context" or name == "state" or name == "current" {
+                sel_push(simple, SS_NEVER, 0, 0, 0)
+                spec = sel_addspec(spec, 1 << 10)
+            } elif name == "slotted" or name == "part" { sel_push(simple, SS_NEVER, 0, 0, 0) }
+            else { bad = true  break }
+            p = end
+        } else { bad = true }
+    }
+    if pending != 0 and pending != CB_DESC { bad = true }
+    if len(start) == 0 { bad = true }
+    // a compound made only of pseudo elements is "*"
+    if not bad and (mode & 4) != 0 and not hasamp and parent != 0 {
+        // nested rule without &: it stands in front
+        let c = sel_clone(y, parent)
+        let at = len(simple) / 4
+        sel_push(simple, SS_IS, c, 0, 0)
+        let mut i = len(simple) - 5
+        while i >= 0 { simple[i + 4] = simple[i]  i = i - 1 }
+        simple[0] = SS_IS
+        simple[1] = c
+        simple[2] = 0
+        simple[3] = 0
+        let mut k = 0
+        while k < len(start) { start[k] = start[k] + 1  k = k + 1 }
+        push(start, 0)
+        push(comb, 0)
+        k = len(start) - 1
+        while k > 0 { start[k] = start[k - 1]  comb[k] = comb[k - 1]  k = k - 1 }
+        start[0] = 0
+        comb[0] = 0
+        comb[1] = if lead != 0 { lead } else { CB_DESC }
+        lead = 0
+        spec = sel_addspec(spec, sel_maxspec(y, c))
+    }
+    if (mode & 2) != 0 and len(comb) > 0 { comb[0] = if lead != 0 { lead } else { CB_DESC } }
+    let nc = len(start)
+    let words = SL_BODY + nc * 2 + len(simple)
+    let s = cs_alloc(y, words)
+    y[s + SL_SPEC] = spec
+    y[s + SL_PE] = pe
+    y[s + SL_NCOMP] = nc
+    y[s + SL_WORDS] = words
+    let mut q = s + SL_BODY
+    let mut c = nc - 1
+    let mut hn = 0
+    let mut above = false
+    while c >= 0 {
+        let first = start[c]
+        let last = if c + 1 < nc { start[c + 1] } else { len(simple) / 4 }
+        y[q] = comb[c]
+        y[q + 1] = last - first
+        let mut i = first * 4
+        let mut o = q + 2
+        while i < last * 4 {
+            y[o] = simple[i]
+            // only the first of the four words names the kind of test
+            if above and hn < 3 and (i & 3) == 0 {
+                let op = simple[i] & 15
+                if op == SS_ID or op == SS_CLASS or op == SS_TAG {
+                    y[s + SL_HASH + hn] = sel_hash(simple[i + 1], op)
+                    hn = hn + 1
+                }
+            }
+            o = o + 1
+            i = i + 1
+        }
+        q = o
+        if comb[c] == CB_DESC or comb[c] == CB_CHILD { above = true } else { above = false }
+        c = c - 1
+    }
+    if bad {
+        let l = cs_alloc(y, 2)
+        y[l] = 1
+        y[l + 1] = s
+        sel_free(y, l)
+        return 0
+    }
+    return s
+}
+fn sel_push(s: [i64], a: i64, b: i64, c: i64, d: i64) { push(s, a)  push(s, b)  push(s, c)  push(s, d) }
+
+// "2n+1", "odd", "-n+ 3" ... into out[0], out[1]
+fn sel_anb(h: [i64], t: [i64], a: i64, z: i64, out: [i64]) -> bool {
+    let parts: [str] = []
+    let mut p = a
+    while p < z {
+        let k = t[p] & 255
+        if (t[p] & 256) != 0 and len(parts) > 0 { push(parts, " ") }
+        if k == CSK_IDENT { push(parts, js_str(h, t[p + 2])) }
+        elif k == CSK_DELIM and t[p + 1] == 43 { push(parts, "+") }
+        elif k == CSK_NUM or k == CSK_DIM {
+            if (t[p] & 512) == 0 { return false }
+            let v = t[p + 2] / 1000000
+            push(parts, "{if (t[p] & 1024) != 0 and v >= 0 { "+" } else { "" }}{v}{if k == CSK_DIM { js_str(h, t[p + 1]) } else { "" }}")
+        } else { return false }
+        p = p + 3
+        if len(parts) > 8 { return false }
+    }
+    let s = join(parts, "")
+    let su: [i64] = []
+    js_units(s, su)
+    if s == "odd" { out[0] = 2  out[1] = 1  return true }
+    if s == "even" { out[0] = 2  out[1] = 0  return true }
+    let n = len(su)
+    let mut i = 0
+    let mut sign = 1
+    if i < n and (su[i] == 43 or su[i] == 45) { if su[i] == 45 { sign = -1 }  i = i + 1 }
+    let mut v = 0
+    let mut digits = 0
+    while i < n and su[i] >= 48 and su[i] <= 57 { v = min(1000000, v * 10 + su[i] - 48)  i = i + 1  digits = digits + 1 }
+    if i < n and su[i] == 110 {
+        out[0] = sign * (if digits > 0 { v } else { 1 })
+        i = i + 1
+        while i < n and su[i] == 32 { i = i + 1 }
+        if i >= n { out[1] = 0  return true }
+        let c = su[i]
+        if c != 43 and c != 45 { return false }
+        i = i + 1
+        while i < n and su[i] == 32 { i = i + 1 }
+        let mut w = 0
+        let mut wd = 0
+        while i < n and su[i] >= 48 and su[i] <= 57 { w = min(1000000, w * 10 + su[i] - 48)  i = i + 1  wd = wd + 1 }
+        if wd == 0 or i < n { return false }
+        out[1] = if c == 45 { 0 - w } else { w }
+        return true
+    }
+    if digits == 0 or i < n { return false }
+    out[0] = 0
+    out[1] = sign * v
+    return true
+}
+
+// --- matching ----------------------------------------------------------------
+fn sm_attrtext(h: [i64], e: i64, name: i64) -> i64 { return dm_attr(h, e, name) }
+fn sm_lower(c: i64) -> i64 { return if c >= 65 and c <= 90 { c + 32 } else { c } }
+// does v (from at) start with w
+fn sm_at(h: [i64], v: i64, at: i64, w: i64, ci: bool) -> bool {
+    let n = js_len(h, w)
+    if at < 0 or at + n > js_len(h, v) { return false }
+    let f = js_flat(h, v)
+    let g = js_flat(h, w)
+    let mut i = 0
+    while i < n {
+        let c = js_get(h, f, at + i)
+        let d = js_get(h, g, i)
+        if c != d and not (ci and sm_lower(c) == sm_lower(d)) { return false }
+        i = i + 1
+    }
+    return true
+}
+fn sm_value(h: [i64], v: i64, w: i64, m: i64, ci: bool) -> bool {
+    let n = js_len(h, v)
+    let k = js_len(h, w)
+    if m == 1 { return n == k and sm_at(h, v, 0, w, ci) }
+    if m == 2 {
+        if k == 0 { return false }
+        let f = js_flat(h, v)
+        let mut i = 0
+        while i < n {
+            while i < n and dm_blank(js_get(h, f, i)) { i = i + 1 }
+            let from = i
+            while i < n and not dm_blank(js_get(h, f, i)) { i = i + 1 }
+            if i - from == k and sm_at(h, v, from, w, ci) { return true }
+        }
+        return false
+    }
+    if m == 3 { return sm_at(h, v, 0, w, ci) and (n == k or (n > k and cs_at(h, v, k) == 45)) }
+    if k == 0 { return false }
+    if m == 4 { return sm_at(h, v, 0, w, ci) }
+    if m == 5 { return sm_at(h, v, n - k, w, ci) }
+    let mut i = 0
+    while i + k <= n { if sm_at(h, v, i, w, ci) { return true }  i = i + 1 }
+    return false
+}
+fn sm_tagis(h: [i64], e: i64, s: str) -> bool {
+    let a = h[e + DN_NAME]
+    let n = len(s)
+    if js_len(h, a) != n { return false }
+    let f = js_flat(h, a)
+    let mut i = 0
+    while i < n { if js_get(h, f, i) != byte_at(s, i) { return false }  i = i + 1 }
+    return true
+}
+fn sm_attrs(h: [i64], e: i64, name: str) -> i64 {
+    let l = h[e + DN_ATTRS] >> 3
+    if l == 0 { return 0 }
+    let end = l + 2 + (h[l + 1] >> 3)
+    let mut i = l + 2
+    let n = len(name)
+    while i < end {
+        let a = h[i]
+        if js_len(h, a) == n {
+            let f = js_flat(h, a)
+            let mut k = 0
+            while k < n { if js_get(h, f, k) != byte_at(name, k) { break }  k = k + 1 }
+            if k == n { return h[i + 1] }
+        }
+        i = i + 2
+    }
+    return 0
+}
+fn sm_hasattr(h: [i64], e: i64, name: str) -> bool { return sm_attrs(h, e, name) != 0 }
+fn sm_isfield(h: [i64], e: i64) -> bool { return sm_tagis(h, e, "input") or sm_tagis(h, e, "textarea") or sm_tagis(h, e, "select") or sm_tagis(h, e, "button") }
+fn sm_inputtype(h: [i64], e: i64) -> str {
+    let v = sm_attrs(h, e, "type")
+    if v == 0 { return "text" }
+    if js_len(h, v) > 20 { return "text" }
+    let s = to_lower(js_str(h, v))
+    if s == "button" or s == "checkbox" or s == "color" or s == "date" or s == "datetime-local" or s == "email" or s == "file" or s == "hidden" or s == "image" or s == "month" or s == "number" or s == "password" or s == "radio" or s == "range" or s == "reset" or s == "search" or s == "submit" or s == "tel" or s == "time" or s == "url" or s == "week" { return s }
+    return "text"
+}
+fn sm_disabled(h: [i64], e: i64) -> bool {
+    if not (sm_isfield(h, e) or sm_tagis(h, e, "fieldset") or sm_tagis(h, e, "optgroup") or sm_tagis(h, e, "option")) { return false }
+    if sm_hasattr(h, e, "disabled") { return true }
+    let mut p = h[e + DN_PARENT] >> 3
+    let mut below = e
+    let mut n = 0
+    while p != 0 and n < 2000 {
+        if not dm_iselement(h, p) { break }
+        if sm_tagis(h, p, "optgroup") and sm_tagis(h, e, "option") and sm_hasattr(h, p, "disabled") { return true }
+        if sm_tagis(h, p, "fieldset") and sm_hasattr(h, p, "disabled") and not sm_tagis(h, e, "option") {
+            // not inside its first legend
+            let mut c = dm_firstel(h, p)
+            while c != 0 and not sm_tagis(h, c, "legend") { c = dm_nextel(h, c) }
+            if c == 0 or c != below { return true }
+        }
+        below = p
+        p = h[p + DN_PARENT] >> 3
+        n = n + 1
+    }
+    return false
+}
+fn sm_checked(h: [i64], e: i64) -> bool {
+    if sm_tagis(h, e, "option") { return sm_hasattr(h, e, "selected") or dm_bit(h, e, DB_CHECKED) }
+    if not sm_tagis(h, e, "input") { return false }
+    let k = sm_inputtype(h, e)
+    if k != "checkbox" and k != "radio" { return false }
+    if dm_bit(h, e, DB_CHECKED) { return true }
+    return not dm_bit(h, e, DB_DIRTY) and sm_hasattr(h, e, "checked")
+}
+fn sm_readwrite(h: [i64], e: i64) -> bool {
+    if sm_tagis(h, e, "textarea") { return not sm_hasattr(h, e, "readonly") and not sm_disabled(h, e) }
+    if sm_tagis(h, e, "input") {
+        let k = sm_inputtype(h, e)
+        if k == "button" or k == "checkbox" or k == "color" or k == "file" or k == "hidden" or k == "image" or k == "radio" or k == "range" or k == "reset" or k == "submit" { return false }
+        return not sm_hasattr(h, e, "readonly") and not sm_disabled(h, e)
+    }
+    let mut p = e
+    let mut n = 0
+    while p != 0 and dm_iselement(h, p) and n < 2000 {
+        let v = sm_attrs(h, p, "contenteditable")
+        if v != 0 { return js_len(h, v) != 5 }
+        p = h[p + DN_PARENT] >> 3
+        n = n + 1
+    }
+    return false
+}
+// the field's value for validity: 0 valid, 1 invalid, -1 not a field that is checked
+fn sm_validity(h: [i64], e: i64) -> i64 {
+    if sm_tagis(h, e, "form") or sm_tagis(h, e, "fieldset") {
+        let mut c = dm_walk(h, e, e)
+        let mut n = 0
+        while c != 0 and n < 5000 {
+            if dm_iselement(h, c) and not sm_tagis(h, c, "fieldset") and sm_validity(h, c) == 1 { return 1 }
+            c = dm_walk(h, c, e)
+            n = n + 1
+        }
+        return 0
+    }
+    let input = sm_tagis(h, e, "input")
+    let choose = sm_tagis(h, e, "select")
+    let area = sm_tagis(h, e, "textarea")
+    if not input and not choose and not area { if sm_tagis(h, e, "button") and not sm_disabled(h, e) { return 0 }  return -1 }
+    if sm_disabled(h, e) { return -1 }
+    let k = if input { sm_inputtype(h, e) } else { "" }
+    if k == "hidden" or k == "button" or k == "reset" { return -1 }
+    if (input or area) and sm_hasattr(h, e, "readonly") { return -1 }
+    let val = sm_attrs(h, e, "value")
+    let empty = if area { dm_first(h, e) == 0 } elif choose {
+        let mut c = dm_walk(h, e, e)
+        let mut first = 0
+        let mut sel = 0
+        while c != 0 {
+            if dm_iselement(h, c) and sm_tagis(h, c, "option") { if first == 0 { first = c }  if sm_checked(h, c) { sel = c } }
+            c = dm_walk(h, c, e)
+        }
+        if sel == 0 { sel = first }
+        if sel == 0 { true } else { let v = sm_attrs(h, sel, "value")  if v != 0 { js_len(h, v) == 0 } else { dm_first(h, sel) == 0 } }
+    } else { val == 0 or js_len(h, val) == 0 }
+    if sm_hasattr(h, e, "required") {
+        if k == "checkbox" or k == "radio" { if not sm_checked(h, e) { return 1 } } elif empty { return 1 }
+    }
+    if input and not empty and (k == "email" or k == "url") {
+        let f = js_flat(h, val)
+        let n = js_len(h, val)
+        let mut at = 0
+        let mut colon = 0
+        let mut space = 0
+        let mut i = 0
+        while i < n { let c = js_get(h, f, i)  if c == 64 { at = at + 1 }  if c == 58 and i > 0 { colon = 1 }  if c == 32 { space = 1 }  i = i + 1 }
+        if k == "email" and (at != 1 or space == 1 or js_get(h, f, 0) == 64 or js_get(h, f, n - 1) == 64) { return 1 }
+        if k == "url" and colon == 0 { return 1 }
+    }
+    return 0
+}
+fn sm_lang(h: [i64], e: i64, want: i64) -> bool {
+    let mut p = e
+    let mut n = 0
+    while p != 0 and dm_iselement(h, p) and n < 3000 {
+        let v = sm_attrs(h, p, "lang")
+        if v != 0 { return sm_value(h, v, want, 3, true) }
+        p = h[p + DN_PARENT] >> 3
+        n = n + 1
+    }
+    return false
+}
+fn sm_rtl(h: [i64], e: i64) -> bool {
+    let mut p = e
+    let mut n = 0
+    while p != 0 and dm_iselement(h, p) and n < 3000 {
+        let v = sm_attrs(h, p, "dir")
+        if v != 0 and js_len(h, v) == 3 {
+            let s = to_lower(js_str(h, v))
+            if s == "rtl" { return true }
+            if s == "ltr" { return false }
+        }
+        p = h[p + DN_PARENT] >> 3
+        n = n + 1
+    }
+    return false
+}
+fn sm_position(h: [i64], y: [i64], e: i64, variant: i64, of: i64, scope: i64) -> i64 {
+    let back = variant == 1 or variant == 3
+    let mut n = 1
+    let mut c = e
+    while true {
+        c = if back { dm_nextel(h, c) } else { dm_prevel(h, c) }
+        if c == 0 { break }
+        if variant >= 2 { if h[c + DN_NAME] == h[e + DN_NAME] and h[c + DN_SPACE] == h[e + DN_SPACE] { n = n + 1 } }
+        elif of == 0 or sm_list(h, y, c, of, scope) >= 0 { n = n + 1 }
+        if n > 1000000 { break }
+    }
+    return n
+}
+fn sm_state(h: [i64], y: [i64], e: i64, code: i64, arg: i64, scope: i64) -> bool {
+    if code == 1 { let p = h[e + DN_PARENT] >> 3  return p != 0 and dm_class(h, p) == C_DOC }
+    if code == 2 {
+        let mut c = dm_first(h, e)
+        while c != 0 {
+            if dm_iselement(h, c) { return false }
+            if dm_istext(h, c) and js_len(h, h[c + DN_DATA]) > 0 { return false }
+            c = dm_next(h, c)
+        }
+        return true
+    }
+    if code >= 3 and code <= 8 {
+        let p = h[e + DN_PARENT] >> 3
+        if p == 0 { return false }
+        if code == 3 { return dm_prevel(h, e) == 0 }
+        if code == 4 { return dm_nextel(h, e) == 0 }
+        if code == 5 { return dm_prevel(h, e) == 0 and dm_nextel(h, e) == 0 }
+        if code == 6 { return sm_position(h, y, e, 2, 0, scope) == 1 }
+        if code == 7 { return sm_position(h, y, e, 3, 0, scope) == 1 }
+        return sm_position(h, y, e, 2, 0, scope) == 1 and sm_position(h, y, e, 3, 0, scope) == 1
+    }
+    if code == 9 { return (sm_tagis(h, e, "a") or sm_tagis(h, e, "area")) and sm_hasattr(h, e, "href") }
+    if code == 11 { return dm_bit(h, e, DB_HOVER) }
+    if code == 12 { return dm_bit(h, e, DB_ACTIVE) }
+    if code == 13 or code == 14 { return dm_bit(h, e, DB_FOCUS) }
+    if code == 15 {
+        if dm_bit(h, e, DB_FOCUS) { return true }
+        let d = dm_doc(h, e)
+        let f = h[d + DN_FOCUS] >> 3
+        return f != 0 and dm_inside(h, f, e)
+    }
+    if code == 16 { return dm_bit(h, e, DB_TARGET) }
+    if code == 17 { return sm_checked(h, e) }
+    if code == 18 { return sm_disabled(h, e) }
+    if code == 19 { return (sm_isfield(h, e) or sm_tagis(h, e, "fieldset") or sm_tagis(h, e, "optgroup") or sm_tagis(h, e, "option")) and not sm_disabled(h, e) }
+    if code == 20 or code == 21 {
+        if code == 21 and sm_tagis(h, e, "button") { return true }    // as Chrome does
+        if not (sm_tagis(h, e, "input") or sm_tagis(h, e, "select") or sm_tagis(h, e, "textarea")) { return false }
+        return sm_hasattr(h, e, "required") == (code == 20)
+    }
+    if code == 22 or code == 23 { return sm_validity(h, e) == code - 22 }
+    if code == 24 {
+        if not (sm_tagis(h, e, "input") or sm_tagis(h, e, "textarea")) or not sm_hasattr(h, e, "placeholder") { return false }
+        if sm_tagis(h, e, "textarea") { return dm_first(h, e) == 0 }
+        let v = sm_attrs(h, e, "value")
+        return v == 0 or js_len(h, v) == 0
+    }
+    if code == 25 { return not sm_readwrite(h, e) }
+    if code == 26 { return sm_readwrite(h, e) }
+    if code == 27 {
+        if sm_tagis(h, e, "option") { return sm_hasattr(h, e, "selected") }
+        if sm_tagis(h, e, "input") and (sm_inputtype(h, e) == "checkbox" or sm_inputtype(h, e) == "radio") { return sm_hasattr(h, e, "checked") }
+        let submit = (sm_tagis(h, e, "button") and not sm_hasattr(h, e, "type")) or ((sm_tagis(h, e, "input") or sm_tagis(h, e, "button")) and (sm_inputtype(h, e) == "submit" or sm_inputtype(h, e) == "image"))
+        if not submit { return false }
+        let mut f = h[e + DN_PARENT] >> 3
+        while f != 0 and dm_iselement(h, f) and not sm_tagis(h, f, "form") { f = h[f + DN_PARENT] >> 3 }
+        if f == 0 or not dm_iselement(h, f) { return false }
+        let mut c = dm_walk(h, f, f)
+        while c != 0 and c != e {
+            if dm_iselement(h, c) and ((sm_tagis(h, c, "button") and not sm_hasattr(h, c, "type")) or ((sm_tagis(h, c, "input") or sm_tagis(h, c, "button")) and (sm_inputtype(h, c) == "submit" or sm_inputtype(h, c) == "image"))) { return false }
+            c = dm_walk(h, c, f)
+        }
+        return c == e
+    }
+    if code == 28 {
+        if sm_tagis(h, e, "progress") { return not sm_hasattr(h, e, "value") }
+        if sm_tagis(h, e, "input") and sm_inputtype(h, e) == "radio" {
+            if sm_checked(h, e) { return false }
+            let name = sm_attrs(h, e, "name")
+            let mut r = e
+            while dm_parent(h, r) != 0 and not sm_tagis(h, r, "form") { r = dm_parent(h, r) }
+            let mut c = dm_walk(h, r, r)
+            let mut n = 0
+            while c != 0 and n < 20000 {
+                if dm_iselement(h, c) and sm_tagis(h, c, "input") and sm_checked(h, c) and name != 0 { let w = sm_attrs(h, c, "name")  if w != 0 and js_same(h, w, name) and sm_inputtype(h, c) == "radio" { return false } }
+                c = dm_walk(h, c, r)
+                n = n + 1
+            }
+            return true
+        }
+        return false
+    }
+    if code == 29 { return sm_lang(h, e, arg) }
+    if code == 30 {
+        let rtl = sm_rtl(h, e)
+        if js_len(h, arg) != 3 { return false }
+        let s = js_str(h, arg)
+        return (s == "rtl" and rtl) or (s == "ltr" and not rtl)
+    }
+    if code == 31 { return true }
+    if code == 32 { return (sm_tagis(h, e, "details") or sm_tagis(h, e, "dialog")) and sm_hasattr(h, e, "open") }
+    if code == 33 { return sm_tagis(h, e, "dialog") and dm_bit(h, e, DB_OPEN) and sm_hasattr(h, e, "open") }
+    if code == 34 {
+        if scope != 0 { return e == scope }
+        let p = h[e + DN_PARENT] >> 3
+        return p != 0 and dm_class(h, p) == C_DOC
+    }
+    if code == 37 or code == 38 {
+        if not sm_tagis(h, e, "input") { return false }
+        let k = sm_inputtype(h, e)
+        if k != "number" and k != "range" { return false }
+        let lo = sm_attrs(h, e, "min")
+        let hi = sm_attrs(h, e, "max")
+        if lo == 0 and hi == 0 { return false }
+        let v = sm_attrs(h, e, "value")
+        let mut out = false
+        if v != 0 {
+            let x = sm_number(h, v)
+            if x != NOVAL { if lo != 0 and sm_number(h, lo) != NOVAL and x < sm_number(h, lo) { out = true }  if hi != 0 and sm_number(h, hi) != NOVAL and x > sm_number(h, hi) { out = true } }
+        }
+        return out == (code == 38)
+    }
+    return false
+}
+let NOVAL = -9000000000000000000
+// a plain decimal number * 1000
+fn sm_number(h: [i64], v: i64) -> i64 {
+    let n = js_len(h, v)
+    let f = js_flat(h, v)
+    let mut i = 0
+    let mut sign = 1
+    if n > 0 and js_get(h, f, 0) == 45 { sign = -1  i = 1 }
+    let mut x = 0
+    let mut d = 0
+    let mut dot = -1
+    while i < n {
+        let c = js_get(h, f, i)
+        if c >= 48 and c <= 57 { if d < 14 { x = x * 10 + c - 48  d = d + 1  if dot >= 0 { dot = dot + 1 } } }
+        elif c == 46 and dot < 0 { dot = 0 }
+        else { return NOVAL }
+        i = i + 1
+    }
+    if d == 0 { return NOVAL }
+    if dot < 0 { dot = 0 }
+    while dot < 3 { x = x * 10  dot = dot + 1 }
+    while dot > 3 { x = x / 10  dot = dot - 1 }
+    return x * sign
+}
+
+// Do the simple selectors of the compound at p fit e?
+fn sm_compound(h: [i64], y: [i64], e: i64, p: i64, scope: i64) -> bool {
+    let n = y[p + 1]
+    let mut k = 0
+    let mut q = p + 2
+    while k < n {
+        let w = y[q]
+        let op = w & 15
+        let a = y[q + 1]
+        if op == 3 { if not dm_hasclass(h, e, a) { return false } }
+        elif op == 1 {
+            let name = h[e + DN_NAME]
+            if name != a and name != y[q + 2] { return false }
+            if name == a and y[q + 2] != a and h[e + DN_SPACE] != 0 { return false }
+        } elif op == 2 { if h[e + DN_ID] != a { return false } }
+        elif op == 4 {
+            let html = h[e + DN_SPACE] == 0
+            let v = dm_attr(h, e, if html { a } else { y[q + 2] })
+            if v == 0 { return false }
+            let m = (w >> 4) & 15
+            if m != 0 {
+                let flags = w >> 8
+                let mut ci = (flags & 1) != 0
+                if (flags & 3) == 0 and html { ci = sm_cistring(h, a) }
+                if not sm_value(h, v, y[q + 3], m, ci) { return false }
+            }
+        } elif op == 5 { if not sm_state(h, y, e, a, y[q + 2], scope) { return false } }
+        elif op == 6 or op == 8 { if sm_list(h, y, e, a, scope) < 0 { return false } }
+        elif op == 7 { if sm_list(h, y, e, a, scope) >= 0 { return false } }
+        elif op == 9 { if not sm_has(h, y, e, a) { return false } }
+        elif op == 10 {
+            let v = w >> 4
+            if y[q + 3] != 0 and sm_list(h, y, e, y[q + 3], scope) < 0 { return false }
+            if not dm_iselement(h, dm_parent(h, e)) and dm_parent(h, e) == 0 { return false }
+            let pos = sm_position(h, y, e, v, y[q + 3], scope)
+            let ma = a
+            let mb = y[q + 2]
+            let d = pos - mb
+            if ma == 0 { if d != 0 { return false } }
+            else { if d % ma != 0 or d / ma < 0 { return false } }
+        } elif op == 12 { return false }
+        k = k + 1
+        q = q + 4
+    }
+    return true
+}
+// attribute values that HTML compares without case
+fn sm_cistring(h: [i64], name: i64) -> bool {
+    if js_len(h, name) > 16 { return false }
+    let s = js_str(h, name)
+    return s == "type" or s == "rel" or s == "align" or s == "lang" or s == "dir" or s == "method" or s == "media" or s == "charset" or s == "http-equiv" or s == "checked" or s == "disabled" or s == "readonly" or s == "selected" or s == "multiple" or s == "language" or s == "bgcolor" or s == "color" or s == "valign" or s == "scope" or s == "shape" or s == "target" or s == "enctype" or s == "clear" or s == "nowrap" or s == "frame" or s == "rules" or s == "direction" or s == "hreflang" or s == "accept"
+}
+// Matches compound number i (at p) and everything left of it, starting at e.
+// scope: the element of :scope / :has, or 0. anchor: for :has, the element the
+// leftmost combinator must lead to.
+fn sm_from(h: [i64], y: [i64], e: i64, p: i64, left: i64, scope: i64, anchor: i64, budget: [i64]) -> bool {
+    if not sm_compound(h, y, e, p, scope) { return false }
+    let comb = y[p]
+    let next = p + 2 + y[p + 1] * 4
+    if left == 1 {
+        if anchor == 0 { return true }
+        if comb == CB_CHILD { return dm_parent(h, e) == anchor }
+        if comb == CB_DESC { return e != anchor and dm_inside(h, e, anchor) }
+        if comb == CB_NEXT { return dm_prevel(h, e) == anchor }
+        let mut c = dm_prevel(h, e)
+        while c != 0 and c != anchor { c = dm_prevel(h, c) }
+        return c == anchor
+    }
+    budget[0] = budget[0] - 1
+    if budget[0] <= 0 { return false }
+    if comb == CB_CHILD {
+        let u = dm_parent(h, e)
+        return u != 0 and dm_iselement(h, u) and sm_from(h, y, u, next, left - 1, scope, anchor, budget)
+    }
+    if comb == CB_DESC {
+        let mut u = dm_parent(h, e)
+        while u != 0 and dm_iselement(h, u) {
+            if sm_from(h, y, u, next, left - 1, scope, anchor, budget) { return true }
+            if budget[0] <= 0 { return false }
+            u = dm_parent(h, u)
+        }
+        return false
+    }
+    let mut u = dm_prevel(h, e)
+    if comb == CB_NEXT { return u != 0 and sm_from(h, y, u, next, left - 1, scope, anchor, budget) }
+    while u != 0 {
+        if sm_from(h, y, u, next, left - 1, scope, anchor, budget) { return true }
+        if budget[0] <= 0 { return false }
+        u = dm_prevel(h, u)
+    }
+    return false
+}
+fn sm_match(h: [i64], y: [i64], e: i64, s: i64, scope: i64) -> bool {
+    let p = s + SL_BODY
+    if y[s + SL_NCOMP] == 1 { return sm_compound(h, y, e, p, scope) }
+    let budget: [i64] = [200000]
+    return sm_from(h, y, e, p, y[s + SL_NCOMP], scope, 0, budget)
+}
+// The highest specificity of a matching selector of the list, -1 when none.
+fn sm_list(h: [i64], y: [i64], e: i64, list: i64, scope: i64) -> i64 {
+    let mut best = -1
+    let mut i = 0
+    while i < y[list] {
+        let s = y[list + 1 + i]
+        if y[s + SL_SPEC] > best and y[s + SL_PE] == 0 and sm_match(h, y, e, s, scope) { best = y[s + SL_SPEC] }
+        i = i + 1
+    }
+    return best
+}
+fn sm_has(h: [i64], y: [i64], e: i64, list: i64) -> bool {
+    let budget: [i64] = [100000]
+    let mut i = 0
+    while i < y[list] {
+        let s = y[list + 1 + i]
+        i = i + 1
+        // the first step away from e decides where candidates are
+        let mut p = s + SL_BODY
+        let mut c = 1
+        let mut siblings = false
+        let mut below = false
+        while c < y[s + SL_NCOMP] { if y[p] == CB_DESC or y[p] == CB_CHILD { below = true }  p = p + 2 + y[p + 1] * 4  c = c + 1 }
+        let lead = y[p]
+        siblings = lead == CB_NEXT or lead == CB_SUB
+        if siblings {
+            let mut u = dm_nextel(h, e)
+            while u != 0 and budget[0] > 0 {
+                if sm_from(h, y, u, s + SL_BODY, y[s + SL_NCOMP], e, e, budget) { return true }
+                if below {
+                    let mut d = dm_walk(h, u, u)
+                    while d != 0 and budget[0] > 0 {
+                        if dm_iselement(h, d) and sm_from(h, y, d, s + SL_BODY, y[s + SL_NCOMP], e, e, budget) { return true }
+                        budget[0] = budget[0] - 1
+                        d = dm_walk(h, d, u)
+                    }
+                }
+                budget[0] = budget[0] - 1
+                u = dm_nextel(h, u)
+            }
+        } else {
+            let mut d = dm_walk(h, e, e)
+            while d != 0 and budget[0] > 0 {
+                if dm_iselement(h, d) and sm_from(h, y, d, s + SL_BODY, y[s + SL_NCOMP], e, e, budget) { return true }
+                budget[0] = budget[0] - 1
+                d = dm_walk(h, d, e)
+            }
+        }
+    }
+    return false
+}

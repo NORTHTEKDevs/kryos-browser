@@ -1,0 +1,898 @@
+// Sheets and rules: reading them, the environment's questions (media, supports)
+// and the index the cascade looks rules up in.
+use js
+use jsk
+use dom
+use style
+use csmem
+use cstok
+use csval
+use cstab
+use csprop
+use csapply
+use csshort
+use cssel
+use cscompose
+
+// settings record (cs_env_set)
+let EV_W = 0        // viewport, CSS px
+let EV_H = 1
+let EV_SCALE = 2    // * 1000
+let EV_DARK = 3
+let EV_MOTION = 4   // 1: reduced motion wanted
+let EV_POINTER = 5  // 0 none, 1 coarse, 2 fine
+let EV_HOVER = 6
+let EV_QUIRKS = 7
+let EV_SIZE = 16
+
+// sheet record
+let HS_ORIGIN = 0   // 0 the browser's, 1 the user's, 2 the page's
+let HS_OFF = 1
+let HS_MEDIA = 2    // token block or 0
+let HS_RULES = 3    // vector of rules
+let HS_URL = 4      // base address (text) or 0
+let HS_NODE = 5     // owner node or 0
+let HS_PARENT = 6   // the @import rule that asked for it, or 0
+let HS_ID = 7
+let HS_SIZE = 12
+
+// rule record
+let RL_TYPE = 0
+let RL_SEL = 1      // selector list; keyframe: [n, offsets * 1000]
+let RL_DECLS = 2    // [n, n x (property, flags, token block, name)]
+let RL_KIDS = 3     // vector
+let RL_PRE = 4      // prelude, token block
+let RL_LAYER = 5    // full layer name atom or 0
+let RL_NAME = 6
+let RL_SHEET = 7
+let RL_PARENT = 8
+let RL_EXTRA = 9
+let RL_SIZE = 12
+
+let RT_STYLE = 1
+let RT_MEDIA = 2
+let RT_SUPPORTS = 3
+let RT_LAYER = 4
+let RT_LAYERS = 5
+let RT_KEYFRAMES = 6
+let RT_KEYFRAME = 7
+let RT_FONTFACE = 8
+let RT_IMPORT = 9
+let RT_CONTAINER = 10
+let RT_PROPERTY = 11
+let RT_NESTED = 12  // declarations after a nested rule
+let RT_SCOPE = 13
+
+// declaration flags
+let DF_IMPORTANT = 1
+let DF_PENDING = 2   // holds var() or env()
+let DF_CUSTOM = 4
+let DF_WIDE = 8      // inherit ... ; which one in flags >> 8
+let WK_INHERIT = 1
+let WK_INITIAL = 2
+let WK_UNSET = 3
+let WK_REVERT = 4
+let WK_LAYER = 5
+
+// the index record
+let IX_ID = 0        // tables atom -> entry chain, for rules
+let IX_CLASS = 1
+let IX_TAG = 2
+let IX_ANY = 3       // chain
+let IX_WATCH = 4     // 3 groups of 4: ancestors 4..7, siblings 8..11, :has 12..15
+let IX_ENTRIES = 16  // vector of all entries (to free them)
+let IX_USES = 17     // SU_ bits
+let IX_LAYERS = 18   // count of layers
+let IX_PSEUDO = 19   // bit per pseudo element that has rules
+let IX_ELEM = 20     // entries for pseudo elements only
+let IX_SEEN = 21     // table: compound hash -> 1
+let IX_MEDIA = 22    // hash of which media rules applied
+let IX_CONTAINER = 23
+let IX_SIZE = 32
+
+// entry: [selector, rule, next, order, level, container rule]
+let EN_SEL = 0
+let EN_RULE = 1
+let EN_NEXT = 2
+let EN_ORDER = 3
+let EN_LEVEL = 4
+let EN_CONT = 5
+
+fn cr_tokblock(y: [i64], t: [i64], a: i64, z: i64) -> i64 {
+    let n = max(0, z - a) / 3
+    let p = cs_alloc(y, 1 + n * 3)
+    y[p] = n
+    let tmp: [i64] = []
+    ct_copy(t, a, z, tmp)
+    let mut i = 0
+    while i < len(tmp) { y[p + 1 + i] = tmp[i]  i = i + 1 }
+    return p
+}
+fn cr_free(y: [i64], r: i64) {
+    let kids = y[r + RL_KIDS]
+    if kids != 0 {
+        let mut i = 0
+        while i < cv_len(y, kids) { cr_free(y, cv_at(y, kids, i))  i = i + 1 }
+        cv_free(y, kids)
+    }
+    let kind = y[r + RL_TYPE]
+    if kind == RT_STYLE or kind == RT_NESTED { sel_free(y, y[r + RL_SEL]) }
+    elif kind == RT_KEYFRAME { cs_free(y, y[r + RL_SEL]) }
+    let d = y[r + RL_DECLS]
+    if d != 0 {
+        let mut i = 0
+        while i < y[d] { cs_free(y, y[d + 1 + i * 4 + 2])  i = i + 1 }
+        cs_free(y, d)
+    }
+    cs_free(y, y[r + RL_PRE])
+    if kind == RT_PROPERTY { cs_free(y, y[r + RL_EXTRA]) }
+    cs_free(y, r)
+}
+fn cr_rule(y: [i64], kind: i64, sheet: i64, parent: i64, layer: i64) -> i64 {
+    let r = cs_alloc(y, RL_SIZE)
+    y[r + RL_TYPE] = kind
+    y[r + RL_SHEET] = sheet
+    y[r + RL_PARENT] = parent
+    y[r + RL_LAYER] = layer
+    return r
+}
+
+// --- declarations ------------------------------------------------------------
+fn cr_wide(h: [i64], t: [i64], a: i64, z: i64) -> i64 {
+    if a >= z or ct_next(t, a, z) != z or (t[a] & 255) != CSK_IDENT { return 0 }
+    let s = cn_name(h, t[a + 2])
+    if s == "inherit" { return 1 }
+    if s == "initial" { return 2 }
+    if s == "unset" { return 3 }
+    if s == "revert" { return 4 }
+    if s == "revert-layer" { return 5 }
+    return 0
+}
+fn cr_hasvar(h: [i64], t: [i64], a: i64, z: i64) -> bool {
+    let mut i = a
+    while i < z {
+        if (t[i] & 255) == CSK_FUNC {
+            let f = t[i + 2]
+            if js_len(h, f) == 3 { let s = js_str(h, f)  if s == "var" or s == "env" { return true } }
+        }
+        i = i + 3
+    }
+    return false
+}
+// values with a broken string, url or stray closing bracket are no values
+fn cr_clean(t: [i64], a: i64, z: i64) -> bool {
+    let mut i = a
+    while i < z {
+        let k = t[i] & 255
+        if k == CSK_BADSTR or k == CSK_BADURL { return false }
+        if k == CSK_LBRACK or k == CSK_LPAREN or k == CSK_LBRACE or k == CSK_FUNC {
+            let e = ct_next(t, i, z)
+            if not cr_clean(t, i + 3, if (t[i] >> 16) != 0 and i + (t[i] >> 16) * 3 < z { e - 3 } else { e }) { return false }
+            i = e
+            continue
+        }
+        if k == CSK_RBRACK or k == CSK_RPAREN or k == CSK_RBRACE { return false }
+        i = i + 3
+    }
+    return true
+}
+fn cr_entry(dl: [i64], id: i64, flags: i64, block: i64, name: i64) { push(dl, id)  push(dl, flags)  push(dl, block)  push(dl, name) }
+
+// does this value make sense for the longhand? st and cx are scratch lists
+fn cr_valid(h: [i64], y: [i64], st: [i64], cx: [i64], t: [i64], a: i64, z: i64, id: i64) -> bool {
+    if id >= 300 and id < 400 and id < 360 { return cs_partok(h, y, st, cx, t, a, z, id) }
+    let phys = if id >= 400 and id < 500 { cs_logical(id, V_horizontal_tb, V_ltr) } else { id }
+    return cp_apply(h, y, cx, t, a, z, phys, st, y[cs_root(y) + R_INITIAL])
+}
+// the physical property of a logical one for a writing mode and direction
+fn cs_logical(id: i64, wm: i64, dir: i64) -> i64 {
+    let vertical = wm != V_horizontal_tb
+    let rtl = dir == V_rtl
+    let flipped = wm == V_vertical_rl or wm == V_sideways_rl
+    // top right bottom left = 0 1 2 3
+    let bs = if not vertical { 0 } elif flipped { 1 } else { 3 }
+    let be = if not vertical { 2 } elif flipped { 3 } else { 1 }
+    let mut is = if not vertical { 3 } else { 0 }
+    let mut ie = if not vertical { 1 } else { 2 }
+    if wm == V_sideways_lr { is = 2  ie = 0 }
+    if rtl { let q = is  is = ie  ie = q }
+    if id >= 400 and id < 432 {
+        let g = (id - 400) / 4
+        let k = (id - 400) % 4
+        let side = if k == 0 { bs } elif k == 1 { be } elif k == 2 { is } else { ie }
+        let base: [i64] = [SP_margin_top, SP_padding_top, SP_top, SP_border_top_width, SP_border_top_style, SP_border_top_color, SP_scroll_margin_top, SP_scroll_padding_top]
+        return base[g] + side
+    }
+    if id == 440 { return if vertical { SP_width } else { SP_height } }
+    if id == 441 { return if vertical { SP_height } else { SP_width } }
+    if id == 442 { return if vertical { SP_min_width } else { SP_min_height } }
+    if id == 443 { return if vertical { SP_min_height } else { SP_min_width } }
+    if id == 444 { return if vertical { SP_max_width } else { SP_max_height } }
+    if id == 445 { return if vertical { SP_max_height } else { SP_max_width } }
+    if id >= 450 and id <= 453 {
+        let b = if id < 452 { bs } else { be }
+        let c = if id == 450 or id == 452 { is } else { ie }
+        let top = b == 0 or c == 0
+        let left = b == 3 or c == 3
+        return if top and left { SP_border_tl_x } elif top { SP_border_tr_x } elif left { SP_border_bl_x } else { SP_border_br_x }
+    }
+    if id == 460 { return if vertical { SP_overflow_x } else { SP_overflow_y } }
+    if id == 461 { return if vertical { SP_overflow_y } else { SP_overflow_x } }
+    if id == 462 { return if vertical { SP_overscroll_x } else { SP_overscroll_y } }
+    if id == 463 { return if vertical { SP_overscroll_y } else { SP_overscroll_x } }
+    return id
+}
+
+// One declaration t[a..z) into dl. False when it is dropped.
+fn cr_decl(h: [i64], y: [i64], st: [i64], cx: [i64], t: [i64], a: i64, z: i64, dl: [i64]) -> bool {
+    if a + 3 >= z or (t[a] & 255) != CSK_IDENT or (t[a + 3] & 255) != CSK_COLON { return false }
+    let name = t[a + 1]
+    let low = t[a + 2]
+    let from = a + 6
+    let mut end = z
+    let mut flags = 0
+    // !important
+    let mut p = from
+    let mut last = -1
+    let mut before = -1
+    while p < z { before = last  last = p  p = ct_next(t, p, z) }
+    if before >= 0 and (t[last] & 255) == CSK_IDENT and (t[before] & 255) == CSK_DELIM and t[before + 1] == 33 and cn_is(h, t[last + 2], "important") {
+        flags = DF_IMPORTANT
+        end = before
+    }
+    if js_len(h, name) >= 2 {
+        let f = js_flat(h, name)
+        if js_get(h, f, 0) == 45 and js_get(h, f, 1) == 45 {
+            if not cr_clean(t, from, end) { return false }
+            let w = cr_wide(h, t, from, end)
+            if w != 0 { flags = flags | DF_WIDE | (w << 8) }
+            cr_entry(dl, 0, flags | DF_CUSTOM, cr_tokblock(y, t, from, end), name)
+            return true
+        }
+    }
+    let id = ch_get(y, y[cs_root(y) + R_BYNAME], low)
+    if id == 0 or from >= end or not cr_clean(t, from, end) { return false }
+    let wide = cr_wide(h, t, from, end)
+    let short = id >= 500
+    if wide != 0 {
+        if short {
+            let longs: [i64] = []
+            sx_longs(id, longs)
+            let mut i = 0
+            while i < len(longs) { cr_entry(dl, longs[i], flags | DF_WIDE | (wide << 8), 0, 0)  i = i + 1 }
+            // "all": every property except direction and unicode-bidi
+            if id == 555 {
+                let mut q = 1
+                while q < 400 {
+                    if cp_name(y, q) != 0 and q != SP_direction and q != SP_unicode_bidi { cr_entry(dl, q, flags | DF_WIDE | (wide << 8), 0, 0) }
+                    q = q + 1
+                }
+            }
+        } else { cr_entry(dl, id, flags | DF_WIDE | (wide << 8), 0, 0) }
+        return true
+    }
+    if cr_hasvar(h, t, from, end) {
+        if short {
+            let longs: [i64] = []
+            sx_longs(id, longs)
+            let block = cr_tokblock(y, t, from, end)
+            let mut i = 0
+            while i < len(longs) {
+                // each longhand remembers the shorthand it came from
+                cr_entry(dl, longs[i], flags | DF_PENDING | (id << 16), if i == 0 { block } else { cr_tokblock(y, t, from, end) }, 0)
+                i = i + 1
+            }
+        } else { cr_entry(dl, id, flags | DF_PENDING, cr_tokblock(y, t, from, end), 0) }
+        return true
+    }
+    if short {
+        let res: [i64] = []
+        let out: [i64] = []
+        if not sx_expand(h, y, cx, t, from, end, id, res, out) { return false }
+        let mut i = 0
+        while i < len(res) {
+            if res[i + 1] >= 0 and not cr_valid(h, y, st, cx, out, res[i + 1], res[i + 2], res[i]) { return false }
+            i = i + 3
+        }
+        i = 0
+        while i < len(res) {
+            if res[i + 1] < 0 { cr_entry(dl, res[i], flags | DF_WIDE | (WK_INITIAL << 8), 0, 0) }
+            else { cr_entry(dl, res[i], flags, cr_tokblock(y, out, res[i + 1], res[i + 2]), 0) }
+            i = i + 3
+        }
+        return true
+    }
+    if not cr_valid(h, y, st, cx, t, from, end, id) { return false }
+    cr_entry(dl, id, flags, cr_tokblock(y, t, from, end), 0)
+    return true
+}
+fn cr_declblock(y: [i64], dl: [i64]) -> i64 {
+    if len(dl) == 0 { return 0 }
+    let p = cs_alloc(y, 1 + len(dl))
+    y[p] = len(dl) / 4
+    let mut i = 0
+    while i < len(dl) { y[p + 1 + i] = dl[i]  i = i + 1 }
+    return p
+}
+fn cr_scratch(y: [i64], st: [i64], cx: [i64]) {
+    let init = y[cs_root(y) + R_INITIAL]
+    let mut i = 0
+    while i < SP_SIZE { push(st, if init != 0 { y[init + i] } else { 0 })  i = i + 1 }
+    i = 0
+    while i < CX_SIZE { push(cx, 0)  i = i + 1 }
+    cx[CX_EM] = 16 * 64
+    cx[CX_REM] = 16 * 64
+    cx[CX_VW] = 1024 * 64
+    cx[CX_VH] = 768 * 64
+    cx[CX_LH] = 18 * 64
+    cx[CX_RLH] = 18 * 64
+    cx[CX_CQW] = 1024 * 64
+    cx[CX_CQH] = 768 * 64
+    cx[CX_EX] = 500
+    cx[CX_CH] = 500
+    cx[CX_COLOR] = 4278190080
+}
+
+// --- rules -------------------------------------------------------------------
+fn cr_layername(h: [i64], y: [i64], outer: i64, inner: str) -> i64 {
+    return js_keep(h, js_text(h, if outer == 0 { inner } else { "{js_str(h, outer)}.{inner}" }))
+}
+fn cr_dotted(h: [i64], t: [i64], a: i64, z: i64) -> str {
+    let parts: [str] = []
+    let mut p = a
+    while p < z {
+        let k = t[p] & 255
+        if k == CSK_IDENT { push(parts, js_str(h, t[p + 1])) }
+        elif k == CSK_DELIM and t[p + 1] == 46 { push(parts, ".") }
+        else { return "" }
+        p = p + 3
+        if len(parts) > 32 { return "" }
+    }
+    return join(parts, "")
+}
+
+// The contents of a style rule's braces: declarations and nested rules.
+// sel: the rule's selectors (for &). Declarations before the first nested rule
+// go to dl; later ones become RT_NESTED rules.
+fn cr_body(h: [i64], y: [i64], st: [i64], cx: [i64], t: [i64], a: i64, z: i64, rule: i64, dl: [i64], sel: i64, depth: i64) {
+    let mut p = a
+    let later: [i64] = []
+    let mut nested = false
+    while p < z {
+        let k = t[p] & 255
+        if k == CSK_SEMI { p = p + 3  continue }
+        if k == CSK_AT {
+            let mut e = p + 3
+            while e < z and (t[e] & 255) != CSK_SEMI and (t[e] & 255) != CSK_LBRACE { e = ct_next(t, e, z) }
+            let next = if e < z { ct_next(t, e, z) } else { z }
+            if depth < 16 { cr_cutnested(h, y, later, rule)  cr_atrule(h, y, st, cx, t, p, next, y[rule + RL_KIDS], y[rule + RL_SHEET], rule, y[rule + RL_LAYER], sel, depth + 1)  nested = true }
+            p = next
+            continue
+        }
+        // a declaration ends at ';', a nested rule at its braces
+        let mut e = p
+        let mut brace = -1
+        while e < z and (t[e] & 255) != CSK_SEMI {
+            if (t[e] & 255) == CSK_LBRACE { brace = e  break }
+            e = ct_next(t, e, z)
+        }
+        let custom = k == CSK_IDENT and js_len(h, t[p + 1]) >= 2 and cs_at(h, t[p + 1], 0) == 45 and cs_at(h, t[p + 1], 1) == 45
+        if brace >= 0 and custom { e = brace  while e < z and (t[e] & 255) != CSK_SEMI { e = ct_next(t, e, z) }  brace = -1 }
+        if brace >= 0 {
+            let next = ct_next(t, brace, z)
+            if depth < 16 {
+                let s = sel_list(h, y, t, p, brace, 4, sel, 0)
+                if s != 0 {
+                    cr_cutnested(h, y, later, rule)
+                    let r = cr_rule(y, RT_STYLE, y[rule + RL_SHEET], rule, y[rule + RL_LAYER])
+                    y[r + RL_SEL] = s
+                    y[r + RL_PRE] = cr_tokblock(y, t, p, brace)
+                    y[r + RL_KIDS] = cv_new(y)
+                    let inner: [i64] = []
+                    cr_body(h, y, st, cx, t, brace + 3, if (t[brace] >> 16) != 0 { next - 3 } else { next }, r, inner, s, depth + 1)
+                    y[r + RL_DECLS] = cr_declblock(y, inner)
+                    cv_push(y, y[rule + RL_KIDS], r)
+                    nested = true
+                }
+            }
+            p = next
+            continue
+        }
+        cr_decl(h, y, st, cx, t, p, e, if nested { later } else { dl })
+        p = e
+    }
+    cr_cutnested(h, y, later, rule)
+}
+fn cr_cutnested(h: [i64], y: [i64], later: [i64], rule: i64) {
+    if len(later) == 0 { return }
+    let r = cr_rule(y, RT_NESTED, y[rule + RL_SHEET], rule, y[rule + RL_LAYER])
+    y[r + RL_SEL] = sel_clone(y, y[rule + RL_SEL])
+    y[r + RL_DECLS] = cr_declblock(y, later)
+    cv_push(y, y[rule + RL_KIDS], r)
+    while len(later) > 0 { pop(later) }
+}
+
+// A list of rules t[a..z) into the vector. sel: the style rule around, or 0.
+fn cr_rules(h: [i64], y: [i64], st: [i64], cx: [i64], t: [i64], a: i64, z: i64, into: i64, sheet: i64, parent: i64, layer: i64, sel: i64, depth: i64) {
+    let mut p = a
+    while p < z {
+        let k = t[p] & 255
+        if (depth == 0 and (k == CSK_CDO or k == CSK_CDC)) { p = p + 3  continue }
+        if k == CSK_AT {
+            let mut e = p + 3
+            while e < z and (t[e] & 255) != CSK_SEMI and (t[e] & 255) != CSK_LBRACE { e = ct_next(t, e, z) }
+            let next = if e < z { ct_next(t, e, z) } else { z }
+            cr_atrule(h, y, st, cx, t, p, next, into, sheet, parent, layer, sel, depth)
+            p = next
+            continue
+        }
+        let mut e = p
+        while e < z and (t[e] & 255) != CSK_LBRACE { e = ct_next(t, e, z) }
+        if e >= z { break }
+        let next = ct_next(t, e, z)
+        let s = sel_list(h, y, t, p, e, if sel != 0 { 4 } else { 0 }, sel, 0)
+        if s != 0 {
+            let r = cr_rule(y, RT_STYLE, sheet, parent, layer)
+            y[r + RL_SEL] = s
+            y[r + RL_PRE] = cr_tokblock(y, t, p, e)
+            y[r + RL_KIDS] = cv_new(y)
+            let dl: [i64] = []
+            cr_body(h, y, st, cx, t, e + 3, if (t[e] >> 16) != 0 and e + (t[e] >> 16) * 3 < z { next - 3 } else { next }, r, dl, s, depth + 1)
+            y[r + RL_DECLS] = cr_declblock(y, dl)
+            cv_push(y, into, r)
+        }
+        p = next
+    }
+}
+// a group rule's contents: rules, or inside a style rule declarations too
+fn cr_group(h: [i64], y: [i64], st: [i64], cx: [i64], t: [i64], a: i64, z: i64, r: i64, sel: i64, depth: i64) {
+    if depth > 16 { return }
+    if sel != 0 {
+        let dl: [i64] = []
+        cr_body(h, y, st, cx, t, a, z, r, dl, sel, depth)
+        if len(dl) > 0 {
+            let q = cr_rule(y, RT_NESTED, y[r + RL_SHEET], r, y[r + RL_LAYER])
+            y[q + RL_SEL] = sel_clone(y, sel)
+            y[q + RL_DECLS] = cr_declblock(y, dl)
+            cv_insert(y, y[r + RL_KIDS], 0, q)
+        }
+    } else { cr_rules(h, y, st, cx, t, a, z, y[r + RL_KIDS], y[r + RL_SHEET], r, y[r + RL_LAYER], 0, depth) }
+}
+fn cr_atrule(h: [i64], y: [i64], st: [i64], cx: [i64], t: [i64], a: i64, z: i64, into: i64, sheet: i64, parent: i64, layer: i64, sel: i64, depth: i64) {
+    let name = cn_name(h, t[a + 2])
+    let mut e = a + 3
+    while e < z and (t[e] & 255) != CSK_SEMI and (t[e] & 255) != CSK_LBRACE { e = ct_next(t, e, z) }
+    let block = e < z and (t[e] & 255) == CSK_LBRACE
+    let from = e + 3
+    let to = if block and (t[e] >> 16) != 0 and e + (t[e] >> 16) * 3 < z { ct_next(t, e, z) - 3 } else { z }
+    if name == "media" or name == "supports" or name == "container" or name == "scope" or name == "-moz-document" {
+        if not block or name == "-moz-document" or name == "scope" { return }
+        let kind = if name == "media" { RT_MEDIA } elif name == "supports" { RT_SUPPORTS } else { RT_CONTAINER }
+        let r = cr_rule(y, kind, sheet, parent, layer)
+        y[r + RL_PRE] = cr_tokblock(y, t, a + 3, e)
+        y[r + RL_KIDS] = cv_new(y)
+        if kind == RT_SUPPORTS { y[r + RL_EXTRA] = if cq_supports(h, y, st, cx, t, a + 3, e, 0) { 1 } else { 0 } }
+        cr_group(h, y, st, cx, t, from, to, r, sel, depth + 1)
+        cv_push(y, into, r)
+        return
+    }
+    if name == "layer" {
+        if not block {
+            if sel != 0 { return }
+            let mut p = a + 3
+            while p < e {
+                let q = pk_comma(t, p, e)
+                let s = cr_dotted(h, t, p, q)
+                if s == "" { return }
+                let r = cr_rule(y, RT_LAYERS, sheet, parent, layer)
+                y[r + RL_NAME] = cr_layername(h, y, layer, s)
+                y[r + RL_PRE] = cr_tokblock(y, t, p, q)
+                cv_push(y, into, r)
+                p = q + 3
+            }
+            return
+        }
+        let mut s = cr_dotted(h, t, a + 3, e)
+        if e > a + 3 and s == "" { return }
+        if s == "" {
+            y[cs_root(y) + R_SERIAL] = y[cs_root(y) + R_SERIAL] + 1
+            s = "#{y[cs_root(y) + R_SERIAL]}"
+        }
+        let full = cr_layername(h, y, layer, s)
+        let r = cr_rule(y, RT_LAYER, sheet, parent, full)
+        y[r + RL_NAME] = full
+        y[r + RL_PRE] = cr_tokblock(y, t, a + 3, e)
+        y[r + RL_KIDS] = cv_new(y)
+        cr_group(h, y, st, cx, t, from, to, r, sel, depth + 1)
+        cv_push(y, into, r)
+        return
+    }
+    if sel != 0 { return }
+    if name == "keyframes" or name == "-webkit-keyframes" {
+        if not block or a + 3 >= e or ((t[a + 3] & 255) != CSK_IDENT and (t[a + 3] & 255) != CSK_STR) { return }
+        let r = cr_rule(y, RT_KEYFRAMES, sheet, parent, layer)
+        y[r + RL_NAME] = t[a + 4]
+        y[r + RL_EXTRA] = if name == "keyframes" { 0 } else { 1 }
+        y[r + RL_PRE] = cr_tokblock(y, t, a + 3, e)
+        y[r + RL_KIDS] = cv_new(y)
+        let mut p = from
+        while p < to {
+            let mut q = p
+            while q < to and (t[q] & 255) != CSK_LBRACE { q = ct_next(t, q, to) }
+            if q >= to { break }
+            let next = ct_next(t, q, to)
+            let offs: [i64] = []
+            let mut i = p
+            let mut ok = true
+            while i < q and ok {
+                let k = t[i] & 255
+                if k == CSK_PCT and t[i + 2] >= 0 and t[i + 2] <= 100000000 { push(offs, t[i + 2] / 1000) }
+                elif k == CSK_IDENT and cn_is(h, t[i + 2], "from") { push(offs, 0) }
+                elif k == CSK_IDENT and cn_is(h, t[i + 2], "to") { push(offs, 100000) }
+                else { ok = false }
+                i = i + 3
+                if i < q { if (t[i] & 255) != CSK_COMMA { ok = false }  i = i + 3 }
+            }
+            if ok and len(offs) > 0 and len(offs) < 1000 {
+                let kf = cr_rule(y, RT_KEYFRAME, sheet, r, layer)
+                let o = cs_alloc(y, len(offs) + 1)
+                y[o] = len(offs)
+                let mut j = 0
+                while j < len(offs) { y[o + 1 + j] = offs[j]  j = j + 1 }
+                y[kf + RL_SEL] = o
+                let dl: [i64] = []
+                let mut d = q + 3
+                let dz = if (t[q] >> 16) != 0 { next - 3 } else { next }
+                while d < dz {
+                    let mut de = d
+                    while de < dz and (t[de] & 255) != CSK_SEMI { de = ct_next(t, de, dz) }
+                    cr_decl(h, y, st, cx, t, d, de, dl)
+                    d = de + 3
+                }
+                y[kf + RL_DECLS] = cr_declblock(y, dl)
+                cv_push(y, y[r + RL_KIDS], kf)
+            }
+            p = next
+        }
+        cv_push(y, into, r)
+        return
+    }
+    if name == "font-face" {
+        if not block { return }
+        let r = cr_rule(y, RT_FONTFACE, sheet, parent, layer)
+        let dl: [i64] = []
+        let mut d = from
+        while d < to {
+            let mut de = d
+            while de < to and (t[de] & 255) != CSK_SEMI { de = ct_next(t, de, to) }
+            if d + 6 <= de and (t[d] & 255) == CSK_IDENT and (t[d + 3] & 255) == CSK_COLON and cr_clean(t, d + 6, de) {
+                cr_entry(dl, 0, 0, cr_tokblock(y, t, d + 6, de), t[d + 2])
+            }
+            d = de + 3
+        }
+        y[r + RL_DECLS] = cr_declblock(y, dl)
+        cv_push(y, into, r)
+        return
+    }
+    if name == "import" {
+        if block or depth != 0 or a + 3 >= e { return }
+        // only before other rules
+        let mut i = 0
+        while i < cv_len(y, into) { let k = y[cv_at(y, into, i) + RL_TYPE]  if k != RT_IMPORT and k != RT_LAYERS { return }  i = i + 1 }
+        let mut p = a + 3
+        let mut url = 0
+        if (t[p] & 255) == CSK_STR { url = t[p + 1] }
+        elif pk_isurl(h, t, p, e) { url = pk_url(t, p) }
+        else { return }
+        p = ct_next(t, p, e)
+        let r = cr_rule(y, RT_IMPORT, sheet, parent, layer)
+        y[r + RL_NAME] = url
+        if p < e and (t[p] & 255) == CSK_IDENT and cn_is(h, t[p + 2], "layer") {
+            y[cs_root(y) + R_SERIAL] = y[cs_root(y) + R_SERIAL] + 1
+            y[r + RL_LAYER] = cr_layername(h, y, layer, "#{y[cs_root(y) + R_SERIAL]}")
+            p = p + 3
+        } elif p < e and (t[p] & 255) == CSK_FUNC and cn_is(h, t[p + 2], "layer") {
+            y[r + RL_LAYER] = cr_layername(h, y, layer, cr_dotted(h, t, p + 3, pk_inner(t, p, e)))
+            p = ct_next(t, p, e)
+        }
+        if p < e and (t[p] & 255) == CSK_FUNC and cn_is(h, t[p + 2], "supports") {
+            let inner = pk_inner(t, p, e)
+            let ok = cq_supports(h, y, st, cx, t, p + 3, inner, 0) or cr_valid_text(h, y, st, cx, t, p + 3, inner)
+            if not ok { cr_free(y, r)  return }
+            p = ct_next(t, p, e)
+        }
+        y[r + RL_PRE] = cr_tokblock(y, t, p, e)
+        cv_push(y, into, r)
+        cv_push(y, y[cs_root(y) + R_IMPORTS], r)
+        return
+    }
+    if name == "property" {
+        if not block or a + 3 >= e or (t[a + 3] & 255) != CSK_IDENT { return }
+        let mut syntax = 0
+        let mut inherits = -1
+        let mut initial = 0
+        let mut d = from
+        while d < to {
+            let mut de = d
+            while de < to and (t[de] & 255) != CSK_SEMI { de = ct_next(t, de, to) }
+            if d + 6 < de and (t[d] & 255) == CSK_IDENT and (t[d + 3] & 255) == CSK_COLON {
+                let n = cn_name(h, t[d + 2])
+                if n == "syntax" and (t[d + 6] & 255) == CSK_STR { syntax = t[d + 7] }
+                elif n == "inherits" and (t[d + 6] & 255) == CSK_IDENT { inherits = if cn_is(h, t[d + 8], "true") { 1 } else { 0 } }
+                elif n == "initial-value" { cs_free(y, initial)  initial = cr_tokblock(y, t, d + 6, de) }
+            }
+            d = de + 3
+        }
+        if syntax == 0 or inherits < 0 or (initial == 0 and not cn_is(h, syntax, "*")) { cs_free(y, initial)  return }
+        let r = cr_rule(y, RT_PROPERTY, sheet, parent, layer)
+        y[r + RL_NAME] = t[a + 4]
+        let x = cs_alloc(y, 4)
+        y[x] = syntax
+        y[x + 1] = inherits
+        y[x + 2] = initial
+        y[r + RL_EXTRA] = x
+        cv_push(y, into, r)
+    }
+}
+fn cr_valid_text(h: [i64], y: [i64], st: [i64], cx: [i64], t: [i64], a: i64, z: i64) -> bool {
+    let dl: [i64] = []
+    let ok = cr_decl(h, y, st, cx, t, a, z, dl)
+    let mut i = 0
+    while i < len(dl) { cs_free(y, dl[i + 2])  i = i + 4 }
+    return ok
+}
+
+// --- conditions --------------------------------------------------------------
+// results: 0 false, 1 true, 2 unknown
+fn cq_not(v: i64) -> i64 { return if v == 2 { 2 } else { 1 - v } }
+fn cq_supports(h: [i64], y: [i64], st: [i64], cx: [i64], t: [i64], a: i64, z: i64, depth: i64) -> bool {
+    return cq_sup(h, y, st, cx, t, a, z, depth) == 1
+}
+fn cq_sup(h: [i64], y: [i64], st: [i64], cx: [i64], t: [i64], a: i64, z: i64, depth: i64) -> i64 {
+    if a >= z or depth > 16 { return 0 }
+    let mut p = a
+    if (t[p] & 255) == CSK_IDENT and cn_is(h, t[p + 2], "not") {
+        if p + 3 >= z or ct_next(t, p + 3, z) != z { return 0 }
+        return cq_not(cq_supterm(h, y, st, cx, t, p + 3, z, depth))
+    }
+    let mut r = cq_supterm(h, y, st, cx, t, p, z, depth)
+    p = ct_next(t, p, z)
+    let mut op = ""
+    while p < z {
+        let w = pk_word(h, t, p, z)
+        if (w != "and" and w != "or") or (op != "" and w != op) or p + 3 >= z { return 0 }
+        op = w
+        let v = cq_supterm(h, y, st, cx, t, p + 3, z, depth)
+        r = if w == "and" { if r == 1 and v == 1 { 1 } else { 0 } } else { if r == 1 or v == 1 { 1 } else { 0 } }
+        p = ct_next(t, p + 3, z)
+    }
+    return r
+}
+fn cq_supterm(h: [i64], y: [i64], st: [i64], cx: [i64], t: [i64], p: i64, z: i64, depth: i64) -> i64 {
+    let k = t[p] & 255
+    let end = ct_next(t, p, z)
+    let inner = if (t[p] >> 16) != 0 { end - 3 } else { end }
+    if k == CSK_FUNC {
+        let f = cn_name(h, t[p + 2])
+        if f == "selector" {
+            let s = sel_list(h, y, t, p + 3, inner, 0, 0, 0)
+            if s == 0 { return 0 }
+            let one = y[s] == 1
+            sel_free(y, s)
+            return if one { 1 } else { 0 }
+        }
+        if f == "font-tech" or f == "font-format" { return 1 }
+        return 0
+    }
+    if k != CSK_LPAREN { return 0 }
+    let q = p + 3
+    if q < inner and (t[q] & 255) == CSK_IDENT and q + 3 < inner and (t[q + 3] & 255) == CSK_COLON {
+        return if cr_valid_text(h, y, st, cx, t, q, inner) { 1 } else { 0 }
+    }
+    return cq_sup(h, y, st, cx, t, q, inner, depth + 1)
+}
+// What a media or container feature is, in the given surroundings.
+// env: [width px*64, height, scale*1000, dark, motion, pointer, hover, container?]
+fn cq_feature(h: [i64], env: [i64], name: str, out: [i64]) -> bool {
+    let w = env[0]
+    let hi = env[1]
+    let cont = env[7] != 0
+    // out: kind (0 length, 1 number*1000, 2 words), value
+    if name == "width" or name == "inline-size" or (name == "device-width" and not cont) { out[0] = 0  out[1] = w  return true }
+    if name == "height" or name == "block-size" or (name == "device-height" and not cont) { out[0] = 0  out[1] = hi  return true }
+    if name == "aspect-ratio" or name == "device-aspect-ratio" { out[0] = 1  out[1] = if hi > 0 { (w * 2000 / hi + 1) / 2 } else { 0 }  return true }
+    if name == "orientation" { out[0] = 2  return true }
+    if cont { return false }
+    if name == "resolution" or name == "-webkit-device-pixel-ratio" { out[0] = 1  out[1] = env[2]  return true }
+    if name == "color" { out[0] = 1  out[1] = 8000  return true }
+    if name == "color-index" or name == "monochrome" or name == "grid" { out[0] = 1  out[1] = 0  return true }
+    if name == "prefers-color-scheme" or name == "prefers-reduced-motion" or name == "prefers-contrast" or name == "prefers-reduced-transparency" or name == "prefers-reduced-data" or name == "forced-colors" or name == "inverted-colors" or name == "hover" or name == "any-hover" or name == "pointer" or name == "any-pointer" or name == "update" or name == "overflow-block" or name == "overflow-inline" or name == "scripting" or name == "display-mode" or name == "color-gamut" or name == "dynamic-range" or name == "scan" or name == "-webkit-transform-3d" { out[0] = 2  return true }
+    return false
+}
+fn cq_words(h: [i64], env: [i64], name: str) -> str {
+    if name == "orientation" { return if env[1] >= env[0] { "portrait" } else { "landscape" } }
+    if name == "prefers-color-scheme" { return if env[3] != 0 { "dark" } else { "light" } }
+    if name == "prefers-reduced-motion" { return if env[4] != 0 { "reduce" } else { "no-preference" } }
+    if name == "prefers-contrast" or name == "prefers-reduced-transparency" or name == "prefers-reduced-data" { return "no-preference" }
+    if name == "forced-colors" or name == "inverted-colors" { return "none" }
+    if name == "hover" or name == "any-hover" { return if env[6] != 0 { "hover" } else { "none" } }
+    if name == "pointer" or name == "any-pointer" { return if env[5] == 2 { "fine" } elif env[5] == 1 { "coarse" } else { "none" } }
+    if name == "update" { return "fast" }
+    if name == "overflow-block" or name == "overflow-inline" { return "scroll" }
+    if name == "scripting" { return "enabled" }
+    if name == "display-mode" { return "browser" }
+    if name == "color-gamut" { return "srgb" }
+    if name == "dynamic-range" { return "standard" }
+    if name == "scan" { return "progressive" }
+    return ""
+}
+// a feature's value in a query: kind 0 length (1/64 px), 1 number * 1000
+fn cq_value(h: [i64], y: [i64], cx: [i64], t: [i64], a: i64, z: i64, kind: i64) -> i64 {
+    if a >= z { return NONUM }
+    if kind == 0 {
+        if (t[a] & 255) == CSK_NUM { return if t[a + 2] == 0 { 0 } else { NONUM } }
+        let v = pk_len(h, y, cx, t, a, z, LF_NEG)
+        if v == CBAD or (v & 15) != 0 { return NONUM }
+        return v >> 4
+    }
+    let c = cn_value(h, y, cx, t, a, z, -1)
+    if c.u == 5 { return cn_round(c.n * 1000.0) }
+    if c.u != 0 { return NONUM }
+    let mut r = c.n
+    let q = ct_next(t, a, z)
+    if q < z and (t[q] & 255) == CSK_DELIM and t[q + 1] == 47 {
+        let d = cn_value(h, y, cx, t, q + 3, z, -1)
+        if d.u != 0 { return NONUM }
+        r = if d.n == 0.0 { 1000000000.0 } else { r / d.n }
+    }
+    return cn_round(r * 1000.0)
+}
+// inside one pair of parentheses
+fn cq_test(h: [i64], y: [i64], cx: [i64], env: [i64], t: [i64], a: i64, z: i64, depth: i64) -> i64 {
+    if a >= z or depth > 16 { return 2 }
+    if (t[a] & 255) == CSK_LPAREN or (pk_word(h, t, a, z) == "not" and a + 3 < z and (t[a + 3] & 255) == CSK_LPAREN) { return cq_cond(h, y, cx, env, t, a, z, depth + 1) }
+    let out: [i64] = [0, 0]
+    // operators of a range
+    let ops: [i64] = []
+    let mut p = a
+    let mut colon = -1
+    while p < z {
+        if (t[p] & 255) == CSK_DELIM and (t[p + 1] == 60 or t[p + 1] == 62 or t[p + 1] == 61) {
+            let mut code = if t[p + 1] == 60 { 1 } elif t[p + 1] == 62 { 2 } else { 3 }
+            let mut next = p + 3
+            if code != 3 and next < z and (t[next] & 255) == CSK_DELIM and t[next + 1] == 61 and (t[next] & 256) == 0 { code = code + 3  next = next + 3 }
+            push(ops, p)  push(ops, code)  push(ops, next)
+            p = next
+            continue
+        }
+        if (t[p] & 255) == CSK_COLON { colon = p }
+        p = ct_next(t, p, z)
+    }
+    if len(ops) == 0 {
+        if (t[a] & 255) != CSK_IDENT { return 2 }
+        let mut name = cn_name(h, t[a + 2])
+        if colon < 0 {
+            if a + 3 != z or not cq_feature(h, env, name, out) { return 2 }
+            if out[0] == 2 { let v = cq_words(h, env, name)  return if v == "none" or v == "no-preference" or name == "overflow-inline" and v == "none" { 0 } else { 1 } }
+            return if out[1] != 0 { 1 } else { 0 }
+        }
+        if colon != a + 3 { return 2 }
+        let mut prefix = 0
+        if starts_with(name, "min-") { prefix = 1  name = substr(name, 4, len(name)) }
+        elif starts_with(name, "max-") { prefix = 2  name = substr(name, 4, len(name)) }
+        elif name == "-webkit-min-device-pixel-ratio" { prefix = 1  name = "-webkit-device-pixel-ratio" }
+        elif name == "-webkit-max-device-pixel-ratio" { prefix = 2  name = "-webkit-device-pixel-ratio" }
+        if not cq_feature(h, env, name, out) { return 2 }
+        if out[0] == 2 {
+            if prefix != 0 or colon + 3 >= z or (t[colon + 3] & 255) != CSK_IDENT { return 2 }
+            return if cq_words(h, env, name) == cn_name(h, t[colon + 5]) { 1 } else { 0 }
+        }
+        let v = cq_value(h, y, cx, t, colon + 3, z, out[0])
+        if v == NONUM { return 2 }
+        let have = out[1]
+        return if (prefix == 1 and have >= v) or (prefix == 2 and have <= v) or (prefix == 0 and have == v) { 1 } else { 0 }
+    }
+    if len(ops) > 6 { return 2 }
+    // name op value, value op name, or value op name op value
+    let first = ops[0]
+    let mut named = -1
+    if len(ops) == 6 { named = ops[2] } else { named = if (t[a] & 255) == CSK_IDENT and first == a + 3 { a } else { ops[2] } }
+    if named >= z or (t[named] & 255) != CSK_IDENT { return 2 }
+    let name = cn_name(h, t[named + 2])
+    if not cq_feature(h, env, name, out) or out[0] == 2 { return 2 }
+    let have = out[1]
+    let mut i = 0
+    while i < len(ops) {
+        let left = i == 0 and named != a
+        let from = if left { a } elif i == 0 { ops[2] } else { ops[5] }
+        let to = if left { first } elif i == 0 and len(ops) == 6 { ops[3] } else { z }
+        let v = cq_value(h, y, cx, t, from, to, out[0])
+        if v == NONUM { return 2 }
+        let code = ops[i + 1]
+        // value OP name, or name OP value
+        let x = if left { v } else { have }
+        let yy = if left { have } else { v }
+        let ok = if code == 1 { x < yy } elif code == 2 { x > yy } elif code == 3 { x == yy } elif code == 4 { x <= yy } else { x >= yy }
+        if not ok { return 0 }
+        i = i + 3
+    }
+    return 1
+}
+// term (and term)* | term (or term)* | not term
+fn cq_cond(h: [i64], y: [i64], cx: [i64], env: [i64], t: [i64], a: i64, z: i64, depth: i64) -> i64 {
+    if a >= z or depth > 16 { return 2 }
+    let mut p = a
+    let mut neg = false
+    if pk_word(h, t, p, z) == "not" { neg = true  p = p + 3  if p >= z { return 2 } }
+    let mut r = cq_paren(h, y, cx, env, t, p, z, depth)
+    p = ct_next(t, p, z)
+    if neg { return if p == z { cq_not(r) } else { 2 } }
+    let mut op = ""
+    while p < z {
+        let w = pk_word(h, t, p, z)
+        if (w != "and" and w != "or") or (op != "" and w != op) or p + 3 >= z { return 2 }
+        op = w
+        let v = cq_paren(h, y, cx, env, t, p + 3, z, depth)
+        if w == "and" { r = if r == 0 or v == 0 { 0 } elif r == 1 and v == 1 { 1 } else { 2 } }
+        else { r = if r == 1 or v == 1 { 1 } elif r == 0 and v == 0 { 0 } else { 2 } }
+        p = ct_next(t, p + 3, z)
+    }
+    return r
+}
+fn cq_paren(h: [i64], y: [i64], cx: [i64], env: [i64], t: [i64], p: i64, z: i64, depth: i64) -> i64 {
+    if (t[p] & 255) != CSK_LPAREN { return 2 }
+    let end = ct_next(t, p, z)
+    return cq_test(h, y, cx, env, t, p + 3, if (t[p] >> 16) != 0 { end - 3 } else { end }, depth)
+}
+fn cq_query(h: [i64], y: [i64], cx: [i64], env: [i64], t: [i64], a: i64, z: i64) -> bool {
+    if a >= z { return false }
+    let mut p = a
+    let w = pk_word(h, t, p, z)
+    let mut neg = false
+    let mut kind = ""
+    if w == "only" { p = p + 3 }
+    elif w == "not" and p + 3 < z and (t[p + 3] & 255) == CSK_IDENT { neg = true  p = p + 3 }
+    if p < z and (t[p] & 255) == CSK_IDENT and pk_word(h, t, p, z) != "not" {
+        kind = pk_word(h, t, p, z)
+        if kind == "and" or kind == "or" or kind == "only" { return false }
+        p = p + 3
+        let mut r = if kind == "all" or kind == "screen" { 1 } else { 0 }
+        if p < z {
+            if pk_word(h, t, p, z) != "and" or p + 3 >= z { return false }
+            // only "and" may join what follows a media type
+            let mut q = p + 3
+            if pk_word(h, t, q, z) != "not" {
+                while q < z { if pk_word(h, t, q, z) == "or" { return false }  q = ct_next(t, q, z) }
+            }
+            let v = cq_cond(h, y, cx, env, t, p + 3, z, 0)
+            r = if r == 0 or v == 0 { 0 } elif v == 1 { 1 } else { 2 }
+        }
+        return if neg { r == 0 } else { r == 1 }
+    }
+    return cq_cond(h, y, cx, env, t, p, z, 0) == 1
+}
+fn cq_env(y: [i64]) -> [i64] {
+    let e = y[cs_root(y) + R_ENV]
+    return [y[e + EV_W] * 64, y[e + EV_H] * 64, y[e + EV_SCALE], y[e + EV_DARK], y[e + EV_MOTION], y[e + EV_POINTER], y[e + EV_HOVER], 0]
+}
+// a comma list of media queries; empty means all
+fn cq_media(h: [i64], y: [i64], t: [i64], a: i64, z: i64) -> bool {
+    if a >= z { return true }
+    let st: [i64] = []
+    let cx: [i64] = []
+    cr_scratch(y, st, cx)
+    let env = cq_env(y)
+    cx[CX_VW] = env[0]
+    cx[CX_VH] = env[1]
+    let mut p = a
+    while p < z {
+        let e = pk_comma(t, p, z)
+        if cq_query(h, y, cx, env, t, p, e) { return true }
+        p = e + 3
+    }
+    return false
+}
+fn cq_block(h: [i64], y: [i64], block: i64) -> bool {
+    if block == 0 { return true }
+    return cq_media(h, y, y, block + 1, block + 1 + y[block] * 3)
+}

@@ -1,0 +1,699 @@
+// Transitions and animations: timing functions, interpolation of values, and
+// the running list kept in y. The host gives the time in ms (cs_time) and asks
+// for a new frame with cs_tick (cshost.kry).
+
+use js
+use dom
+use style
+use csmem
+use cstab
+use cssheet
+use cssel
+use cscomp
+use csinit
+use csval
+use std::math::{sqrt, sin, cos, tan, atan2, floor}
+
+let AR_NODE = 0
+let AR_KIND = 1      // 0 transition, 1 animation
+let AR_NAME = 2      // property number, or the animation's name (a text of h)
+let AR_START = 3     // ms
+let AR_DUR = 4       // us
+let AR_DELAY = 5     // us
+let AR_TIMING = 6    // timing list
+let AR_ITER = 7      // iterations * 1000, -1 endless
+let AR_DIR = 8
+let AR_FILL = 9
+let AR_STATE = 10
+let AR_PAUSE = 11    // time it was paused at + 1, 0 running
+let AR_FROM = 12
+let AR_TO = 13
+let AR_FRAMES = 14   // vector of (offset * 1000 of a percent, style, declarations)
+let AR_FLAGS = 15    // 1 start event sent, 2 ended; above: the iteration told
+let AR_SIZE = 16
+let CA_ONE = 1000000
+
+// events: 1 transitionrun 2 transitionend 3 animationstart 4 animationend
+// 5 animationiteration 6 transitioncancel 7 animationcancel
+fn ca_event(y: [i64], node: i64, kind: i64, name: i64) {
+    let v = y[cs_root(y) + R_EVENTS]
+    if cv_len(y, v) >= 3000 { return }
+    cv_push(y, v, node)
+    cv_push(y, v, kind)
+    cv_push(y, v, name)
+}
+fn cs_event_count(y: [i64]) -> i64 { return cv_len(y, y[cs_root(y) + R_EVENTS]) / 3 }
+// part: 0 node, 1 kind, 2 name (property number or animation name text)
+fn cs_event(y: [i64], i: i64, part: i64) -> i64 {
+    if i < 0 or i >= cs_event_count(y) or part < 0 or part > 2 { return 0 }
+    return cv_at(y, y[cs_root(y) + R_EVENTS], i * 3 + part)
+}
+fn cs_events_clear(y: [i64]) { y[y[cs_root(y) + R_EVENTS]] = 0 }
+fn cs_time(y: [i64], ms: i64) { y[cs_root(y) + R_NOW] = ms }
+fn cs_running(y: [i64]) -> i64 { return cv_len(y, y[cs_root(y) + R_ANIM]) }
+
+// --- timing ------------------------------------------------------------------
+fn ca_bez(a: f64, b: f64, t: f64) -> f64 {
+    let u = 1.0 - t
+    return 3.0 * u * u * t * a + 3.0 * u * t * t * b + t * t * t
+}
+// progress and result in millionths
+fn cs_ease(y: [i64], timing: i64, p: i64) -> i64 {
+    if timing == 0 { return p }
+    let kind = y[timing]
+    if kind == 1 {
+        if p <= 0 { return 0 }
+        if p >= CA_ONE { return CA_ONE }
+        let x = (p as f64) / 1000000.0
+        let x1 = (y[timing + 1] as f64) / 1000000.0
+        let x2 = (y[timing + 3] as f64) / 1000000.0
+        let mut lo = 0.0
+        let mut hi = 1.0
+        let mut i = 0
+        while i < 40 {
+            let mid = (lo + hi) / 2.0
+            if ca_bez(x1, x2, mid) < x { lo = mid } else { hi = mid }
+            i = i + 1
+        }
+        return cn_round(ca_bez((y[timing + 2] as f64) / 1000000.0, (y[timing + 4] as f64) / 1000000.0, lo) * 1000000.0)
+    }
+    if kind == 2 {
+        let n = max(1, y[timing + 1])
+        let how = y[timing + 2]
+        let mut step = max(0, min(p, CA_ONE)) * n / CA_ONE
+        if how == V_jump_start or how == V_jump_both { step = step + 1 }
+        let jumps = if how == V_jump_none { max(1, n - 1) } elif how == V_jump_both { n + 1 } else { n }
+        return max(0, min(step, jumps)) * CA_ONE / jumps
+    }
+    if kind == 3 {
+        // points (output, input), inputs not falling
+        let n = y[timing + 1]
+        if n < 2 { return p }
+        let q = timing + 2
+        let mut i = 0
+        while i < n - 2 and y[q + i * 2 + 3] <= p { i = i + 1 }
+        let o0 = y[q + i * 2]
+        let x0 = y[q + i * 2 + 1]
+        let o1 = y[q + i * 2 + 2]
+        let x1 = y[q + i * 2 + 3]
+        if x1 == x0 { return o1 }
+        return cn_round((o0 as f64) + ((o1 - o0) as f64) * ((p - x0) as f64) / ((x1 - x0) as f64))
+    }
+    return p
+}
+
+// --- interpolation -----------------------------------------------------------
+fn ca_num(a: i64, b: i64, p: i64) -> i64 {
+    return cn_round((a as f64) + ((b as f64) - (a as f64)) * (p as f64) / 1000000.0)
+}
+// premultiplied sRGB, as Chrome does for the older colour forms
+fn ca_colour(a: i64, b: i64, p: i64) -> i64 {
+    let aa = (a >> 24) & 255
+    let ab = (b >> 24) & 255
+    let alpha = max(0, min(255, ca_num(aa, ab, p)))
+    if alpha == 0 { return 0 }
+    let mut out = alpha << 24
+    let mut shift = 0
+    while shift <= 16 {
+        let v = ca_num(((a >> shift) & 255) * aa, ((b >> shift) & 255) * ab, p)
+        out = out | (max(0, min(255, (v + alpha / 2) / alpha)) << shift)
+        shift = shift + 8
+    }
+    return out
+}
+fn ca_list(y: [i64], w: [i64], kids: [i64]) -> i64 { return cs_make(y, w, kids) }
+// one length, both as in a style; different units become a sum
+fn ca_len(y: [i64], a: i64, b: i64, p: i64) -> i64 {
+    if a == b { return a }
+    let ka = a & 15
+    let kb = b & 15
+    let plain_a = ka == LK_PX or ka == LK_PCT or ka == LK_NUM or ka == LK_FR
+    let plain_b = kb == LK_PX or kb == LK_PCT or kb == LK_NUM or kb == LK_FR
+    if ka == kb and plain_a { return ca_num(a >> 4, b >> 4, p) * 16 + ka }
+    let mix_a = ka == LK_PX or ka == LK_PCT or ka == LK_CALC
+    let mix_b = kb == LK_PX or kb == LK_PCT or kb == LK_CALC
+    if not mix_a or not mix_b { return if p < CA_ONE / 2 { a } else { b } }
+    let kids: [i64] = []
+    let pa = ca_times(y, a, CA_ONE - p, kids)
+    let pb = ca_times(y, b, p, kids)
+    let w: [i64] = [CO_SUM, 2, pa, pb]
+    return ca_list(y, w, kids) * 16 + LK_CALC
+}
+fn ca_times(y: [i64], v: i64, share: i64, kids: [i64]) -> i64 {
+    if (v & 15) != LK_CALC { return ca_num(0, v >> 4, share) * 16 + (v & 15) }
+    let inner: [i64] = [v >> 4]
+    let w: [i64] = [CO_TIMES, 2, v, (share + 500) / 1000]
+    let l = ca_list(y, w, inner)
+    push(kids, l)
+    return l * 16 + LK_CALC
+}
+// [n, n x (x, y, blur, spread, colour, inset)]
+fn ca_shadows(y: [i64], a: i64, b: i64, p: i64) -> i64 {
+    let na = if a == 0 { 0 } else { y[a] }
+    let nb = if b == 0 { 0 } else { y[b] }
+    let n = max(na, nb)
+    let w: [i64] = [n]
+    let mut i = 0
+    while i < n {
+        let qa = a + 1 + i * 6
+        let qb = b + 1 + i * 6
+        if i < na and i < nb and y[qa + 5] != y[qb + 5] { return if p < CA_ONE / 2 { a } else { b } }
+        let mut k = 0
+        while k < 4 {
+            let va = if i < na { y[qa + k] } else { 0 }
+            let vb = if i < nb { y[qb + k] } else { 0 }
+            push(w, ca_len(y, va, vb, p))
+            k = k + 1
+        }
+        push(w, ca_colour(if i < na { y[qa + 4] } else { 0 }, if i < nb { y[qb + 4] } else { 0 }, p))
+        push(w, if i < na { y[qa + 5] } else { y[qb + 5] })
+        i = i + 1
+    }
+    let kids: [i64] = []
+    i = 0
+    while i < n {
+        let mut k = 0
+        while k < 4 { let v = w[1 + i * 6 + k]  if (v & 15) == LK_CALC { push(kids, v >> 4) }  k = k + 1 }
+        i = i + 1
+    }
+    return ca_list(y, w, kids)
+}
+// [n, n x (func, a, b, c, d)]; a missing function counts as doing nothing
+fn ca_filters(y: [i64], a: i64, b: i64, p: i64) -> i64 {
+    let na = if a == 0 { 0 } else { y[a] }
+    let nb = if b == 0 { 0 } else { y[b] }
+    let n = max(na, nb)
+    let w: [i64] = [n]
+    let mut i = 0
+    while i < n {
+        let qa = a + 1 + i * 5
+        let qb = b + 1 + i * 5
+        let f = if i < na { y[qa] } else { y[qb] }
+        if f == 11 or (i < na and i < nb and y[qa] != y[qb]) { return if p < CA_ONE / 2 { a } else { b } }
+        push(w, f)
+        // brightness, contrast, opacity and saturate do nothing at 1
+        let still = if f == 2 or f == 3 or f == 6 or f == 7 { 1000 } else { 0 }
+        let mut k = 1
+        while k < 5 {
+            let used = k == 1 or f == 10
+            let dflt = if k == 1 { still } else { 0 }
+            let va = if i < na { y[qa + k] } else { dflt }
+            let vb = if i < nb { y[qb + k] } else { dflt }
+            if f == 10 and k == 4 { push(w, ca_colour(va, vb, p)) }
+            elif f == 1 or f == 10 { push(w, if used { ca_len(y, va, vb, p) } else { 0 }) }
+            else { push(w, if used { ca_num(va, vb, p) } else { 0 }) }
+            k = k + 1
+        }
+        i = i + 1
+    }
+    let kids: [i64] = []
+    return ca_list(y, w, kids)
+}
+
+// --- transforms --------------------------------------------------------------
+fn ca_argc(f: i64) -> i64 {
+    if f == 1 or f == 2 { return 3 }
+    if f == 3 or f == 8 { return 1 }
+    if f == 4 { return 4 }
+    if f == 5 { return 2 }
+    if f == 6 { return 6 }
+    return 16
+}
+// is argument k of function f a length?
+fn ca_islen(f: i64, k: i64) -> bool { return f == 1 or f == 8 }
+fn ca_identity(f: i64, k: i64) -> i64 {
+    if f == 2 { return 1000000 }
+    if f == 6 { return if k == 0 or k == 3 { 1000000 } else { 0 } }
+    if f == 7 { return if k % 5 == 0 { 1000000 } else { 0 } }
+    if f == 8 { return LK_NONE }
+    return 0
+}
+// Where each function of a transform list starts.
+fn ca_funcs(y: [i64], a: i64, out: [i64]) {
+    if a == 0 { return }
+    let mut q = a + 1
+    let mut i = 0
+    while i < y[a] and i < 256 {
+        push(out, q)
+        q = q + 2 + y[q + 1]
+        i = i + 1
+    }
+}
+fn ca_px(v: i64) -> f64 { return if (v & 15) == LK_PX { ((v >> 4) as f64) / 64.0 } else { 0.0 } }
+// m = m * n, both [a b c d e f]
+fn ca_mul(m: [f64], a: f64, b: f64, c: f64, d: f64, e: f64, f: f64) {
+    let na = m[0] * a + m[2] * b
+    let nb = m[1] * a + m[3] * b
+    let nc = m[0] * c + m[2] * d
+    let nd = m[1] * c + m[3] * d
+    let ne = m[0] * e + m[2] * f + m[4]
+    let nf = m[1] * e + m[3] * f + m[5]
+    m[0] = na
+    m[1] = nb
+    m[2] = nc
+    m[3] = nd
+    m[4] = ne
+    m[5] = nf
+}
+// The flat (2D) matrix of a list. Percentages need the box and count as 0.
+fn ca_matrix(y: [i64], a: i64, m: [f64]) {
+    let at: [i64] = []
+    ca_funcs(y, a, at)
+    let rad = 3.141592653589793 / 180000.0
+    let mut i = 0
+    while i < len(at) {
+        let q = at[i]
+        let f = y[q]
+        let v = q + 2
+        if f == 1 { ca_mul(m, 1.0, 0.0, 0.0, 1.0, ca_px(y[v]), ca_px(y[v + 1])) }
+        elif f == 2 { ca_mul(m, (y[v] as f64) / 1000000.0, 0.0, 0.0, (y[v + 1] as f64) / 1000000.0, 0.0, 0.0) }
+        elif f == 3 or (f == 4 and y[v] == 0 and y[v + 1] == 0) {
+            let t = ((if f == 3 { y[v] } else { y[v + 3] }) as f64) * rad
+            ca_mul(m, cos(t), sin(t), 0.0 - sin(t), cos(t), 0.0, 0.0)
+        }
+        elif f == 5 { ca_mul(m, 1.0, tan((y[v + 1] as f64) * rad), tan((y[v] as f64) * rad), 1.0, 0.0, 0.0) }
+        elif f == 6 { ca_mul(m, (y[v] as f64) / 1000000.0, (y[v + 1] as f64) / 1000000.0, (y[v + 2] as f64) / 1000000.0, (y[v + 3] as f64) / 1000000.0, (y[v + 4] as f64) / 1000000.0, (y[v + 5] as f64) / 1000000.0) }
+        elif f == 7 { ca_mul(m, (y[v] as f64) / 1000000.0, (y[v + 1] as f64) / 1000000.0, (y[v + 4] as f64) / 1000000.0, (y[v + 5] as f64) / 1000000.0, (y[v + 12] as f64) / 1000000.0, (y[v + 13] as f64) / 1000000.0) }
+        i = i + 1
+    }
+}
+// into translate x y, scale x y, shear, angle
+fn ca_split(m: [f64], out: [f64]) {
+    let mut a = m[0]
+    let mut b = m[1]
+    let mut c = m[2]
+    let mut d = m[3]
+    let mut sx = sqrt(a * a + b * b)
+    if sx != 0.0 { a = a / sx  b = b / sx }
+    let mut shear = a * c + b * d
+    c = c - a * shear
+    d = d - b * shear
+    let sy = sqrt(c * c + d * d)
+    if sy != 0.0 { c = c / sy  d = d / sy  shear = shear / sy }
+    if a * d < b * c {
+        a = 0.0 - a
+        b = 0.0 - b
+        shear = 0.0 - shear
+        sx = 0.0 - sx
+    }
+    push(out, m[4])
+    push(out, m[5])
+    push(out, sx)
+    push(out, sy)
+    push(out, shear)
+    push(out, atan2(b, a))
+}
+fn ca_matrixmix(y: [i64], a: i64, b: i64, p: i64) -> i64 {
+    let ma: [f64] = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]
+    let mb: [f64] = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]
+    ca_matrix(y, a, ma)
+    ca_matrix(y, b, mb)
+    let pa: [f64] = []
+    let pb: [f64] = []
+    ca_split(ma, pa)
+    ca_split(mb, pb)
+    let t = (p as f64) / 1000000.0
+    // turn the short way round
+    if pa[5] - pb[5] > 3.141592653589793 { pb[5] = pb[5] + 6.283185307179586 }
+    if pb[5] - pa[5] > 3.141592653589793 { pa[5] = pa[5] + 6.283185307179586 }
+    let v: [f64] = []
+    let mut i = 0
+    while i < 6 { push(v, pa[i] + (pb[i] - pa[i]) * t)  i = i + 1 }
+    let m: [f64] = [1.0, 0.0, 0.0, 1.0, v[0], v[1]]
+    ca_mul(m, cos(v[5]), sin(v[5]), 0.0 - sin(v[5]), cos(v[5]), 0.0, 0.0)
+    ca_mul(m, 1.0, 0.0, v[4], 1.0, 0.0, 0.0)
+    ca_mul(m, v[2], 0.0, 0.0, v[3], 0.0, 0.0)
+    let w: [i64] = [1, 6, 6]
+    i = 0
+    while i < 6 { push(w, cn_round(m[i] * 1000000.0))  i = i + 1 }
+    let kids: [i64] = []
+    return ca_list(y, w, kids)
+}
+fn ca_transform(y: [i64], a: i64, b: i64, p: i64) -> i64 {
+    let fa: [i64] = []
+    let fb: [i64] = []
+    ca_funcs(y, a, fa)
+    ca_funcs(y, b, fb)
+    let n = max(len(fa), len(fb))
+    let mut i = 0
+    while i < min(len(fa), len(fb)) {
+        if y[fa[i]] != y[fb[i]] or y[fa[i]] >= 6 and y[fa[i]] != 8 { return ca_matrixmix(y, a, b, p) }
+        i = i + 1
+    }
+    let w: [i64] = [n]
+    let kids: [i64] = []
+    i = 0
+    while i < n {
+        let f = if i < len(fa) { y[fa[i]] } else { y[fb[i]] }
+        if f >= 6 and f != 8 { return ca_matrixmix(y, a, b, p) }
+        let c = ca_argc(f)
+        push(w, f)
+        push(w, c)
+        let mut k = 0
+        while k < c {
+            let va = if i < len(fa) { y[fa[i] + 2 + k] } else { ca_identity(f, k) }
+            let vb = if i < len(fb) { y[fb[i] + 2 + k] } else { ca_identity(f, k) }
+            if ca_islen(f, k) {
+                let v = ca_len(y, va, vb, p)
+                push(w, v)
+                if (v & 15) == LK_CALC { push(kids, v >> 4) }
+            } else { push(w, ca_num(va, vb, p)) }
+            k = k + 1
+        }
+        i = i + 1
+    }
+    return ca_list(y, w, kids)
+}
+// translate [x, y, z], scale [x, y, z], rotate [x, y, z, deg]
+fn ca_single(y: [i64], prop: i64, a: i64, b: i64, p: i64) -> i64 {
+    let n = if prop == SP_rotate { 4 } else { 3 }
+    if prop == SP_rotate and a != 0 and b != 0 and (y[a] != y[b] or y[a + 1] != y[b + 1] or y[a + 2] != y[b + 2]) { return if p < CA_ONE / 2 { a } else { b } }
+    let w: [i64] = []
+    let kids: [i64] = []
+    let mut k = 0
+    while k < n {
+        let dflt = if prop == SP_scale { 1000000 } else { 0 }
+        let mut va = if a != 0 { y[a + k] } else { dflt }
+        let mut vb = if b != 0 { y[b + k] } else { dflt }
+        if prop == SP_translate {
+            let v = ca_len(y, va, vb, p)
+            push(w, v)
+            if (v & 15) == LK_CALC { push(kids, v >> 4) }
+        } elif prop == SP_rotate and k < 3 {
+            // the axis is that of the side that has one
+            push(w, if a != 0 { va } else { vb })
+        } else { push(w, ca_num(va, vb, p)) }
+        k = k + 1
+    }
+    return ca_list(y, w, kids)
+}
+// The kind letter of each property, as in style.kry.
+fn ca_kind(prop: i64) -> str {
+    let kinds = "kclpnknnkknppnlllkkklkpkkkkkkkktlkkkkkpktkppkllkknnkcccclkkkltckccpnkkpnlkknplkntttkkpkkkkkllllllllllpllllllllllllkkkkccccllllllllpkkkklkkkkkkkkllllllllkkklnpppplllkklllkcpplkclkknnlnkkkkkkllpppppknpppplllkckkkkklnkcltnkppppkkkllpppppkknnkpkkknkkplppkcncnckkllllllllpkk"
+    if prop < 0 or prop >= len(kinds) { return "k" }
+    return substr(kinds, prop, prop + 1)
+}
+// The value of property prop between a and b at p millionths.
+fn cs_mix(y: [i64], prop: i64, a: i64, b: i64, p: i64) -> i64 {
+    if a == b { return a }
+    let half = if p < CA_ONE / 2 { a } else { b }
+    // seen for the whole way when one end is visible
+    if prop == SP_visibility {
+        if p <= 0 { return a }
+        if p >= CA_ONE { return b }
+        return if a == V_visible or b == V_visible { V_visible } else { half }
+    }
+    if prop == SP_box_shadow or prop == SP_text_shadow { return ca_shadows(y, a, b, p) }
+    if prop == SP_transform { return ca_transform(y, a, b, p) }
+    if prop == SP_translate or prop == SP_rotate or prop == SP_scale { return ca_single(y, prop, a, b, p) }
+    if prop == SP_filter or prop == SP_backdrop_filter { return ca_filters(y, a, b, p) }
+    let k = ca_kind(prop)
+    if k == "c" { return ca_colour(a, b, p) }
+    if k == "n" { return ca_num(a, b, p) }
+    if k == "l" { return ca_len(y, a, b, p) }
+    return half
+}
+
+// --- the running list --------------------------------------------------------
+fn ca_drop(y: [i64], i: i64) {
+    let v = y[cs_root(y) + R_ANIM]
+    let r = cv_at(y, v, i)
+    if y[r + AR_FRAMES] != 0 { cv_free(y, y[r + AR_FRAMES]) }
+    cs_free(y, r)
+    cv_remove(y, v, i)
+}
+fn ca_find(y: [i64], e: i64, kind: i64, name: i64) -> i64 {
+    let v = y[cs_root(y) + R_ANIM]
+    let mut i = 0
+    while i < cv_len(y, v) {
+        let r = cv_at(y, v, i)
+        if y[r + AR_NODE] == e and y[r + AR_KIND] == kind and y[r + AR_NAME] == name { return i }
+        i = i + 1
+    }
+    return -1
+}
+fn ca_new(y: [i64], e: i64, kind: i64, name: i64) -> i64 {
+    let root = cs_root(y)
+    let r = cs_alloc(y, AR_SIZE)
+    y[r + AR_NODE] = e
+    y[r + AR_KIND] = kind
+    y[r + AR_NAME] = name
+    y[r + AR_START] = y[root + R_NOW]
+    cv_push(y, y[root + R_ANIM], r)
+    return r
+}
+// The entry of a transition list that covers a property, 0 none.
+fn ca_transentry(h: [i64], y: [i64], list: i64, prop: i64) -> i64 {
+    if list == 0 { return 0 }
+    let root = cs_root(y)
+    let atom = y[y[root + R_PNAME] + prop]
+    if atom == 0 { return 0 }
+    let name = js_str(h, atom)
+    let mut found = 0
+    let mut i = 0
+    while i < y[list] {
+        let q = list + 1 + i * 5
+        let want = js_str(h, y[q])
+        if want == "all" or want == name or starts_with(name, "{want}-") { found = q }
+        i = i + 1
+    }
+    return found
+}
+// Starts, keeps or drops transitions when the style of e goes from old to new.
+fn ca_transitions(h: [i64], y: [i64], e: i64, old: i64, new: i64, shown: i64) {
+    let list = y[new + SP_transition]
+    let mut prop = 1
+    while prop < SP_SIZE {
+        if y[old + prop] != y[new + prop] {
+            let at = ca_find(y, e, 0, prop)
+            if at >= 0 { ca_event(y, e, 6, prop)  ca_drop(y, at) }
+            let q = ca_transentry(h, y, list, prop)
+            let kind = ca_kind(prop)
+            let smooth = kind == "c" or kind == "n" or kind == "l" or kind == "p" or prop == SP_visibility
+            if q != 0 and y[q + 1] + y[q + 2] > 0 and (smooth or y[q + 4] != 0) and prop != SP_flags and prop != SP_nominal and prop != SP_transition and prop != SP_animation and prop != SP_customs {
+                let r = ca_new(y, e, 0, prop)
+                y[r + AR_DUR] = y[q + 1]
+                y[r + AR_DELAY] = y[q + 2]
+                y[r + AR_TIMING] = y[q + 3]
+                y[r + AR_ITER] = 1000
+                y[r + AR_FROM] = shown
+                y[r + AR_TO] = new
+                ca_event(y, e, 1, prop)
+            }
+        }
+        prop = prop + 1
+    }
+}
+// The style e would have with these declarations of a keyframe added.
+fn ca_framestyle(h: [i64], y: [i64], w: Cw, e: i64, ps: i64, decls: i64) -> i64 {
+    w.ids[2] = decls
+    let s = ce_element(h, y, w, e, ps, false)
+    w.ids[2] = 0
+    return s
+}
+// Makes the running animations of e match the animation list of its style.
+fn ca_animations(h: [i64], y: [i64], w: Cw, e: i64, ps: i64, base: i64) {
+    let root = cs_root(y)
+    let list = y[base + SP_animation]
+    let v = y[root + R_ANIM]
+    let mut i = cv_len(y, v) - 1
+    while i >= 0 {
+        let r = cv_at(y, v, i)
+        if y[r + AR_NODE] == e and y[r + AR_KIND] == 1 {
+            let mut still = false
+            let mut k = 0
+            while list != 0 and k < y[list] { if y[list + 1 + k * 9] == y[r + AR_NAME] { still = true }  k = k + 1 }
+            if not still { ca_event(y, e, 7, y[r + AR_NAME])  ca_drop(y, i) }
+        }
+        i = i - 1
+    }
+    let mut k = 0
+    while list != 0 and k < y[list] and k < 32 {
+        let q = list + 1 + k * 9
+        k = k + 1
+        let name = y[q]
+        let rule = ch_get(y, y[root + R_KEYF], js_atomof(h, js_str(h, name)))
+        if rule == 0 { continue }
+        let at = ca_find(y, e, 1, name)
+        let r = if at >= 0 { cv_at(y, v, at) } else { ca_new(y, e, 1, name) }
+        y[r + AR_DUR] = max(0, y[q + 1])
+        y[r + AR_DELAY] = y[q + 2]
+        y[r + AR_ITER] = y[q + 3]
+        y[r + AR_DIR] = y[q + 4]
+        y[r + AR_FILL] = y[q + 5]
+        // a paused animation keeps its place
+        let now = y[root + R_NOW]
+        if y[q + 6] == V_paused and y[r + AR_PAUSE] == 0 { y[r + AR_PAUSE] = now + 1 }
+        elif y[q + 6] != V_paused and y[r + AR_PAUSE] != 0 {
+            y[r + AR_START] = y[r + AR_START] + now - (y[r + AR_PAUSE] - 1)
+            y[r + AR_PAUSE] = 0
+        }
+        y[r + AR_TIMING] = y[q + 7]
+        if y[r + AR_FRAMES] != 0 { cv_free(y, y[r + AR_FRAMES]) }
+        let frames = cv_new(y)
+        y[r + AR_FRAMES] = frames
+        let kids = y[rule + RL_KIDS]
+        let mut j = 0
+        while j < cv_len(y, kids) and j < 200 {
+            let kf = cv_at(y, kids, j)
+            j = j + 1
+            let decls = y[kf + RL_DECLS]
+            if decls == 0 { continue }
+            let s = ca_framestyle(h, y, w, e, ps, decls)
+            let offs = y[kf + RL_SEL]
+            let mut m = 0
+            while m < y[offs] and m < 100 {
+                cv_push(y, frames, y[offs + 1 + m])
+                cv_push(y, frames, s)
+                cv_push(y, frames, decls)
+                m = m + 1
+            }
+        }
+    }
+}
+fn ca_declares(y: [i64], decls: i64, prop: i64) -> bool {
+    let mut i = 0
+    while i < y[decls] {
+        let mut id = y[decls + 1 + i * 4]
+        if id >= 400 and id < 500 { id = cs_logical(id, V_horizontal_tb, V_ltr) }
+        if id == prop { return true }
+        i = i + 1
+    }
+    return false
+}
+// Puts the values of one animation at p (millionths, one turn) into st.
+fn ca_frames(y: [i64], r: i64, base: i64, p: i64, st: [i64]) {
+    let f = y[r + AR_FRAMES]
+    if f == 0 { return }
+    let n = cv_len(y, f)
+    let mut prop = 1
+    while prop < SP_SIZE {
+        let mut lo = -1
+        let mut hi = 100001
+        let mut a = y[base + prop]
+        let mut b = a
+        let mut found = false
+        let mut i = 0
+        while i < n {
+            let off = cv_at(y, f, i)
+            if ca_declares(y, cv_at(y, f, i + 2), prop) {
+                found = true
+                let v = y[cv_at(y, f, i + 1) + prop]
+                if off * 10 <= p and off >= lo { lo = off  a = v }
+                if off * 10 > p and off <= hi { hi = off  b = v }
+            }
+            i = i + 3
+        }
+        if found {
+            // the ends nobody wrote are the element's own values
+            let from = if lo < 0 { 0 } else { lo }
+            let to = if hi > 100000 { 100000 } else { hi }
+            if lo < 0 { a = y[base + prop] }
+            if hi > 100000 { b = if lo == 100000 { a } else { y[base + prop] } }
+            let span = (to - from) * 10
+            let at = if span <= 0 { CA_ONE } else { max(0, min(CA_ONE, (p - from * 10) * CA_ONE / span)) }
+            st[prop] = cs_mix(y, prop, a, b, cs_ease(y, y[r + AR_TIMING], at))
+        }
+        prop = prop + 1
+    }
+}
+// Applies one record at time now; gives false when it can be forgotten.
+fn ca_apply(y: [i64], r: i64, now: i64, base: i64, st: [i64]) -> bool {
+    let e = y[r + AR_NODE]
+    let name = y[r + AR_NAME]
+    let at = if y[r + AR_PAUSE] != 0 { y[r + AR_PAUSE] - 1 } else { now }
+    let t = max(0, at - y[r + AR_START]) * 1000 - y[r + AR_DELAY]
+    let dur = y[r + AR_DUR]
+    if y[r + AR_KIND] == 0 {
+        if t >= dur { ca_event(y, e, 2, name)  return false }
+        let p = if t <= 0 or dur == 0 { 0 } else { cn_round((t as f64) * 1000000.0 / (dur as f64)) }
+        st[name] = cs_mix(y, name, y[y[r + AR_FROM] + name], y[y[r + AR_TO] + name], cs_ease(y, y[r + AR_TIMING], p))
+        return true
+    }
+    let iter = y[r + AR_ITER]
+    let turns = if dur > 0 { (t as f64) / (dur as f64) } elif t >= 0 { 1000000000.0 } else { -1.0 }
+    let total = (iter as f64) / 1000.0
+    let ended = iter >= 0 and turns >= total
+    let fill = y[r + AR_FILL]
+    if t >= 0 and (y[r + AR_FLAGS] & 1) == 0 { y[r + AR_FLAGS] = y[r + AR_FLAGS] | 1  ca_event(y, e, 3, name) }
+    if ended and (y[r + AR_FLAGS] & 2) == 0 { y[r + AR_FLAGS] = y[r + AR_FLAGS] | 2  ca_event(y, e, 4, name) }
+    if t < 0 and fill != V_backwards and fill != V_both { return true }
+    if ended and fill != V_forwards and fill != V_both { return true }
+    let mut whole = 0.0
+    let mut part = 0.0
+    if t >= 0 {
+        let x = if ended { total } else { turns }
+        whole = floor(min_f(x, 1000000000.0))
+        part = x - whole
+        // at the very end the last turn is full, not the next one empty
+        if ended and part == 0.0 and total > 0.0 { whole = whole - 1.0  part = 1.0 }
+    }
+    let turn = cn_round(max_f(whole, 0.0))
+    if not ended and turn > (y[r + AR_FLAGS] >> 2) and t >= 0 { y[r + AR_FLAGS] = (y[r + AR_FLAGS] & 3) | (turn << 2)  ca_event(y, e, 5, name) }
+    let d = y[r + AR_DIR]
+    let back = d == V_reverse or (d == V_alternate and turn % 2 == 1) or (d == V_alternate_reverse and turn % 2 == 0)
+    let p = cn_round((if back { 1.0 - part } else { part }) * 1000000.0)
+    ca_frames(y, r, base, p, st)
+    return true
+}
+fn min_f(a: f64, b: f64) -> f64 { return if a < b { a } else { b } }
+fn max_f(a: f64, b: f64) -> f64 { return if a > b { a } else { b } }
+// The style of e now: its own style with the running records applied, the
+// animations first, transitions above them.
+fn ca_compose(y: [i64], e: i64, base: i64) -> i64 {
+    let root = cs_root(y)
+    let v = y[root + R_ANIM]
+    let now = y[root + R_NOW]
+    let st: [i64] = []
+    let mut i = 0
+    while i < SP_SIZE { push(st, y[base + i])  i = i + 1 }
+    let mut any = false
+    let mut kind = 1
+    while kind >= 0 {
+        i = 0
+        while i < cv_len(y, v) {
+            let r = cv_at(y, v, i)
+            if y[r + AR_NODE] == e and y[r + AR_KIND] == kind {
+                any = true
+                if not ca_apply(y, r, now, base, st) { ca_drop(y, i)  continue }
+            }
+            i = i + 1
+        }
+        kind = kind - 1
+    }
+    if not any { return base }
+    return ci_make(y, y[root + R_DEFCUSTOM], st)
+}
+// Called for every element that was computed again: old is what it showed
+// (0 the first time), base its style from the sheets. Gives what to show.
+fn ca_update(h: [i64], y: [i64], w: Cw, e: i64, ps: i64, old: i64, base: i64) -> i64 {
+    let rec = ce_rec(h, y, e)
+    if rec == 0 { return base }
+    let was = y[rec + ER_BASE]
+    let running = was != 0
+    if y[base + SP_animation] == 0 and y[base + SP_transition] == 0 and not running { return base }
+    let from = if running { was } else { old }
+    if from != 0 and from != base { ca_transitions(h, y, e, from, base, old) }
+    if y[base + SP_animation] != 0 or running { ca_animations(h, y, w, e, ps, base) }
+    // remember the style underneath while there is something to come back from
+    y[rec + ER_BASE] = base
+    return ca_compose(y, e, base)
+}
+// keeps what the running list points at, and forgets detached nodes
+fn ca_mark(h: [i64], y: [i64]) {
+    let v = y[cs_root(y) + R_ANIM]
+    let mut i = cv_len(y, v) - 1
+    while i >= 0 {
+        let r = cv_at(y, v, i)
+        if not dm_bit(h, y[r + AR_NODE], DB_IN) { ca_drop(y, i) }
+        else {
+            cm_mark(y, y[r + AR_TIMING])
+            cm_mark(y, y[r + AR_FROM])
+            cm_mark(y, y[r + AR_TO])
+            let f = y[r + AR_FRAMES]
+            let mut k = 0
+            while k < cv_len(y, f) { cm_mark(y, cv_at(y, f, k + 1))  k = k + 3 }
+        }
+        i = i - 1
+    }
+}

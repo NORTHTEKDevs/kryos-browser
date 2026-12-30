@@ -1,0 +1,763 @@
+// Inline layout: the text of a block, broken into lines.
+//
+// 1 collect: the block's inline content becomes one row of letters (white space
+//   already handled) and a list of items. 2 mark where lines may break. 3 cut
+//   into pieces of one font and one direction and measure them. 4 fill lines.
+use lablock
+use latable
+use lagrid
+use laflex
+use laline
+use latab
+use style
+use dom
+use js
+use jsk
+use font
+use shape
+use cshost
+use la
+use lagen
+use labidi
+
+let IT_TEXT = 0
+let IT_OPEN = 1
+let IT_CLOSE = 2
+let IT_ATOM = 3
+let IT_FLOAT = 4
+let IT_OOF = 5
+let IT_BR = 6
+let IT_WBR = 7
+let IT_PLACED = 8     // a float that has been put beside its line
+// items: type, box, first letter, end
+let IT_N = 4
+// pieces: type, item, first letter, end, width (1/65536 px), flags, font, level
+let PC_N = 8
+let PF_BREAK = 1      // a line may break before it
+let PF_SPACE = 2      // collapsible space
+let PF_KEPT = 4       // preserved space
+let PF_TAB = 8
+let PF_HYPHEN = 16    // ends in a soft hyphen
+// letters
+let CF_SPACE = 1
+let CF_KEPT = 2
+let CF_FORCED = 4
+let CF_TAB = 8
+let CF_ATOM = 16
+
+struct Ifc { cp: [i64], cf: [i64], dom: [i64], it: [i64], items: [i64], pieces: [i64], brk: [i64], lv: [i64], ty: [i64] }
+
+fn la_ifc_new() -> Ifc {
+    let cp: [i64] = []
+    let cf: [i64] = []
+    let dom: [i64] = []
+    let it: [i64] = []
+    let items: [i64] = []
+    let pieces: [i64] = []
+    let brk: [i64] = []
+    let lv: [i64] = []
+    let ty: [i64] = []
+    return Ifc { cp: cp, cf: cf, dom: dom, it: it, items: items, pieces: pieces, brk: brk, lv: lv, ty: ty }
+}
+
+fn la_item(f: [Ifc], kind: i64, box: i64) -> i64 {
+    push(f[0].items, kind)
+    push(f[0].items, box)
+    push(f[0].items, len(f[0].cp))
+    push(f[0].items, len(f[0].cp))
+    return len(f[0].items) / IT_N - 1
+}
+fn la_letter(f: [Ifc], c: i64, flags: i64, dom: i64) {
+    push(f[0].cp, c)
+    push(f[0].cf, flags)
+    push(f[0].dom, dom)
+    push(f[0].it, len(f[0].items) / IT_N - 1)
+    f[0].items[len(f[0].items) - 1] = len(f[0].cp)
+}
+
+// state[0]: the letter before was a space that swallows the next one
+fn la_collect(y: [i64], b: [i64], x: [La], f: [Ifc], box: i64, state: [i64], depth: i64) {
+    let mut c = b[box + BX_FIRST]
+    while c != 0 {
+        let k = b[c + BX_KIND]
+        let flags = b[c + BX_FLAGS]
+        if (flags & BF_OOF) != 0 { la_item(f, IT_OOF, c) }
+        elif (flags & BF_FLOAT) != 0 { la_item(f, IT_FLOAT, c) }
+        elif k == BK_TEXT { la_collecttext(y, b, x, f, c, state) }
+        elif k == BK_INLINE {
+            la_item(f, IT_OPEN, c)
+            if depth < LA_DEPTH { la_collect(y, b, x, f, c, state, depth + 1) }
+            la_item(f, IT_CLOSE, c)
+        } elif k == BK_BR {
+            la_item(f, IT_BR, c)
+            la_letter(f, 10, CF_FORCED, 0)
+            state[0] = 1
+        } elif k == BK_WBR {
+            la_item(f, IT_WBR, c)
+            la_letter(f, 8203, 0, 0)
+        } else {
+            la_item(f, IT_ATOM, c)
+            la_letter(f, 65532, CF_ATOM, 0)
+            state[0] = 0
+        }
+        c = b[c + BX_NEXT]
+    }
+}
+fn la_collecttext(y: [i64], b: [i64], x: [La], f: [Ifc], box: i64, state: [i64]) {
+    let ws = y[b[box + BX_STYLE] + SP_white_space_collapse]
+    let at = b[box + BX_AUX]
+    let n = b[box + BX_AUX2]
+    la_item(f, IT_TEXT, box)
+    let keep = ws == V_preserve or ws == V_break_spaces or ws == V_preserve_spaces
+    let mut i = 0
+    while i < n {
+        let mut c = x[0].tpool[at + i]
+        let dom = x[0].tmap[at + i]
+        i = i + 1
+        if c == 13 { c = 32 }
+        if c == 10 and (keep and ws != V_preserve_spaces or ws == V_preserve_breaks) {
+            // spaces before a forced break vanish
+            if not keep {
+                let mut j = len(f[0].cp) - 1
+                while j >= 0 and f[0].cf[j] == CF_SPACE { f[0].cf[j] = 0  f[0].cp[j] = 8288  j = j - 1 }
+            }
+            la_letter(f, 10, CF_FORCED, dom)
+            state[0] = 1
+        } elif c == 32 or c == 9 or c == 10 or c == 12 {
+            if keep {
+                if c == 9 and ws != V_preserve_spaces { la_letter(f, 9, CF_TAB | CF_KEPT, dom) }
+                else { la_letter(f, 32, CF_KEPT, dom) }
+                state[0] = 0
+            } elif state[0] == 0 {
+                la_letter(f, 32, CF_SPACE, dom)
+                state[0] = 1
+            }
+        } else {
+            la_letter(f, c, 0, dom)
+            state[0] = 0
+        }
+    }
+}
+
+// --- where may a line break ------------------------------------------------------
+// classes
+let LB_AL = 0
+let LB_SP = 1
+let LB_ZW = 2
+let LB_GL = 3
+let LB_WJ = 4
+let LB_OP = 5
+let LB_CL = 6
+let LB_QU = 7
+let LB_EX = 8
+let LB_IS = 9
+let LB_SY = 10
+let LB_HY = 11
+let LB_BA = 12
+let LB_NS = 13
+let LB_ID = 14
+let LB_SA = 15
+let LB_CM = 16
+let LB_ZWJ = 17
+let LB_NU = 18
+let LB_PR = 19
+let LB_PO = 20
+let LB_B2 = 21
+let LB_RI = 22
+let LB_BK = 23
+
+fn la_lbclass(c: i64) -> i64 {
+    if c < 128 {
+        if c >= 97 and c <= 122 or c >= 65 and c <= 90 { return LB_AL }
+        if c >= 48 and c <= 57 { return LB_NU }
+        if c == 32 { return LB_SP }
+        if c == 9 { return LB_BA }
+        if c == 10 { return LB_BK }
+        if c == 40 or c == 91 or c == 123 { return LB_OP }
+        if c == 41 or c == 93 or c == 125 { return LB_CL }
+        if c == 34 or c == 39 { return LB_QU }
+        if c == 33 or c == 63 { return LB_EX }
+        if c == 44 or c == 46 or c == 58 or c == 59 { return LB_IS }
+        if c == 47 { return LB_SY }
+        if c == 45 { return LB_HY }
+        if c == 36 or c == 43 or c == 92 { return LB_PR }
+        if c == 37 { return LB_PO }
+        return LB_AL
+    }
+    if c < 768 {
+        if c == 160 { return LB_GL }
+        if c == 173 { return LB_BA }
+        if c == 171 or c == 187 { return LB_QU }
+        if c == 163 or c == 165 { return LB_PR }
+        if c == 162 or c == 176 { return LB_PO }
+        return LB_AL
+    }
+    if c < 880 { return LB_CM }
+    if c >= 3584 and c < 4096 or c >= 6016 and c < 6144 {
+        if c == 3633 or c >= 3636 and c <= 3642 or c >= 3655 and c <= 3662 or c == 3761 or c >= 3764 and c <= 3772 or c >= 3784 and c <= 3789 or c >= 6068 and c <= 6099 { return LB_CM }
+        if c == 3647 { return LB_PR }
+        return LB_SA
+    }
+    if c >= 1425 and c <= 1479 or c >= 1611 and c <= 1631 or c >= 2304 and c <= 2307 or c >= 2362 and c <= 2383 { return LB_CM }
+    if c < 4352 { return LB_AL }
+    if c < 8192 { if c < 4608 { return LB_ID }  return if c >= 6832 and c < 6912 or c >= 7616 and c < 7680 { LB_CM } else { LB_AL } }
+    if c < 8400 {
+        if c == 8203 { return LB_ZW }
+        if c == 8205 { return LB_ZWJ }
+        if c == 8204 { return LB_CM }
+        if c == 8209 or c == 8239 or c == 8199 { return LB_GL }
+        if c == 8288 { return LB_WJ }
+        if c == 8208 or c == 8210 or c == 8211 or c >= 8192 and c <= 8202 or c == 8287 { return LB_BA }
+        if c == 8212 { return LB_B2 }
+        if c >= 8216 and c <= 8223 or c == 8249 or c == 8250 { if c == 8218 or c == 8222 { return LB_OP }  return LB_QU }
+        if c >= 8228 and c <= 8230 { return LB_NS }
+        if c == 8252 or c >= 8263 and c <= 8265 { return LB_NS }
+        if c >= 8240 and c <= 8247 { return LB_PO }
+        if c >= 8352 and c < 8400 { return LB_PR }
+        return LB_AL
+    }
+    if c < 8448 { return LB_CM }
+    if c >= 9001 and c <= 9002 { return if c == 9001 { LB_OP } else { LB_CL } }
+    if c >= 8986 and c <= 8987 or c >= 9193 and c <= 9203 or c >= 9728 and c < 10176 { return LB_ID }
+    if c < 11904 { return LB_AL }
+    if c >= 12288 and c < 12352 {
+        if c == 12289 or c == 12290 { return LB_CL }
+        if c >= 12296 and c <= 12305 or c >= 12308 and c <= 12315 { return if (c & 1) == 0 { LB_OP } else { LB_CL } }
+        if c == 12317 { return LB_OP }
+        if c == 12318 or c == 12319 { return LB_CL }
+        if c == 12293 or c == 12347 { return LB_NS }
+        if c >= 12330 and c <= 12335 { return LB_CM }
+        return LB_ID
+    }
+    if c >= 12352 and c < 12544 {
+        // small kana and marks do not start a line
+        if c == 12353 or c == 12355 or c == 12357 or c == 12359 or c == 12361 or c == 12387 or c == 12419 or c == 12421 or c == 12423 or c == 12430 or c == 12437 or c == 12438 { return LB_NS }
+        if c == 12449 or c == 12451 or c == 12453 or c == 12455 or c == 12457 or c == 12483 or c == 12515 or c == 12517 or c == 12519 or c == 12526 or c == 12533 or c == 12534 or c == 12540 { return LB_NS }
+        if c >= 12443 and c <= 12446 or c == 12448 or c == 12539 or c == 12541 or c == 12542 { return LB_NS }
+        if c == 12441 or c == 12442 { return LB_CM }
+        return LB_ID
+    }
+    if c < 55296 { return LB_ID }
+    if c >= 63744 and c < 64256 { return LB_ID }
+    if c >= 65024 and c < 65072 { return LB_CM }
+    if c >= 65279 and c < 65280 { return LB_WJ }
+    if c >= 65280 and c < 65519 {
+        if c == 65281 or c == 65311 { return LB_EX }
+        if c == 65288 or c == 65339 or c == 65371 or c == 65375 or c == 65378 { return LB_OP }
+        if c == 65289 or c == 65292 or c == 65294 or c == 65341 or c == 65373 or c == 65376 or c == 65377 or c == 65379 or c == 65380 { return LB_CL }
+        if c == 65306 or c == 65307 or c == 65381 or c >= 65383 and c <= 65392 or c == 65438 or c == 65439 { return LB_NS }
+        if c == 65284 or c == 65505 or c == 65509 or c == 65510 { return LB_PR }
+        if c == 65285 or c == 65504 { return LB_PO }
+        return LB_ID
+    }
+    if c >= 127462 and c <= 127487 { return LB_RI }
+    if c >= 127995 and c <= 127999 { return LB_CM }
+    if c >= 126976 and c < 131072 { return LB_ID }
+    if c >= 131072 and c < 262144 { return LB_ID }
+    if c >= 917504 and c < 918000 { return LB_CM }
+    return LB_AL
+}
+
+// Between two printable ASCII characters Edge follows a table of its own, not
+// UAX 14 (measured for all pairs): after '-' and '?' almost anywhere, after
+// closing and in-word punctuation only before an opening bracket, else never.
+fn la_asciibreak(before: i64, p: i64, c: i64) -> bool {
+    let open = c == 40 or c == 60 or c == 91 or c == 123
+    if p == 45 or p == 63 {
+        if c == 33 or c == 41 or c == 44 or c == 46 or c == 47 or c == 58 or c == 59 or c == 63 or c == 93 or c == 125 { return false }
+        if p == 63 { return not (c == 34 or c == 39) }
+        if c == 36 { return false }
+        // a minus sign stays with its number
+        if c >= 48 and c <= 57 { return before >= 48 and before <= 57 or before >= 65 and before <= 90 or before >= 97 and before <= 122 }
+        return true
+    }
+    if not open { return false }
+    return p >= 33 and p <= 35 or p == 37 or p == 38 or p >= 41 and p <= 44 or p == 46 or p >= 58 and p <= 59 or p == 61 or p == 62 or p == 92 or p == 93 or p >= 124 and p <= 126
+}
+fn la_breaks(y: [i64], b: [i64], f: [Ifc]) {
+    let n = len(f[0].cp)
+    let mut a = -1          // class of the letter before
+    let mut a2 = -1         // and the one before that
+    let mut sig = -1        // last class that is not a space
+    let mut ris = 0
+    let mut last_item = -1
+    let mut ws = 0
+    let mut wb = 0
+    let mut lb = 0
+    let mut wrap = true
+    let mut i = 0
+    while i < n {
+        let c = f[0].cp[i]
+        let mut k = la_lbclass(c)
+        let pwrap = wrap
+        let item = f[0].it[i]
+        if item != last_item {
+            last_item = item
+            // around a picture or an inline block the surrounding text's style rules
+            if f[0].items[item * IT_N] != IT_ATOM {
+                let s = b[f[0].items[item * IT_N + 1] + BX_STYLE]
+                wrap = y[s + SP_text_wrap] != V_nowrap
+                ws = y[s + SP_white_space_collapse]
+                wb = y[s + SP_word_break]
+                lb = y[s + SP_line_break]
+            }
+        }
+        if wb == V_break_all and (k == LB_AL or k == LB_NU or k == LB_SA) { k = LB_ID }
+        elif wb == V_keep_all and k == LB_ID { k = LB_AL }
+        let mut can = false
+        if i > 0 {
+            if a == LB_BK { can = true }
+            elif k == LB_BK or k == LB_SP or k == LB_ZW { can = false }
+            elif a == LB_ZW { can = true }
+            elif k == LB_CM or k == LB_ZWJ or a == LB_ZWJ { can = false }
+            elif a == LB_SP and sig == LB_ZW { can = true }
+            elif k == LB_WJ or a == LB_WJ or a == LB_GL { can = false }
+            elif k == LB_GL { can = a == LB_SP or a == LB_BA or a == LB_HY }
+            elif k == LB_CL or k == LB_EX or k == LB_IS or k == LB_SY { can = false }
+            elif sig == LB_OP { can = false }
+            elif a == LB_SP { can = true }
+            elif k == LB_QU or a == LB_QU { can = false }
+            elif k == LB_BA or k == LB_HY or k == LB_NS { can = false }
+            elif a == LB_HY { can = (k == LB_AL or k == LB_ID) and (a2 == LB_AL or a2 == LB_NU or a2 == LB_ID) }
+            elif a == LB_BA { can = k != LB_NU or f[0].cp[i - 1] != 45 }
+            elif a == LB_B2 and k == LB_B2 { can = false }
+            elif a == LB_B2 or k == LB_B2 { can = true }
+            elif a == LB_ID or k == LB_ID {
+                can = not (a == LB_PR or k == LB_PO)
+                if a == LB_OP { can = false }
+            } elif a == LB_SA and k == LB_SA {
+                // no dictionary: between clusters, but not after a leading vowel
+                let p = f[0].cp[i - 1]
+                can = not (p >= 3648 and p <= 3652) and not (c == 3632 or c == 3634 or c == 3635 or c == 3653 or c == 3654)
+            }
+            elif a == LB_SY { can = k == LB_AL or k == LB_SA }
+            elif a == LB_EX or a == LB_CL or a == LB_NS { can = k == LB_OP or a != LB_EX and false }
+            elif a == LB_RI and k == LB_RI { can = ris % 2 == 0 }
+            elif a == LB_RI or k == LB_RI { can = true }
+            elif f[0].cp[i - 1] == 63 and k == LB_AL { can = true }
+            elif k == LB_ATOM_NONE { can = false }
+        }
+        // keep-all holds words together, not sentences: CJK punctuation still parts them
+        if wb == V_keep_all and i > 0 and wrap {
+            let p = f[0].cp[i - 1]
+            let after = p == 12289 or p == 12290 or p == 65292 or p == 65294 or p == 65306 or p == 65307 or p == 65281 or p == 65311 or p == 65289 or p == 12301 or p == 12303 or p == 12305
+            let opens = c == 65288 or c == 12300 or c == 12302 or c == 12304
+            let closes = c == 12289 or c == 12290 or c == 65292 or c == 65294 or c == 65306 or c == 65307 or c == 65281 or c == 65311 or c == 65289 or c == 12301 or c == 12303 or c == 12305
+            if (after or opens) and not closes { can = true }
+        }
+        if i > 0 and wb != V_break_all and c > 32 and c < 127 and f[0].cp[i - 1] > 32 and f[0].cp[i - 1] < 127 {
+            let prev2 = if i > 1 { f[0].cp[i - 2] } else { 32 }
+            can = la_asciibreak(prev2, f[0].cp[i - 1], c)
+        }
+        if c == 65532 or i > 0 and f[0].cp[i - 1] == 65532 {
+            // around pictures and inline blocks
+            can = not (k == LB_GL or a == LB_GL or k == LB_WJ or a == LB_WJ or k == LB_SP)
+        }
+        if ws == V_break_spaces and i > 0 and (f[0].cp[i - 1] == 32 or f[0].cp[i - 1] == 9) { can = true }
+        if lb == V_anywhere and i > 0 and k != LB_CM and k != LB_ZWJ { can = true }
+        if can and i > 0 and a != LB_BK and not (if a == LB_SP { pwrap } else { wrap }) { can = false }
+        push(f[0].brk, if can { 1 } else { 0 })
+        if k != LB_CM and k != LB_ZWJ {
+            a2 = a
+            a = k
+            if k != LB_SP { sig = k }
+            if k == LB_RI { ris = ris + 1 } else { ris = 0 }
+        } elif a == LB_SP or a == -1 { a = LB_AL  sig = LB_AL }
+        if k == LB_ZWJ { a = LB_ZWJ }
+        i = i + 1
+    }
+}
+let LB_ATOM_NONE = 99
+
+// --- fonts per letter and measuring --------------------------------------------------
+
+fn la_fallback(h: [i64], y: [i64], x: [La], fs: Fonts, s: i64, primary: i64, c: i64) -> i64 {
+    if c < 128 or font_glyph(fs.list[primary], c) != 0 { return primary }
+    let key = primary * 4194304 + c
+    if contains(x[0].fall, key) { return x[0].fall[key] }
+    let mut r = primary
+    let mut found = false
+    let mut k = 0
+    while k < 32 and not found {
+        let n = la_font_find(h, y, x, s, k)
+        if n < 0 { break }
+        if font_glyph(fs.list[n], c) != 0 { r = n  found = true }
+        k = k + 1
+    }
+    k = 0
+    while k < len(fs.list) and not found {
+        if font_glyph(fs.list[k], c) != 0 { r = k  found = true }
+        k = k + 1
+    }
+    x[0].fall[key] = r
+    return r
+}
+
+// Shapes cps[a..z]; gives the place in wpool of [glyph count, width,
+// (glyph, advance, letter, dx, dy)...].
+fn la_shape(x: [La], fs: Fonts, font: i64, size: i64, kind: i64, cps: [i64], a: i64, z: i64) -> i64 {
+    let mut key = (font * 131072 + size) * 8 + kind
+    let mut i = a
+    while i < z {
+        key = ((key & 2147483647) * 1000003 + cps[i]) ^ (key >> 31)
+        i = i + 1
+    }
+    let n = z - a
+    if contains(x[0].words, key) {
+        let p = x[0].words[key]
+        if x[0].wpool[p] == font and x[0].wpool[p + 1] == size and x[0].wpool[p + 2] == kind and x[0].wpool[p + 3] == n {
+            let mut k = 0
+            while k < n and x[0].wpool[p + 4 + k] == cps[a + k] { k = k + 1 }
+            if k == n { return p + 4 + n }
+        }
+    }
+    if len(x[0].wpool) > 4000000 {
+        let old = keys(x[0].words)
+        let mut k = 0
+        while k < len(old) { map_delete(x[0].words, old[k])  k = k + 1 }
+        while len(x[0].wpool) > 1 { pop(x[0].wpool) }
+    }
+    let word: [i64] = []
+    i = a
+    while i < z { push(word, cps[i])  i = i + 1 }
+    let rtl = (kind & 1) != 0
+    let script = shape_script(word)
+    let pkey = (script * 8 + kind) * 4096 + font
+    if not contains(x[0].planmap, pkey) {
+        let tags: [i64] = []
+        let values: [i64] = []
+        if (kind & 2) != 0 { push(tags, sh_tag("liga"))  push(values, 0)  push(tags, sh_tag("clig"))  push(values, 0) }
+        if (kind & 4) != 0 { push(tags, sh_tag("kern"))  push(values, 0) }
+        x[0].planmap[pkey] = len(x[0].plans)
+        push(x[0].plans, shape_plan(fs.list[font], script, 0, tags, values, rtl))
+    }
+    let run = shape_run(fs.list[font], x[0].plans[x[0].planmap[pkey]], word, (size as f64) / 64.0)
+    let p = len(x[0].wpool)
+    push(x[0].wpool, font)
+    push(x[0].wpool, size)
+    push(x[0].wpool, kind)
+    push(x[0].wpool, n)
+    i = a
+    while i < z { push(x[0].wpool, cps[i])  i = i + 1 }
+    let ng = len(run.glyphs)
+    push(x[0].wpool, ng)
+    push(x[0].wpool, 0)
+    let mut total = 0
+    let mut g = 0
+    while g < ng {
+        let adv = (run.adv[g] * 65536.0) as i64
+        total = total + adv
+        push(x[0].wpool, run.glyphs[g])
+        push(x[0].wpool, adv)
+        push(x[0].wpool, run.cluster[g])
+        push(x[0].wpool, (run.dx[g] * 65536.0) as i64)
+        push(x[0].wpool, (run.dy[g] * 65536.0) as i64)
+        g = g + 1
+    }
+    x[0].wpool[p + 5 + n] = total
+    x[0].words[key] = p
+    return p + 4 + n
+}
+
+fn la_spacing(y: [i64], s: i64, v: i64) -> i64 { return la_len(y, v, la_fontsize(y, s), 0) }
+fn la_shapekind(y: [i64], s: i64, level: i64) -> i64 {
+    let mut k = level & 1
+    if la_spacing(y, s, y[s + SP_letter_spacing]) != 0 { k = k | 2 }
+    if y[s + SP_font_kerning] == V_none { k = k | 4 }
+    return k
+}
+// Fonts kern a letter against the space next to it ("A " in Arial). Words are
+// shaped one by one, so the space [a, z) takes that pair's difference.
+fn la_spacekern(y: [i64], x: [La], fs: Fonts, f: [Ifc], s: i64, font: i64, level: i64, a: i64, z: i64) -> i64 {
+    if f[0].cp[a] != 32 or y[s + SP_font_kerning] == V_none { return 0 }
+    if la_shapekind(y, s, level) != 0 { return 0 }
+    let size = la_fontsize(y, s)
+    let space = x[0].wpool[la_shape(x, fs, font, size, 0, [32], 0, 1) + 1]
+    let mut r = 0
+    if a > 0 and f[0].cp[a - 1] > 32 and f[0].cp[a - 1] < 1024 and f[0].it[a - 1] == f[0].it[a] {
+        let c = f[0].cp[a - 1]
+        let pair = x[0].wpool[la_shape(x, fs, font, size, 0, [c, 32], 0, 2) + 1]
+        r = r + pair - x[0].wpool[la_shape(x, fs, font, size, 0, [c], 0, 1) + 1] - space
+    }
+    if z < len(f[0].cp) and f[0].cp[z] > 32 and f[0].cp[z] < 1024 and f[0].it[z] == f[0].it[a] {
+        let c = f[0].cp[z]
+        let pair = x[0].wpool[la_shape(x, fs, font, size, 0, [32, c], 0, 2) + 1]
+        r = r + pair - x[0].wpool[la_shape(x, fs, font, size, 0, [c], 0, 1) + 1] - space
+    }
+    return r
+}
+// Width in 1/65536 px of the letters [a, z) in font `font` and style s.
+fn la_measure(y: [i64], x: [La], fs: Fonts, f: [Ifc], s: i64, font: i64, level: i64, a: i64, z: i64) -> i64 {
+    let size = la_fontsize(y, s)
+    let ls = la_spacing(y, s, y[s + SP_letter_spacing])
+    let mut w = 0
+    let mut n = z - a
+    let first = f[0].cp[a]
+    if first == 32 or first == 160 {
+        let p = la_shape(x, fs, font, size, 0, [32], 0, 1)
+        let ws = la_spacing(y, s, y[s + SP_word_spacing])
+        w = (x[0].wpool[p + 1] + ws * 1024) * n + la_spacekern(y, x, fs, f, s, font, level, a, z)
+    } elif first == 10 or first == 8203 or first == 8288 { return 0 }
+    else {
+        // soft hyphens take no room
+        let mut shy = false
+        let mut i = a
+        while i < z { if f[0].cp[i] == 173 { shy = true }  i = i + 1 }
+        let kind = la_shapekind(y, s, level)
+        if shy {
+            let c: [i64] = []
+            i = a
+            while i < z { if f[0].cp[i] != 173 { push(c, f[0].cp[i]) }  i = i + 1 }
+            n = len(c)
+            if n == 0 { return 0 }
+            w = x[0].wpool[la_shape(x, fs, font, size, kind, c, 0, n) + 1]
+        } else {
+            w = x[0].wpool[la_shape(x, fs, font, size, kind, f[0].cp, a, z) + 1]
+        }
+    }
+    return w + ls * 1024 * n
+}
+
+// Cuts the items into pieces and measures them.
+fn la_pieces(h: [i64], y: [i64], b: [i64], x: [La], fs: Fonts, f: [Ifc], cbw: i64) {
+    let ni = len(f[0].items) / IT_N
+    let mut i = 0
+    let mut pending = false     // a break opportunity not yet given to a piece
+    while i < ni {
+        let kind = f[0].items[i * IT_N]
+        let box = f[0].items[i * IT_N + 1]
+        let a = f[0].items[i * IT_N + 2]
+        let z = f[0].items[i * IT_N + 3]
+        if kind == IT_TEXT {
+            let s = b[box + BX_STYLE]
+            let primary = la_font(h, y, x, fs, s)
+            let mut p = a
+            while p < z {
+                let cf = f[0].cf[p]
+                let c = f[0].cp[p]
+                let level = if len(f[0].lv) > 0 { f[0].lv[p] } else { 0 }
+                let mut font = if c <= 32 or c == 8203 or c == 160 { primary } else { la_fallback(h, y, x, fs, s, primary, c) }
+                let mut q = p + 1
+                if (cf & (CF_TAB | CF_FORCED)) != 0 { }
+                else {
+                    let space = (cf & (CF_SPACE | CF_KEPT)) != 0
+                    let nb = c == 160 or c == 8203 or c == 8288
+                    while q < z {
+                        if f[0].brk[q] == 1 or f[0].cf[q] != cf { break }
+                        let d = f[0].cp[q]
+                        if not space {
+                            if d == 160 or d == 8203 or d == 8288 or nb { if not (nb and d == c) { break } }
+                            if len(f[0].lv) > 0 and f[0].lv[q] != level { break }
+                            let l = la_lbclass(d)
+                            if l != LB_CM and l != LB_ZWJ and f[0].cp[q - 1] != 8205 and la_fallback(h, y, x, fs, s, primary, d) != font { break }
+                        }
+                        q = q + 1
+                    }
+                }
+                let mut flags = 0
+                if f[0].brk[p] == 1 or pending { flags = PF_BREAK }
+                pending = false
+                if (cf & CF_SPACE) != 0 { flags = flags | PF_SPACE }
+                if (cf & CF_KEPT) != 0 { flags = flags | PF_KEPT }
+                if (cf & CF_TAB) != 0 { flags = flags | PF_TAB }
+                if f[0].cp[q - 1] == 173 { flags = flags | PF_HYPHEN }
+                let w = if (cf & (CF_TAB | CF_FORCED)) != 0 { 0 } else { la_measure(y, x, fs, f, s, font, level, p, q) }
+                la_piece(f, if (cf & CF_FORCED) != 0 { IT_BR } else { IT_TEXT }, i, p, q, w, flags, font, level)
+                p = q
+            }
+        } else {
+            let mut w = 0
+            let mut flags = 0
+            let mut level = if len(f[0].lv) > 0 and a < len(f[0].lv) { f[0].lv[a] } else { 0 }
+            if kind == IT_OPEN or kind == IT_CLOSE {
+                la_edges(y, b, box, cbw)
+                let s = b[box + BX_STYLE]
+                let rtl = y[s + SP_direction] == V_rtl
+                let left = if kind == IT_OPEN { not rtl } else { rtl }
+                let edge = if (b[box + BX_FLAGS] & (if kind == IT_OPEN { BF_OPEN } else { BF_CLOSE })) == 0 { 0 } elif left { b[box + BX_ML] + b[box + BX_BL] + b[box + BX_PL] } else { b[box + BX_MR] + b[box + BX_BR] + b[box + BX_PR] }
+                w = edge * 1024
+                // no break inside the edge of an inline box
+                if kind == IT_OPEN and a < len(f[0].brk) and f[0].brk[a] == 1 {
+                    flags = PF_BREAK
+                    f[0].brk[a] = 0
+                    pending = false
+                } elif kind == IT_OPEN and pending { flags = PF_BREAK  pending = false }
+                if kind == IT_CLOSE and len(f[0].lv) > 0 and a > 0 { level = f[0].lv[a - 1] }
+            } elif kind == IT_ATOM or kind == IT_BR or kind == IT_WBR {
+                if a < len(f[0].brk) and f[0].brk[a] == 1 { flags = PF_BREAK }
+                if pending { flags = PF_BREAK  pending = false }
+            } else {
+                // floats and positioned boxes sit between letters
+            }
+            la_piece(f, kind, i, a, z, w, flags, 0, level)
+        }
+        i = i + 1
+    }
+}
+fn la_piece(f: [Ifc], kind: i64, item: i64, a: i64, z: i64, w: i64, flags: i64, font: i64, level: i64) {
+    push(f[0].pieces, kind)
+    push(f[0].pieces, item)
+    push(f[0].pieces, a)
+    push(f[0].pieces, z)
+    push(f[0].pieces, w)
+    push(f[0].pieces, flags)
+    push(f[0].pieces, font)
+    push(f[0].pieces, level)
+}
+
+fn la_prepare(h: [i64], y: [i64], b: [i64], x: [La], fs: Fonts, box: i64, cbw: i64) -> [Ifc] {
+    let f = [la_ifc_new()]
+    let state: [i64] = [1]
+    la_collect(y, b, x, f, box, state, 0)
+    la_breaks(y, b, f)
+    let s = b[box + BX_STYLE]
+    let rtl = y[s + SP_direction] == V_rtl
+    let mut need = rtl or y[s + SP_unicode_bidi] == V_plaintext
+    let n = len(f[0].cp)
+    let mut i = 0
+    while i < n and not need {
+        let c = f[0].cp[i]
+        if c >= 1424 and c < 2304 or c >= 64285 and c < 65279 or c >= 8234 and c <= 8238 or c >= 8294 and c <= 8297 or c >= 67584 and c < 69632 { need = true }
+        i = i + 1
+    }
+    i = 0
+    while i < len(f[0].items) and not need {
+        if f[0].items[i] == IT_OPEN and y[b[f[0].items[i + 1] + BX_STYLE] + SP_direction] == V_rtl { need = true }
+        i = i + IT_N
+    }
+    if need {
+        // inline boxes with their own direction act as the control letters would
+        let cps: [i64] = []
+        let where: [i64] = []
+        let mut it = 0
+        while it < len(f[0].items) {
+            let kind = f[0].items[it]
+            let bx = f[0].items[it + 1]
+            if kind == IT_OPEN or kind == IT_CLOSE {
+                let cs = b[bx + BX_STYLE]
+                let ub = y[cs + SP_unicode_bidi]
+                let r = y[cs + SP_direction] == V_rtl
+                if ub != V_normal and ub != 0 {
+                    let open = kind == IT_OPEN
+                    if ub == V_embed { push(cps, if not open { 8236 } elif r { 8235 } else { 8234 })  push(where, -1) }
+                    elif ub == V_bidi_override { push(cps, if not open { 8236 } elif r { 8238 } else { 8237 })  push(where, -1) }
+                    else { push(cps, if not open { 8297 } elif ub == V_plaintext { 8296 } elif r { 8295 } else { 8294 })  push(where, -1) }
+                }
+            } else {
+                let mut p = f[0].items[it + 2]
+                while p < f[0].items[it + 3] { push(cps, f[0].cp[p])  push(where, p)  p = p + 1 }
+            }
+            it = it + IT_N
+        }
+        let table = la_bidi_ranges()
+        let pairs = la_bracket_pairs()
+        let levels: [i64] = []
+        let types: [i64] = []
+        la_bidi(table, pairs, cps, if y[s + SP_unicode_bidi] == V_plaintext { -1 } elif rtl { 1 } else { 0 }, levels, types)
+        i = 0
+        while i < n { push(f[0].lv, 0)  push(f[0].ty, 0)  i = i + 1 }
+        i = 0
+        while i < len(cps) {
+            if where[i] >= 0 { f[0].lv[where[i]] = levels[i]  f[0].ty[where[i]] = types[i] }
+            i = i + 1
+        }
+    }
+    la_pieces(h, y, b, x, fs, f, cbw)
+    return f
+}
+
+// --- widths the text wants -----------------------------------------------------------
+
+fn la_inline_minmax(h: [i64], y: [i64], b: [i64], x: [La], fs: Fonts, box: i64, out: [i64]) {
+    let f = la_prepare(h, y, b, x, fs, box, 0)
+    let s = b[box + BX_STYLE]
+    let indent = la_len(y, y[s + SP_text_indent], -1, 0) * 1024
+    let np = len(f[0].pieces) / PC_N
+    let mut lo = 0
+    let mut hi = 0
+    let mut word = indent
+    let mut line = indent
+    let mut trail = 0
+    let mut ltrail = 0      // of those, what a full line may drop
+    let mut floats = 0
+    let mut i = 0
+    while i < np {
+        let at = i * PC_N
+        let kind = f[0].pieces[at]
+        let item = f[0].pieces[at + 1]
+        let flags = f[0].pieces[at + 5]
+        let mut w = f[0].pieces[at + 4]
+        let ib = f[0].items[item * IT_N + 1]
+        if (flags & PF_BREAK) != 0 { lo = max(lo, word - trail)  word = 0 }
+        if kind == IT_ATOM or kind == IT_FLOAT {
+            la_minmax(h, y, b, x, fs, ib)
+            la_edges(y, b, ib, 0)
+            let m = b[ib + BX_ML] + b[ib + BX_MR]
+            if kind == IT_FLOAT {
+                lo = max(lo, (b[ib + BX_MINC] + m) * 1024)
+                floats = floats + (b[ib + BX_MAXC] + m) * 1024
+            } else {
+                word = word + (b[ib + BX_MINC] + m) * 1024
+                line = line + (b[ib + BX_MAXC] + m) * 1024
+                trail = 0
+                ltrail = 0
+            }
+        } elif kind == IT_BR {
+            lo = max(lo, word - trail)
+            hi = max(hi, line - ltrail + floats)
+            word = 0
+            line = 0
+            trail = 0
+            ltrail = 0
+            floats = 0
+        } elif kind != IT_OOF {
+            if (flags & PF_TAB) != 0 { w = la_tab(y, x, fs, f[0].pieces[at + 6], b[ib + BX_STYLE], line) }
+            if (flags & (PF_SPACE | PF_KEPT)) != 0 {
+                // spaces at the start of a line are dropped
+                if (flags & PF_SPACE) != 0 and line == 0 { w = 0 }
+                let ws = y[b[ib + BX_STYLE] + SP_white_space_collapse]
+                if ws != V_break_spaces { trail = trail + w }
+                // preserved spaces count towards the widest line
+                if (flags & PF_SPACE) != 0 { ltrail = ltrail + w }
+            } elif kind == IT_TEXT { trail = 0  ltrail = 0 }
+            word = word + w
+            line = line + w
+            if (flags & PF_HYPHEN) != 0 and i + 1 < np {
+                let hw = la_hyphen(y, x, fs, f[0].pieces[at + 6], b[ib + BX_STYLE])
+                lo = max(lo, word + hw)
+            }
+            let st = b[ib + BX_STYLE]
+            if kind == IT_TEXT and y[st + SP_text_wrap] != V_nowrap and (y[st + SP_overflow_wrap] == V_anywhere or y[st + SP_word_break] == V_break_word) {
+                // any letter may stand alone
+                let mut p = f[0].pieces[at + 2]
+                while p < f[0].pieces[at + 3] {
+                    lo = max(lo, la_measure(y, x, fs, f, st, f[0].pieces[at + 6], 0, p, p + 1))
+                    p = p + 1
+                }
+                word = 0
+                trail = 0
+            }
+        }
+        i = i + 1
+    }
+    lo = max(lo, word - trail)
+    hi = max(hi, line - ltrail + floats)
+    out[0] = la_cap((max(0, lo) + 1023) / 1024)
+    out[1] = la_cap((max(0, hi) + 1023) / 1024)
+}
+fn la_hyphen(y: [i64], x: [La], fs: Fonts, font: i64, s: i64) -> i64 {
+    let c: [i64] = [8208]
+    if font_glyph(fs.list[font], 8208) == 0 { c[0] = 45 }
+    return x[0].wpool[la_shape(x, fs, font, la_fontsize(y, s), 0, c, 0, 1) + 1]
+}
+fn la_tab(y: [i64], x: [La], fs: Fonts, font: i64, s: i64, at: i64) -> i64 {
+    let v = y[s + SP_tab_size]
+    let p = la_shape(x, fs, font, la_fontsize(y, s), 0, [32], 0, 1)
+    let space = x[0].wpool[p + 1] + (la_spacing(y, s, y[s + SP_word_spacing]) + la_spacing(y, s, y[s + SP_letter_spacing])) * 1024
+    let stop = if (v & 15) == LK_NUM { space * (v >> 4) / 1000 } else { max(0, v >> 4) * 1024 }
+    if stop <= 0 { return 0 }
+    let mut w = stop - at % stop
+    // never less than half a space
+    if w < space / 2 { w = w + stop }
+    return w
+}

@@ -1,0 +1,1002 @@
+// The cascade: which declarations reach an element, custom properties, and the
+// computed style that comes out.
+use js
+use jsk
+use dom
+use style
+use csmem
+use cstok
+use csval
+use cstab
+use csprop
+use csapply
+use csshort
+use cssel
+use cssheet
+use cscompose
+use csinit
+use cshints
+
+let DB_CSSUB = 65536     // style everything below too
+let DN_CSREC = 24        // dom's spare word: the element's record * 8
+
+// element record
+let ER_NODE = 0
+let ER_MAGIC = 1
+let ER_SIGA = 3          // which ancestor compounds it matched
+let ER_SIGS = 4          // which sibling compounds
+let ER_KIDS = 5          // hash of its children
+let ER_SIGH = 6          // which :has compounds
+let ER_CW = 7            // container size from the layout, px * 64
+let ER_CH = 8
+let ER_HAVE = 9          // 1: a container size is known
+let ER_INLINE = 10       // inline declarations read from the attribute
+let ER_IHASH = 11
+let ER_BASE = 12         // style without running animations, 0 when none runs
+let ER_PSEUDO = 13       // styles of pseudo elements, PE_ 1..12
+let ER_SIZE = 28
+let ER_M = 20823
+
+// the lists one update works with
+struct Cw {
+    cx: [i64], st: [i64], tk: [i64], mm: [i64], order: [i64], win: [i64], seen: [i64], ids: [i64],
+    bloom: [i64], parts: [i64], cache: map<i64, i64>, cust: map<i64, i64>, names: [i64], state: map<i64, i64>, pm: [i64]
+}
+fn cw_new() -> Cw {
+    let cx: [i64] = []
+    let st: [i64] = []
+    let win: [i64] = []
+    let seen: [i64] = []
+    let bloom: [i64] = []
+    let parts: [i64] = []
+    let mut i = 0
+    while i < CX_SIZE { push(cx, 0)  i = i + 1 }
+    i = 0
+    while i < SP_SIZE { push(st, 0)  i = i + 1 }
+    i = 0
+    while i < CPN * 2 { push(win, 0)  i = i + 1 }
+    i = 0
+    while i < CPN { push(seen, 0)  i = i + 1 }
+    i = 0
+    while i < 4097 { push(bloom, 0)  i = i + 1 }
+    i = 0
+    while i < 27 * 5 { push(parts, 0)  i = i + 1 }
+    let cache: map<i64, i64> = {}
+    let cust: map<i64, i64> = {}
+    let state: map<i64, i64> = {}
+    return Cw { cx: cx, st: st, tk: [], mm: [], order: [], win: win, seen: seen, ids: [0, 0, 0], bloom: bloom, parts: parts, cache: cache, cust: cust, names: [], state: state, pm: [] }
+}
+
+fn ce_rec(h: [i64], y: [i64], e: i64) -> i64 {
+    let r = h[e + DN_CSREC] >> 3
+    if r == 0 or r + ER_SIZE > len(y) or y[r + ER_NODE] != e or y[r + ER_MAGIC] != ER_M { return 0 }
+    return r
+}
+fn ce_record(h: [i64], y: [i64], e: i64) -> i64 {
+    let r = ce_rec(h, y, e)
+    if r != 0 { return r }
+    let n = cs_alloc(y, ER_SIZE)
+    y[n + ER_NODE] = e
+    y[n + ER_MAGIC] = ER_M
+    h[e + DN_CSREC] = n * 8
+    cv_push(y, y[cs_root(y) + R_RECS], n)
+    return n
+}
+
+// --- matching ----------------------------------------------------------------
+fn ce_bloomkeys(h: [i64], e: i64, bloom: [i64], by: i64) {
+    let a = sel_hash(h[e + DN_NAME], SS_TAG)
+    bloom[a] = bloom[a] + by
+    if h[e + DN_ID] != 0 { let b = sel_hash(h[e + DN_ID], SS_ID)  bloom[b] = bloom[b] + by }
+    let l = h[e + DN_CLASS] >> 3
+    if l != 0 {
+        let end = l + 2 + (h[l + 1] >> 3)
+        let mut i = l + 2
+        while i < end { let c = sel_hash(h[i], SS_CLASS)  bloom[c] = bloom[c] + by  i = i + 1 }
+    }
+}
+// Is a container condition true for e? Walks to the nearest container that fits.
+fn ce_container(h: [i64], y: [i64], cx: [i64], e: i64, rule: i64) -> bool {
+    let mut r = rule
+    let mut ok = true
+    while r != 0 and ok {
+        if y[r + RL_TYPE] == RT_CONTAINER { ok = ce_container1(h, y, cx, e, y[r + RL_PRE]) }
+        r = y[r + RL_PARENT]
+    }
+    return ok
+}
+fn ce_container1(h: [i64], y: [i64], cx: [i64], e: i64, pre: i64) -> bool {
+    let a = pre + 1
+    let z = a + y[pre] * 3
+    let mut p = a
+    let mut name = 0
+    if p < z and (y[p] & 255) == CSK_IDENT and not cn_is(h, y[p + 2], "not") { name = y[p + 1]  p = p + 3 }
+    let mut u = dm_parent(h, e)
+    while u != 0 and dm_iselement(h, u) {
+        let s = h[u + DN_STYLE] >> 3
+        if s != 0 and y[s + SP_container_type] != V_normal {
+            let mut fits = name == 0
+            if name != 0 {
+                let l = y[s + SP_container_name]
+                if l != 0 { let mut i = 1  while i <= y[l] { if y[l + i] == name { fits = true }  i = i + 1 } }
+            }
+            if fits {
+                let rec = ce_rec(h, y, u)
+                if rec == 0 or y[rec + ER_HAVE] == 0 { return false }
+                let env: [i64] = [y[rec + ER_CW], y[rec + ER_CH], 1000, 0, 0, 0, 0, 1]
+                if p >= z { return true }
+                return cq_cond(h, y, cx, env, y, p, z, 0) == 1
+            }
+        }
+        u = dm_parent(h, u)
+    }
+    return false
+}
+fn ce_try(h: [i64], y: [i64], cx: [i64], bloom: [i64], mm: [i64], pm: [i64], e: i64, en: i64) {
+    let ix = y[cs_root(y) + R_INDEX]
+    y[cs_root(y) + R_MATCHES] = y[cs_root(y) + R_MATCHES] + 1
+    let s = y[en + EN_SEL]
+    let mut i = SL_HASH
+    while i < SL_HASH + 3 {
+        let k = y[s + i]
+        if k != 0 and bloom[k] <= 0 { return }
+        i = i + 1
+    }
+    if not sm_match(h, y, e, s, 0) { return }
+    let c = y[en + EN_CONT]
+    if c != 0 and not ce_container(h, y, cx, e, c) { return }
+    let pe = y[s + SL_PE]
+        let rule = y[en + EN_RULE]
+    let d = y[rule + RL_DECLS]
+    if d == 0 { return }
+    let level = y[en + EN_LEVEL]
+    if pe == 0 { ce_record4(mm, y, level, ix, s, en, d, rule, pe) } else { ce_record4(pm, y, level, ix, s, en, d, rule, pe) }
+}
+fn ce_record4(out: [i64], y: [i64], level: i64, ix: i64, s: i64, en: i64, d: i64, rule: i64, pe: i64) {
+    push(out, level * 16777216 + y[s + SL_SPEC])
+    push(out, y[en + EN_ORDER])
+    push(out, d)
+    push(out, pe)
+    if y[rule + RL_EXTRA] == 1 {
+        push(out, ce_important(y, level, ix) * 16777216 + y[s + SL_SPEC])
+        push(out, y[en + EN_ORDER])
+        push(out, 0 - d)
+        push(out, pe)
+    }
+}
+// the level of the !important declarations of a rule at a level
+fn ce_important(y: [i64], level: i64, ix: i64) -> i64 {
+    let layers = y[ix + IX_LAYERS]
+    if level == 0 { return 3000 }
+    if level == 1 { return 2000 }
+    if level >= 10 and level <= 10 + layers + 1 {
+        let rank = level - 10
+        if rank >= layers { return 1000 }
+        return 1000 + layers - rank
+    }
+    return 1000
+}
+fn ce_chain(h: [i64], y: [i64], cx: [i64], bloom: [i64], mm: [i64], pm: [i64], e: i64, head: i64) {
+    let mut en = head
+    while en != 0 { ce_try(h, y, cx, bloom, mm, pm, e, en)  en = y[en + EN_NEXT] }
+}
+fn ce_collect(h: [i64], y: [i64], w: Cw, e: i64) {
+    while len(w.mm) > 0 { pop(w.mm) }
+    while len(w.pm) > 0 { pop(w.pm) }
+    let ix = y[cs_root(y) + R_INDEX]
+    // lists, not w: a function handed the whole record pays for a new one on every call
+    if h[e + DN_ID] != 0 { ce_chain(h, y, w.cx, w.bloom, w.mm, w.pm, e, ch_get(y, y[ix + IX_ID], h[e + DN_ID])) }
+    let l = h[e + DN_CLASS] >> 3
+    if l != 0 {
+        let end = l + 2 + (h[l + 1] >> 3)
+        let mut i = l + 2
+        while i < end { ce_chain(h, y, w.cx, w.bloom, w.mm, w.pm, e, ch_get(y, y[ix + IX_CLASS], h[i]))  i = i + 1 }
+    }
+    ce_chain(h, y, w.cx, w.bloom, w.mm, w.pm, e, ch_get(y, y[ix + IX_TAG], h[e + DN_NAME]))
+    ce_chain(h, y, w.cx, w.bloom, w.mm, w.pm, e, y[ix + IX_ANY])
+    ce_sort(w.mm)
+}
+// records of 4 words, by the first two
+fn ce_sort(m: [i64]) {
+    let n = len(m) / 4
+    if n > 64 {
+        // shell sort for long lists
+        let mut gap = n / 2
+        while gap > 0 {
+            let mut i = gap
+            while i < n { ce_insert(m, i, gap)  i = i + 1 }
+            gap = gap / 2
+        }
+        return
+    }
+    let mut i = 1
+    while i < n { ce_insert(m, i, 1)  i = i + 1 }
+}
+fn ce_insert(m: [i64], at: i64, gap: i64) {
+    let a = m[at * 4]
+    let b = m[at * 4 + 1]
+    let c = m[at * 4 + 2]
+    let d = m[at * 4 + 3]
+    let mut j = at - gap
+    while j >= 0 and (m[j * 4] > a or (m[j * 4] == a and m[j * 4 + 1] > b)) {
+        let q = (j + gap) * 4
+        m[q] = m[j * 4]
+        m[q + 1] = m[j * 4 + 1]
+        m[q + 2] = m[j * 4 + 2]
+        m[q + 3] = m[j * 4 + 3]
+        j = j - gap
+    }
+    let q = (j + gap) * 4
+    m[q] = a
+    m[q + 1] = b
+    m[q + 2] = c
+    m[q + 3] = d
+}
+
+// --- custom properties -------------------------------------------------------
+fn ce_cust_get(y: [i64], list: i64, name: i64) -> i64 {
+    if list == 0 { return 0 }
+    let mut lo = 0
+    let mut hi = y[list] - 1
+    while lo <= hi {
+        let mid = (lo + hi) / 2
+        let v = y[list + 1 + mid * 2]
+        if v == name { return y[list + 2 + mid * 2] }
+        if v < name { lo = mid + 1 } else { hi = mid - 1 }
+    }
+    return 0
+}
+fn ce_tokens_make(y: [i64], t: [i64]) -> i64 {
+    let w: [i64] = [len(t) / 3]
+    let mut i = 0
+    while i < len(t) { push(w, t[i])  i = i + 1 }
+    let kids: [i64] = []
+    return cs_make(y, w, kids)
+}
+// value of name for this element while its declarations are being worked out
+fn ce_resolve(h: [i64], y: [i64], w: Cw, name: i64, parent: i64, depth: i64) -> i64 {
+    let key = w.ids[1] * 4294967296 + name
+    if not contains(w.cust, key) {
+        let have = ce_cust_get(y, parent, name)
+        let reg = ch_get(y, y[cs_root(y) + R_REGS], name)
+        if reg != 0 {
+            let x = y[reg + RL_EXTRA]
+            if y[x + 1] == 1 and have != 0 { return have }
+            return ce_regvalue(h, y, w, y[x], y[x + 2])
+        }
+        return have
+    }
+    if contains(w.state, key) {
+        let s = w.state[key]
+        if s == -1 { w.state[key] = -2  return 0 }
+        if s == -2 { return 0 }
+        return s
+    }
+    if depth > 30 { return 0 }
+    let en = w.cust[key]
+    w.state[key] = -1
+    let flags = y[en + 1]
+    let block = y[en + 2]
+    let mut result = 0
+    let reg = ch_get(y, y[cs_root(y) + R_REGS], name)
+    if (flags & DF_WIDE) != 0 {
+        let code = (flags >> 8) & 255
+        let mut inherit = code == WK_INHERIT or ((code == WK_UNSET or code == WK_REVERT or code == WK_LAYER) and (reg == 0 or y[y[reg + RL_EXTRA] + 1] == 1))
+        if inherit { result = ce_cust_get(y, parent, name) }
+        elif reg != 0 { result = ce_regvalue(h, y, w, y[y[reg + RL_EXTRA]], y[y[reg + RL_EXTRA] + 2]) }
+    } else {
+        let out: [i64] = []
+        if ce_subst(h, y, w, y, block + 1, block + 1 + y[block] * 3, parent, out, depth + 1) and w.state[key] != -2 {
+            result = ce_tokens_make(y, out)
+            if reg != 0 {
+                let x = y[reg + RL_EXTRA]
+                let typed = ce_typed(h, y, w, y[x], out)
+                if len(out) > 0 and typed != 0 { result = typed }
+                elif typed == 0 and not cn_is(h, y[x], "*") { result = if y[x + 1] == 1 and ce_cust_get(y, parent, name) != 0 { ce_cust_get(y, parent, name) } else { ce_regvalue(h, y, w, y[x], y[x + 2]) } }
+            }
+        }
+    }
+    if w.state[key] == -2 { result = 0 }
+    w.state[key] = result
+    return result
+}
+fn ce_regvalue(h: [i64], y: [i64], w: Cw, syntax: i64, initial: i64) -> i64 {
+    if initial == 0 { return 0 }
+    let t: [i64] = []
+    ct_copy(y, initial + 1, initial + 1 + y[initial] * 3, t)
+    let typed = ce_typed(h, y, w, syntax, t)
+    if typed != 0 { return typed }
+    return ce_tokens_make(y, t)
+}
+// a registered property with a length or number syntax is computed
+fn ce_typed(h: [i64], y: [i64], w: Cw, syntax: i64, t: [i64]) -> i64 {
+    let s = cn_name(h, syntax)
+    if len(t) == 0 { return 0 }
+    let one = ct_next(t, 0, len(t)) == len(t)
+    if s == "<length>" or s == "<length-percentage>" or s == "<percentage>" {
+        if not one { return 0 }
+        let v = pk_len(h, y, w.cx, t, 0, len(t), LF_NEG | (if s == "<length>" { 0 } else { LF_PCT }))
+        if v == CBAD { return 0 }
+        if (v & 15) == LK_PX { let o: [i64] = [CSK_DIM, js_keep(h, js_text(h, "px")), (v >> 4) * 1000000 / 64]  return ce_tokens_make(y, o) }
+        return ce_tokens_make(y, t)
+    }
+    if s == "<number>" or s == "<integer>" {
+        let v = pk_num(h, y, w.cx, t, 0, len(t), false)
+        if not one or v == NONUM or (s == "<integer>" and v % 1000 != 0) { return 0 }
+        return ce_tokens_make(y, t)
+    }
+    if s == "<color>" { if not one or pk_color(h, y, w.cx, t, 0, len(t)) < 0 { return 0 }  return ce_tokens_make(y, t) }
+    if s == "<angle>" { if not one or pk_angle(h, y, w.cx, t, 0, len(t)) == NONUM { return 0 }  return ce_tokens_make(y, t) }
+    if s == "<time>" { if not one or pk_time(h, y, w.cx, t, 0, len(t)) == NONUM { return 0 }  return ce_tokens_make(y, t) }
+    return 0
+}
+// Copies t[a..z) to out with var() and env() replaced. False: invalid.
+fn ce_subst(h: [i64], y: [i64], w: Cw, t: [i64], a: i64, z: i64, parent: i64, out: [i64], depth: i64) -> bool {
+    if depth > 30 { return false }
+    let mut i = a
+    while i < z {
+        if len(out) > 60000 { return false }
+        if (t[i] & 255) == CSK_FUNC {
+            let f = cn_name(h, t[i + 2])
+            let end = ct_next(t, i, z)
+            let inner = pk_inner(t, i, z)
+            if f == "var" or f == "env" {
+                let q = i + 3
+                if q >= inner or (t[q] & 255) != CSK_IDENT { return false }
+                let comma = pk_comma(t, q, inner)
+                let mut got = 0
+                if f == "var" {
+                    if comma != ct_next(t, q, inner) { return false }
+                    got = ce_resolve(h, y, w, t[q + 1], parent, depth + 1)
+                } else {
+                    let n = cn_name(h, t[q + 2])
+                    if starts_with(n, "safe-area-inset-") or starts_with(n, "keyboard-inset-") {
+                        let zero: [i64] = []
+                        ct_str(h, "0px", zero)
+                        got = ce_tokens_make(y, zero)
+                    }
+                }
+                let before = len(out)
+                if got != 0 {
+                    ct_copy(y, got + 1, got + 1 + y[got] * 3, out)
+                } elif comma < inner {
+                    if not ce_subst(h, y, w, t, comma + 3, inner, parent, out, depth + 1) { return false }
+                } else { return false }
+                if len(out) > before { out[before] = (out[before] & ~256) | (t[i] & 256) }
+                i = end
+                continue
+            }
+            if (t[i] >> 16) != 0 {
+                let at = len(out)
+                push(out, t[i])
+                push(out, t[i + 1])
+                push(out, t[i + 2])
+                if not ce_subst(h, y, w, t, i + 3, inner, parent, out, depth + 1) { return false }
+                ct_copy(t, inner, end, out)
+                out[at] = (out[at] & 65535) | (((len(out) - at) / 3 - 1) << 16)
+                i = end
+                continue
+            }
+        } elif (t[i] >> 16) != 0 {
+            let end = ct_next(t, i, z)
+            let inner = pk_inner(t, i, z)
+            let at = len(out)
+            push(out, t[i])
+            push(out, t[i + 1])
+            push(out, t[i + 2])
+            if not ce_subst(h, y, w, t, i + 3, inner, parent, out, depth + 1) { return false }
+            ct_copy(t, inner, end, out)
+            out[at] = (out[at] & 65535) | (((len(out) - at) / 3 - 1) << 16)
+            i = end
+            continue
+        }
+        push(out, t[i])
+        push(out, t[i + 1])
+        push(out, t[i + 2])
+        i = i + 3
+    }
+    return true
+}
+// The element's list of custom properties.
+fn ce_customs(h: [i64], y: [i64], w: Cw, m: [i64], parent: i64) -> i64 {
+    while len(w.names) > 0 { pop(w.names) }
+    let mut i = 0
+    while i < len(m) {
+        let d = m[i + 2]
+        let imp = d < 0
+        let blk = if imp { 0 - d } else { d }
+        let n = y[blk]
+        let mut k = 0
+        while k < n {
+            let en = blk + 1 + k * 4
+            let flags = y[en + 1]
+            if (flags & DF_CUSTOM) != 0 and ((flags & DF_IMPORTANT) != 0) == imp {
+                let name = y[en + 3]
+                let key = w.ids[1] * 4294967296 + name
+                if not contains(w.cust, key) { push(w.names, name) }
+                w.cust[key] = en
+            }
+            k = k + 1
+        }
+        i = i + 4
+    }
+    let regs = y[cs_root(y) + R_REGS]
+    if len(w.names) == 0 and y[regs] == 0 { return parent }
+    // every name the element may have
+    let all: [i64] = []
+    if parent != 0 {
+        i = 0
+        while i < y[parent] {
+            let name = y[parent + 1 + i * 2]
+            if not contains(w.cust, w.ids[1] * 4294967296 + name) { push(all, name) }
+            i = i + 1
+        }
+    }
+    i = 0
+    while i < len(w.names) { push(all, w.names[i])  i = i + 1 }
+    if y[regs] != 0 {
+        let room = y[regs + 1]
+        let p = y[regs + 2]
+        i = 0
+        while i < room {
+            let name = y[p + i * 2]
+            if name != 0 and y[p + i * 2 + 1] != 0 and not contains(w.cust, w.ids[1] * 4294967296 + name) and ce_cust_get(y, parent, name) == 0 { push(all, name) }
+            i = i + 1
+        }
+    }
+    sort(all)
+    let out: [i64] = [0]
+    let kids: [i64] = []
+    i = 0
+    while i < len(all) {
+        let v = ce_resolve(h, y, w, all[i], parent, 0)
+        if v != 0 { push(out, all[i])  push(out, v)  push(kids, v) }
+        i = i + 1
+    }
+    if len(out) == 1 { return 0 }
+    out[0] = (len(out) - 1) / 2
+    return cs_make(y, out, kids)
+}
+
+// --- computing ---------------------------------------------------------------
+fn ce_inherited(id: i64) -> bool { return id < SP_OWN }
+// the slots a property writes besides its own
+fn ce_copy(y: [i64], st: [i64], from: i64, id: i64) {
+    // the parts of font-variant share one slot
+    if id >= 360 and id <= 362 { st[SP_font_variant] = y[from + SP_font_variant]  return }
+    if id >= SP_SIZE { return }
+    if id == SP_font_style { st[SP_font_slant] = y[from + SP_font_slant] }
+    if id == SP_display { st[SP_display_inside] = y[from + SP_display_inside] }
+    if id == SP_cursor { st[SP_cursor_image] = y[from + SP_cursor_image] }
+    if id == SP_border_spacing_x { st[SP_border_spacing_y] = y[from + SP_border_spacing_y] }
+    if id >= SP_border_tl_x and id <= SP_border_bl_x { st[id + 1] = y[from + id + 1] }
+    if id == SP_scrollbar_color_thumb { st[SP_scrollbar_color_track] = y[from + SP_scrollbar_color_track] }
+    if id == SP_scroll_snap_type { st[SP_scroll_snap_axis] = y[from + SP_scroll_snap_axis] }
+    if id == SP_scroll_snap_align_x { st[SP_scroll_snap_align_y] = y[from + SP_scroll_snap_align_y] }
+    if id == SP_transform_origin_x { st[SP_transform_origin_y] = y[from + SP_transform_origin_y]  st[SP_transform_origin_z] = y[from + SP_transform_origin_z] }
+    if id == SP_perspective_origin_x or id == SP_object_position_x { st[id + 1] = y[from + id + 1] }
+    if id == SP_grid_auto_flow { st[SP_grid_auto_dense] = y[from + SP_grid_auto_dense] }
+    if id == SP_font_size { st[SP_flags] = (st[SP_flags] & ~1) | (y[from + SP_flags] & 1)  st[SP_nominal] = y[from + SP_nominal] }
+    let flag = if id == SP_caret_color { 1 } elif id == SP_text_fill_color { 2 } elif id == SP_text_stroke_color { 4 } elif id == SP_text_emphasis_color { 8 } else { 0 }
+    if flag != 0 { st[0] = (st[0] & ~flag) | (y[from] & flag) }
+    st[id] = y[from + id]
+}
+fn ce_part(id: i64) -> bool { return id >= 300 and id < 360 }
+
+// records a declaration as the winner so far
+fn ce_win(win: [i64], seen: [i64], order: [i64], stamp: i64, id: i64, entry: i64, level: i64) {
+    if seen[id] != stamp { seen[id] = stamp  push(order, id) }
+    win[id * 2] = entry
+    win[id * 2 + 1] = level
+}
+// The winning entry of prop below a level (for revert and revert-layer).
+fn ce_below(y: [i64], m: [i64], prop: i64, limit: i64, wm: i64, dir: i64) -> i64 {
+    let mut found = 0
+    let mut flevel = 0
+    let mut i = 0
+    while i < len(m) {
+        let level = m[i] / 16777216
+        if level < limit {
+            let d = m[i + 2]
+            let imp = d < 0
+            let blk = if imp { 0 - d } else { d }
+            let mut k = 0
+            while k < y[blk] {
+                let en = blk + 1 + k * 4
+                let flags = y[en + 1]
+                let id = y[en]
+                if (flags & DF_CUSTOM) == 0 and ((flags & DF_IMPORTANT) != 0) == imp and (id == prop or (id >= 400 and id < 500 and cs_logical(id, wm, dir) == prop)) { found = en  flevel = level }
+                k = k + 1
+            }
+        }
+        i = i + 4
+    }
+    if found == 0 { return 0 }
+    // the level goes along, for a revert that leads on to another
+    return found * 4096 + flevel
+}
+// Applies the winner of prop. ps: parent style, init: the initial style.
+fn ce_apply(h: [i64], y: [i64], w: Cw, id: i64, ps: i64, wm: i64, dir: i64) {
+    let init = y[cs_root(y) + R_INITIAL]
+    let par = if ps == 0 { init } else { ps }
+    let mut en = w.win[id * 2]
+    let mut level = w.win[id * 2 + 1]
+    let mut hops = 0
+    while hops < 40 {
+        hops = hops + 1
+        let flags = y[en + 1]
+        if (flags & DF_WIDE) != 0 {
+            let code = (flags >> 8) & 255
+            if code == WK_REVERT or code == WK_LAYER {
+                let limit = if code == WK_LAYER { level } elif level >= 3000 { 0 } elif level >= 2000 { 1 } elif level >= 1000 { 2 } elif level >= 2 { 2 } else { level }
+                let f = ce_below(y, w.mm, id, limit, wm, dir)
+                if f != 0 { en = f / 4096  level = f % 4096  continue }
+            }
+            let inherit = code == WK_INHERIT or (code != WK_INITIAL and ce_inherited(id))
+            ce_copy(y, w.st, if inherit { par } else { init }, id)
+            if code == WK_INHERIT and not ce_inherited(id) { w.st[SP_flags] = w.st[SP_flags] | 2 }
+            return
+        }
+        if (flags & DF_PENDING) != 0 {
+            let out: [i64] = []
+            let block = y[en + 2]
+            let mut ok = ce_subst(h, y, w, y, block + 1, block + 1 + y[block] * 3, w.st[SP_customs], out, 0) and len(out) > 0
+            let short = flags >> 16
+            if ok {
+                let wide = cr_wide(h, out, 0, len(out))
+                if wide != 0 {
+                    let inherit = wide == WK_INHERIT or (wide != WK_INITIAL and ce_inherited(id))
+                    ce_copy(y, w.st, if inherit { par } else { init }, id)
+                    return
+                }
+                if short != 0 {
+                    let res: [i64] = []
+                    let tmp: [i64] = []
+                    ok = sx_expand(h, y, w.cx, out, 0, len(out), short, res, tmp)
+                    if ok {
+                        let mut i = 0
+                        let mut found = false
+                        while i < len(res) {
+                            if res[i] == y[en] {
+                                found = true
+                                if res[i + 1] < 0 { ce_copy(y, w.st, init, id) }
+                                else { ok = cp_apply(h, y, w.cx, tmp, res[i + 1], res[i + 2], id, w.st, par) }
+                                break
+                            }
+                            i = i + 3
+                        }
+                        ok = ok and found
+                    }
+                } else { ok = cp_apply(h, y, w.cx, out, 0, len(out), id, w.st, par) }
+            }
+            if not ok { ce_copy(y, w.st, if ce_inherited(id) { par } else { init }, id) }
+            return
+        }
+        let block = y[en + 2]
+        if not cp_apply(h, y, w.cx, y, block + 1, block + 1 + y[block] * 3, id, w.st, par) {
+            ce_copy(y, w.st, if ce_inherited(id) { par } else { init }, id)
+        }
+        return
+    }
+}
+// The tokens of a part's winner into w.parts.
+fn ce_partwin(h: [i64], y: [i64], w: Cw, id: i64, ps: i64, wm: i64, dir: i64) {
+    let at = ((id / 10) - 30) * 27 + (id % 10) * 3
+    let mut en = w.win[id * 2]
+    let mut level = w.win[id * 2 + 1]
+    let mut hops = 0
+    while hops < 40 {
+        hops = hops + 1
+        let flags = y[en + 1]
+        if (flags & DF_WIDE) != 0 {
+            let code = (flags >> 8) & 255
+            if code == WK_REVERT or code == WK_LAYER {
+                let f = ce_below(y, w.mm, id, if code == WK_LAYER { level } elif level >= 2 { 2 } else { level }, wm, dir)
+                if f != 0 { en = f / 4096  level = f % 4096  continue }
+            }
+            w.parts[at] = if code == WK_INHERIT { 2 } else { 0 }
+            return
+        }
+        if (flags & DF_PENDING) != 0 {
+            let out: [i64] = []
+            let block = y[en + 2]
+            if not ce_subst(h, y, w, y, block + 1, block + 1 + y[block] * 3, w.st[SP_customs], out, 0) { return }
+            let short = flags >> 16
+            let from = len(w.tk)
+            if short != 0 {
+                let res: [i64] = []
+                let tmp: [i64] = []
+                if not sx_expand(h, y, w.cx, out, 0, len(out), short, res, tmp) { return }
+                let mut i = 0
+                while i < len(res) {
+                    if res[i] == y[en] and res[i + 1] >= 0 { ct_copy(tmp, res[i + 1], res[i + 2], w.tk) }
+                    i = i + 3
+                }
+            } else { ct_copy(out, 0, len(out), w.tk) }
+            if len(w.tk) > from { w.parts[at] = 3  w.parts[at + 1] = from  w.parts[at + 2] = len(w.tk) }
+            return
+        }
+        let block = y[en + 2]
+        w.parts[at] = 1
+        w.parts[at + 1] = block + 1
+        w.parts[at + 2] = block + 1 + y[block] * 3
+        return
+    }
+}
+fn ce_blockify(st: [i64]) {
+    let d = st[SP_display]
+    if d == V_none or d == V_contents { return }
+    if d == V_inline {
+        st[SP_display] = V_block
+        if st[SP_display_inside] == V_list_item { st[SP_display] = V_list_item  st[SP_display_inside] = V_flow }
+    } elif d == V_table_row_group or d == V_table_header_group or d == V_table_footer_group or d == V_table_row or d == V_table_cell or d == V_table_column_group or d == V_table_column or d == V_table_caption or d == V_ruby_text {
+        st[SP_display] = V_block
+        st[SP_display_inside] = V_flow
+    }
+}
+// Computes a style from the matched declarations in w.mm.
+// ps: parent style (0: root). e: the element, or the one a pseudo element is of.
+fn ce_compute(h: [i64], y: [i64], w: Cw, e: i64, ps: i64, pe: i64, quirks: bool) -> i64 {
+    let root = cs_root(y)
+    let init = y[root + R_INITIAL]
+    let env = y[root + R_ENV]
+    let par = if ps == 0 { init } else { ps }
+    let mut i = 0
+    while i < SP_SIZE { w.st[i] = y[init + i]  i = i + 1 }
+    if ps != 0 {
+        i = 1
+        while i < SP_OWN { w.st[i] = y[ps + i]  i = i + 1 }
+        w.st[0] = y[ps] & 15
+        w.st[SP_flags] = y[ps + SP_flags] & 1
+        w.st[SP_nominal] = y[ps + SP_nominal]
+    }
+    // context for units: the parent's values until the own are known
+    i = 0
+    while i < CX_SIZE { w.cx[i] = 0  i = i + 1 }
+    let rootfont = y[root + R_ROOTFONT]
+    w.cx[CX_EM] = w.st[SP_font_size] >> 4
+    w.cx[CX_REM] = if ps == 0 { 16 * 64 } else { rootfont }
+    w.cx[CX_VW] = y[env + EV_W] * 64
+    w.cx[CX_VH] = y[env + EV_H] * 64
+    w.cx[CX_CQW] = y[env + EV_W] * 64
+    w.cx[CX_CQH] = y[env + EV_H] * 64
+    w.cx[CX_EX] = 448
+    w.cx[CX_CH] = 500
+    w.cx[CX_COLOR] = w.st[SP_color]
+    w.cx[CX_DARK] = if y[env + EV_DARK] != 0 and (w.st[SP_color_scheme] == V_dark or w.st[SP_color_scheme] == V_lightdark) { 1 } else { 0 }
+    w.cx[CX_NODE] = e
+    w.cx[CX_FLAGS] = if quirks { 256 } else { 0 }
+    ce_contsize(h, y, w.cx, e, pe)
+    w.cx[CX_LH] = w.cx[CX_EM] * 115 / 100
+    w.cx[CX_RLH] = w.cx[CX_REM] * 115 / 100
+
+    // custom properties first; a new generation forgets the last element's names
+    w.ids[1] = w.ids[1] + 1
+    let customs = ce_customs(h, y, w, w.mm, if ps == 0 { 0 } else { y[ps + SP_customs] })
+    w.st[SP_customs] = customs
+
+    // winners: writing mode and direction first, they decide what logical means
+    w.ids[0] = w.ids[0] + 1
+    while len(w.order) > 0 { pop(w.order) }
+    i = 0
+    while i < 27 * 5 { w.parts[i] = 0  i = i + 1 }
+    while len(w.tk) > 0 { pop(w.tk) }
+    let m = w.mm
+    let mut pass = 0
+    let mut wm = w.st[SP_writing_mode]
+    let mut dir = w.st[SP_direction]
+    while pass < 2 {
+        i = 0
+        while i < len(m) {
+            let d = m[i + 2]
+            let imp = d < 0
+            let blk = if imp { 0 - d } else { d }
+            let level = m[i] / 16777216
+            let n = y[blk]
+            let mut k = 0
+            while k < n {
+                let en = blk + 1 + k * 4
+                let flags = y[en + 1]
+                if (flags & DF_CUSTOM) == 0 and ((flags & DF_IMPORTANT) != 0) == imp {
+                    let mut id = y[en]
+                    if pass == 0 {
+                        if id == SP_writing_mode or id == SP_direction { ce_win(w.win, w.seen, w.order, w.ids[0], id, en, level) }
+                    } else {
+                        if id >= 400 and id < 500 { id = cs_logical(id, wm, dir) }
+                        ce_win(w.win, w.seen, w.order, w.ids[0], id, en, level)
+                    }
+                }
+                k = k + 1
+            }
+            i = i + 4
+        }
+        if pass == 0 {
+            if w.seen[SP_writing_mode] == w.ids[0] { ce_apply(h, y, w, SP_writing_mode, ps, wm, dir) }
+            if w.seen[SP_direction] == w.ids[0] { ce_apply(h, y, w, SP_direction, ps, wm, dir) }
+            wm = w.st[SP_writing_mode]
+            dir = w.st[SP_direction]
+        }
+        pass = pass + 1
+    }
+    let stamp = w.ids[0]
+    // the font decides em; the colour decides currentcolor
+    if w.seen[SP_font_family] == stamp { ce_apply(h, y, w, SP_font_family, ps, wm, dir) }
+    if w.seen[SP_font_size] == stamp { ce_apply(h, y, w, SP_font_size, ps, wm, dir) }
+    w.cx[CX_EM] = w.st[SP_font_size] >> 4
+    if ps == 0 { w.cx[CX_REM] = w.cx[CX_EM] }
+    ce_metrics(h, y, w.cx, w.st)
+    if w.seen[SP_line_height] == stamp { ce_apply(h, y, w, SP_line_height, ps, wm, dir) }
+    let lh = w.st[SP_line_height]
+    w.cx[CX_LH] = if (lh & 15) == LK_PX { lh >> 4 } elif (lh & 15) == LK_NUM { sp_mul(w.cx[CX_EM], lh >> 4) } else { w.cx[CX_EM] * 115 / 100 }
+    if ps == 0 { w.cx[CX_RLH] = w.cx[CX_LH] }
+    if w.seen[SP_color_scheme] == stamp {
+        ce_apply(h, y, w, SP_color_scheme, ps, wm, dir)
+        w.cx[CX_DARK] = if y[env + EV_DARK] != 0 and (w.st[SP_color_scheme] == V_dark or w.st[SP_color_scheme] == V_lightdark) { 1 } else { 0 }
+    }
+    if w.seen[SP_color] == stamp { ce_apply(h, y, w, SP_color, ps, wm, dir) }
+    elif ps == 0 and w.cx[CX_DARK] != 0 { w.st[SP_color] = 4294967295 }
+    let color = w.st[SP_color]
+    w.cx[CX_COLOR] = color
+    // what defaults to currentcolor
+    i = 0
+    while i < 4 { w.st[SP_border_top_color + i] = color  i = i + 1 }
+    w.st[SP_outline_color] = color
+    w.st[SP_column_rule_color] = color
+    w.st[SP_text_decoration_color] = color
+    if (w.st[0] & 1) != 0 { w.st[SP_caret_color] = color }
+    if (w.st[0] & 2) != 0 { w.st[SP_text_fill_color] = color }
+    if (w.st[0] & 4) != 0 { w.st[SP_text_stroke_color] = color }
+    if (w.st[0] & 8) != 0 { w.st[SP_text_emphasis_color] = color }
+
+    let mut parts = 0
+    let n = len(w.order)
+    i = 0
+    while i < n {
+        let id = w.order[i]
+        i = i + 1
+        if id == SP_writing_mode or id == SP_direction or id == SP_font_family or id == SP_font_size or id == SP_line_height or id == SP_color_scheme or id == SP_color or id >= CPN { continue }
+        if ce_part(id) { ce_partwin(h, y, w, id, ps, wm, dir)  parts = parts | (1 << (id / 10 - 30))  continue }
+        ce_apply(h, y, w, id, ps, wm, dir)
+    }
+    if parts != 0 {
+        let mut g = 0
+        while g < 5 {
+            if (parts & (1 << g)) != 0 {
+                let win: [i64] = []
+                let mut k = 0
+                while k < 27 { push(win, w.parts[g * 27 + k])  k = k + 1 }
+                let group = 30 + g
+                let slot = if group == 30 { SP_background } elif group == 31 { SP_mask } elif group == 32 { SP_border_image } elif group == 33 { SP_transition } else { SP_animation }
+                w.st[slot] = cs_compose(h, y, w.cx, w.tk, group, win, ps)
+            }
+            g = g + 1
+        }
+    }
+
+    // fixing up
+    i = 0
+    while i < 4 {
+        let s = w.st[SP_border_top_style + i]
+        if s == V_none or s == V_hidden { w.st[SP_border_top_width + i] = 0 }
+        i = i + 1
+    }
+    if w.st[SP_position] == V_absolute or w.st[SP_position] == V_fixed { w.st[SP_float] = V_none  ce_blockify(w.st) }
+    elif w.st[SP_float] != V_none { ce_blockify(w.st) }
+    if ps == 0 {
+        ce_blockify(w.st)
+        if w.st[SP_display] == V_contents { w.st[SP_display] = V_block }
+    } else {
+        let inner = y[ps + SP_display_inside]
+        if inner == V_flex or inner == V_grid { ce_blockify(w.st) }
+    }
+    let ox = w.st[SP_overflow_x]
+    let oy = w.st[SP_overflow_y]
+    if ox != oy {
+        let sx = ox == V_visible or ox == V_clip
+        let sy = oy == V_visible or oy == V_clip
+        if sx and not sy { w.st[SP_overflow_x] = if ox == V_visible { V_auto } else { V_hidden } }
+        if sy and not sx { w.st[SP_overflow_y] = if oy == V_visible { V_auto } else { V_hidden } }
+    }
+    if w.st[SP_text_align] == V_match_parent {
+        let t = y[par + SP_text_align]
+        let rtl = y[par + SP_direction] == V_rtl
+        w.st[SP_text_align] = if t == V_start { if rtl { V_right } else { V_left } } elif t == V_end { if rtl { V_left } else { V_right } } else { t }
+    }
+    if w.st[SP_justify_items] == V_legacy { w.st[SP_justify_items] = V_normal }
+    if (w.cx[CX_FLAGS] & 1) != 0 { w.st[SP_flags] = w.st[SP_flags] | 4 }
+    return ci_make(y, y[root + R_DEFCUSTOM], w.st)
+}
+fn ce_metrics(h: [i64], y: [i64], cx: [i64], st: [i64]) {
+    let v = y[cs_root(y) + R_METRICS]
+    if cv_len(y, v) == 0 { return }
+    let f = st[SP_font_family]
+    if f == 0 { return }
+    let name = js_atom(h, y[f + 2])
+    let mut i = 0
+    while i + 2 < cv_len(y, v) {
+        if cv_at(y, v, i) == name { cx[CX_EX] = cv_at(y, v, i + 1)  cx[CX_CH] = cv_at(y, v, i + 2)  return }
+        i = i + 3
+    }
+}
+fn ce_contsize(h: [i64], y: [i64], cx: [i64], e: i64, pe: i64) {
+    if e == 0 { return }
+    let mut u = if pe == 0 { dm_parent(h, e) } else { e }
+    let mut n = 0
+    while u != 0 and dm_iselement(h, u) and n < 200 {
+        let s = h[u + DN_STYLE] >> 3
+        if s != 0 and y[s + SP_container_type] != V_normal {
+            let r = ce_rec(h, y, u)
+            if r != 0 and y[r + ER_HAVE] != 0 {
+                cx[CX_CQW] = y[r + ER_CW]
+                if y[s + SP_container_type] == V_size { cx[CX_CQH] = y[r + ER_CH] }
+                return
+            }
+        }
+        u = dm_parent(h, u)
+        n = n + 1
+    }
+}
+
+// --- one element -------------------------------------------------------------
+fn ce_inline(h: [i64], y: [i64], w: Cw, e: i64) -> i64 {
+    let v = dm_attr(h, e, h[K_style])
+    let rec = ce_rec(h, y, e)
+    if v == 0 {
+        if rec != 0 and y[rec + ER_INLINE] != 0 { cs_declfree(y, y[rec + ER_INLINE])  y[rec + ER_INLINE] = 0  y[rec + ER_IHASH] = 0 }
+        return 0
+    }
+    if js_len(h, v) == 0 or js_len(h, v) > 200000 { return 0 }
+    let f = js_flat(h, v)
+    let key = js_hash(h, f) * 1048576 + js_len(h, v)
+    let r = ce_record(h, y, e)
+    if y[r + ER_IHASH] == key { return y[r + ER_INLINE] }
+    cs_declfree(y, y[r + ER_INLINE])
+    let block = cs_parse_inline(h, y, v)
+    y[r + ER_INLINE] = block
+    y[r + ER_IHASH] = key
+    return block
+}
+fn cs_declfree(y: [i64], d: i64) {
+    if d == 0 { return }
+    let mut i = 0
+    while i < y[d] { cs_free(y, y[d + 1 + i * 4 + 2])  i = i + 1 }
+    cs_free(y, d)
+}
+fn cs_parse_inline(h: [i64], y: [i64], v: i64) -> i64 {
+    let t: [i64] = []
+    ct_text(h, v, t)
+    let st: [i64] = []
+    let cx: [i64] = []
+    cr_scratch(y, st, cx)
+    cx[CX_FLAGS] = if y[y[cs_root(y) + R_ENV] + EV_QUIRKS] != 0 { 256 } else { 0 }
+    let dl: [i64] = []
+    let mut p = 0
+    let z = len(t)
+    while p < z {
+        let mut e = p
+        while e < z and (t[e] & 255) != CSK_SEMI { e = ct_next(t, e, z) }
+        cr_decl(h, y, st, cx, t, p, e, dl)
+        p = e + 3
+    }
+    return cr_declblock(y, dl)
+}
+fn ce_addblock(y: [i64], m: [i64], level: i64, order: i64, block: i64, ix: i64, pe: i64) {
+    if block == 0 { return }
+    push(m, level * 16777216)
+    push(m, order)
+    push(m, block)
+    push(m, pe)
+    let mut i = 0
+    while i < y[block] {
+        if (y[block + 2 + i * 4] & DF_IMPORTANT) != 0 {
+            push(m, ce_important(y, level, ix) * 16777216)
+            push(m, order)
+            push(m, 0 - block)
+            push(m, pe)
+            return
+        }
+        i = i + 1
+    }
+}
+// The style of element e under parent style ps, and its pseudo elements'.
+fn ce_element(h: [i64], y: [i64], w: Cw, e: i64, ps: i64, store: bool) -> i64 {
+    let root = cs_root(y)
+    let ix = y[root + R_INDEX]
+    let env = y[root + R_ENV]
+    let d = dm_doc(h, e)
+    let quirks = d != 0 and (h[d + DN_MODE] >> 3) == 1
+    y[env + EV_QUIRKS] = if quirks { 1 } else { 0 }
+    ce_collect(h, y, w, e)
+    let inline = ce_inline(h, y, w, e)
+    let hints = cs_hints(h, y, e)
+    let layers = y[ix + IX_LAYERS]
+    // a keyframe's declarations, when the style of a frame is wanted
+    let frame = w.ids[2]
+    if hints != 0 or inline != 0 or frame != 0 {
+        ce_addblock(y, w.mm, 2, 0, hints, ix, 0)
+        ce_addblock(y, w.mm, 11 + layers, 2000000000, inline, ix, 0)
+        ce_addblock(y, w.mm, 12 + layers, 2000000001, frame, ix, 0)
+        ce_sort(w.mm)
+    }
+    // the same declarations under the same parent give the same style
+    let isroot = ps == 0
+    let mut key = cm_mix(cm_mix(2166136261, ps), if quirks { 3 } else { 5 })
+    let mut i = 0
+    while i < len(w.mm) {
+        key = cm_mix(cm_mix(cm_mix(key, w.mm[i + 2]), w.mm[i]), 7)
+        i = i + 4
+    }
+    let cacheable = inline == 0 and frame == 0 and len(w.pm) == 0 and not isroot
+    let mut s = 0
+    if cacheable and contains(w.cache, key) { s = w.cache[key] }
+    if s == 0 {
+        s = ce_compute(h, y, w, e, ps, 0, quirks)
+        if cacheable and (y[s + SP_flags] & 4) == 0 and y[y[root + R_ENV] + EV_SIZE - 1] == 0 { w.cache[key] = s }
+    }
+    if isroot { y[root + R_ROOTFONT] = y[s + SP_font_size] >> 4 }
+    if store { ce_pseudos(h, y, w, e, s, quirks) }
+    return s
+}
+fn ce_pseudos(h: [i64], y: [i64], w: Cw, e: i64, s: i64, quirks: bool) {
+    let rec0 = ce_rec(h, y, e)
+    if rec0 != 0 { let mut k = 0  while k < 13 { y[rec0 + ER_PSEUDO + k] = 0  k = k + 1 } }
+    if len(w.pm) == 0 { return }
+    ce_sort(w.pm)
+    let all: [i64] = []
+    let mut i = 0
+    while i < len(w.pm) { push(all, w.pm[i])  i = i + 1 }
+    let mut pe = 1
+    while pe <= 12 {
+        while len(w.mm) > 0 { pop(w.mm) }
+        i = 0
+        while i < len(all) {
+            if all[i + 3] == pe { push(w.mm, all[i])  push(w.mm, all[i + 1])  push(w.mm, all[i + 2])  push(w.mm, pe) }
+            i = i + 4
+        }
+        if len(w.mm) > 0 {
+            let q = ce_compute(h, y, w, e, s, pe, quirks)
+            let empty = (pe == PE_BEFORE or pe == PE_AFTER) and (y[q + SP_content] == 0 or y[y[q + SP_content]] == 0 or y[q + SP_display] == V_none)
+            if not empty {
+                let rec = ce_record(h, y, e)
+                y[rec + ER_PSEUDO + pe] = q
+            }
+        }
+        pe = pe + 1
+    }
+}
+
+// what of the sheets' watched compounds the element matches
+fn ce_sig(h: [i64], y: [i64], e: i64, group: i64) -> i64 {
+    let ix = y[cs_root(y) + R_INDEX]
+    let base = ix + IX_WATCH + group * 4
+    let mut sig = 0
+    if h[e + DN_ID] != 0 { sig = ce_sigchain(h, y, e, ch_get(y, y[base], h[e + DN_ID]), sig) }
+    let l = h[e + DN_CLASS] >> 3
+    if l != 0 {
+        let end = l + 2 + (h[l + 1] >> 3)
+        let mut i = l + 2
+        while i < end { sig = ce_sigchain(h, y, e, ch_get(y, y[base + 1], h[i]), sig)  i = i + 1 }
+    }
+    sig = ce_sigchain(h, y, e, ch_get(y, y[base + 2], h[e + DN_NAME]), sig)
+    sig = ce_sigchain(h, y, e, y[base + 3], sig)
+    return sig
+}
+fn ce_sigchain(h: [i64], y: [i64], e: i64, head: i64, sig: i64) -> i64 {
+    let mut en = head
+    let mut s = sig
+    while en != 0 {
+        if sm_compound(h, y, e, y[en + EN_SEL], 0) { s = wrapping_add(s, cm_mix(1469598103, y[en + EN_SEL])) }
+        en = y[en + EN_NEXT]
+    }
+    return s
+}
+fn ce_kidhash(h: [i64], e: i64) -> i64 {
+    let mut x = 77
+    let mut c = dm_first(h, e)
+    while c != 0 {
+        if dm_iselement(h, c) { x = cm_mix(x, c) }
+        elif dm_istext(h, c) and js_len(h, h[c + DN_DATA]) > 0 { x = cm_mix(x, 1) }
+        c = dm_next(h, c)
+    }
+    return x
+}

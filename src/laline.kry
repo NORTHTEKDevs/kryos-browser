@@ -1,0 +1,985 @@
+// Lines: filling them, placing what is on them (vertical-align, alignment,
+// direction) and writing the line and piece records.
+use lablock
+use latable
+use lagrid
+use laflex
+use latab
+use style
+use dom
+use js
+use jsk
+use font
+use shape
+use cshost
+use la
+use lagen
+use labidi
+use latext
+
+// per inline box on a line: box, parent state, above and below the baseline,
+// shift from the root baseline (down), group, content, left, right, edges, dx, dy
+let ST_N = 13
+let ST_BOX = 0
+let ST_UP = 1
+let ST_A = 2
+let ST_D = 3
+let ST_SHIFT = 4
+let ST_GROUP = 5
+let ST_HAS = 6
+let ST_MINX = 7
+let ST_MAXX = 8
+let ST_OPEN = 9
+let ST_CLOSE = 10
+let ST_DX = 11
+let ST_DY = 12
+
+fn la_lineheight(y: [i64], x: [La], fs: Fonts, h: [i64], s: i64) -> i64 {
+    let font = la_font(h, y, x, fs, s)
+    let size = la_fontsize(y, s)
+    let v = y[s + SP_line_height]
+    if (v & 15) == LK_NUM { return max(0, la_cap(size * (v >> 4) / 1000)) }
+    if (v & 15) == LK_PX { return max(0, v >> 4) }
+    return la_metric(x, fs, font, size, 0) + la_metric(x, fs, font, size, 1) + la_metric(x, fs, font, size, 2)
+}
+// Above and below the baseline for text of this style in this font.
+fn la_halves(y: [i64], x: [La], fs: Fonts, s: i64, font: i64, out: [i64]) {
+    let size = la_fontsize(y, s)
+    let asc = la_metric(x, fs, font, size, 0)
+    let desc = la_metric(x, fs, font, size, 1)
+    let v = y[s + SP_line_height]
+    let lh = if (v & 15) == LK_NUM { max(0, la_cap(size * (v >> 4) / 1000)) } elif (v & 15) == LK_PX { max(0, v >> 4) } else { asc + desc + la_metric(x, fs, font, size, 2) }
+    let a = asc + la_floorpx((lh - asc - desc) / 2)
+    out[0] = a
+    out[1] = lh - a
+}
+
+fn la_state(st: [i64], box: i64, up: i64, a: i64, d: i64, shift: i64, group: i64) -> i64 {
+    push(st, box)
+    push(st, up)
+    push(st, a)
+    push(st, d)
+    push(st, shift)
+    push(st, group)
+    push(st, 0)
+    push(st, 1099511627776)
+    push(st, -1099511627776)
+    push(st, 0)
+    push(st, 0)
+    push(st, 0)
+    push(st, 0)
+    return len(st) / ST_N - 1
+}
+
+// How far below the parent's baseline a box of this style, a above and d below
+// its own baseline, sits. LA_NONE: top, LA_NONE + 1: bottom.
+fn la_valign(y: [i64], x: [La], fs: Fonts, h: [i64], s: i64, ps: i64, a: i64, d: i64) -> i64 {
+    let v = y[s + SP_vertical_align]
+    if (v & 15) == LK_WORD {
+        let w = v >> 4
+        if w == V_top { return LA_NONE }
+        if w == V_bottom { return LA_NONE + 1 }
+        let pfont = la_font(h, y, x, fs, ps)
+        let psize = la_fontsize(y, ps)
+        if w == V_sub { return psize / 5 + 64 }
+        if w == V_super { return 0 - (psize / 3 + 64) }
+        if w == V_text_top { return a - la_metric(x, fs, pfont, psize, 0) }
+        if w == V_text_bottom { return la_metric(x, fs, pfont, psize, 1) - d }
+        if w == V_middle { return (a - d) / 2 - la_metric(x, fs, pfont, psize, 3) / 2 }
+        return 0
+    }
+    if (v & 15) == LK_PX { return 0 - (v >> 4) }
+    if (v & 15) == LK_PCT or (v & 15) == LK_CALC { return 0 - la_len(y, v, la_lineheight(y, x, fs, h, s), 0) }
+    return 0
+}
+
+fn la_open_state(h: [i64], y: [i64], b: [i64], x: [La], fs: Fonts, st: [i64], box: i64, up: i64) -> i64 {
+    let s = b[box + BX_STYLE]
+    let ps = b[st[up * ST_N] + BX_STYLE]
+    let out: [i64] = [0, 0]
+    la_halves(y, x, fs, s, la_font(h, y, x, fs, s), out)
+    let mut shift = la_valign(y, x, fs, h, s, ps, out[0], out[1])
+    let mut group = st[up * ST_N + ST_GROUP]
+    let me = len(st) / ST_N
+    if shift == LA_NONE or shift == LA_NONE + 1 {
+        group = me * 2 + (shift - LA_NONE)
+        shift = 0
+    } else { shift = st[up * ST_N + ST_SHIFT] + shift }
+    let n = la_state(st, box, up, out[0], out[1], shift, group)
+    st[n * ST_N + ST_DX] = st[up * ST_N + ST_DX]
+    st[n * ST_N + ST_DY] = st[up * ST_N + ST_DY]
+    if y[s + SP_position] == V_relative {
+        la_relative(y, b, box, 0, -1)
+        b[box + BX_X] = 0
+        b[box + BX_Y] = 0
+        st[n * ST_N + ST_DX] = st[n * ST_N + ST_DX] + b[box + BX_DX]
+        st[n * ST_N + ST_DY] = st[n * ST_N + ST_DY] + b[box + BX_DY]
+    }
+    return n
+}
+
+// The baseline of an inline-level box below its margin box's top.
+// Is the element a block unless its style says otherwise?
+fn la_blocktag(h: [i64], node: i64) -> bool {
+    if node == 0 or not dm_iselement(h, node) { return false }
+    let name = js_str(h, h[node + DN_NAME])
+    return contains(" address article aside blockquote details dialog div dl dd dt fieldset figure footer form h1 h2 h3 h4 h5 h6 header hr li main menu nav ol p pre section table ul ", " " + name + " ")
+}
+fn la_atom_base(y: [i64], b: [i64], box: i64) -> i64 {
+    let mh = b[box + BX_H] + b[box + BX_MT] + b[box + BX_MB]
+    let k = b[box + BX_KIND]
+    // a check box stands on the baseline with its border box, not its margin
+    if k == BK_REPLACED { return if (b[box + BX_FLAGS] & BF_BUTTON) != 0 { b[box + BX_MT] + b[box + BX_H] } else { mh } }
+    let mut base = if k == BK_BLOCK { b[box + BX_LASTBASE] } else { b[box + BX_BASE] }
+    if (b[box + BX_FLAGS] & BF_CLIP) != 0 and (b[box + BX_FLAGS] & BF_BUTTON) == 0 and k == BK_BLOCK { return mh }
+    if base == LA_NONE { return mh }
+    return b[box + BX_MT] + base
+}
+
+fn la_record_text(y: [i64], b: [i64], x: [La], fs: Fonts, f: [Ifc], tbox: i64, box: i64) -> i64 {
+    let r = la_alloc(b, BK_TEXT_PIECE)
+    let s = b[tbox + BX_STYLE]
+    b[r + BX_NODE] = b[tbox + BX_NODE]
+    b[r + BX_STYLE] = s
+    b[r + BX_PARENT] = tbox
+    b[r + BX_REL] = box
+    return r
+}
+
+// Glyphs of a piece go behind the record, x from the record's left.
+fn la_glyphs(y: [i64], b: [i64], x: [La], fs: Fonts, f: [Ifc], p: i64, s: i64, at16: i64, stretch: i64) {
+    let a = f[0].pieces[p * PC_N + 2]
+    let z = f[0].pieces[p * PC_N + 3]
+    let font = f[0].pieces[p * PC_N + 6]
+    let level = f[0].pieces[p * PC_N + 7]
+    let cf = f[0].cf[a]
+    if (cf & (CF_TAB | CF_FORCED | CF_ATOM)) != 0 { return }
+    let size = la_fontsize(y, s)
+    let ls = la_spacing(y, s, y[s + SP_letter_spacing])
+    let first = f[0].cp[a]
+    let mut pen = at16
+    if first == 32 or first == 160 {
+        let sh = la_shape(x, fs, font, size, 0, [32], 0, 1)
+        let adv = x[0].wpool[sh + 1] + (ls + la_spacing(y, s, y[s + SP_word_spacing])) * 1024 + stretch
+        let g = x[0].wpool[sh + 2]
+        let kern = la_spacekern(y, x, fs, f, s, font, level, a, z)
+        let mut i = a
+        while i < z {
+            push(b, g + font * 65536)
+            push(b, pen / 1024)
+            push(b, 0)
+            push(b, f[0].dom[i])
+            pen = pen + adv
+            i = i + 1
+        }
+        return
+    }
+    let c: [i64] = []
+    let where: [i64] = []
+    let mut i = a
+    while i < z {
+        let d = f[0].cp[i]
+        if d != 173 and d != 8203 and d != 8288 and d != 10 { push(c, d)  push(where, i) }
+        i = i + 1
+    }
+    let n = len(c)
+    if n == 0 { return }
+    let sh = la_shape(x, fs, font, size, la_shapekind(y, s, level), c, 0, n)
+    let ng = x[0].wpool[sh]
+    let mut g = 0
+    while g < ng {
+        let e = sh + 2 + g * 5
+        let cl = max(0, min(n - 1, x[0].wpool[e + 2]))
+        push(b, x[0].wpool[e] + font * 65536)
+        push(b, (pen + x[0].wpool[e + 3]) / 1024)
+        push(b, x[0].wpool[e + 4] / 1024)
+        push(b, f[0].dom[where[cl]])
+        pen = pen + x[0].wpool[e + 1] + ls * 1024
+        g = g + 1
+    }
+}
+
+// Builds one line of pieces [a, z). Returns its height. `stack` holds the inline
+// boxes that are open where the line starts, and is left as they are at its end.
+fn la_line(h: [i64], y: [i64], b: [i64], x: [La], fs: Fonts, f: [Ifc], box: i64, a: i64, z: i64, stack: [i64], lx: i64, ty: i64, avail: i64, indent: i64, last: bool, chain: [i64], hyphen: bool, clip_ellipsis: bool) -> i64 {
+    let s = b[box + BX_STYLE]
+    let quirks = x[0].v[LV_MODE] != 0
+    let rtl = y[s + SP_direction] == V_rtl
+    let st: [i64] = []
+    let out: [i64] = [0, 0]
+    let pfont = la_font(h, y, x, fs, s)
+    la_halves(y, x, fs, s, pfont, out)
+    la_state(st, box, -1, out[0], out[1], 0, 0)
+    let mut cur = 0
+    let mut i = 0
+    while i < len(stack) {
+        cur = la_open_state(h, y, b, x, fs, st, stack[i], cur)
+        i = i + 1
+    }
+    // collapsible spaces at the ends of the line disappear
+    let mut from_solid = a
+    while from_solid < z {
+        let k = f[0].pieces[from_solid * PC_N]
+        let fl = f[0].pieces[from_solid * PC_N + 5]
+        if k == IT_TEXT and (fl & PF_SPACE) == 0 or k == IT_ATOM or k == IT_BR { break }
+        from_solid = from_solid + 1
+    }
+    let mut to_solid = z
+    while to_solid > from_solid {
+        let k = f[0].pieces[(to_solid - 1) * PC_N]
+        let fl = f[0].pieces[(to_solid - 1) * PC_N + 5]
+        if k == IT_TEXT and (fl & (PF_SPACE | PF_KEPT)) == 0 or k == IT_ATOM { break }
+        to_solid = to_solid - 1
+    }
+    let ids: [i64] = []       // pieces on the line, in order
+    let ws: [i64] = []        // their widths
+    let ps: [i64] = []        // their states
+    let lv: [i64] = []
+    let mut used = 0
+    let mut hang = 0
+    let mut solid = false
+    let mut forced = false
+    let mut p = a
+    while p < z {
+        let kind = f[0].pieces[p * PC_N]
+        let item = f[0].pieces[p * PC_N + 1]
+        let ib = f[0].items[item * IT_N + 1]
+        let fl = f[0].pieces[p * PC_N + 5]
+        let mut w = f[0].pieces[p * PC_N + 4]
+        let level = f[0].pieces[p * PC_N + 7]
+        if kind == IT_OPEN {
+            cur = la_open_state(h, y, b, x, fs, st, ib, cur)
+            st[cur * ST_N + ST_OPEN] = 1
+            push(stack, ib)
+            if w != 0 { solid = true  st[cur * ST_N + ST_HAS] = 1 }
+        } elif kind == IT_CLOSE {
+            st[cur * ST_N + ST_CLOSE] = 1
+            if w != 0 { solid = true  st[cur * ST_N + ST_HAS] = 1 }
+        } elif kind == IT_TEXT or kind == IT_BR {
+            let c = f[0].cp[f[0].pieces[p * PC_N + 2]]
+            if (fl & PF_SPACE) != 0 and (p < from_solid or p >= to_solid) { w = 0 }
+            elif (fl & PF_TAB) != 0 { w = la_tab(y, x, fs, f[0].pieces[p * PC_N + 6], b[ib + BX_STYLE], used) }
+            if kind == IT_BR { forced = true  solid = true }
+            elif (fl & PF_KEPT) != 0 and p >= to_solid and y[b[ib + BX_STYLE] + SP_white_space_collapse] != V_break_spaces { hang = hang + w  solid = true }
+            elif (fl & PF_SPACE) == 0 { if not (c == 8203 or c == 8288) { solid = true  st[cur * ST_N + ST_HAS] = 1 } }
+            if (fl & PF_KEPT) != 0 { st[cur * ST_N + ST_HAS] = 1 }
+        } elif kind == IT_ATOM {
+            solid = true
+            // quirks: a picture alone does not call for the line's own height
+            if not quirks { st[cur * ST_N + ST_HAS] = 1 }
+            w = (b[ib + BX_W] + b[ib + BX_ML] + b[ib + BX_MR]) * 1024
+        }
+        push(ids, p)
+        push(ws, w)
+        push(ps, cur)
+        push(lv, level)
+        used = used + w
+        if kind == IT_CLOSE and cur > 0 {
+            cur = st[cur * ST_N + ST_UP]
+            if len(stack) > 0 { pop(stack) }
+        }
+        p = p + 1
+    }
+    let n = len(ids)
+    if not solid {
+        // only floats, positioned boxes or nothing: no line
+        i = 0
+        while i < n {
+            if f[0].pieces[ids[i] * PC_N] == IT_OOF {
+                let ib = f[0].items[f[0].pieces[ids[i] * PC_N + 1] * IT_N + 1]
+                b[ib + BX_REL] = box
+                la_wait(x, ib, box, lx, ty, 0, 0)
+            }
+            i = i + 1
+        }
+        return 0
+    }
+    let mut hw = 0
+    if hyphen and n > 0 {
+        let q = ids[n - 1]
+        if f[0].pieces[q * PC_N] == IT_TEXT {
+            let ib = f[0].items[f[0].pieces[q * PC_N + 1] * IT_N + 1]
+            hw = la_hyphen(y, x, fs, f[0].pieces[q * PC_N + 6], b[ib + BX_STYLE])
+            used = used + hw
+        }
+    }
+    // alignment
+    let mut align = y[s + SP_text_align]
+    if last or forced {
+        let al = y[s + SP_text_align_last]
+        if al != V_auto and al != 0 { align = al }
+        elif align == V_justify { align = V_start }
+    }
+    let free = avail - indent - (used - hang + 1023) / 1024
+    let mut spaces = 0
+    let mut stretch = 0
+    if align == V_justify and free > 0 {
+        i = 0
+        while i < n {
+            let q = ids[i]
+            if f[0].pieces[q * PC_N] == IT_TEXT and q >= from_solid and q < to_solid {
+                if (f[0].pieces[q * PC_N + 5] & (PF_SPACE | PF_KEPT)) != 0 { spaces = spaces + f[0].pieces[q * PC_N + 3] - f[0].pieces[q * PC_N + 2] }
+                elif q + 1 < to_solid and f[0].cp[f[0].pieces[q * PC_N + 2]] >= 11904 { spaces = spaces + 1 }
+            }
+            i = i + 1
+        }
+        if spaces > 0 { stretch = free * 1024 / spaces }
+    }
+    let mut shift = 0
+    if align == V_center or align == V_webkit_center { shift = if free > 0 { free / 2 } else { if rtl { free } else { 0 } } }
+    elif align == V_right or align == V_webkit_right or align == V_end and not rtl or align == V_start and rtl or align == 0 and rtl { shift = if free > 0 or rtl { free } else { 0 } }
+    elif align == V_justify and rtl and spaces == 0 { shift = free }
+    elif align == V_left or align == V_webkit_left { shift = 0 }
+    elif align == V_end and rtl { shift = 0 }
+    // visual order
+    let order: [i64] = []
+    let mut mixed = rtl
+    i = 0
+    while i < n { if lv[i] != 0 { mixed = true }  i = i + 1 }
+    if mixed and len(f[0].lv) > 0 {
+        // spaces at the end go to the paragraph's side
+        i = n - 1
+        while i >= 0 and (ids[i] >= to_solid or f[0].pieces[ids[i] * PC_N] != IT_TEXT and f[0].pieces[ids[i] * PC_N] != IT_ATOM) {
+            if f[0].pieces[ids[i] * PC_N] == IT_TEXT { lv[i] = if rtl { 1 } else { 0 } }
+            i = i - 1
+        }
+        la_bidi_order(lv, order)
+    } else {
+        i = 0
+        while i < n { push(order, i)  i = i + 1 }
+    }
+    // across
+    let xs: [i64] = []
+    i = 0
+    while i < n { push(xs, 0)  i = i + 1 }
+    let mut at = (lx + shift + (if rtl { 0 } else { indent })) * 1024
+    i = 0
+    while i < n {
+        let k = order[i]
+        let q = ids[k]
+        xs[k] = at
+        let mut w = ws[k]
+        if stretch != 0 and f[0].pieces[q * PC_N] == IT_TEXT and q >= from_solid and q < to_solid {
+            if (f[0].pieces[q * PC_N + 5] & (PF_SPACE | PF_KEPT)) != 0 { w = w + stretch * (f[0].pieces[q * PC_N + 3] - f[0].pieces[q * PC_N + 2]) }
+            elif q + 1 < to_solid and f[0].cp[f[0].pieces[q * PC_N + 2]] >= 11904 { w = w + stretch }
+            ws[k] = w
+        }
+        at = at + w
+        i = i + 1
+    }
+    // the edges of every inline box
+    i = 0
+    while i < n {
+        let q = ids[i]
+        let kind = f[0].pieces[q * PC_N]
+        if kind != IT_OOF and kind != IT_FLOAT {
+            let mut l = xs[i]
+            let mut r = xs[i] + ws[i]
+            let mut c = ps[i]
+            if (kind == IT_OPEN or kind == IT_CLOSE) and c > 0 {
+                let ib = st[c * ST_N]
+                let srtl = y[b[ib + BX_STYLE] + SP_direction] == V_rtl
+                let has = (b[ib + BX_FLAGS] & (if kind == IT_OPEN { BF_OPEN } else { BF_CLOSE })) != 0
+                let mut il = l
+                let mut ir = r
+                if has { if (kind == IT_OPEN) != srtl { il = l + b[ib + BX_ML] * 1024 } else { ir = r - b[ib + BX_MR] * 1024 } }
+                st[c * ST_N + ST_MINX] = min(st[c * ST_N + ST_MINX], il)
+                st[c * ST_N + ST_MAXX] = max(st[c * ST_N + ST_MAXX], ir)
+                c = st[c * ST_N + ST_UP]
+            }
+            while c > 0 {
+                st[c * ST_N + ST_MINX] = min(st[c * ST_N + ST_MINX], l)
+                st[c * ST_N + ST_MAXX] = max(st[c * ST_N + ST_MAXX], r)
+                c = st[c * ST_N + ST_UP]
+            }
+        }
+        i = i + 1
+    }
+    // up and down: every box and atom widens its group
+    let ns = len(st) / ST_N
+    let groups: [i64] = []      // group, top, bottom
+    let asa: [i64] = []         // per piece: above, below, shift, group for atoms
+    i = 0
+    while i < ns {
+        let c = i * ST_N
+        let ib = st[c]
+        let mut counts = true
+        if quirks {
+            counts = st[c + ST_HAS] == 1
+            if i > 0 and not counts { let bs = b[ib + BX_STYLE]  counts = la_border(y, bs, 0) + la_border(y, bs, 2) > 0 }
+        }
+        if counts { la_group(groups, st[c + ST_GROUP], st[c + ST_SHIFT] - st[c + ST_A], st[c + ST_SHIFT] + st[c + ST_D]) }
+        i = i + 1
+    }
+    i = 0
+    while i < n {
+        let q = ids[i]
+        let kind = f[0].pieces[q * PC_N]
+        let c = ps[i] * ST_N
+        let ib = f[0].items[f[0].pieces[q * PC_N + 1] * IT_N + 1]
+        if kind == IT_ATOM {
+            let above = la_atom_base(y, b, ib)
+            let below = b[ib + BX_H] + b[ib + BX_MT] + b[ib + BX_MB] - above
+            let is = b[ib + BX_STYLE]
+            let mut sh = la_valign(y, x, fs, h, is, b[st[c] + BX_STYLE], above, below)
+            let mut group = st[c + ST_GROUP]
+            if sh == LA_NONE or sh == LA_NONE + 1 { group = (ns + i) * 2 + (sh - LA_NONE)  sh = 0 } else { sh = sh + st[c + ST_SHIFT] }
+            push(asa, i)
+            push(asa, above)
+            push(asa, sh)
+            push(asa, group)
+            la_group(groups, group, sh - above, sh + below)
+        } elif kind == IT_TEXT and (y[b[ib + BX_STYLE] + SP_line_height] & 15) == LK_NORMAL {
+            let font = f[0].pieces[q * PC_N + 6]
+            let bs = b[ib + BX_STYLE]
+            if font != la_font(h, y, x, fs, bs) {
+                la_halves(y, x, fs, bs, font, out)
+                la_group(groups, st[c + ST_GROUP], st[c + ST_SHIFT] - out[0], st[c + ST_SHIFT] + out[1])
+            }
+        }
+        i = i + 1
+    }
+    let mut top = 0
+    let mut bottom = 0
+    let mut g = 0
+    while g < len(groups) { if groups[g] == 0 { top = groups[g + 1]  bottom = groups[g + 2] }  g = g + 3 }
+    g = 0
+    while g < len(groups) {
+        if groups[g] != 0 {
+            let tall = groups[g + 2] - groups[g + 1]
+            if tall > bottom - top { if groups[g] % 2 == 0 { bottom = top + tall } else { top = bottom - tall } }
+        }
+        g = g + 3
+    }
+    let lh = bottom - top
+    let base = ty - top
+    // the records
+    let line = la_alloc(b, BK_LINE)
+    b[line + BX_PARENT] = box
+    b[line + BX_REL] = box
+    b[line + BX_X] = lx
+    b[line + BX_Y] = ty
+    b[line + BX_W] = avail
+    b[line + BX_H] = lh
+    b[line + BX_BASE] = base - ty
+    if chain[0] == 0 { b[box + BX_LINES] = line } else { b[chain[0] + BX_NEXT] = line }
+    chain[0] = line
+    let mut prev = 0
+    // inline boxes, outer ones first
+    i = 1
+    while i < ns {
+        let c = i * ST_N
+        let ib = st[c]
+        let bs = b[ib + BX_STYLE]
+        if st[c + ST_MAXX] >= st[c + ST_MINX] {
+            let font = la_font(h, y, x, fs, bs)
+            let size = la_fontsize(y, bs)
+            let asc = la_metric(x, fs, font, size, 0)
+            let desc = la_metric(x, fs, font, size, 1)
+            let r = la_alloc(b, BK_INLINE_PIECE)
+            b[r + BX_NODE] = b[ib + BX_NODE]
+            b[r + BX_PART] = b[ib + BX_PART]
+            b[r + BX_STYLE] = bs
+            b[r + BX_PARENT] = ib
+            b[r + BX_REL] = box
+            let group = st[c + ST_GROUP]
+            let gb = la_groupbase(groups, group, base, ty, lh)
+            let left = (st[c + ST_MINX] + 0) / 1024
+            b[r + BX_X] = left + st[c + ST_DX]
+            b[r + BX_W] = (st[c + ST_MAXX] + 1023) / 1024 - left
+            b[r + BX_Y] = gb + st[c + ST_SHIFT] - asc - la_border(y, bs, 0) - b[ib + BX_PT] + st[c + ST_DY]
+            b[r + BX_H] = asc + desc + b[ib + BX_BT] + b[ib + BX_BB] + b[ib + BX_PT] + b[ib + BX_PB]
+            b[r + BX_BASE] = gb + st[c + ST_SHIFT] - b[r + BX_Y]
+            let mut flags = 0
+            if st[c + ST_OPEN] == 1 and (b[ib + BX_FLAGS] & BF_OPEN) != 0 { flags = flags | BF_OPEN }
+            if st[c + ST_CLOSE] == 1 and (b[ib + BX_FLAGS] & BF_CLOSE) != 0 { flags = flags | BF_CLOSE }
+            b[r + BX_FLAGS] = flags
+            if prev == 0 { b[line + BX_FIRST] = r } else { b[prev + BX_NEXT] = r }
+            prev = r
+        }
+        i = i + 1
+    }
+    // text and atoms in visual order
+    i = 0
+    let mut ai = 0
+    while i < n {
+        let k = order[i]
+        let q = ids[k]
+        let kind = f[0].pieces[q * PC_N]
+        let item = f[0].pieces[q * PC_N + 1]
+        let ib = f[0].items[item * IT_N + 1]
+        let c = ps[k] * ST_N
+        if kind == IT_TEXT or kind == IT_BR {
+            // the pieces of one text that stand side by side make one record
+            let mut j = i + 1
+            let mut total = ws[k]
+            while j < n and kind == IT_TEXT {
+                let k2 = order[j]
+                let q2 = ids[k2]
+                if f[0].pieces[q2 * PC_N] != IT_TEXT or f[0].pieces[q2 * PC_N + 1] != item or lv[k2] != lv[k] or ps[k2] != ps[k] { break }
+                total = total + ws[k2]
+                j = j + 1
+            }
+            let mut solid_text = total > 0 or kind == IT_BR
+            if solid_text {
+                let bs = b[ib + BX_STYLE]
+                let r = la_record_text(y, b, x, fs, f, ib, box)
+                let font = la_font(h, y, x, fs, bs)
+                let size = la_fontsize(y, bs)
+                let asc = la_metric(x, fs, font, size, 0)
+                let desc = la_metric(x, fs, font, size, 1)
+                let gb = la_groupbase(groups, st[c + ST_GROUP], base, ty, lh)
+                let left = xs[k] / 1024
+                b[r + BX_X] = left + st[c + ST_DX]
+                b[r + BX_W] = (total + 1023) / 1024
+                b[r + BX_Y] = gb + st[c + ST_SHIFT] - asc + st[c + ST_DY]
+                b[r + BX_H] = asc + desc
+                b[r + BX_BASE] = asc
+                b[r + BX_FONT] = font
+                b[r + BX_SIZE] = size
+                b[r + BX_LEVEL] = lv[k]
+                let mut lo = 1099511627776
+                let mut hi = 0
+                let gat = len(b)
+                b[r + BX_GLYPHS] = gat
+                push(b, 0)
+                let mut pen = xs[k] - left * 1024
+                // right to left runs are already in drawing order inside a piece
+                let mut m = i
+                while m < j {
+                    let k2 = order[m]
+                    let q2 = ids[k2]
+                    let pa = f[0].pieces[q2 * PC_N + 2]
+                    let pz = f[0].pieces[q2 * PC_N + 3]
+                    lo = min(lo, f[0].dom[pa])
+                    hi = max(hi, f[0].dom[pz - 1] + (if f[0].cp[pz - 1] > 65535 { 2 } else { 1 }))
+                    if ws[k2] > 0 { la_glyphs(y, b, x, fs, f, q2, bs, pen, if (f[0].pieces[q2 * PC_N + 5] & (PF_SPACE | PF_KEPT)) != 0 { stretch } else { 0 }) }
+                    pen = pen + ws[k2]
+                    m = m + 1
+                }
+                if hw != 0 and order[j - 1] == n - 1 {
+                    let hc: [i64] = [8208]
+                    if font_glyph(fs.list[font], 8208) == 0 { hc[0] = 45 }
+                    let sh = la_shape(x, fs, font, size, 0, hc, 0, 1)
+                    push(b, x[0].wpool[sh + 2] + font * 65536)
+                    push(b, pen / 1024)
+                    push(b, 0)
+                    push(b, hi - 1)
+                    b[r + BX_W] = (total + hw + 1023) / 1024
+                }
+                b[gat] = (len(b) - gat - 1) / 4
+                b[r + BX_FROM] = lo
+                b[r + BX_TO] = hi
+                if prev == 0 { b[line + BX_FIRST] = r } else { b[prev + BX_NEXT] = r }
+                prev = r
+            }
+            i = j
+            continue
+        }
+        if kind == IT_ATOM {
+            let mut m = 0
+            while m < len(asa) and asa[m] != k { m = m + 4 }
+            if m < len(asa) {
+                let gb = la_groupbase(groups, asa[m + 3], base, ty, lh)
+                b[ib + BX_REL] = box
+                b[ib + BX_X] = xs[k] / 1024 + b[ib + BX_ML] + st[c + ST_DX]
+                b[ib + BX_Y] = gb + asa[m + 2] - asa[m + 1] + b[ib + BX_MT] + st[c + ST_DY]
+                la_relative(y, b, ib, b[box + BX_W] - la_bpw(b, box), -1)
+                if b[box + BX_BASE] == LA_NONE { b[box + BX_BASE] = base }
+            }
+        } elif kind == IT_OOF {
+            b[ib + BX_REL] = box
+            // a block after words on a line would have started the next one
+            if xs[k] > xs[0] and la_blocktag(h, b[ib + BX_NODE]) { la_wait(x, ib, box, lx, ty + lh, if rtl { 2 } else { 0 }, 0) }
+            else { la_wait(x, ib, box, xs[k] / 1024, ty, if rtl { 2 } else { 0 }, 0) }
+        } elif kind == IT_WBR {
+            b[ib + BX_REL] = box
+            b[ib + BX_X] = xs[k] / 1024
+            b[ib + BX_Y] = base
+        }
+        i = i + 1
+    }
+    if clip_ellipsis and used / 1024 > avail { la_ellipsis(h, y, b, x, fs, box, line, lx + avail) }
+    if b[box + BX_BASE] == LA_NONE { b[box + BX_BASE] = base }
+    b[box + BX_LASTBASE] = base
+    return lh
+}
+fn la_group(groups: [i64], g: i64, top: i64, bottom: i64) {
+    let mut i = 0
+    while i < len(groups) {
+        if groups[i] == g { groups[i + 1] = min(groups[i + 1], top)  groups[i + 2] = max(groups[i + 2], bottom)  return }
+        i = i + 3
+    }
+    push(groups, g)
+    push(groups, top)
+    push(groups, bottom)
+}
+fn la_groupbase(groups: [i64], g: i64, base: i64, ty: i64, lh: i64) -> i64 {
+    if g == 0 { return base }
+    let mut i = 0
+    while i < len(groups) {
+        if groups[i] == g { if g % 2 == 0 { return ty - groups[i + 1] }  return ty + lh - groups[i + 2] }
+        i = i + 3
+    }
+    return base
+}
+
+// Cuts a line that runs past `edge` and puts "..." there.
+fn la_ellipsis(h: [i64], y: [i64], b: [i64], x: [La], fs: Fonts, box: i64, line: i64, edge: i64) {
+    let s = b[box + BX_STYLE]
+    let font = la_font(h, y, x, fs, s)
+    let size = la_fontsize(y, s)
+    let c: [i64] = [8230]
+    if font_glyph(fs.list[font], 8230) == 0 { c[0] = 46  push(c, 46)  push(c, 46) }
+    let sh = la_shape(x, fs, font, size, 0, c, 0, len(c))
+    let ew = (x[0].wpool[sh + 1] + 1023) / 1024
+    let ng = x[0].wpool[sh]
+    let limit = edge - ew
+    let mut r = b[line + BX_FIRST]
+    let mut last = 0
+    while r != 0 {
+        if b[r + BX_KIND] == BK_TEXT_PIECE and b[r + BX_X] < edge {
+            last = r
+            if b[r + BX_X] + b[r + BX_W] > limit {
+                // keep the glyphs that fit
+                let g = b[r + BX_GLYPHS]
+                let n = b[g]
+                let mut keep = 0
+                while keep < n {
+                    let next = if keep + 1 < n { b[g + 1 + (keep + 1) * 4 + 1] } else { b[r + BX_W] }
+                    if b[r + BX_X] + next > limit and not (keep == 0 and b[line + BX_FIRST] == r) { break }
+                    keep = keep + 1
+                }
+                let w = if keep >= n { b[r + BX_W] } else { b[g + 1 + keep * 4 + 1] }
+                b[g] = keep
+                b[r + BX_W] = w
+                if keep < n { b[r + BX_TO] = b[g + 1 + keep * 4 + 3] }
+                b[r + BX_NEXT] = 0
+                break
+            }
+        }
+        r = b[r + BX_NEXT]
+    }
+    if last == 0 { return }
+    let e = la_alloc(b, BK_TEXT_PIECE)
+    b[e + BX_STYLE] = s
+    b[e + BX_PARENT] = box
+    b[e + BX_REL] = box
+    b[e + BX_X] = b[last + BX_X] + b[last + BX_W]
+    b[e + BX_Y] = b[last + BX_Y]
+    b[e + BX_W] = ew
+    b[e + BX_H] = b[last + BX_H]
+    b[e + BX_BASE] = b[last + BX_BASE]
+    b[e + BX_FONT] = font
+    b[e + BX_SIZE] = size
+    let gat = len(b)
+    b[e + BX_GLYPHS] = gat
+    push(b, ng)
+    let mut pen = 0
+    let mut i = 0
+    while i < ng {
+        push(b, x[0].wpool[sh + 2 + i * 5] + font * 65536)
+        push(b, pen / 1024)
+        push(b, 0)
+        push(b, 0)
+        pen = pen + x[0].wpool[sh + 3 + i * 5]
+        i = i + 1
+    }
+    b[last + BX_NEXT] = e
+}
+
+// Splits piece p so that its first part is at most `room` wide. False: no cut.
+fn la_splitpiece(y: [i64], b: [i64], x: [La], fs: Fonts, f: [Ifc], p: i64, room: i64, atleast: bool) -> bool {
+    let at = p * PC_N
+    let a = f[0].pieces[at + 2]
+    let z = f[0].pieces[at + 3]
+    let font = f[0].pieces[at + 6]
+    let level = f[0].pieces[at + 7]
+    let ib = f[0].items[f[0].pieces[at + 1] * IT_N + 1]
+    let s = b[ib + BX_STYLE]
+    let mut cut = a
+    let mut w = 0
+    let mut q = a
+    while q < z {
+        // one cluster
+        let mut e = q + 1
+        while e < z {
+            let k = la_lbclass(f[0].cp[e])
+            if k != LB_CM and k != LB_ZWJ and f[0].cp[e - 1] != 8205 { break }
+            e = e + 1
+        }
+        let cw = la_measure(y, x, fs, f, s, font, level, q, e)
+        if w + cw > room and (cut > a or not atleast) { break }
+        w = w + cw
+        cut = e
+        q = e
+        if w > room { break }
+    }
+    if cut <= a or cut >= z { return false }
+    let whole = f[0].pieces[at + 4]
+    let first = la_measure(y, x, fs, f, s, font, level, a, cut)
+    let rest = if z - cut > 200 { whole - first } else { la_measure(y, x, fs, f, s, font, level, cut, z) }
+    let mut i = 0
+    while i < PC_N { push(f[0].pieces, 0)  i = i + 1 }
+    i = len(f[0].pieces) - 1
+    while i >= at + PC_N * 2 { f[0].pieces[i] = f[0].pieces[i - PC_N]  i = i - 1 }
+    i = 0
+    while i < PC_N { f[0].pieces[at + PC_N + i] = f[0].pieces[at + i]  i = i + 1 }
+    f[0].pieces[at + 3] = cut
+    f[0].pieces[at + 4] = first
+    f[0].pieces[at + PC_N + 2] = cut
+    f[0].pieces[at + PC_N + 4] = rest
+    f[0].pieces[at + PC_N + 5] = f[0].pieces[at + PC_N + 5] | PF_BREAK
+    return true
+}
+
+// How many lines the pieces make at this width; for balanced text.
+fn la_countlines(f: [Ifc], avail: i64) -> i64 {
+    let np = len(f[0].pieces) / PC_N
+    let mut used = 0
+    let mut lines = 1
+    let mut i = 0
+    while i < np {
+        let mut w = f[0].pieces[i * PC_N + 4]
+        let mut trail = if (f[0].pieces[i * PC_N + 5] & PF_SPACE) != 0 { w } else { 0 }
+        let mut j = i + 1
+        while j < np and (f[0].pieces[j * PC_N + 5] & PF_BREAK) == 0 {
+            w = w + f[0].pieces[j * PC_N + 4]
+            trail = if (f[0].pieces[j * PC_N + 5] & PF_SPACE) != 0 { trail + f[0].pieces[j * PC_N + 4] } elif f[0].pieces[j * PC_N] == IT_TEXT { 0 } else { trail }
+            j = j + 1
+        }
+        if used > 0 and (used + w - trail + 1023) / 1024 > avail + 1 { lines = lines + 1  used = 0 }
+        used = used + w
+        if f[0].pieces[(j - 1) * PC_N] == IT_BR and j < np { lines = lines + 1  used = 0 }
+        i = j
+    }
+    return lines
+}
+
+// Lays out the inline content of a block. Returns the height it takes.
+fn la_inlines(h: [i64], y: [i64], b: [i64], x: [La], fs: Fonts, box: i64, left: i64, top: i64, cw: i64, ch: i64, bx: i64, by: i64) -> i64 {
+    let s = b[box + BX_STYLE]
+    let f = la_prepare(h, y, b, x, fs, box, cw)
+    let mut np = len(f[0].pieces) / PC_N
+    // atoms are laid out before lines are filled
+    let mut i = 0
+    while i < np {
+        if f[0].pieces[i * PC_N] == IT_ATOM {
+            let ib = f[0].items[f[0].pieces[i * PC_N + 1] * IT_N + 1]
+            la_box(h, y, b, x, fs, ib, cw, ch, -1, -1, 1, 0, 0)
+            f[0].pieces[i * PC_N + 4] = (b[ib + BX_W] + b[ib + BX_ML] + b[ib + BX_MR]) * 1024
+        }
+        i = i + 1
+    }
+    let strut = la_lineheight(y, x, fs, h, s)
+    let ow = y[s + SP_overflow_x]
+    let ellipsis = y[s + SP_text_overflow] == V_ellipsis and ow != V_visible and ow != 0
+    let indent = la_len(y, y[s + SP_text_indent], cw, 0)
+    let chain: [i64] = [0]
+    let stack: [i64] = []
+    let band: [i64] = [0, 0, 0]
+    let later: [i64] = []
+    let mut ty = top
+    let mut first = true
+    let mut breakw = 1099511627776
+    if y[s + SP_text_wrap_style] == V_balance and np > 1 and len(x[0].floats) == x[0].v[LV_FBASE] {
+        let lines = la_countlines(f, cw)
+        if lines > 1 and lines <= 6 {
+            let mut lo = 0
+            let mut hi = cw
+            while lo < hi {
+                let mid = (lo + hi) / 2
+                if la_countlines(f, mid) <= lines { hi = mid } else { lo = mid + 1 }
+            }
+            breakw = lo
+        }
+    }
+    i = 0
+    let mut guard = 0
+    let mut clamped = -1
+    while i < np and guard < 3000000 {
+        guard = guard + 1
+        let floating = len(x[0].floats) > x[0].v[LV_FBASE]
+        let mut lx = left
+        let mut avail = cw
+        if floating {
+            la_band(x, by + ty, strut, bx + left, bx + left + cw, band)
+            lx = band[0] - bx
+            avail = max(0, band[1] - band[0])
+        }
+        let ind = if first { indent } else { 0 }
+        let mut used = ind * 1024
+        let mut j = i
+        let mut have = false
+        let mut down = false
+        let mut hyphen = false
+        while j < np {
+            guard = guard + 1
+            let mut k = j + 1
+            if f[0].pieces[j * PC_N] != IT_BR {
+                while k < np and (f[0].pieces[k * PC_N + 5] & PF_BREAK) == 0 {
+                    k = k + 1
+                    if f[0].pieces[(k - 1) * PC_N] == IT_BR { break }
+                }
+            }
+            let mut uw = 0
+            let mut trail = 0
+            let mut content = false
+            let mut q = j
+            while q < k {
+                let at = q * PC_N
+                let kind = f[0].pieces[at]
+                let fl = f[0].pieces[at + 5]
+                let mut w = f[0].pieces[at + 4]
+                if (fl & PF_TAB) != 0 {
+                    let ib = f[0].items[f[0].pieces[at + 1] * IT_N + 1]
+                    w = la_tab(y, x, fs, f[0].pieces[at + 6], b[ib + BX_STYLE], used + uw)
+                }
+                // spaces that start a line take nothing
+                if (fl & PF_SPACE) != 0 and not have and not content { w = 0 }
+                uw = uw + w
+                if (fl & (PF_SPACE | PF_KEPT)) != 0 {
+                    let ib = f[0].items[f[0].pieces[at + 1] * IT_N + 1]
+                    if y[b[ib + BX_STYLE] + SP_white_space_collapse] != V_break_spaces { trail = trail + w } else { trail = 0  content = true }
+                    if (fl & PF_KEPT) != 0 { content = true }
+                } elif kind == IT_TEXT or kind == IT_ATOM or kind == IT_BR { trail = 0  content = true }
+                elif (kind == IT_OPEN or kind == IT_CLOSE) and w != 0 { content = true }
+                q = q + 1
+            }
+            let mut hw = 0
+            if k < np and (f[0].pieces[(k - 1) * PC_N + 5] & PF_HYPHEN) != 0 {
+                let at = (k - 1) * PC_N
+                let ib = f[0].items[f[0].pieces[at + 1] * IT_N + 1]
+                hw = la_hyphen(y, x, fs, f[0].pieces[at + 6], b[ib + BX_STYLE])
+            }
+            let room = min(avail, breakw)
+            let need = (used + uw - trail + hw + 1023) / 1024
+            if need > room + 1 and have { break }
+            if need > room + 1 and content {
+                if len(x[0].floats) > x[0].v[LV_FBASE] and avail < cw and band[2] != 9223372036854775807 {
+                    ty = band[2] - by
+                    down = true
+                    break
+                }
+                // a word alone on its line may be cut where the style allows
+                q = j
+                let mut before = used
+                let mut cut = false
+                while q < k {
+                    let at = q * PC_N
+                    let w = f[0].pieces[at + 4]
+                    if f[0].pieces[at] == IT_TEXT and (f[0].pieces[at + 5] & (PF_SPACE | PF_KEPT)) == 0 and (before + w + 1023) / 1024 > room + 1 {
+                        let ib = f[0].items[f[0].pieces[at + 1] * IT_N + 1]
+                        let st = b[ib + BX_STYLE]
+                        if y[st + SP_text_wrap] != V_nowrap and (y[st + SP_overflow_wrap] == V_anywhere or y[st + SP_overflow_wrap] == V_break_word or y[st + SP_word_break] == V_break_word) {
+                            if la_splitpiece(y, b, x, fs, f, q, room * 1024 - before, q == j) {
+                                np = np + 1
+                                cut = true
+                            } elif q > j {
+                                f[0].pieces[at + 5] = f[0].pieces[at + 5] | PF_BREAK
+                                cut = true
+                            }
+                        }
+                        break
+                    }
+                    before = before + w
+                    q = q + 1
+                }
+                if cut { continue }
+            }
+            // floats met on the way go beside the line if they fit
+            q = j
+            let mut before_float = used
+            let mut placed = false
+            while q < k {
+                if f[0].pieces[q * PC_N] == IT_FLOAT {
+                    let ib = f[0].items[f[0].pieces[q * PC_N + 1] * IT_N + 1]
+                    la_edges(y, b, ib, cw)
+                    la_box(h, y, b, x, fs, ib, cw, ch, -1, -1, 1, 0, 0)
+                    let fwid = b[ib + BX_W] + b[ib + BX_ML] + b[ib + BX_MR]
+                    if len(later) == 0 and ((before_float + 1023) / 1024 + fwid <= avail + 1 or not have and before_float == 0) {
+                        f[0].pieces[q * PC_N] = IT_PLACED
+                        placed = true
+                        la_float(h, y, b, x, fs, ib, box, left, cw, ch, ty, bx, by)
+                        la_band(x, by + ty, strut, bx + left, bx + left + cw, band)
+                        lx = band[0] - bx
+                        avail = max(0, band[1] - band[0])
+                    } else { push(later, ib) }
+                } else { before_float = before_float + f[0].pieces[q * PC_N + 4] }
+                q = q + 1
+            }
+            // the words may no longer fit beside what was just put there
+            if placed and need > min(avail, breakw) + 1 {
+                while len(later) > 0 { pop(later) }
+                continue
+            }
+            used = used + uw
+            if content { have = true }
+            hyphen = hw != 0
+            let forced = f[0].pieces[(k - 1) * PC_N] == IT_BR
+            j = k
+            if forced { hyphen = false  break }
+        }
+        if down { continue }
+        if j <= i { j = i + 1 }
+        let lh = la_line(h, y, b, x, fs, f, box, i, j, stack, lx, ty, avail, ind, j >= np, chain, hyphen and j < np, ellipsis)
+        ty = ty + lh
+        if lh > 0 { first = false }
+        let mut m = 0
+        while m < len(later) {
+            la_float(h, y, b, x, fs, later[m], box, left, cw, ch, ty, bx, by)
+            m = m + 1
+        }
+        while len(later) > 0 { pop(later) }
+        i = j
+        if lh > 0 and x[0].v[LV_CLAMP] >= 0 {
+            x[0].v[LV_CLAMP] = max(0, x[0].v[LV_CLAMP] - 1)
+            // later lines are still made (they are only cut off), but not counted
+            if x[0].v[LV_CLAMP] == 0 and i < np and clamped < 0 {
+                la_ellipsis(h, y, b, x, fs, box, chain[0], b[chain[0] + BX_X])
+                clamped = ty
+            }
+        }
+    }
+    // an empty list item still has the height of its marker's line
+    if ty == top and b[box + BX_MARKLEN] > 0 {
+        ty = top + strut
+        let out: [i64] = [0, 0]
+        la_halves(y, x, fs, s, la_font(h, y, x, fs, s), out)
+        b[box + BX_BASE] = top + out[0]
+        b[box + BX_LASTBASE] = top + out[0]
+    }
+    if clamped >= 0 { return clamped - top }
+    return ty - top
+}
+
+// The area the pieces of an inline box cover: out[1..4] = x, y, w, h in the block.
+fn la_inline_area(b: [i64], box: i64, out: [i64]) {
+    let mut block = b[box + BX_PARENT]
+    while block != 0 and b[block + BX_KIND] == BK_INLINE { block = b[block + BX_PARENT] }
+    b[box + BX_REL] = block
+    let mut x0 = 1099511627776
+    let mut y0 = 1099511627776
+    let mut x1 = -1099511627776
+    let mut y1 = -1099511627776
+    let mut l = b[block + BX_LINES]
+    while l != 0 {
+        let mut p = b[l + BX_FIRST]
+        while p != 0 {
+            if b[p + BX_KIND] == BK_INLINE_PIECE and b[p + BX_PARENT] == box {
+                let s = 0
+                x0 = min(x0, b[p + BX_X] + b[box + BX_BL])
+                y0 = min(y0, b[p + BX_Y] + b[box + BX_BT])
+                x1 = max(x1, b[p + BX_X] + b[p + BX_W] - b[box + BX_BR])
+                y1 = max(y1, b[p + BX_Y] + b[p + BX_H] - b[box + BX_BB])
+            }
+            p = b[p + BX_NEXT]
+        }
+        l = b[l + BX_NEXT]
+    }
+    if x1 < x0 { x0 = 0  y0 = 0  x1 = 0  y1 = 0 }
+    out[1] = x0
+    out[2] = y0
+    out[3] = max(0, x1 - x0)
+    out[4] = max(0, y1 - y0)
+}

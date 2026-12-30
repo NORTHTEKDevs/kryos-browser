@@ -11,7 +11,7 @@ protos = sorted(set(re.findall(r"\bP_([A-Za-z0-9_]+)\b", text)) | nat.protos)
 tags = sorted(set(re.findall(r"\bTAG_([A-Za-z0-9_]+)\b", text)))
 vals = sorted(set(re.findall(r"\bV_([a-z0-9][A-Za-z0-9_]*)\b", text)))
 syms = sorted(set(re.findall(r"\bY_([A-Za-z]+)\b", text)) | nat.syms)
-at = 330; out = ["// Made by tools/names.py from the names used in the other files. Do not edit.", "use js", ""]
+at = 360; out = ["// Made by tools/names.py from the names used in the other files. Do not edit.", "use js", ""]
 for n in protos: out.append(f"let P_{n} = {at}"); at += 1
 for n in syms: out.append(f"let Y_{n} = {at}"); at += 1
 first = at

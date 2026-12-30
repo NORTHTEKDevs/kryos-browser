@@ -1,0 +1,899 @@
+// Box making: from nodes to the box tree.
+use lablock
+use latable
+use lagrid
+use laflex
+use laline
+use latext
+use latab
+use labidi
+use style
+use dom
+use js
+use jsk
+use font
+use shape
+use cshost
+use la
+
+fn la_tagname(h: [i64], node: i64) -> str { if not dm_iselement(h, node) { return "" }  return js_str(h, h[node + DN_NAME]) }
+
+fn la_blocklevel(y: [i64], b: [i64], box: i64) -> bool {
+    let k = b[box + BX_KIND]
+    if (b[box + BX_FLAGS] & (BF_OOF | BF_FLOAT | BF_ATOMIC)) != 0 { return false }
+    return k == BK_BLOCK or k == BK_FLEX or k == BK_GRID or k == BK_TABLE or k == BK_REPLACED or k == BK_GROUP or k == BK_ROW or k == BK_CELL or k == BK_COL
+}
+
+// Puts the list under p.
+fn la_link(b: [i64], p: i64, list: [i64]) {
+    let n = len(list)
+    b[p + BX_FIRST] = if n == 0 { 0 } else { list[0] }
+    let mut i = 0
+    while i < n {
+        let c = list[i]
+        b[c + BX_PARENT] = p
+        b[c + BX_NEXT] = if i + 1 < n { list[i + 1] } else { 0 }
+        if (b[c + BX_FLAGS] & BF_NOREUSE) != 0 { la_set(b, p, BF_NOREUSE) }
+        i = i + 1
+    }
+}
+
+fn la_anon(y: [i64], b: [i64], ps: i64, display: i64, inside: i64, kind: i64) -> i64 {
+    let box = la_alloc(b, kind)
+    b[box + BX_STYLE] = cs_anon(y, ps, display, inside)
+    b[box + BX_FLAGS] = BF_ANON
+    return box
+}
+
+// --- text ------------------------------------------------------------------------
+
+// Simple case mapping: Latin, Greek, Cyrillic, full width.
+fn la_upper(c: i64) -> i64 {
+    if c >= 97 and c <= 122 { return c - 32 }
+    if c < 181 { return c }
+    if c >= 224 and c <= 254 and c != 247 { return c - 32 }
+    if c == 255 { return 376 }
+    if c >= 256 and c <= 311 and (c & 1) == 1 and c != 305 { return c - 1 }
+    if c >= 314 and c <= 328 and (c & 1) == 0 { return c - 1 }
+    if c >= 330 and c <= 375 and (c & 1) == 1 { return c - 1 }
+    if c >= 378 and c <= 382 and (c & 1) == 0 { return c - 1 }
+    if c >= 945 and c <= 971 { if c == 962 { return 931 }  return c - 32 }
+    if c >= 1072 and c <= 1103 { return c - 32 }
+    if c >= 1104 and c <= 1119 { return c - 80 }
+    return c
+}
+fn la_lowercase(c: i64) -> i64 {
+    if c >= 65 and c <= 90 { return c + 32 }
+    if c < 192 { return c }
+    if c <= 222 and c != 215 { return c + 32 }
+    if c >= 256 and c <= 310 and (c & 1) == 0 { return c + 1 }
+    if c >= 313 and c <= 327 and (c & 1) == 1 { return c + 1 }
+    if c >= 330 and c <= 374 and (c & 1) == 0 { return c + 1 }
+    if c >= 913 and c <= 939 { return c + 32 }
+    if c >= 1040 and c <= 1071 { return c + 32 }
+    if c >= 1024 and c <= 1039 { return c + 80 }
+    return c
+}
+fn la_letterish(c: i64) -> bool {
+    if c < 128 { return (c >= 48 and c <= 57) or (c >= 65 and c <= 90) or (c >= 97 and c <= 122) or c == 39 }
+    return (c >= 192 and c < 8192) or c == 8217
+}
+
+// A text box from code points; `at` gets the place of each in the node's text.
+fn la_textbox(y: [i64], b: [i64], x: [La], node: i64, s: i64, cps: [i64], at: [i64]) -> i64 {
+    let box = la_alloc(b, BK_TEXT)
+    b[box + BX_NODE] = node
+    b[box + BX_STYLE] = s
+    let tt = y[s + SP_text_transform]
+    let from = len(x[0].tpool)
+    let mut prev = 32
+    let n = len(cps)
+    let mut i = 0
+    while i < n and len(x[0].tpool) < 20000000 {
+        let mut c = cps[i]
+        if tt == V_uppercase { c = la_upper(c) }
+        elif tt == V_lowercase { c = la_lowercase(c) }
+        elif tt == V_capitalize { if not la_letterish(prev) { c = la_upper(c) } }
+        elif tt == V_full_width { if c > 32 and c < 127 { c = c + 65248 } }
+        prev = c
+        push(x[0].tpool, c)
+        push(x[0].tmap, at[i])
+        i = i + 1
+    }
+    b[box + BX_AUX] = from
+    b[box + BX_AUX2] = len(x[0].tpool) - from
+    return box
+}
+fn la_textnode(h: [i64], y: [i64], b: [i64], x: [La], node: i64, s: i64) -> i64 {
+    let t = h[node + DN_DATA]
+    let n = js_len(h, t)
+    let f = js_flat(h, t)
+    let cps: [i64] = []
+    let at: [i64] = []
+    let mut i = 0
+    while i < n {
+        let mut c = js_get(h, f, i)
+        push(at, i)
+        if c >= 55296 and c < 56320 and i + 1 < n {
+            let d = js_get(h, f, i + 1)
+            if d >= 56320 and d < 57344 { c = 65536 + ((c - 55296) << 10) + d - 56320  i = i + 1 }
+        }
+        if c >= 55296 and c < 57344 { c = 65533 }
+        push(cps, c)
+        i = i + 1
+    }
+    let box = la_textbox(y, b, x, node, s, cps, at)
+    h[node + DN_BOX] = box * 8
+    return box
+}
+fn la_strbox(y: [i64], b: [i64], x: [La], s: i64, text: str) -> i64 {
+    let u: [i64] = []
+    js_units(text, u)
+    let cps: [i64] = []
+    let at: [i64] = []
+    shape_utf16(u, cps, at)
+    return la_textbox(y, b, x, 0, s, cps, at)
+}
+
+// Is it only white space that will collapse away?
+fn la_blanktext(y: [i64], b: [i64], x: [La], box: i64) -> bool {
+    if b[box + BX_KIND] != BK_TEXT { return false }
+    let ws = y[b[box + BX_STYLE] + SP_white_space_collapse]
+    if ws == V_preserve or ws == V_break_spaces or ws == V_preserve_spaces { return b[box + BX_AUX2] == 0 }
+    let at = b[box + BX_AUX]
+    let mut i = 0
+    while i < b[box + BX_AUX2] {
+        let c = x[0].tpool[at + i]
+        if not (c == 32 or c == 9 or c == 13 or c == 12 or (c == 10 and ws != V_preserve_breaks)) { return false }
+        i = i + 1
+    }
+    return true
+}
+
+// --- list numbers and counters ---------------------------------------------------
+
+fn la_attrnum(h: [i64], node: i64, name: str, other: i64) -> i64 {
+    let v = la_attr(h, node, name)
+    if v == 0 { return other }
+    let n = js_len(h, v)
+    let f = js_flat(h, v)
+    let mut i = 0
+    while i < n and js_get(h, f, i) == 32 { i = i + 1 }
+    let mut sign = 1
+    if i < n and js_get(h, f, i) == 45 { sign = -1  i = i + 1 }
+    let mut r = 0
+    let mut any = false
+    while i < n and js_get(h, f, i) >= 48 and js_get(h, f, i) <= 57 and r < 100000000 {
+        r = r * 10 + js_get(h, f, i) - 48
+        any = true
+        i = i + 1
+    }
+    if not any { return other }
+    return r * sign
+}
+fn la_is_item(h: [i64], y: [i64], n: i64) -> bool {
+    if not dm_iselement(h, n) { return false }
+    let s = h[n + DN_STYLE] >> 3
+    return s != 0 and y[s + SP_display] == V_list_item
+}
+fn la_ordinal(h: [i64], y: [i64], node: i64) -> i64 {
+    let p = dm_parent(h, node)
+    let rev = p != 0 and dm_iselement(h, p) and (la_attr(h, p, "reversed") != 0)
+    let step = if rev { -1 } else { 1 }
+    let mut count = 0
+    let mut c = node
+    let mut guard = 0
+    while c != 0 and guard < 100000 {
+        if la_is_item(h, y, c) {
+            let v = la_attrnum(h, c, "value", LA_NONE)
+            if v != LA_NONE { return v + count * step }
+            count = count + 1
+        }
+        c = dm_prev(h, c)
+        guard = guard + 1
+    }
+    let mut total = 0
+    if rev {
+        let mut k = dm_first(h, p)
+        while k != 0 and total < 100000 { if la_is_item(h, y, k) { total = total + 1 }  k = dm_next(h, k) }
+    }
+    let start = if p != 0 and dm_iselement(h, p) { la_attrnum(h, p, "start", if rev { total } else { 1 }) } else { 1 }
+    return start + (count - 1) * step
+}
+
+fn la_alpha(n: i64, first: i64, count: i64) -> str {
+    let mut v = n
+    let mut out = ""
+    while v > 0 and len(out) < 20 {
+        v = v - 1
+        let mut c = first + v % count
+        if first == 945 and c >= 962 { c = c + 1 }
+        out = char_from(c) + out
+        v = v / count
+    }
+    return out
+}
+fn la_roman(n: i64) -> str {
+    let values: [i64] = [1000, 900, 500, 400, 100, 90, 50, 40, 10, 9, 5, 4, 1]
+    let names = split("m cm d cd c xc l xl x ix v iv i", " ")
+    let mut v = n
+    let mut out = ""
+    let mut i = 0
+    while i < 13 {
+        while v >= values[i] { out = out + names[i]  v = v - values[i] }
+        i = i + 1
+    }
+    return out
+}
+fn la_number_text(h: [i64], style: i64, n: i64) -> str {
+    if style == 0 { return "" }
+    if style >= 65536 { return js_str(h, style) }
+    if style == V_disc { return char_from(0x2022) }
+    if style == V_circle { return char_from(0x25e6) }
+    if style == V_square { return char_from(0x25aa) }
+    if style == V_disclosure_open { return char_from(0x25be) }
+    if style == V_disclosure_closed { return char_from(0x25b8) }
+    if style == V_decimal_leading_zero and n >= 0 and n < 10 { return "0{n}" }
+    if n > 0 and (style == V_lower_alpha or style == V_lower_latin) { return la_alpha(n, 97, 26) }
+    if n > 0 and (style == V_upper_alpha or style == V_upper_latin) { return la_alpha(n, 65, 26) }
+    if n > 0 and style == V_lower_greek { return la_alpha(n, 945, 24) }
+    if n > 0 and n < 4000 and style == V_lower_roman { return la_roman(n) }
+    if n > 0 and n < 4000 and style == V_upper_roman { return to_upper(la_roman(n)) }
+    return "{n}"
+}
+
+fn la_counters(h: [i64], y: [i64], x: [La], s: i64) {
+    let mut which = 0
+    while which < 3 {
+        let p = y[s + (if which == 0 { SP_counter_reset } elif which == 1 { SP_counter_set } else { SP_counter_increment })]
+        if p != 0 {
+            x[0].v[LV_COUNTS] = 1
+            let mut i = 0
+            while i < min(64, y[p]) {
+                let name = js_str(h, y[p + 1 + i * 3])
+                let v = y[p + 2 + i * 3]
+                if which == 2 and contains(x[0].counters, name) { x[0].counters[name] = la_cap(x[0].counters[name] + v) }
+                else { x[0].counters[name] = la_cap(v) }
+                i = i + 1
+            }
+        }
+        which = which + 1
+    }
+}
+
+fn la_content(h: [i64], y: [i64], x: [La], s: i64) -> str {
+    let p = y[s + SP_content]
+    if p == 0 { return "" }
+    let parts: [str] = []
+    let mut i = 0
+    while i < min(256, y[p]) {
+        let kind = y[p + 1 + i * 4]
+        let a = y[p + 2 + i * 4]
+        if kind == 1 { push(parts, js_str(h, a)) }
+        elif kind == 3 or kind == 4 {
+            let name = js_str(h, a)
+            let v = if contains(x[0].counters, name) { x[0].counters[name] } else { 0 }
+            let style = y[p + (if kind == 3 { 3 } else { 4 }) + i * 4]
+            push(parts, la_number_text(h, if style == 0 { V_decimal } else { style }, v))
+            x[0].v[LV_COUNTS] = 1
+        } elif kind == 5 or kind == 6 {
+            let close = kind == 6
+            if close and x[0].v[LV_Q] > 0 { x[0].v[LV_Q] = x[0].v[LV_Q] - 1 }
+            let level = min(x[0].v[LV_Q], 1)
+            let q = y[s + SP_quotes]
+            if q == 0 { push(parts, if level == 0 { if close { char_from(0x201d) } else { char_from(0x201c) } } else { if close { char_from(0x2019) } else { char_from(0x2018) } }) }
+            elif y[q] >= 2 {
+                let k = min(x[0].v[LV_Q], y[q] / 2 - 1)
+                push(parts, js_str(h, y[q + 1 + k * 2 + (if close { 1 } else { 0 })]))
+            }
+            if not close { x[0].v[LV_Q] = x[0].v[LV_Q] + 1 }
+        } elif kind == 7 { x[0].v[LV_Q] = x[0].v[LV_Q] + 1 }
+        elif kind == 8 { x[0].v[LV_Q] = max(0, x[0].v[LV_Q] - 1) }
+        i = i + 1
+    }
+    return join(parts, "")
+}
+
+// --- flags from the style -------------------------------------------------------
+
+fn la_styleflags(y: [i64], b: [i64], box: i64) {
+    let s = b[box + BX_STYLE]
+    let k = b[box + BX_KIND]
+    let pos = y[s + SP_position]
+    let mut f = b[box + BX_FLAGS]
+    if pos == V_absolute or pos == V_fixed {
+        f = f | BF_OOF | BF_BFC
+        if pos == V_fixed { f = f | BF_FIXED }
+    } elif y[s + SP_float] != V_none and y[s + SP_float] != 0 { f = f | BF_FLOAT | BF_BFC }
+    if pos != V_static and pos != 0 { f = f | BF_POSITIONED | BF_HOLDS }
+    if k != BK_INLINE {
+        if y[s + SP_transform] != 0 or y[s + SP_translate] != 0 or y[s + SP_rotate] != 0 or y[s + SP_scale] != 0 or y[s + SP_perspective] != LK_NONE and (y[s + SP_perspective] & 15) == 0 or y[s + SP_filter] != 0 or y[s + SP_backdrop_filter] != 0 or (y[s + SP_contain] & 6) != 0 or (y[s + SP_will_change] & 9) != 0 { f = f | BF_HOLDS }
+        let ox = y[s + SP_overflow_x]
+        let oy = y[s + SP_overflow_y]
+        if ox != V_visible and ox != 0 or oy != V_visible and oy != 0 {
+            f = f | BF_CLIP
+            if ox == V_hidden or ox == V_scroll or ox == V_auto or oy == V_hidden or oy == V_scroll or oy == V_auto { f = f | BF_SCROLL | BF_BFC }
+        }
+        let cc = y[s + SP_column_count]
+        let cw = y[s + SP_column_width]
+        if (cc & 15) == LK_NUM or (cw & 15) == 0 and cw != 0 { f = f | BF_BFC }
+        if y[s + SP_display_inside] == V_flow_root or (y[s + SP_contain] & 6) != 0 or k == BK_FLEX or k == BK_GRID or k == BK_TABLE or k == BK_CELL { f = f | BF_BFC }
+    }
+    b[box + BX_FLAGS] = f
+}
+
+fn la_pseudo(h: [i64], y: [i64], b: [i64], x: [La], node: i64, pe: i64, out: [i64], depth: i64, blockify: bool) {
+    let s = cs_pseudo(h, y, node, pe)
+    if s == 0 { return }
+    let disp = y[s + SP_display]
+    if disp == V_none { return }
+    la_counters(h, y, x, s)
+    let text = la_content(h, y, x, s)
+    let inside = y[s + SP_display_inside]
+    let kind = if inside == V_flex { BK_FLEX } elif inside == V_grid { BK_GRID } elif inside == V_table { BK_TABLE } elif disp == V_inline and inside == V_flow and not blockify { BK_INLINE } else { BK_BLOCK }
+    if disp == V_contents { if len(text) > 0 { push(out, la_strbox(y, b, x, s, text)) }  return }
+    let box = la_alloc(b, kind)
+    b[box + BX_STYLE] = s
+    b[box + BX_FLAGS] = BF_ANON
+    b[box + BX_PART] = node
+    la_styleflags(y, b, box)
+    if disp == V_inline and kind != BK_INLINE and not blockify { la_set(b, box, BF_ATOMIC | BF_BFC) }
+    if kind == BK_INLINE { la_set(b, box, BF_OPEN | BF_CLOSE) }
+    let kids: [i64] = []
+    if len(text) > 0 { push(kids, la_strbox(y, b, x, s, text)) }
+    la_fill(y, b, x, box, kids)
+    push(out, box)
+}
+
+// --- the tree ---------------------------------------------------------------------
+
+fn la_replaced_tag(name: str) -> bool {
+    return name == "img" or name == "canvas" or name == "video" or name == "iframe" or name == "svg" or name == "embed" or name == "object" or name == "audio" or name == "progress" or name == "meter"
+}
+
+fn la_typeof(h: [i64], node: i64) -> str {
+    let v = dm_attr(h, node, h[K_type])
+    if v == 0 { return "text" }
+    return to_lower(js_str(h, v))
+}
+
+// Appends the boxes of one node.
+fn la_gen(h: [i64], y: [i64], b: [i64], x: [La], fs: Fonts, node: i64, ps: i64, out: [i64], depth: i64, blockify: bool) {
+    if depth > LA_DEPTH { return }
+    let old = h[node + DN_BOX] >> 3
+    let clean = x[0].v[LV_NOREUSE] == 0 and x[0].v[LV_COUNTS] == 0 and old > 0 and old < len(b) and b[old + BX_NODE] == node and (h[node + DN_BITS] & ((DB_LAYOUT | DB_LAYBELOW) * 8)) == 0
+    if dm_istext(h, node) {
+        if clean and b[old + BX_KIND] == BK_TEXT and b[old + BX_STYLE] == ps { push(out, old)  return }
+        h[node + DN_BOX] = 0
+        h[node + DN_BITS] = h[node + DN_BITS] & ~((DB_LAYOUT | DB_LAYBELOW) * 8)
+        if js_len(h, h[node + DN_DATA]) > 0 { push(out, la_textnode(h, y, b, x, node, ps)) }
+        return
+    }
+    if not dm_iselement(h, node) { return }
+    let s = h[node + DN_STYLE] >> 3
+    if s == 0 { return }
+    let disp = y[s + SP_display]
+    if clean and b[old + BX_STYLE] == s and (b[old + BX_KIND] != BK_INLINE or not blockify) and b[old + BX_PART] == 0 and disp != V_contents {
+        x[0].v[LV_REUSED] = x[0].v[LV_REUSED] + 1
+        push(out, old)
+        return
+    }
+    h[node + DN_BITS] = h[node + DN_BITS] & ~((DB_LAYOUT | DB_LAYBELOW) * 8)
+    h[node + DN_BOX] = 0
+    if disp == V_none { return }
+    x[0].v[LV_MADE] = x[0].v[LV_MADE] + 1
+    la_counters(h, y, x, s)
+    let name = if h[node + DN_SPACE] == 0 { la_tagname(h, node) } elif h[node + DN_SPACE] == DS_SVG * 8 { if la_tagname(h, node) == "svg" { "svg" } else { "" } } else { "" }
+    if disp == V_contents {
+        if name == "br" or name == "wbr" or la_replaced_tag(name) or name == "input" or name == "textarea" or name == "select" { return }
+        la_pseudo(h, y, b, x, node, PE_BEFORE, out, depth, blockify)
+        la_kids(h, y, b, x, fs, node, s, out, depth + 1, blockify, name)
+        la_pseudo(h, y, b, x, node, PE_AFTER, out, depth, blockify)
+        return
+    }
+    let inside = y[s + SP_display_inside]
+    let mut kind = BK_BLOCK
+    let itype = if name == "input" { la_typeof(h, node) } else { "" }
+    let widget = name == "textarea" or name == "select" or (name == "input" and itype != "button" and itype != "submit" and itype != "reset" and itype != "checkbox" and itype != "radio" and itype != "image" and itype != "range" and itype != "color" and itype != "file")
+    let replaced = la_replaced_tag(name) or (name == "input" and (itype == "checkbox" or itype == "radio" or itype == "image" or itype == "range" or itype == "color" or itype == "file"))
+    if name == "br" { kind = BK_BR }
+    elif name == "wbr" { kind = BK_WBR }
+    elif replaced { kind = BK_REPLACED }
+    elif disp == V_table_row_group or disp == V_table_header_group or disp == V_table_footer_group { kind = BK_GROUP }
+    elif disp == V_table_row { kind = BK_ROW }
+    elif disp == V_table_cell { kind = BK_CELL }
+    elif disp == V_table_column or disp == V_table_column_group { kind = BK_COL }
+    elif inside == V_flex { kind = BK_FLEX }
+    elif inside == V_grid { kind = BK_GRID }
+    elif inside == V_table { kind = BK_TABLE }
+    elif disp == V_inline and (inside == V_flow or inside == V_ruby or inside == V_list_item) and not blockify and not widget and name != "button" { kind = BK_INLINE }
+    elif disp == V_ruby_text and not blockify { kind = BK_INLINE }
+    let box = la_alloc(b, kind)
+    b[box + BX_NODE] = node
+    b[box + BX_STYLE] = s
+    h[node + DN_BOX] = box * 8
+    la_styleflags(y, b, box)
+    if contains(x[0].top, node) { la_set(b, box, BF_OOF | BF_BFC | BF_HOLDS | BF_NOREUSE) }
+    if (b[box + BX_FLAGS] & (BF_OOF | BF_FLOAT)) != 0 and kind == BK_INLINE { b[box + BX_KIND] = BK_BLOCK  kind = BK_BLOCK }
+    let atomic = (b[box + BX_FLAGS] & (BF_OOF | BF_FLOAT)) == 0 and (disp == V_inline or disp == V_ruby_text) and kind != BK_INLINE and kind != BK_BR and kind != BK_WBR and not blockify
+    if atomic { la_set(b, box, BF_ATOMIC) if kind == BK_BLOCK { la_set(b, box, BF_BFC) } }
+    if kind == BK_BR or kind == BK_WBR { push(out, box)  return }
+    if kind == BK_REPLACED { la_natural_size(h, y, b, x, box, node, name, itype)  if itype == "checkbox" or itype == "radio" { la_set(b, box, BF_BUTTON) }  push(out, box)  return }
+    if kind == BK_COL {
+        b[box + BX_COLSPAN] = max(1, min(1000, la_attrnum(h, node, "span", 1)))
+        let kids: [i64] = []
+        la_kids(h, y, b, x, fs, node, s, kids, depth + 1, false, name)
+        let cols: [i64] = []
+        let mut i = 0
+        while i < len(kids) { if b[kids[i] + BX_KIND] == BK_COL { push(cols, kids[i]) }  i = i + 1 }
+        la_link(b, box, cols)
+        push(out, box)
+        return
+    }
+    if kind == BK_CELL {
+        b[box + BX_COLSPAN] = max(1, min(1000, la_attrnum(h, node, "colspan", 1)))
+        b[box + BX_ROWSPAN] = max(0, min(65534, la_attrnum(h, node, "rowspan", 1)))
+    }
+    if disp == V_list_item and kind == BK_BLOCK {
+        let ms = cs_pseudo(h, y, node, PE_MARKER)
+        let text = if ms != 0 and y[ms + SP_content] != 0 { la_content(h, y, x, ms) } else {
+            let lt = y[s + SP_list_style_type]
+            let t = if y[s + SP_list_style_image] != 0 { char_from(0x2022) } else { la_number_text(h, lt, la_ordinal(h, y, node)) }
+            if lt >= 65536 or len(t) == 0 { t } elif lt == V_disc or lt == V_circle or lt == V_square or lt == V_disclosure_open or lt == V_disclosure_closed { t + " " } else { t + ". " }
+        }
+        if len(text) > 0 {
+            if y[s + SP_list_style_position] == V_inside {
+                let kids: [i64] = []
+                let lt = y[s + SP_list_style_type]
+                if (lt == V_disclosure_open or lt == V_disclosure_closed) and (ms == 0 or y[ms + SP_content] == 0) {
+                    // the triangle is drawn, not written: 0.66em and 0.4em of
+                    // room after it, and it does not make the line taller
+                    let m = la_alloc(b, BK_REPLACED)
+                    b[m + BX_STYLE] = cs_anon(y, s, V_inline, V_flow)
+                    b[m + BX_AUX] = la_fontsize(y, s) * 106 / 100
+                    la_set(b, m, BF_ATOMIC)
+                    push(kids, m)
+                } else { push(kids, la_strbox(y, b, x, if ms != 0 { ms } else { s }, text)) }
+                la_set(b, kids[0], BF_ANON)
+                la_pseudo(h, y, b, x, node, PE_BEFORE, kids, depth, false)
+                la_kids(h, y, b, x, fs, node, s, kids, depth + 1, false, name)
+                la_pseudo(h, y, b, x, node, PE_AFTER, kids, depth, false)
+                la_fill(y, b, x, box, kids)
+                push(out, box)
+                return
+            }
+            let t = la_strbox(y, b, x, if ms != 0 { ms } else { s }, text)
+            b[box + BX_MARK] = b[t + BX_AUX]
+            b[box + BX_MARKLEN] = b[t + BX_AUX2]
+        }
+    }
+    let kids: [i64] = []
+    let inner = kind == BK_FLEX or kind == BK_GRID
+    if name == "button" { la_set(b, box, BF_BUTTON | BF_BFC) }
+    if widget {
+        la_widget(h, y, b, x, fs, box, node, name, itype, kids)
+    } elif name == "input" {
+        la_set(b, box, BF_BUTTON | BF_BFC)
+        let v = dm_attr(h, node, h[K_value])
+        let text = if v != 0 { js_str(h, v) } elif itype == "submit" { "Submit" } elif itype == "reset" { "Reset" } else { "" }
+        if len(text) > 0 { push(kids, la_strbox(y, b, x, s, text)) }
+    } else {
+        la_pseudo(h, y, b, x, node, PE_BEFORE, kids, depth, inner)
+        la_kids(h, y, b, x, fs, node, s, kids, depth + 1, inner, name)
+        la_pseudo(h, y, b, x, node, PE_AFTER, kids, depth, inner)
+    }
+    if kind == BK_INLINE {
+        la_splitinline(y, b, box, kids, out)
+        return
+    }
+    let fl = cs_pseudo(h, y, node, PE_FIRST_LETTER)
+    if fl != 0 and kind == BK_BLOCK { la_firstletter(y, b, x, kids, fl) }
+    la_fill(y, b, x, box, kids)
+    push(out, box)
+}
+
+// The children of a node (through shadow trees and slots).
+fn la_kids(h: [i64], y: [i64], b: [i64], x: [La], fs: Fonts, node: i64, s: i64, out: [i64], depth: i64, blockify: bool, name: str) {
+    if depth > LA_DEPTH { return }
+    let shadow = if name == "template" { 0 } else { h[node + DN_SHADOW] >> 3 }
+    let mut c = if shadow != 0 { dm_first(h, shadow) } else { dm_first(h, node) }
+    if name == "details" and not (la_attr(h, node, "open") != 0) {
+        while c != 0 {
+            if dm_iselement(h, c) and la_tagname(h, c) == "summary" { la_gen(h, y, b, x, fs, c, s, out, depth, blockify)  break }
+            c = dm_next(h, c)
+        }
+        return
+    }
+    if name == "slot" {
+        let mut root = dm_parent(h, node)
+        while root != 0 and dm_class(h, root) != C_FRAGMENT { root = dm_parent(h, root) }
+        let host = if root == 0 { 0 } else { la_hostof(h, root) }
+        if host != 0 {
+            let want = dm_attr(h, node, h[K_name])
+            let mut any = false
+            let mut k = dm_first(h, host)
+            while k != 0 {
+                let slot = if dm_iselement(h, k) { la_attr(h, k, "slot") } else { 0 }
+                if slot == 0 and want == 0 or slot != 0 and want != 0 and js_same(h, slot, want) { la_gen(h, y, b, x, fs, k, s, out, depth, blockify)  any = true }
+                k = dm_next(h, k)
+            }
+            if any { return }
+        }
+    }
+    // a summary goes first
+    while c != 0 and len(out) < 200000 {
+        la_gen(h, y, b, x, fs, c, s, out, depth, blockify)
+        c = dm_next(h, c)
+    }
+}
+fn la_hostof(h: [i64], root: i64) -> i64 {
+    let d = h[root + DN_DOC] >> 3
+    let mut n = dm_first(h, d)
+    let mut guard = 0
+    while n != 0 and guard < 200000 {
+        if dm_iselement(h, n) and h[n + DN_SHADOW] >> 3 == root { return n }
+        n = dm_walk(h, n, d)
+        guard = guard + 1
+    }
+    return 0
+}
+
+// An inline element with a block inside: cut it around the block.
+fn la_splitinline(y: [i64], b: [i64], box: i64, kids: [i64], out: [i64]) {
+    let mut any = false
+    let mut i = 0
+    while i < len(kids) { if la_blocklevel(y, b, kids[i]) { any = true }  i = i + 1 }
+    let node = b[box + BX_NODE]
+    if not any {
+        la_set(b, box, BF_OPEN | BF_CLOSE)
+        la_link(b, box, kids)
+        push(out, box)
+        return
+    }
+    let part: [i64] = []
+    let mut cur = box
+    la_set(b, cur, BF_OPEN | BF_NOREUSE)
+    b[cur + BX_PART] = node
+    i = 0
+    while i < len(kids) {
+        let k = kids[i]
+        if la_blocklevel(y, b, k) {
+            la_link(b, cur, part)
+            push(out, cur)
+            while len(part) > 0 { pop(part) }
+            if b[k + BX_PART] == 0 { b[k + BX_PART] = node }
+            la_set(b, k, BF_NOREUSE)
+            push(out, k)
+            cur = la_alloc(b, BK_INLINE)
+            b[cur + BX_NODE] = node
+            b[cur + BX_STYLE] = b[box + BX_STYLE]
+            b[cur + BX_PART] = node
+            b[cur + BX_FLAGS] = b[box + BX_FLAGS] & ~BF_OPEN
+        } else { push(part, k) }
+        i = i + 1
+    }
+    la_set(b, cur, BF_CLOSE | BF_NOREUSE)
+    la_link(b, cur, part)
+    push(out, cur)
+}
+
+// Wraps a run of boxes in an anonymous block.
+fn la_wrap(y: [i64], b: [i64], x: [La], ps: i64, run: [i64], out: [i64]) {
+    let mut solid = false
+    let mut i = 0
+    while i < len(run) {
+        let r = run[i]
+        if not la_blanktext(y, b, x, r) and (b[r + BX_FLAGS] & (BF_OOF | BF_FLOAT)) == 0 { solid = true }
+        i = i + 1
+    }
+    if not solid {
+        // nothing to make lines of: floats and positioned boxes stand alone
+        i = 0
+        while i < len(run) {
+            if (b[run[i] + BX_FLAGS] & (BF_OOF | BF_FLOAT)) != 0 { push(out, run[i]) }
+            i = i + 1
+        }
+        return
+    }
+    let a = la_anon(y, b, ps, V_block, V_flow, BK_BLOCK)
+    la_set(b, a, BF_INLINES)
+    la_link(b, a, run)
+    push(out, a)
+}
+
+fn la_tablepart(b: [i64], box: i64) -> bool {
+    let k = b[box + BX_KIND]
+    return k == BK_GROUP or k == BK_ROW or k == BK_CELL or k == BK_COL
+}
+fn la_iscaption(y: [i64], b: [i64], box: i64) -> bool { return y[b[box + BX_STYLE] + SP_display] == V_table_caption and b[box + BX_KIND] != BK_TEXT }
+
+// Gives a box its children, with the anonymous boxes its kind needs.
+fn la_fill(y: [i64], b: [i64], x: [La], box: i64, kids: [i64]) {
+    let kind = b[box + BX_KIND]
+    let s = b[box + BX_STYLE]
+    let n = len(kids)
+    let out: [i64] = []
+    let run: [i64] = []
+    if kind == BK_TABLE or kind == BK_GROUP or kind == BK_ROW {
+        let mut i = 0
+        while i < n {
+            let k = kids[i]
+            let kk = b[k + BX_KIND]
+            let fits = if kind == BK_TABLE { kk == BK_GROUP or kk == BK_COL or la_iscaption(y, b, k) } elif kind == BK_GROUP { kk == BK_ROW } else { kk == BK_CELL }
+            if (b[k + BX_FLAGS] & BF_OOF) != 0 { push(out, k) }
+            elif fits {
+                la_wraptable(y, b, x, box, run, out)
+                push(out, k)
+            } elif not la_blanktext(y, b, x, k) { push(run, k) }
+            i = i + 1
+        }
+        la_wraptable(y, b, x, box, run, out)
+        la_link(b, box, out)
+        return
+    }
+    // table parts outside a table get one around them
+    let loose: [i64] = []
+    let mixed: [i64] = []
+    let mut i = 0
+    while i < n {
+        let k = kids[i]
+        if (la_tablepart(b, k) or la_iscaption(y, b, k)) and (b[k + BX_FLAGS] & (BF_OOF | BF_FLOAT)) == 0 { push(loose, k) }
+        elif len(loose) > 0 and la_blanktext(y, b, x, k) { }
+        else {
+            if len(loose) > 0 {
+                la_looses(y, b, x, s, loose, mixed)
+            }
+            push(mixed, k)
+        }
+        i = i + 1
+    }
+    if len(loose) > 0 { la_looses(y, b, x, s, loose, mixed) }
+    let m = len(mixed)
+    if kind == BK_FLEX or kind == BK_GRID {
+        i = 0
+        while i < m {
+            let k = mixed[i]
+            if b[k + BX_KIND] == BK_TEXT { push(run, k) }
+            else {
+                if len(run) > 0 { la_wrap(y, b, x, s, run, out)  while len(run) > 0 { pop(run) } }
+                if (b[k + BX_FLAGS] & BF_OOF) == 0 {
+                    b[k + BX_FLAGS] = (b[k + BX_FLAGS] | BF_BFC) & ~(BF_FLOAT | BF_ATOMIC)
+                    if b[k + BX_KIND] == BK_BR or b[k + BX_KIND] == BK_WBR { i = i + 1  continue }
+                }
+                push(out, k)
+            }
+            i = i + 1
+        }
+        if len(run) > 0 { la_wrap(y, b, x, s, run, out) }
+        la_link(b, box, out)
+        return
+    }
+    let mut anyblock = false
+    i = 0
+    while i < m { if la_blocklevel(y, b, mixed[i]) { anyblock = true }  i = i + 1 }
+    if not anyblock {
+        let mut inl = false
+        i = 0
+        while i < m {
+            let k = mixed[i]
+            if (b[k + BX_FLAGS] & (BF_OOF | BF_FLOAT)) == 0 and not la_blanktext(y, b, x, k) { inl = true }
+            i = i + 1
+        }
+        if inl {
+            la_set(b, box, BF_INLINES)
+            la_link(b, box, mixed)
+            return
+        }
+        i = 0
+        while i < m { if (b[mixed[i] + BX_FLAGS] & (BF_OOF | BF_FLOAT)) != 0 { push(out, mixed[i]) }  i = i + 1 }
+        la_link(b, box, out)
+        return
+    }
+    i = 0
+    while i < m {
+        let k = mixed[i]
+        if la_blocklevel(y, b, k) {
+            if len(run) > 0 { la_wrap(y, b, x, s, run, out)  while len(run) > 0 { pop(run) } }
+            push(out, k)
+        } else { push(run, k) }
+        i = i + 1
+    }
+    if len(run) > 0 { la_wrap(y, b, x, s, run, out) }
+    la_link(b, box, out)
+}
+fn la_looses(y: [i64], b: [i64], x: [La], ps: i64, loose: [i64], mixed: [i64]) {
+    let t = la_anon(y, b, ps, V_block, V_table, BK_TABLE)
+    la_styleflags(y, b, t)
+    la_fill(y, b, x, t, loose)
+    push(mixed, t)
+    while len(loose) > 0 { pop(loose) }
+}
+fn la_wraptable(y: [i64], b: [i64], x: [La], box: i64, run: [i64], out: [i64]) {
+    if len(run) == 0 { return }
+    let s = b[box + BX_STYLE]
+    let kind = b[box + BX_KIND]
+    if kind == BK_TABLE {
+        let a = la_anon(y, b, s, V_table_row_group, V_flow, BK_GROUP)
+        la_fill(y, b, x, a, run)
+        push(out, a)
+    } elif kind == BK_GROUP {
+        let a = la_anon(y, b, s, V_table_row, V_flow, BK_ROW)
+        la_fill(y, b, x, a, run)
+        push(out, a)
+    } else {
+        let a = la_anon(y, b, s, V_table_cell, V_flow_root, BK_CELL)
+        b[a + BX_COLSPAN] = 1
+        b[a + BX_ROWSPAN] = 1
+        la_set(b, a, BF_BFC)
+        la_fill(y, b, x, a, run)
+        push(out, a)
+    }
+    while len(run) > 0 { pop(run) }
+}
+
+// ::first-letter: the first letter of the first text gets a box of its own.
+fn la_firstletter(y: [i64], b: [i64], x: [La], kids: [i64], fl: i64) {
+    let mut i = 0
+    while i < len(kids) {
+        let k = kids[i]
+        if la_blanktext(y, b, x, k) { i = i + 1  continue }
+        if b[k + BX_KIND] != BK_TEXT { return }
+        let at = b[k + BX_AUX]
+        let n = b[k + BX_AUX2]
+        let mut j = 0
+        while j < n and x[0].tpool[at + j] <= 32 { j = j + 1 }
+        // opening punctuation goes with the letter
+        while j < n and (x[0].tpool[at + j] == 34 or x[0].tpool[at + j] == 39 or x[0].tpool[at + j] == 40 or x[0].tpool[at + j] == 8220 or x[0].tpool[at + j] == 8216) { j = j + 1 }
+        if j >= n { return }
+        j = j + 1
+        let kind = if y[fl + SP_float] == V_left or y[fl + SP_float] == V_right { BK_BLOCK } else { BK_INLINE }
+        let box = la_alloc(b, kind)
+        b[box + BX_STYLE] = fl
+        b[box + BX_FLAGS] = BF_ANON | BF_OPEN | BF_CLOSE | BF_NOREUSE
+        la_styleflags(y, b, box)
+        let t = la_alloc(b, BK_TEXT)
+        b[t + BX_NODE] = b[k + BX_NODE]
+        b[t + BX_STYLE] = fl
+        b[t + BX_AUX] = at
+        b[t + BX_AUX2] = j
+        let one: [i64] = [t]
+        la_fill(y, b, x, box, one)
+        b[k + BX_AUX] = at + j
+        b[k + BX_AUX2] = n - j
+        la_set(b, k, BF_NOREUSE)
+        push(kids, 0)
+        let mut q = len(kids) - 1
+        while q > i { kids[q] = kids[q - 1]  q = q - 1 }
+        kids[i] = box
+        return
+    }
+}
+
+// --- form controls ------------------------------------------------------------
+// Edge's intrinsic sizes: an input is `size` times the advance of "x" (rounded)
+// plus what the widest glyph box sticks out; a textarea is `cols` times "x"
+// plus room for a scroll bar; a select is its widest option plus the arrow.
+// BX_AUX and BX_AUX2 are the content width and height in 1/64 px.
+
+fn la_roundunit(v: i64) -> i64 { return (v + 32) / 64 * 64 }
+fn la_unitceil(v: i64) -> i64 { return (v + 63) / 64 * 64 }
+
+fn la_strwidth(x: [La], fs: Fonts, font: i64, size: i64, text: str) -> i64 {
+    let u: [i64] = []
+    js_units(text, u)
+    let cps: [i64] = []
+    let at: [i64] = []
+    shape_utf16(u, cps, at)
+    let n = min(len(cps), 2000)
+    if n == 0 { return 0 }
+    let p = la_shape(x, fs, font, size, 0, cps, 0, n)
+    return x[0].wpool[p + 1] / 1024
+}
+
+// The option elements of a select, in order.
+fn la_options(h: [i64], node: i64, out: [i64]) {
+    let mut c = dm_first(h, node)
+    while c != 0 and len(out) < 10000 {
+        if dm_iselement(h, c) {
+            if la_tagname(h, c) == "option" { push(out, c) }
+            elif la_tagname(h, c) == "optgroup" {
+                let mut d = dm_first(h, c)
+                while d != 0 and len(out) < 10000 {
+                    if dm_iselement(h, d) and la_tagname(h, d) == "option" { push(out, d) }
+                    d = dm_next(h, d)
+                }
+            }
+        }
+        c = dm_next(h, c)
+    }
+}
+
+fn la_datatext(h: [i64], node: i64) -> str {
+    let mut out = ""
+    let mut c = dm_first(h, node)
+    let mut n = 0
+    while c != 0 and n < 1000 {
+        if dm_istext(h, c) { out = out + js_str(h, h[c + DN_DATA]) }
+        c = dm_next(h, c)
+        n = n + 1
+    }
+    return out
+}
+
+fn la_attrstr(h: [i64], node: i64, name: str) -> str {
+    let v = la_attr(h, node, name)
+    return if v == 0 { "" } else { js_str(h, v) }
+}
+
+fn la_widget(h: [i64], y: [i64], b: [i64], x: [La], fs: Fonts, box: i64, node: i64, name: str, itype: str, kids: [i64]) {
+    let s = b[box + BX_STYLE]
+    la_set(b, box, BF_BFC)
+    let size = la_fontsize(y, s)
+    let font = la_font(h, y, x, fs, s)
+    let lh = la_lineheight(y, x, fs, h, s)
+    let xw = la_strwidth(x, fs, font, size, "x")
+    let mut w = 0
+    let mut hh = lh
+    let mut text = ""
+    let mut hint = false
+    if name == "textarea" {
+        let cols = max(1, min(1000, la_attrnum(h, node, "cols", 20)))
+        let rows = max(1, min(1000, la_attrnum(h, node, "rows", 2)))
+        let over = y[s + SP_overflow_y]
+        w = la_unitceil(cols * xw + (if over == V_hidden { 0 } else { 960 }))
+        hh = rows * lh
+        text = la_datatext(h, node)
+        if len(text) == 0 { text = la_attrstr(h, node, "placeholder")  hint = true }
+    } elif name == "select" {
+        let opts: [i64] = []
+        la_options(h, node, opts)
+        let mut wide = 0
+        let mut chosen = 0
+        let mut i = 0
+        while i < len(opts) {
+            let t = trim(la_datatext(h, opts[i]))
+            wide = max(wide, la_strwidth(x, fs, font, size, t))
+            if (la_attr(h, opts[i], "selected") != 0) { chosen = i }
+            i = i + 1
+        }
+        let row = la_metric(x, fs, font, size, 0) + la_metric(x, fs, font, size, 1) + 128
+        let rows = la_attrnum(h, node, "size", 0)
+        if (la_attr(h, node, "multiple") != 0) or rows > 1 {
+            w = wide + 256
+            hh = row * max(1, min(1000, if rows > 0 { rows } else { 4 }))
+        } else {
+            w = la_unitceil(wide) + 1280
+            hh = row
+        }
+        if len(opts) > 0 { text = trim(la_datatext(h, opts[chosen])) }
+    } else {
+        let n = max(1, min(1000, la_attrnum(h, node, "size", 20)))
+        let head = fs.list[font].at[0]
+        let em = max(16, fs.list[font].upem)
+        let wide = la_roundunit((f_i16(fs.list[font].b, head + 40) - f_i16(fs.list[font].b, head + 36)) * size / em)
+        let avg = la_roundunit(xw)
+        w = la_unitceil(avg * n + max(0, wide - avg))
+        text = la_attrstr(h, node, "value")
+        if len(text) == 0 { text = la_attrstr(h, node, "placeholder")  hint = true }
+        elif itype == "password" {
+            let mut dots = ""
+            let mut i = 0
+            while i < min(len(text), 500) { dots = dots + char_from(0x2022)  i = i + 1 }
+            text = dots
+        }
+        la_set(b, box, BF_BUTTON)
+    }
+    b[box + BX_AUX] = max(1, w)
+    b[box + BX_AUX2] = hh
+    if len(text) == 0 { text = char_from(160)  hint = false }
+    let mut ts = s
+    if hint { let p = cs_pseudo(h, y, node, PE_PLACEHOLDER)  if p != 0 { ts = p } }
+    if name != "textarea" {
+        let copy = len(y)
+        let mut i = 0
+        while i < SP_SIZE { push(y, y[ts + i])  i = i + 1 }
+        y[copy + SP_text_wrap] = V_nowrap
+        ts = copy
+    }
+    push(kids, la_strbox(y, b, x, ts, text))
+}

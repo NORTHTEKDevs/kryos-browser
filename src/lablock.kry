@@ -1,0 +1,1246 @@
+// Block layout: widths, heights, margins, floats, replaced boxes, positioned
+// boxes, columns, and the entrance la_layout.
+use latab
+use labidi
+use style
+use dom
+use js
+use jsk
+use font
+use shape
+use cshost
+use la
+use lagen
+use latext
+use laline
+use laflex
+use lagrid
+use latable
+
+let LA_BAR = 960         // a scrollbar, 15 px
+
+// --- sizes -------------------------------------------------------------------------
+
+// A width or height property as a border-box size, -1 when it says nothing definite.
+fn la_given(y: [i64], b: [i64], box: i64, v: i64, base: i64, bp: i64) -> i64 {
+    let k = v & 15
+    if k != 0 and k != 1 and k != 10 { return -1 }
+    if k != 0 and base < 0 and sp_haspct(y, v) { return -1 }
+    let n = max(0, la_cap(sp_len(y, v, max(0, base))))
+    if y[b[box + BX_STYLE] + SP_box_sizing] == V_border_box { return max(n, bp) }
+    // a scrollbar comes out of the given size, it is not added to it
+    return n + bp - (if bp == la_bpw(b, box) { b[box + BX_SBW] } else { b[box + BX_SBH] })
+}
+
+// aspect-ratio as numbers; -1 when there is none
+fn la_ar(y: [i64], s: i64, which: i64) -> i64 {
+    let p = y[s + SP_aspect_ratio]
+    if p == 0 or y[p + 1] <= 0 or y[p + 2] <= 0 { return -1 }
+    return min(1000000000, y[p + 1 + which])
+}
+fn la_w_from_h(y: [i64], b: [i64], box: i64, h: i64) -> i64 {
+    let s = b[box + BX_STYLE]
+    let rw = la_ar(y, s, 0)
+    if rw < 0 or h < 0 { return -1 }
+    let border = y[s + SP_box_sizing] == V_border_box and y[y[s + SP_aspect_ratio]] == 0
+    if border { return la_cap(h * rw / la_ar(y, s, 1)) }
+    return la_cap(max(0, h - la_bph(b, box)) * rw / la_ar(y, s, 1)) + la_bpw(b, box)
+}
+fn la_h_from_w(y: [i64], b: [i64], box: i64, w: i64) -> i64 {
+    let s = b[box + BX_STYLE]
+    let rw = la_ar(y, s, 0)
+    if rw < 0 or w < 0 { return -1 }
+    let border = y[s + SP_box_sizing] == V_border_box and y[y[s + SP_aspect_ratio]] == 0
+    if border { return la_cap(w * la_ar(y, s, 1) / rw) }
+    return la_cap(max(0, w - la_bpw(b, box)) * la_ar(y, s, 1) / rw) + la_bph(b, box)
+}
+
+// The definite height the style gives (before content), -1 none.
+fn la_styleh(y: [i64], b: [i64], box: i64, cbh: i64) -> i64 {
+    let s = b[box + BX_STYLE]
+    let v = y[s + SP_height]
+    if (v & 15) == LK_STRETCH and cbh >= 0 { return max(la_bph(b, box), cbh - b[box + BX_MT] - b[box + BX_MB]) }
+    let h = la_given(y, b, box, v, cbh, la_bph(b, box))
+    if h < 0 { return -1 }
+    return la_clamph(y, b, box, h, cbh, -1)
+}
+// min-height and max-height. auto_min: what "auto" means for min (-1 nothing).
+fn la_clamph(y: [i64], b: [i64], box: i64, h: i64, cbh: i64, auto_min: i64) -> i64 {
+    let s = b[box + BX_STYLE]
+    let bp = la_bph(b, box)
+    let mut r = h
+    let mx = la_given(y, b, box, y[s + SP_max_height], cbh, bp)
+    if mx >= 0 { r = min(r, mx) }
+    let mn = la_given(y, b, box, y[s + SP_min_height], cbh, bp)
+    if mn >= 0 { r = max(r, mn) } elif auto_min >= 0 and (y[s + SP_min_height] & 15) == LK_AUTO { r = max(r, min(auto_min, if mx >= 0 { mx } else { auto_min })) }
+    return max(r, bp)
+}
+fn la_clampw(y: [i64], b: [i64], x: [La], h: [i64], fs: Fonts, box: i64, w: i64, cbw: i64) -> i64 {
+    let s = b[box + BX_STYLE]
+    let bp = la_bpw(b, box)
+    let mut r = w
+    let vmax = y[s + SP_max_width]
+    let mut mx = la_given(y, b, box, vmax, cbw, bp)
+    let kx = vmax & 15
+    if kx >= LK_MIN and kx <= LK_FIT or kx == LK_FITARG { mx = la_keyword_w(h, y, b, x, fs, box, vmax, cbw) }
+    if mx >= 0 { r = min(r, mx) }
+    let vmin = y[s + SP_min_width]
+    let mut mn = la_given(y, b, box, vmin, cbw, bp)
+    let kn = vmin & 15
+    if kn >= LK_MIN and kn <= LK_FIT or kn == LK_FITARG { mn = la_keyword_w(h, y, b, x, fs, box, vmin, cbw) }
+    if mn >= 0 { r = max(r, mn) }
+    return max(r, bp)
+}
+fn la_keyword_w(h: [i64], y: [i64], b: [i64], x: [La], fs: Fonts, box: i64, v: i64, cbw: i64) -> i64 {
+    la_minmax(h, y, b, x, fs, box)
+    let lo = b[box + BX_MINC]
+    let hi = b[box + BX_MAXC]
+    let k = v & 15
+    if k == LK_MIN { return lo }
+    if k == LK_MAX { return hi }
+    let avail = if cbw < 0 { hi } else { cbw - b[box + BX_ML] - b[box + BX_MR] }
+    if k == LK_FITARG { return max(lo, min(hi, la_given(y, b, box, y[v >> 4], cbw, la_bpw(b, box)))) }
+    return max(lo, min(hi, avail))
+}
+
+// The used border-box width. mode 0: auto fills the containing block, 1: shrink to fit.
+fn la_width(h: [i64], y: [i64], b: [i64], x: [La], fs: Fonts, box: i64, cbw: i64, fw: i64, mode: i64, hh: i64) -> i64 {
+    if fw >= 0 { return max(fw, la_bpw(b, box)) }
+    let s = b[box + BX_STYLE]
+    let v = y[s + SP_width]
+    let k = v & 15
+    let avail = max(0, cbw - b[box + BX_ML] - b[box + BX_MR])
+    let mut w = la_given(y, b, box, v, cbw, la_bpw(b, box))
+    if k >= LK_MIN and k <= LK_FIT or k == LK_FITARG { w = la_keyword_w(h, y, b, x, fs, box, v, cbw) }
+    if k == LK_STRETCH { w = avail }
+    if w < 0 {
+        let fromh = la_w_from_h(y, b, box, hh)
+        if fromh >= 0 {
+            w = fromh
+            // the content may still ask for more
+            if (y[s + SP_min_width] & 15) == LK_AUTO and (b[box + BX_FLAGS] & BF_SCROLL) == 0 {
+                la_minmax(h, y, b, x, fs, box)
+                w = max(w, b[box + BX_MINC])
+            }
+        } elif mode == 0 and b[box + BX_KIND] != BK_TABLE { w = avail }
+        else {
+            la_minmax(h, y, b, x, fs, box)
+            w = max(b[box + BX_MINC], min(b[box + BX_MAXC], avail))
+        }
+    }
+    let r = la_clampw(y, b, x, h, fs, box, w, cbw)
+    // a table is never narrower than what it holds
+    if b[box + BX_KIND] == BK_TABLE { la_minmax(h, y, b, x, fs, box)  return max(r, b[box + BX_MINC]) }
+    return r
+}
+
+// --- intrinsic widths -----------------------------------------------------------
+
+fn la_minmax(h: [i64], y: [i64], b: [i64], x: [La], fs: Fonts, box: i64) {
+    if b[box + BX_MINC] >= 0 { return }
+    if x[0].v[LV_DEPTH] > LA_DEPTH { b[box + BX_MINC] = 0  b[box + BX_MAXC] = 0  return }
+    x[0].v[LV_DEPTH] = x[0].v[LV_DEPTH] + 1
+    let s = b[box + BX_STYLE]
+    let kind = b[box + BX_KIND]
+    la_edges(y, b, box, 0)
+    la_bars(y, b, box)
+    let bp = la_bpw(b, box)
+    let w = la_given(y, b, box, y[s + SP_width], -1, bp)
+    let mut lo = 0
+    let mut hi = 0
+    if w >= 0 and kind != BK_TABLE {
+        lo = w
+        hi = w
+    } elif kind == BK_REPLACED {
+        let rh = la_given(y, b, box, y[s + SP_height], -1, la_bph(b, box))
+        let nw = b[box + BX_AUX]
+        let nh = b[box + BX_AUX2]
+        let mut n = nw + bp
+        if rh >= 0 { let fromh = la_w_from_h(y, b, box, rh)  n = if fromh >= 0 { fromh } elif nh > 0 { (rh - la_bph(b, box)) * nw / nh + bp } else { n } }
+        lo = n
+        hi = n
+        if sp_haspct(y, y[s + SP_width]) or sp_haspct(y, y[s + SP_max_width]) { lo = bp }
+    } elif kind == BK_BLOCK and b[box + BX_NODE] != 0 and b[box + BX_AUX] != 0 {
+        lo = b[box + BX_AUX] + bp
+        hi = lo
+        if sp_haspct(y, y[s + SP_width]) or sp_haspct(y, y[s + SP_max_width]) { lo = bp }
+    } else {
+        let fromh = la_w_from_h(y, b, box, la_given(y, b, box, y[s + SP_height], -1, la_bph(b, box)))
+        if (y[s + SP_contain] & 17) != 0 { }
+        elif kind == BK_FLEX { la_flex_minmax(h, y, b, x, fs, box)  lo = b[box + BX_MINC]  hi = b[box + BX_MAXC] }
+        elif kind == BK_GRID { la_grid_minmax(h, y, b, x, fs, box)  lo = b[box + BX_MINC]  hi = b[box + BX_MAXC] }
+        elif kind == BK_TABLE { la_table_minmax(h, y, b, x, fs, box)  lo = b[box + BX_MINC]  hi = b[box + BX_MAXC] }
+        elif (b[box + BX_FLAGS] & BF_INLINES) != 0 {
+            let out: [i64] = [0, 0]
+            la_inline_minmax(h, y, b, x, fs, box, out)
+            lo = out[0]
+            hi = out[1]
+        } else {
+            let mut c = b[box + BX_FIRST]
+            let mut row = 0
+            while c != 0 {
+                if (b[c + BX_FLAGS] & BF_OOF) == 0 {
+                    la_minmax(h, y, b, x, fs, c)
+                    la_edges(y, b, c, 0)
+                    let m = b[c + BX_ML] + b[c + BX_MR]
+                    let cmin = max(0, b[c + BX_MINC] + m)
+                    let cmax = max(0, b[c + BX_MAXC] + m)
+                    lo = max(lo, cmin)
+                    let cl = y[b[c + BX_STYLE] + SP_clear]
+                    if (b[c + BX_FLAGS] & BF_FLOAT) != 0 {
+                        if cl != V_none and cl != 0 { hi = max(hi, row)  row = 0 }
+                        row = la_cap(row + cmax)
+                    } else {
+                        if (b[c + BX_FLAGS] & BF_BFC) != 0 { hi = max(hi, row + cmax) } else { hi = max(hi, cmax) }
+                        hi = max(hi, row)
+                        row = 0
+                    }
+                }
+                c = b[c + BX_NEXT]
+            }
+            hi = max(hi, row)
+        }
+        // columns
+        let cc = y[s + SP_column_count]
+        let cw = y[s + SP_column_width]
+        let gap = la_colgap(y, s)
+        let n = if (cc & 15) == LK_NUM { max(1, min(100, (cc >> 4) / 1000)) } else { 1 }
+        if (cw & 15) == 0 and cw != 0 { lo = min(lo, cw >> 4)  hi = max(cw >> 4, hi) * n + gap * (n - 1) }
+        elif n > 1 { lo = lo * n + gap * (n - 1)  hi = hi * n + gap * (n - 1) }
+        if fromh >= 0 and kind != BK_TABLE { let r = max(fromh - bp, lo)  lo = r  hi = r }
+        if kind != BK_TABLE { lo = lo + bp  hi = hi + bp }
+    }
+    la_edges(y, b, box, 0)
+    let mn = la_given(y, b, box, y[s + SP_min_width], -1, bp)
+    let mx = la_given(y, b, box, y[s + SP_max_width], -1, bp)
+    if mx >= 0 { lo = min(lo, mx)  hi = min(hi, mx) }
+    if mn >= 0 { lo = max(lo, mn)  hi = max(hi, mn) }
+    b[box + BX_MINC] = la_cap(lo)
+    b[box + BX_MAXC] = la_cap(max(lo, hi))
+    x[0].v[LV_DEPTH] = x[0].v[LV_DEPTH] - 1
+}
+
+// Room taken by scrollbars that are always there.
+fn la_bars(y: [i64], b: [i64], box: i64) {
+    b[box + BX_SBW] = 0
+    b[box + BX_SBH] = 0
+    if (b[box + BX_FLAGS] & BF_SCROLL) == 0 { return }
+    let s = b[box + BX_STYLE]
+    let bar = la_barsize(y, s)
+    let gutter = y[s + SP_scrollbar_gutter]
+    if y[s + SP_overflow_y] == V_scroll { b[box + BX_SBW] = bar }
+    elif gutter == V_stable and (b[box + BX_FLAGS] & BF_SCROLL) != 0 { b[box + BX_SBW] = bar }
+    if y[s + SP_overflow_x] == V_scroll { b[box + BX_SBH] = bar }
+}
+fn la_barsize(y: [i64], s: i64) -> i64 {
+    let k = y[s + SP_scrollbar_width]
+    if k == V_none { return 0 }
+    if k == V_thin { return 704 }
+    return LA_BAR
+}
+fn la_colgap(y: [i64], s: i64) -> i64 {
+    let v = y[s + SP_column_gap]
+    if (v & 15) == LK_NORMAL { return la_fontsize(y, s) }
+    return max(0, la_len(y, v, -1, 0))
+}
+
+// --- margins -------------------------------------------------------------------------
+
+fn la_plainblock(y: [i64], b: [i64], box: i64) -> bool { return b[box + BX_KIND] == BK_BLOCK and (b[box + BX_FLAGS] & BF_BFC) == 0 }
+fn la_collapse_top(y: [i64], b: [i64], x: [La], box: i64) -> bool {
+    return la_plainblock(y, b, box) and (b[box + BX_FLAGS] & BF_INLINES) == 0 and b[box + BX_BT] == 0 and b[box + BX_PT] == 0 and box != x[0].v[LV_ROOTBOX]
+}
+// Does nothing of it take room, so that its margins fall through?
+fn la_isempty(h: [i64], y: [i64], b: [i64], x: [La], box: i64, depth: i64) -> bool {
+    if not la_plainblock(y, b, box) or depth > 64 { return false }
+    let s = b[box + BX_STYLE]
+    if b[box + BX_BT] != 0 or b[box + BX_BB] != 0 or b[box + BX_PT] != 0 or b[box + BX_PB] != 0 { return false }
+    let hv = y[s + SP_height]
+    if not (la_isauto(hv) or hv == 0) { return false }
+    let mv = y[s + SP_min_height]
+    if not (la_isauto(mv) or mv == 0 or (mv & 15) == 1) { return false }
+    if la_h_from_w(y, b, box, 64) >= 0 { return false }
+    if b[box + BX_MARKLEN] > 0 { return false }
+    if (b[box + BX_FLAGS] & BF_INLINES) != 0 { return la_inline_empty(y, b, x, box, depth) }
+    let mut c = b[box + BX_FIRST]
+    while c != 0 {
+        if (b[c + BX_FLAGS] & (BF_OOF | BF_FLOAT)) == 0 and not la_isempty(h, y, b, x, c, depth + 1) { return false }
+        c = b[c + BX_NEXT]
+    }
+    return true
+}
+fn la_inline_empty(y: [i64], b: [i64], x: [La], box: i64, depth: i64) -> bool {
+    if depth > 64 { return false }
+    let mut c = b[box + BX_FIRST]
+    while c != 0 {
+        let k = b[c + BX_KIND]
+        if (b[c + BX_FLAGS] & (BF_OOF | BF_FLOAT)) != 0 { }
+        elif k == BK_TEXT { if not la_blanktext(y, b, x, c) { return false } }
+        elif k == BK_INLINE {
+            let s = b[c + BX_STYLE]
+            if la_border(y, s, 1) != 0 or la_border(y, s, 3) != 0 or y[s + SP_padding_left] != 0 or y[s + SP_padding_right] != 0 or y[s + SP_margin_left] != 0 or y[s + SP_margin_right] != 0 { return false }
+            if not la_inline_empty(y, b, x, c, depth + 1) { return false }
+        } else { return false }
+        c = b[c + BX_NEXT]
+    }
+    return true
+}
+// All margins of an empty box and what is in it.
+fn la_allmargins(y: [i64], b: [i64], box: i64, cbw: i64, depth: i64) -> i64 {
+    la_edges(y, b, box, cbw)
+    let mut r = la_join(la_strut(b[box + BX_MT]), la_strut(b[box + BX_MB]))
+    if depth > 64 or (b[box + BX_FLAGS] & BF_INLINES) != 0 { return r }
+    let mut c = b[box + BX_FIRST]
+    while c != 0 {
+        if (b[c + BX_FLAGS] & (BF_OOF | BF_FLOAT)) == 0 { r = la_join(r, la_allmargins(y, b, c, cbw, depth + 1)) }
+        c = b[c + BX_NEXT]
+    }
+    return r
+}
+// The margins that meet above a box: its own and those of its first children.
+fn la_topstrut(h: [i64], y: [i64], b: [i64], x: [La], box: i64, cbw: i64, depth: i64) -> i64 {
+    la_edges(y, b, box, cbw)
+    let mut r = la_strut(b[box + BX_MT])
+    if depth > 64 or not la_collapse_top(y, b, x, box) { return r }
+    let w = la_given(y, b, box, y[b[box + BX_STYLE] + SP_width], cbw, la_bpw(b, box))
+    let cw = max(0, (if w >= 0 { w } else { cbw - b[box + BX_ML] - b[box + BX_MR] }) - la_bpw(b, box))
+    let mut c = b[box + BX_FIRST]
+    let mut floated = len(x[0].floats) > x[0].v[LV_FBASE]
+    while c != 0 {
+        if (b[c + BX_FLAGS] & BF_FLOAT) != 0 { floated = true }
+        if (b[c + BX_FLAGS] & (BF_OOF | BF_FLOAT)) == 0 {
+            // clearance keeps the margin of such a child away from the parent's
+            if y[b[c + BX_STYLE] + SP_clear] != V_none and y[b[c + BX_STYLE] + SP_clear] != 0 and floated { break }
+            la_edges(y, b, c, cw)
+            if la_isempty(h, y, b, x, c, 0) { r = la_join(r, la_allmargins(y, b, c, cw, 0)) }
+            else {
+                if not la_quirkmargin(h, y, b, x, box, c) { r = la_join(r, la_topstrut(h, y, b, x, c, cw, depth + 1)) }
+                break
+            }
+        }
+        c = b[c + BX_NEXT]
+    }
+    return r
+}
+// Quirks mode: the margins browsers give p, h1, ul ... vanish at the start of body and cells.
+fn la_quirkmargin(h: [i64], y: [i64], b: [i64], x: [La], parent: i64, child: i64) -> bool {
+    if x[0].v[LV_MODE] != 1 { return false }
+    let p = b[parent + BX_NODE]
+    let c = b[child + BX_NODE]
+    if p == 0 or c == 0 { return false }
+    if b[parent + BX_KIND] != BK_CELL and la_tagname(h, p) != "body" { return false }
+    let t = la_tagname(h, c)
+    return t == "p" or t == "ul" or t == "ol" or t == "dl" or t == "blockquote" or t == "pre" or t == "h1" or t == "h2" or t == "h3" or t == "h4" or t == "h5" or t == "h6" or t == "figure" or t == "menu"
+}
+
+// --- floats ------------------------------------------------------------------------
+// Five numbers each, in the coordinates of the block formatting context:
+// right side?, x0, x1, y0, y1 (margin box).
+
+fn la_band(x: [La], y0: i64, hh: i64, l: i64, r: i64, out: [i64]) {
+    let mut lo = l
+    let mut hi = r
+    let mut next = 9223372036854775807
+    let n = len(x[0].floats)
+    let mut i = x[0].v[LV_FBASE]
+    let y1 = y0 + max(1, hh)
+    while i < n {
+        if x[0].floats[i + 3] < y1 and x[0].floats[i + 4] > y0 and x[0].floats[i + 4] > x[0].floats[i + 3] {
+            if x[0].floats[i] == 0 { lo = max(lo, x[0].floats[i + 2]) } else { hi = min(hi, x[0].floats[i + 1]) }
+            next = min(next, x[0].floats[i + 4])
+        }
+        i = i + 5
+    }
+    out[0] = lo
+    out[1] = hi
+    out[2] = next
+}
+// Finds a place for a float of this margin size. out: x, y.
+fn la_float_place(x: [La], right: bool, w: i64, hh: i64, ymin: i64, l: i64, r: i64, out: [i64]) {
+    let mut at = ymin
+    let n = len(x[0].floats)
+    let mut i = x[0].v[LV_FBASE]
+    while i < n { at = max(at, x[0].floats[i + 3])  i = i + 5 }
+    let band: [i64] = [0, 0, 0]
+    let mut guard = 0
+    while guard < 100000 {
+        la_band(x, at, hh, l, r, band)
+        if band[1] - band[0] >= w or band[2] == 9223372036854775807 { break }
+        at = band[2]
+        guard = guard + 1
+    }
+    out[0] = if right { band[1] - w } else { band[0] }
+    out[1] = at
+    push(x[0].floats, if right { 1 } else { 0 })
+    push(x[0].floats, out[0])
+    push(x[0].floats, out[0] + max(0, w))
+    push(x[0].floats, at)
+    push(x[0].floats, at + max(0, hh))
+}
+// The height at which the floats of one side (V_left, V_right, V_both) end.
+fn la_clearance(y: [i64], x: [La], side: i64, rtl: bool) -> i64 {
+    let mut s = side
+    if s == V_inline_start { s = if rtl { V_right } else { V_left } }
+    if s == V_inline_end { s = if rtl { V_left } else { V_right } }
+    let mut r = -1099511627776
+    let n = len(x[0].floats)
+    let mut i = x[0].v[LV_FBASE]
+    while i < n {
+        if s == V_both or s == V_left and x[0].floats[i] == 0 or s == V_right and x[0].floats[i] == 1 { r = max(r, x[0].floats[i + 4]) }
+        i = i + 5
+    }
+    return r
+}
+fn la_floatside(y: [i64], s: i64) -> bool {
+    let f = y[s + SP_float]
+    return f == V_right or f == V_inline_end and y[s + SP_direction] != V_rtl or f == V_inline_start and y[s + SP_direction] == V_rtl
+}
+// Lays out a float and puts it at or below ymin. box coordinates of the block:
+// (bx, by) its border box in the formatting context, l and w its content box.
+fn la_float(h: [i64], y: [i64], b: [i64], x: [La], fs: Fonts, f: i64, parent: i64, l: i64, w: i64, cbh: i64, ymin: i64, bx: i64, by: i64) {
+    la_box(h, y, b, x, fs, f, w, cbh, -1, -1, 1, 0, 0)
+    let s = b[f + BX_STYLE]
+    let mw = b[f + BX_W] + b[f + BX_ML] + b[f + BX_MR]
+    let mh = b[f + BX_H] + b[f + BX_MT] + b[f + BX_MB]
+    let out: [i64] = [0, 0]
+    la_float_place(x, la_floatside(y, s), mw, mh, by + ymin, bx + l, bx + l + w, out)
+    b[f + BX_REL] = parent
+    b[f + BX_X] = out[0] - bx + b[f + BX_ML]
+    b[f + BX_Y] = out[1] - by + b[f + BX_MT]
+    la_relative(y, b, f, w, cbh)
+}
+
+fn la_relative(y: [i64], b: [i64], box: i64, cbw: i64, cbh: i64) {
+    b[box + BX_DX] = 0
+    b[box + BX_DY] = 0
+    let s = b[box + BX_STYLE]
+    if y[s + SP_position] != V_relative { return }
+    let l = y[s + SP_left]
+    let r = y[s + SP_right]
+    let t = y[s + SP_top]
+    let u = y[s + SP_bottom]
+    let rtl = y[s + SP_direction] == V_rtl
+    let lv = la_len(y, l, cbw, LA_NONE)
+    let rv = la_len(y, r, cbw, LA_NONE)
+    let dx = if lv != LA_NONE and (not rtl or rv == LA_NONE) { lv } elif rv != LA_NONE { 0 - rv } else { 0 }
+    let tv = la_len(y, t, cbh, LA_NONE)
+    let uv = la_len(y, u, cbh, LA_NONE)
+    let dy = if tv != LA_NONE { tv } elif uv != LA_NONE { 0 - uv } else { 0 }
+    b[box + BX_DX] = dx
+    b[box + BX_DY] = dy
+    b[box + BX_X] = b[box + BX_X] + dx
+    b[box + BX_Y] = b[box + BX_Y] + dy
+}
+
+// --- one box ---------------------------------------------------------------------
+
+// Waiting absolute boxes, 11 numbers: box, static parent, static x, static y,
+// how the static point is meant (0 start, 1 middle, 2 end) across and down,
+// and a containing area of its own (flag, x, y, w, h) as grid gives.
+fn la_wait(x: [La], box: i64, parent: i64, sx: i64, sy: i64, ax: i64, ay: i64) {
+    push(x[0].oof, box)
+    push(x[0].oof, parent)
+    push(x[0].oof, sx)
+    push(x[0].oof, sy)
+    push(x[0].oof, ax)
+    push(x[0].oof, ay)
+    let mut i = 0
+    while i < 5 { push(x[0].oof, 0)  i = i + 1 }
+}
+
+// The definite height percentages inside this box are measured against.
+fn la_innerh(y: [i64], b: [i64], x: [La], box: i64, cbh: i64, fh: i64, w: i64) -> i64 {
+    let bp = la_bph(b, box)
+    if fh >= 0 { return max(0, fh - bp) }
+    let mut hh = la_styleh(y, b, box, cbh)
+    if hh < 0 {
+        let v = y[b[box + BX_STYLE] + SP_height]
+        if la_isauto(v) {
+            let r = la_h_from_w(y, b, box, w)
+            if r >= 0 { hh = la_clamph(y, b, box, r, cbh, -1) }
+        }
+    }
+    if hh >= 0 { return max(0, hh - bp) }
+    // quirks: percentages look through boxes without a height
+    if x[0].v[LV_MODE] == 1 and b[box + BX_KIND] == BK_BLOCK and (b[box + BX_FLAGS] & (BF_ANON | BF_OOF)) == 0 and cbh >= 0 {
+        return max(0, cbh - bp - b[box + BX_MT] - b[box + BX_MB])
+    }
+    if x[0].v[LV_MODE] == 1 and (b[box + BX_FLAGS] & BF_ANON) != 0 { return cbh }
+    return -1
+}
+
+fn la_box(h: [i64], y: [i64], b: [i64], x: [La], fs: Fonts, box: i64, cbw: i64, cbh: i64, fw: i64, fh: i64, mode: i64, bx: i64, by: i64) {
+    let alone = len(x[0].floats) == x[0].v[LV_FBASE]
+    let bfc = (b[box + BX_FLAGS] & BF_BFC) != 0
+    let clamp = x[0].v[LV_CLAMP]
+    if (alone or bfc) and clamp < 0 and b[box + BX_CKMODE] == mode and b[box + BX_CKW] == cbw and b[box + BX_CKH] == cbh and b[box + BX_CKFW] == fw and b[box + BX_CKFH] == fh and (b[box + BX_FLAGS] & BF_NOREUSE) == 0 {
+        // nothing it depends on changed; only its margins are worked out again
+        la_edges(y, b, box, cbw)
+        la_automargins(y, b, box, cbw)
+        return
+    }
+    if x[0].v[LV_DEPTH] > LA_DEPTH { b[box + BX_W] = max(0, fw)  b[box + BX_H] = max(0, fh)  return }
+    x[0].v[LV_DEPTH] = x[0].v[LV_DEPTH] + 1
+    la_edges(y, b, box, cbw)
+    la_bars(y, b, box)
+    b[box + BX_BASE] = LA_NONE
+    b[box + BX_LASTBASE] = LA_NONE
+    b[box + BX_LINES] = 0
+    b[box + BX_TOPM] = la_strut(b[box + BX_MT])
+    b[box + BX_BOTM] = la_strut(b[box + BX_MB])
+    let waiting = len(x[0].oof)
+    let floats = len(x[0].floats)
+    let old_base = x[0].v[LV_FBASE]
+    if bfc { x[0].v[LV_FBASE] = floats }
+    let s = b[box + BX_STYLE]
+    let kind = b[box + BX_KIND]
+    let auto_scroll = (b[box + BX_FLAGS] & BF_SCROLL) != 0 and (y[s + SP_overflow_x] == V_auto or y[s + SP_overflow_y] == V_auto)
+    let mut pass = 0
+    while pass < 3 {
+        if kind == BK_REPLACED { la_replaced(h, y, b, x, fs, box, cbw, cbh, fw, fh, mode) }
+        elif kind == BK_TABLE { la_table(h, y, b, x, fs, box, cbw, cbh, fw, fh, mode) }
+        elif kind == BK_FLEX { la_flex(h, y, b, x, fs, box, cbw, cbh, fw, fh, mode) }
+        elif kind == BK_GRID { la_grid(h, y, b, x, fs, box, cbw, cbh, fw, fh, mode) }
+        else { la_blockflow(h, y, b, x, fs, box, cbw, cbh, fw, fh, mode, bx, by) }
+        la_scrollsize(y, b, box)
+        pass = pass + 1
+        if not auto_scroll { break }
+        let bar = la_barsize(y, s)
+        let mut again = false
+        if y[s + SP_overflow_y] == V_auto and b[box + BX_SBW] == 0 and bar > 0 and b[box + BX_SCH] > b[box + BX_H] - b[box + BX_BT] - b[box + BX_BB] - b[box + BX_SBH] { b[box + BX_SBW] = bar  again = true }
+        if y[s + SP_overflow_x] == V_auto and b[box + BX_SBH] == 0 and bar > 0 and b[box + BX_SCW] > b[box + BX_W] - b[box + BX_BL] - b[box + BX_BR] - b[box + BX_SBW] { b[box + BX_SBH] = bar  again = true }
+        if not again { break }
+        while len(x[0].floats) > floats { pop(x[0].floats) }
+        while len(x[0].oof) > waiting { pop(x[0].oof) }
+        b[box + BX_MINC] = -1
+    }
+    la_automargins(y, b, box, cbw)
+    if (b[box + BX_FLAGS] & BF_HOLDS) != 0 or box == x[0].v[LV_ROOTBOX] {
+        if (b[box + BX_FLAGS] & BF_INLINES) == 0 or true { la_positioned(h, y, b, x, fs, box, waiting) }
+    }
+    if bfc {
+        while len(x[0].floats) > floats { pop(x[0].floats) }
+        x[0].v[LV_FBASE] = old_base
+    }
+    // may it be kept for next time?
+    let mut keep = (alone or bfc) and clamp < 0 and len(x[0].oof) == waiting and (bfc or len(x[0].floats) == floats)
+    if keep {
+        b[box + BX_CKW] = cbw
+        b[box + BX_CKH] = cbh
+        b[box + BX_CKFW] = fw
+        b[box + BX_CKFH] = fh
+        b[box + BX_CKMODE] = mode
+    } else { b[box + BX_CKMODE] = -1 }
+    x[0].v[LV_DEPTH] = x[0].v[LV_DEPTH] - 1
+}
+
+// auto margins left and right of a block in normal flow
+fn la_automargins(y: [i64], b: [i64], box: i64, cbw: i64) {
+    let s = b[box + BX_STYLE]
+    if (b[box + BX_FLAGS] & (BF_OOF | BF_FLOAT | BF_ATOMIC)) != 0 { return }
+    let la = (y[s + SP_margin_left] & 15) == LK_AUTO
+    let ra = (y[s + SP_margin_right] & 15) == LK_AUTO
+    if not la and not ra { return }
+    let free = cbw - b[box + BX_W] - (if la { 0 } else { b[box + BX_ML] }) - (if ra { 0 } else { b[box + BX_MR] })
+    if la and ra { b[box + BX_ML] = max(0, free / 2)  b[box + BX_MR] = max(0, free - b[box + BX_ML]) }
+    elif la { b[box + BX_ML] = max(0, free) }
+    else { b[box + BX_MR] = max(0, free) }
+}
+
+fn la_height(y: [i64], b: [i64], x: [La], box: i64, content: i64, cbh: i64, fh: i64) {
+    let bp = la_bph(b, box)
+    if fh >= 0 { b[box + BX_H] = max(fh, bp)  return }
+    let mut v = la_styleh(y, b, box, cbh)
+    if v < 0 {
+        v = content + bp
+        let hv = y[b[box + BX_STYLE] + SP_height]
+        let mut am = -1
+        if la_isauto(hv) {
+            let r = la_h_from_w(y, b, box, b[box + BX_W])
+            if r >= 0 {
+                if (b[box + BX_FLAGS] & BF_SCROLL) == 0 { am = v }
+                v = r
+            }
+        }
+        v = la_clamph(y, b, box, v, cbh, am)
+    }
+    b[box + BX_H] = la_cap(v)
+}
+
+fn la_natural_size(h: [i64], y: [i64], b: [i64], x: [La], box: i64, node: i64, name: str, itype: str) {
+    let mut w = 0
+    let mut hh = 0
+    if name == "canvas" { w = la_attrnum(h, node, "width", 300) * 64  hh = la_attrnum(h, node, "height", 150) * 64 }
+    elif name == "iframe" or name == "video" or name == "embed" or name == "object" { w = 19200  hh = 9600 }
+    elif name == "svg" {
+        let mut vw = 0
+        let mut vh = 0
+        let v = la_attr(h, node, "viewBox")
+        if v != 0 {
+            let parts = split(replace(js_str(h, v), ",", " "), " ")
+            let got: [i64] = []
+            let mut i = 0
+            while i < len(parts) and len(got) < 4 {
+                if len(parts[i]) > 0 { push(got, la_parse_px(parts[i])) }
+                i = i + 1
+            }
+            if len(got) == 4 { vw = got[2]  vh = got[3] }
+        }
+        // no size of its own: as wide as allowed, the shape from the view box
+        w = -1
+        hh = -1
+        if vw > 0 and vh > 0 { b[box + BX_COLSPAN] = vw  b[box + BX_ROWSPAN] = vh }
+    }
+    elif itype == "checkbox" or itype == "radio" { w = 832  hh = 832 }
+    elif itype == "range" { w = 8256  hh = 1024 }
+    elif itype == "color" { w = 3200  hh = 1728 }
+    elif itype == "file" { w = 16192  hh = 1408 }
+    elif name == "audio" { w = 19200  hh = 3456 }
+    elif name == "progress" { w = 10240  hh = 1024 }
+    elif name == "meter" { w = 5120  hh = 1024 }
+    // a film or a framed page has no shape of its own until it is loaded
+    if name == "iframe" or name == "video" or name == "embed" or name == "object" { b[box + BX_COLSPAN] = -1 }
+    if contains(x[0].natural, node) { let v = x[0].natural[node]  w = v / 4294967296  hh = v & 4294967295  b[box + BX_COLSPAN] = w  b[box + BX_ROWSPAN] = hh }
+    b[box + BX_AUX] = w
+    b[box + BX_AUX2] = hh
+}
+fn la_parse_px(s: str) -> i64 {
+    let n = len(s)
+    let mut i = 0
+    let mut v = 0
+    let mut frac = 0
+    let mut scale = 1
+    let mut dot = false
+    while i < n and i < 12 {
+        let c = char_code(substr(s, i, i + 1))
+        if c >= 48 and c <= 57 {
+            if dot { if scale < 1000 { frac = frac * 10 + c - 48  scale = scale * 10 } } else { v = min(10000000, v * 10 + c - 48) }
+        } elif c == 46 { dot = true }
+        else { break }
+        i = i + 1
+    }
+    return v * 64 + frac * 64 / scale
+}
+
+fn la_replaced(h: [i64], y: [i64], b: [i64], x: [La], fs: Fonts, box: i64, cbw: i64, cbh: i64, fw: i64, fh: i64, mode: i64) {
+    let s = b[box + BX_STYLE]
+    let bpw = la_bpw(b, box)
+    let bph = la_bph(b, box)
+    let mut nw = b[box + BX_AUX]
+    let mut nh = b[box + BX_AUX2]
+    // the ratio: aspect-ratio, else the picture's own
+    let mut rw = b[box + BX_COLSPAN]
+    let mut rh = b[box + BX_ROWSPAN]
+    if rw < 0 { rw = 0  rh = 0 }
+    elif rw <= 0 or rh <= 0 { rw = nw  rh = nh }
+    let ar = y[s + SP_aspect_ratio]
+    if ar != 0 and (y[ar] == 0 or nw <= 0 or nh <= 0) { rw = la_ar(y, s, 0)  rh = la_ar(y, s, 1) }
+    let ratio = rw > 0 and rh > 0
+    let mut w = if fw >= 0 { fw - bpw } else { -1 }
+    let mut hh = if fh >= 0 { fh - bph } else { -1 }
+    if w < 0 { let g = la_given(y, b, box, y[s + SP_width], cbw, bpw)  if g >= 0 { w = g - bpw } }
+    if hh < 0 { let g = la_given(y, b, box, y[s + SP_height], cbh, bph)  if g >= 0 { hh = g - bph } }
+    if (y[s + SP_width] & 15) == LK_STRETCH and w < 0 { w = max(0, cbw - b[box + BX_ML] - b[box + BX_MR] - bpw) }
+    let wset = w >= 0
+    let hset = hh >= 0
+    if nw < 0 {
+        // a drawing with a view box only fills the width there is
+        nw = if ratio { if hset { hh * rw / rh } else { max(0, cbw - b[box + BX_ML] - b[box + BX_MR] - bpw) } } else { 19200 }
+        nh = if ratio { nw * rh / rw } else { 9600 }
+    }
+    if w < 0 and hh < 0 { w = nw  hh = if ratio { la_cap(nw * rh / rw) } else { nh } }
+    elif w < 0 { w = if ratio { la_cap(hh * rw / rh) } else { nw } }
+    elif hh < 0 { hh = if ratio { la_cap(w * rh / rw) } else { nh } }
+    let maxw = la_given(y, b, box, y[s + SP_max_width], cbw, bpw) - bpw
+    let minw = max(0, la_given(y, b, box, y[s + SP_min_width], cbw, bpw) - bpw)
+    let maxh = la_given(y, b, box, y[s + SP_max_height], cbh, bph) - bph
+    let minh = max(0, la_given(y, b, box, y[s + SP_min_height], cbh, bph) - bph)
+    let bigw = if maxw >= 0 { max(maxw, minw) } else { 1073741824 }
+    let bigh = if maxh >= 0 { max(maxh, minh) } else { 1073741824 }
+    if ratio and not wset and not hset and fw < 0 and fh < 0 {
+        if w > bigw { w = bigw  hh = max(minh, w * rh / rw) }
+        if w < minw { w = minw  hh = min(bigh, w * rh / rw) }
+        if hh > bigh { hh = bigh  w = max(minw, hh * rw / rh) }
+        if hh < minh { hh = minh  w = min(bigw, hh * rw / rh) }
+    } else {
+        if fw < 0 {
+            let c = max(minw, min(w, bigw))
+            if c != w and not hset and ratio and fh < 0 { hh = c * rh / rw }
+            w = c
+        }
+        if fh < 0 {
+            let c = max(minh, min(hh, bigh))
+            if c != hh and not wset and ratio and fw < 0 { w = max(minw, min(c * rw / rh, bigw)) }
+            hh = c
+        }
+    }
+    b[box + BX_W] = la_cap(max(0, w) + bpw)
+    b[box + BX_H] = la_cap(max(0, hh) + bph)
+}
+
+// --- a block and what is in it ----------------------------------------------------
+
+fn la_blockflow(h: [i64], y: [i64], b: [i64], x: [La], fs: Fonts, box: i64, cbw: i64, cbh: i64, fw: i64, fh: i64, mode: i64, bx: i64, by: i64) {
+    let s = b[box + BX_STYLE]
+    let node = b[box + BX_NODE]
+    let hh0 = if fh >= 0 { fh } else { la_styleh(y, b, box, cbh) }
+    let mut widget = -1
+    if node != 0 and b[box + BX_AUX] != 0 and b[box + BX_KIND] == BK_BLOCK { widget = b[box + BX_AUX] }
+    b[box + BX_W] = if widget >= 0 and fw < 0 and la_isauto(y[s + SP_width]) { la_clampw(y, b, x, h, fs, box, widget + la_bpw(b, box), cbw) } else { la_width(h, y, b, x, fs, box, cbw, fw, mode, hh0) }
+    let cw = max(0, b[box + BX_W] - la_bpw(b, box))
+    let ch = la_innerh(y, b, x, box, cbh, fh, b[box + BX_W])
+    let left = b[box + BX_BL] + b[box + BX_PL] + (if y[s + SP_direction] == V_rtl { b[box + BX_SBW] } else { 0 })
+    let top = b[box + BX_BT] + b[box + BX_PT]
+    let mut content = 0
+    let cc = y[s + SP_column_count]
+    let colw = y[s + SP_column_width]
+    let columns = (cc & 15) == LK_NUM or (colw & 15) == 0 and colw != 0
+    let mut ncol = 1
+    let mut inner = cw
+    let gap = la_colgap(y, s)
+    if columns {
+        let want = if (cc & 15) == LK_NUM { max(1, min(1000, (cc >> 4) / 1000)) } else { 1000 }
+        if (colw & 15) == 0 and colw > 0 { ncol = max(1, min(want, (cw + gap) / max(64, (colw >> 4) + gap))) } else { ncol = want }
+        inner = max(0, (cw - (ncol - 1) * gap) / ncol)
+    }
+    let legend = if node != 0 and la_tagname(h, node) == "fieldset" { la_legend(h, b, box) } else { 0 }
+    let mut at_top = top
+    if legend != 0 {
+        la_box(h, y, b, x, fs, legend, cw, -1, -1, -1, 1, 0, 0)
+        b[legend + BX_REL] = box
+        b[legend + BX_X] = left + b[legend + BX_ML]
+        b[legend + BX_Y] = max(0, (b[box + BX_BT] - b[legend + BX_H]) / 2)
+        at_top = max(b[box + BX_BT], b[legend + BX_H]) + b[box + BX_PT]
+    }
+    let before = x[0].v[LV_CLAMP]
+    let lines = y[s + SP_line_clamp] / 1000
+    let clamps = lines > 0 and y[s + SP_display_inside] == V_box
+    if clamps { x[0].v[LV_CLAMP] = min(100000, lines) }
+    if (b[box + BX_FLAGS] & BF_INLINES) != 0 or b[box + BX_FIRST] == 0 and b[box + BX_MARKLEN] > 0 {
+        content = la_inlines(h, y, b, x, fs, box, left, at_top, inner, ch, bx, by)
+    } else {
+        content = la_blockchildren(h, y, b, x, fs, box, legend, left, at_top, inner, ch, bx, by)
+    }
+    if clamps { x[0].v[LV_CLAMP] = before }
+    // a formatting context is as tall as its floats
+    if (b[box + BX_FLAGS] & BF_INLINES) != 0 and ((b[box + BX_FLAGS] & BF_BFC) != 0 or box == x[0].v[LV_ROOTBOX]) {
+        let fb = la_clearance(y, x, V_both, false)
+        if fb != -1099511627776 { content = max(content, fb - by - at_top) }
+    }
+    content = content + at_top - top
+    if columns { content = la_columns(y, b, x, box, left, top, inner, gap, ncol, content, ch) }
+    if widget >= 0 { content = b[box + BX_AUX2] }
+    if (y[s + SP_contain] & 1) != 0 { content = 0 }
+    la_height(y, b, x, box, content, cbh, fh)
+    let free = b[box + BX_H] - la_bph(b, box) - content
+    // buttons and table-like boxes centre what they hold
+    if (b[box + BX_FLAGS] & BF_BUTTON) != 0 and free != 0 { la_shift(b, box, 0, free / 2) }
+    elif (b[box + BX_KIND] == BK_BLOCK) and widget < 0 {
+        let ac = y[s + SP_align_content]
+        if (ac == V_center or ac == V_end or ac == V_flex_end) and free != 0 { la_shift(b, box, 0, if ac == V_center { free / 2 } else { free }) }
+    }
+}
+fn la_legend(h: [i64], b: [i64], box: i64) -> i64 {
+    let mut c = b[box + BX_FIRST]
+    while c != 0 {
+        if b[c + BX_NODE] != 0 and la_tagname(h, b[c + BX_NODE]) == "legend" and (b[c + BX_FLAGS] & (BF_OOF | BF_FLOAT)) == 0 { return c }
+        c = b[c + BX_NEXT]
+    }
+    return 0
+}
+
+// Moves what is in a box.
+fn la_shift(b: [i64], box: i64, dx: i64, dy: i64) {
+    let mut c = b[box + BX_FIRST]
+    while c != 0 {
+        if b[c + BX_REL] == box and (b[c + BX_FLAGS] & BF_OOF) == 0 { b[c + BX_X] = b[c + BX_X] + dx  b[c + BX_Y] = b[c + BX_Y] + dy }
+        if b[c + BX_KIND] == BK_INLINE { la_shift_inline(b, c, box, dx, dy, 0) }
+        c = b[c + BX_NEXT]
+    }
+    let mut l = b[box + BX_LINES]
+    while l != 0 {
+        b[l + BX_X] = b[l + BX_X] + dx
+        b[l + BX_Y] = b[l + BX_Y] + dy
+        let mut p = b[l + BX_FIRST]
+        while p != 0 { b[p + BX_X] = b[p + BX_X] + dx  b[p + BX_Y] = b[p + BX_Y] + dy  p = b[p + BX_NEXT] }
+        l = b[l + BX_NEXT]
+    }
+    if b[box + BX_BASE] != LA_NONE { b[box + BX_BASE] = b[box + BX_BASE] + dy  b[box + BX_LASTBASE] = b[box + BX_LASTBASE] + dy }
+}
+fn la_shift_inline(b: [i64], box: i64, rel: i64, dx: i64, dy: i64, depth: i64) {
+    if depth > LA_DEPTH { return }
+    let mut c = b[box + BX_FIRST]
+    while c != 0 {
+        if b[c + BX_REL] == rel and (b[c + BX_FLAGS] & BF_OOF) == 0 and b[c + BX_KIND] != BK_TEXT and b[c + BX_KIND] != BK_INLINE { b[c + BX_X] = b[c + BX_X] + dx  b[c + BX_Y] = b[c + BX_Y] + dy }
+        if b[c + BX_KIND] == BK_INLINE { la_shift_inline(b, c, rel, dx, dy, depth + 1) }
+        c = b[c + BX_NEXT]
+    }
+}
+
+fn la_blockchildren(h: [i64], y: [i64], b: [i64], x: [La], fs: Fonts, box: i64, skip: i64, left: i64, top: i64, cw: i64, ch: i64, bx: i64, by: i64) -> i64 {
+    let s = b[box + BX_STYLE]
+    let rtl = y[s + SP_direction] == V_rtl
+    let ta = y[s + SP_text_align]
+    let mut cursor = top
+    let mut pending = 0
+    let mut at_start = la_collapse_top(y, b, x, box)
+    let band: [i64] = [0, 0, 0]
+    let mut c = b[box + BX_FIRST]
+    while c != 0 {
+        if c == skip { c = b[c + BX_NEXT]  continue }
+        let flags = b[c + BX_FLAGS]
+        let here = if at_start { cursor } else { cursor + la_value(pending) }
+        if (flags & BF_OOF) != 0 {
+            b[c + BX_REL] = box
+            la_wait(x, c, box, left, here, 0, 0)
+            c = b[c + BX_NEXT]
+            continue
+        }
+        let cs = b[c + BX_STYLE]
+        let cl = y[cs + SP_clear]
+        let clears = cl != V_none and cl != 0
+        if (flags & BF_FLOAT) != 0 {
+            let mut at = here
+            if clears { at = max(at, la_clearance(y, x, cl, rtl) - by) }
+            la_float(h, y, b, x, fs, c, box, left, cw, ch, at, bx, by)
+            c = b[c + BX_NEXT]
+            continue
+        }
+        la_edges(y, b, c, cw)
+        let floor = if clears { la_clearance(y, x, cl, rtl) - by } else { -1099511627776 }
+        let empty = la_isempty(h, y, b, x, c, 0)
+        let quirk = c == b[box + BX_FIRST] and la_quirkmargin(h, y, b, x, box, c)
+        let own = if quirk { 0 } elif empty { la_strut(b[c + BX_MT]) } else { la_topstrut(h, y, b, x, c, cw, 0) }
+        let mut ypos = if at_start { cursor } else { cursor + la_value(la_join(pending, own)) }
+        let mut cleared = false
+        if clears and floor > (if at_start { cursor + la_value(own) } else { ypos }) { ypos = floor  cleared = true }
+        // floats of this very block would move with a margin that passed through
+        // the block's top, so the margin stays inside and the box sits below them
+        if clears and not cleared and at_start and floor > cursor and len(x[0].floats) > x[0].v[LV_FBASE] and la_value(own) > 0 and la_collapse_top(y, b, x, box) { ypos = floor  cleared = true }
+        let mut avail_x = left
+        let mut avail_w = cw
+        let floating = len(x[0].floats) > x[0].v[LV_FBASE]
+        let mut fw = -1
+        if floating and (flags & BF_BFC) != 0 {
+            // a new formatting context keeps clear of floats
+            let auto = la_isauto(y[cs + SP_width])
+            let mut need = la_given(y, b, c, y[cs + SP_width], cw, la_bpw(b, c))
+            if need < 0 { la_minmax(h, y, b, x, fs, c)  la_edges(y, b, c, cw)  need = b[c + BX_MINC] }
+            let ml = if (y[cs + SP_margin_left] & 15) == LK_AUTO { 0 } else { b[c + BX_ML] }
+            let mr = if (y[cs + SP_margin_right] & 15) == LK_AUTO { 0 } else { b[c + BX_MR] }
+            let mut guard = 0
+            while guard < 10000 {
+                la_band(x, by + ypos, 1, bx + left, bx + left + cw, band)
+                let lo = max(band[0] - bx, left + ml)
+                let hi = min(band[1] - bx, left + cw - mr)
+                avail_x = lo - ml
+                avail_w = hi + mr - avail_x
+                if hi - lo >= need or band[2] == 9223372036854775807 { break }
+                ypos = band[2] - by
+                guard = guard + 1
+            }
+            if auto and b[c + BX_KIND] != BK_REPLACED {
+                let w = max(0, avail_w - ml - mr)
+                if b[c + BX_KIND] != BK_TABLE { fw = la_clampw(y, b, x, h, fs, c, w, cw) }
+            }
+        }
+        let cbw_for = if floating and b[c + BX_KIND] == BK_TABLE and (flags & BF_BFC) != 0 { avail_w } else { cw }
+        let floats_before = len(x[0].floats)
+        b[c + BX_REL] = box
+        b[c + BX_X] = left
+        b[c + BX_Y] = ypos
+        la_box(h, y, b, x, fs, c, cbw_for, ch, fw, -1, 0, bx + left + b[c + BX_ML], by + ypos)
+        let w = b[c + BX_W]
+        let mut ml = b[c + BX_ML]
+        let la = (y[cs + SP_margin_left] & 15) == LK_AUTO
+        let ra = (y[cs + SP_margin_right] & 15) == LK_AUTO
+        if floating and (flags & BF_BFC) != 0 and (la or ra) {
+            let free = avail_w - w - (if la { 0 } else { ml }) - (if ra { 0 } else { b[c + BX_MR] })
+            ml = if la and ra { max(0, free / 2) } elif la { max(0, free) } else { ml }
+        }
+        let mut xpos = avail_x + ml
+        if not la and not ra {
+            let free = avail_w - w - b[c + BX_ML] - b[c + BX_MR]
+            if ta == V_webkit_center { xpos = xpos + free / 2 }
+            elif ta == V_webkit_right and not rtl { xpos = xpos + free }
+            elif rtl and ta != V_webkit_left { xpos = xpos + free }
+        }
+        if floating and (flags & BF_BFC) != 0 and not la { xpos = max(avail_x + ml, left + ml) }
+        b[c + BX_X] = xpos
+        b[c + BX_Y] = ypos
+        if b[box + BX_BASE] == LA_NONE and b[c + BX_BASE] != LA_NONE { b[box + BX_BASE] = ypos + b[c + BX_BASE] }
+        if b[c + BX_LASTBASE] != LA_NONE { b[box + BX_LASTBASE] = ypos + b[c + BX_LASTBASE] }
+        if empty and not cleared {
+            pending = la_join(pending, la_allmargins(y, b, c, cw, 0))
+            la_automargins(y, b, c, cw)
+        } else {
+            cursor = ypos + b[c + BX_H]
+            pending = if empty { la_allmargins(y, b, c, cw, 0) } else { b[c + BX_BOTM] }
+            if quirk and b[box + BX_KIND] == BK_CELL and b[c + BX_NEXT] == 0 { pending = 0 }
+            if empty { la_automargins(y, b, c, cw) }
+            at_start = false
+        }
+        la_relative(y, b, c, cw, ch)
+        c = b[c + BX_NEXT]
+    }
+    // the last margin stays inside, or meets the parent's
+    let hv = y[s + SP_height]
+    let mv = y[s + SP_min_height]
+    let open = la_plainblock(y, b, box) and b[box + BX_BB] == 0 and b[box + BX_PB] == 0 and la_isauto(hv) and (la_isauto(mv) or mv == 0) and box != x[0].v[LV_ROOTBOX]
+    let mut end = cursor
+    if open {
+        if not at_start { b[box + BX_BOTM] = la_join(pending, b[box + BX_BOTM]) }
+    } elif not at_start {
+        let mut last = b[box + BX_FIRST]
+        while last != 0 and b[last + BX_NEXT] != 0 { last = b[last + BX_NEXT] }
+        if not (last != 0 and la_quirkmargin(h, y, b, x, box, last)) { end = cursor + la_value(pending) }
+    }
+    let mut content = end - top
+    if (b[box + BX_FLAGS] & BF_BFC) != 0 or box == x[0].v[LV_ROOTBOX] {
+        let fb = la_clearance(y, x, V_both, false)
+        if fb != -1099511627776 { content = max(content, fb - by - top) }
+    }
+    return max(0, content)
+}
+
+// --- columns ---------------------------------------------------------------------
+
+// Balanced columns: whole child boxes, or the lines of a block of text, are
+// moved over. Returns the height.
+fn la_columns(y: [i64], b: [i64], x: [La], box: i64, left: i64, top: i64, cw: i64, gap: i64, n: i64, content: i64, ch: i64) -> i64 {
+    let items: [i64] = []
+    let tops: [i64] = []
+    let ends: [i64] = []
+    if b[box + BX_LINES] != 0 {
+        let mut l = b[box + BX_LINES]
+        while l != 0 { push(items, l)  push(tops, b[l + BX_Y])  push(ends, b[l + BX_Y] + b[l + BX_H])  l = b[l + BX_NEXT] }
+    } else {
+        let mut c = b[box + BX_FIRST]
+        while c != 0 {
+            if (b[c + BX_FLAGS] & (BF_OOF | BF_FLOAT)) == 0 { push(items, c)  push(tops, b[c + BX_Y] - b[c + BX_DY])  push(ends, b[c + BX_Y] - b[c + BX_DY] + b[c + BX_H]) }
+            c = b[c + BX_NEXT]
+        }
+    }
+    let m = len(items)
+    if m == 0 or n <= 1 { return content }
+    let mut lo = content / n
+    let mut hi = max(content, 64)
+    let mut i = 0
+    while i < m { lo = max(lo, ends[i] - tops[i])  i = i + 1 }
+    if ch >= 0 { hi = min(hi, ch)  lo = min(lo, ch) }
+    let mut guard = 0
+    while lo < hi and guard < 40 {
+        let mid = (lo + hi) / 2
+        let mut cols = 1
+        let mut start = tops[0]
+        i = 0
+        while i < m {
+            if ends[i] - start > mid and tops[i] > start { cols = cols + 1  start = tops[i] }
+            i = i + 1
+        }
+        if cols <= n { hi = mid } else { lo = mid + 1 }
+        guard = guard + 1
+    }
+    let tall = hi
+    let mut col = 0
+    let mut start = tops[0]
+    let first = tops[0]
+    let mut used = 0
+    i = 0
+    while i < m {
+        if ends[i] - start > tall and tops[i] > start and col + 1 < n { col = col + 1  start = tops[i] }
+        let dx = col * (cw + gap)
+        let dy = first - start
+        let it = items[i]
+        b[it + BX_X] = b[it + BX_X] + dx
+        b[it + BX_Y] = b[it + BX_Y] + dy
+        if b[it + BX_KIND] == BK_LINE {
+            let mut p = b[it + BX_FIRST]
+            while p != 0 { b[p + BX_X] = b[p + BX_X] + dx  b[p + BX_Y] = b[p + BX_Y] + dy  p = b[p + BX_NEXT] }
+        }
+        used = max(used, ends[i] + dy - top)
+        i = i + 1
+    }
+    return used
+}
+
+// --- positioned boxes ---------------------------------------------------------------
+
+fn la_transformed(y: [i64], s: i64) -> bool {
+    return y[s + SP_transform] != 0 or y[s + SP_translate] != 0 or y[s + SP_rotate] != 0 or y[s + SP_scale] != 0 or y[s + SP_filter] != 0 or y[s + SP_backdrop_filter] != 0 or (y[s + SP_contain] & 6) != 0 or (y[s + SP_will_change] & 9) != 0
+}
+fn la_container(y: [i64], b: [i64], x: [La], box: i64) -> i64 {
+    let fixed = (b[box + BX_FLAGS] & BF_FIXED) != 0
+    if b[box + BX_NODE] != 0 and contains(x[0].top, b[box + BX_NODE]) { return x[0].v[LV_ROOTBOX] }
+    let mut p = b[box + BX_PARENT]
+    let mut guard = 0
+    while p != 0 and guard < 4000 {
+        if (b[p + BX_FLAGS] & BF_HOLDS) != 0 {
+            if not fixed or la_transformed(y, b[p + BX_STYLE]) { return p }
+        }
+        p = b[p + BX_PARENT]
+        guard = guard + 1
+    }
+    return x[0].v[LV_ROOTBOX]
+}
+
+// Lays out the waiting boxes whose containing block is cb.
+fn la_positioned(h: [i64], y: [i64], b: [i64], x: [La], fs: Fonts, cb: i64, from: i64) {
+    let mut i = from
+    let mut rounds = 0
+    while i < len(x[0].oof) and rounds < 100000 {
+        rounds = rounds + 1
+        let box = x[0].oof[i]
+        if la_container(y, b, x, box) != cb { i = i + 11  continue }
+        let e: [i64] = []
+        let mut k = 0
+        while k < 11 { push(e, x[0].oof[i + k])  k = k + 1 }
+        // take it out, keeping the order of the rest
+        k = i
+        while k + 11 < len(x[0].oof) { x[0].oof[k] = x[0].oof[k + 11]  k = k + 1 }
+        k = 0
+        while k < 11 { pop(x[0].oof)  k = k + 1 }
+        la_absolute(h, y, b, x, fs, cb, e)
+    }
+}
+
+fn la_absolute(h: [i64], y: [i64], b: [i64], x: [La], fs: Fonts, cb: i64, e: [i64]) {
+    let box = e[0]
+    let root = cb == x[0].v[LV_ROOTBOX]
+    // the containing rectangle, from the border box of cb
+    let mut px = 0
+    let mut py = 0
+    let mut pw = x[0].v[LV_VW]
+    let mut ph = x[0].v[LV_VH]
+    if not root {
+        if b[cb + BX_KIND] == BK_INLINE {
+            let r: [i64] = [0, 0, 0, 0, 0]
+            la_inline_area(b, cb, r)
+            px = r[1]  py = r[2]  pw = r[3]  ph = r[4]
+        } else {
+            px = b[cb + BX_BL]
+            py = b[cb + BX_BT]
+            pw = max(0, b[cb + BX_W] - b[cb + BX_BL] - b[cb + BX_BR] - b[cb + BX_SBW])
+            ph = max(0, b[cb + BX_H] - b[cb + BX_BT] - b[cb + BX_BB] - b[cb + BX_SBH])
+        }
+    }
+    if e[6] != 0 { px = e[7]  py = e[8]  pw = e[9]  ph = e[10] }
+    // the static position, measured from cb
+    let mut sx = e[2]
+    let mut sy = e[3]
+    let mut p = e[1]
+    let stop = if root { 0 } elif b[cb + BX_KIND] == BK_INLINE { b[cb + BX_REL] } else { cb }
+    let mut guard = 0
+    while p != stop and p != 0 and guard < 4000 {
+        sx = sx + b[p + BX_X]
+        sy = sy + b[p + BX_Y]
+        p = b[p + BX_REL]
+        guard = guard + 1
+    }
+    let s = b[box + BX_STYLE]
+    la_edges(y, b, box, pw)
+    la_bars(y, b, box)
+    b[box + BX_MINC] = -1
+    let l = la_len(y, y[s + SP_left], pw, LA_NONE)
+    let r = la_len(y, y[s + SP_right], pw, LA_NONE)
+    let t = la_len(y, y[s + SP_top], ph, LA_NONE)
+    let u = la_len(y, y[s + SP_bottom], ph, LA_NONE)
+    let kind = b[box + BX_KIND]
+    let wauto = la_isauto(y[s + SP_width])
+    let hauto = la_isauto(y[s + SP_height])
+    let rtl = y[s + SP_direction] == V_rtl
+    let mut fw = -1
+    let mut fh = -1
+    let ml = b[box + BX_ML]
+    let mr = b[box + BX_MR]
+    let mt = b[box + BX_MT]
+    let mb = b[box + BX_MB]
+    let mut avail = pw
+    if l != LA_NONE and r != LA_NONE {
+        avail = max(0, pw - l - r)
+        if wauto and kind != BK_REPLACED and kind != BK_TABLE { fw = la_clampw(y, b, x, h, fs, box, max(0, avail - ml - mr), pw) }
+    } elif l != LA_NONE { avail = pw - l }
+    elif r != LA_NONE { avail = pw - r }
+    else {
+        let edge = sx - px
+        avail = if e[4] == 1 { 2 * min(edge, pw - edge) } elif e[4] == 2 { edge } else { pw - edge }
+    }
+    if t != LA_NONE and u != LA_NONE and hauto and kind != BK_REPLACED and kind != BK_TABLE and la_h_from_w(y, b, box, 0) < 0 {
+        fh = la_clamph(y, b, box, max(0, ph - t - u - mt - mb), ph, -1)
+    }
+    b[box + BX_REL] = if root { 0 } elif b[cb + BX_KIND] == BK_INLINE { b[cb + BX_REL] } else { cb }
+    b[box + BX_CKMODE] = -1
+    // percentages inside it measure the containing block, shrinking uses what is left
+    let mut wid = fw
+    if wid < 0 and wauto and kind != BK_REPLACED {
+        la_minmax(h, y, b, x, fs, box)
+        la_edges(y, b, box, pw)
+        wid = max(b[box + BX_MINC], min(b[box + BX_MAXC], avail - ml - mr))
+        if la_h_from_w(y, b, box, 0) >= 0 and not hauto { wid = -1 }
+        elif kind != BK_TABLE { wid = la_clampw(y, b, x, h, fs, box, wid, pw) } else { wid = -1 }
+    }
+    la_box(h, y, b, x, fs, box, pw, ph, wid, fh, 1, 0, 0)
+    let w = b[box + BX_W]
+    let hh = b[box + BX_H]
+    let lauto = (y[s + SP_margin_left] & 15) == LK_AUTO
+    let rauto = (y[s + SP_margin_right] & 15) == LK_AUTO
+    let tauto = (y[s + SP_margin_top] & 15) == LK_AUTO
+    let bauto = (y[s + SP_margin_bottom] & 15) == LK_AUTO
+    let mut xx = 0
+    let mut yy = 0
+    let mut uml = b[box + BX_ML]
+    let mut umt = b[box + BX_MT]
+    if l != LA_NONE and r != LA_NONE {
+        let free = pw - l - r - w - (if lauto { 0 } else { ml }) - (if rauto { 0 } else { mr })
+        if lauto and rauto { uml = if free >= 0 { free / 2 } elif rtl { free } else { 0 } }
+        elif lauto { uml = free }
+        xx = px + l + uml
+        if not lauto and not rauto and rtl { xx = px + pw - r - mr - w }
+    } elif l != LA_NONE { xx = px + l + ml }
+    elif r != LA_NONE { xx = px + pw - r - mr - w }
+    else { xx = sx + ml - (w + ml + mr) * e[4] / 2 }
+    if t != LA_NONE and u != LA_NONE {
+        let free = ph - t - u - hh - (if tauto { 0 } else { mt }) - (if bauto { 0 } else { mb })
+        if tauto and bauto { umt = free / 2 } elif tauto { umt = free }
+        yy = py + t + umt
+    } elif t != LA_NONE { yy = py + t + mt }
+    elif u != LA_NONE { yy = py + ph - u - mb - hh }
+    else { yy = sy + mt - (hh + mt + mb) * e[5] / 2 }
+    b[box + BX_ML] = uml
+    b[box + BX_MT] = umt
+    b[box + BX_X] = xx
+    b[box + BX_Y] = yy
+}
+
+// The size of what can be scrolled to, from the padding box's corner.
+fn la_scrollsize(y: [i64], b: [i64], box: i64) {
+    let bl = b[box + BX_BL]
+    let bt = b[box + BX_BT]
+    let mut w = b[box + BX_W] - bl - b[box + BX_BR] - b[box + BX_SBW]
+    let mut hh = b[box + BX_H] - bt - b[box + BX_BB] - b[box + BX_SBH]
+    let scroll = (b[box + BX_FLAGS] & BF_SCROLL) != 0
+    let mut c = b[box + BX_FIRST]
+    while c != 0 {
+        if b[c + BX_REL] == box and b[c + BX_KIND] != BK_TEXT and b[c + BX_KIND] != BK_INLINE {
+            let mut r = b[c + BX_X] + b[c + BX_W] - bl
+            let mut d = b[c + BX_Y] + b[c + BX_H] - bt
+            if scroll and (b[c + BX_FLAGS] & BF_OOF) == 0 {
+                r = r + max(0, b[c + BX_MR]) + b[box + BX_PR]
+                d = d + max(0, b[c + BX_MB]) + b[box + BX_PB]
+            }
+            if (b[c + BX_FLAGS] & (BF_SCROLL | BF_CLIP)) == 0 {
+                r = max(r, b[c + BX_X] + b[c + BX_BL] + b[c + BX_SCW] - bl)
+                d = max(d, b[c + BX_Y] + b[c + BX_BT] + b[c + BX_SCH] - bt)
+            }
+            w = max(w, r)
+            hh = max(hh, d)
+        }
+        c = b[c + BX_NEXT]
+    }
+    let mut l = b[box + BX_LINES]
+    while l != 0 {
+        let mut p = b[l + BX_FIRST]
+        while p != 0 {
+            let r = b[p + BX_X] + b[p + BX_W] - bl
+            w = max(w, r + (if scroll and r > b[box + BX_W] - bl - b[box + BX_BR] - b[box + BX_PR] - b[box + BX_SBW] { b[box + BX_PR] } else { 0 }))
+            p = b[p + BX_NEXT]
+        }
+        hh = max(hh, b[l + BX_Y] + b[l + BX_H] - bt + (if scroll { b[box + BX_PB] } else { 0 }))
+        l = b[l + BX_NEXT]
+    }
+    b[box + BX_SCW] = max(0, w)
+    b[box + BX_SCH] = max(0, hh)
+}
+
+// --- the whole page -------------------------------------------------------------------
+
+fn la_layout(h: [i64], y: [i64], b: [i64], x: [La], fs: Fonts, doc: i64) {
+    let root = h[doc + DN_ROOT] >> 3
+    let mut full = len(b) < LB_SIZE or x[0].v[LV_NOREUSE] != 0 or x[0].v[LV_COUNTS] != 0 or len(b) > x[0].v[LV_LIVE] * 2 + 200000
+    if full {
+        while len(b) > 0 { pop(b) }
+        let mut i = 0
+        while i < LB_SIZE { push(b, 0)  i = i + 1 }
+        while len(x[0].tpool) > 0 { pop(x[0].tpool)  pop(x[0].tmap) }
+        x[0].v[LV_NOREUSE] = 1
+        x[0].v[LV_COUNTS] = 0
+    }
+    x[0].v[LV_Q] = 0
+    x[0].v[LV_MODE] = h[doc + DN_MODE] >> 3
+    x[0].v[LV_DEPTH] = 0
+    x[0].v[LV_FBASE] = 0
+    x[0].v[LV_CLAMP] = -1
+    x[0].v[LV_REUSED] = 0
+    x[0].v[LV_MADE] = 0
+    while len(x[0].floats) > 0 { pop(x[0].floats) }
+    while len(x[0].oof) > 0 { pop(x[0].oof) }
+    let old = keys(x[0].facemap)
+    let mut i = 0
+    while i < len(old) { map_delete(x[0].facemap, old[i])  i = i + 1 }
+    let names = keys(x[0].counters)
+    i = 0
+    while i < len(names) { map_delete(x[0].counters, names[i])  i = i + 1 }
+    b[LA_ROOT] = 0
+    if root == 0 { return }
+    let top: [i64] = []
+    let vs = h[root + DN_STYLE] >> 3
+    la_gen(h, y, b, x, fs, root, vs, top, 0, true)
+    h[doc + DN_BITS] = h[doc + DN_BITS] & ~((DB_LAYOUT | DB_LAYBELOW) * 8)
+    if len(top) == 0 { x[0].v[LV_NOREUSE] = 0  return }
+    let rb = top[0]
+    b[rb + BX_PARENT] = 0
+    b[rb + BX_NEXT] = 0
+    la_set(b, rb, BF_BFC)
+    b[LA_ROOT] = rb
+    x[0].v[LV_ROOTBOX] = rb
+    let vw = x[0].v[LV_VW]
+    let vh = x[0].v[LV_VH]
+    let rs = b[rb + BX_STYLE]
+    let oy = y[rs + SP_overflow_y]
+    // the page's own scrollbar
+    let auto_bar = oy != V_hidden and oy != V_clip and oy != V_scroll
+    let overlay = x[0].v[LV_OVERLAY] == 1
+    let mut bar = if not overlay and (oy == V_scroll or auto_bar and x[0].v[LV_BAR] == 1) { LA_BAR } else { 0 }
+    let mut pass = 0
+    while pass < 3 {
+        let w = vw - bar
+        let ch = vh
+        la_edges(y, b, rb, w)
+        let mt = b[rb + BX_MT]
+        b[rb + BX_REL] = 0
+        let mut fh = -1
+        if x[0].v[LV_MODE] == 1 and la_isauto(y[rs + SP_height]) { fh = -1 }
+        b[rb + BX_X] = 0
+        b[rb + BX_Y] = mt
+        // positioned boxes wait until the root is done
+        x[0].v[LV_VW] = w
+        la_box(h, y, b, x, fs, rb, w, ch, fh, -1, 0, 0, mt)
+        x[0].v[LV_VW] = vw
+        b[rb + BX_X] = b[rb + BX_ML]
+        if x[0].v[LV_MODE] == 1 { la_quirkfill(h, y, b, x, rb, vh) }
+        la_relative(y, b, rb, w, vh)
+        let tall = max(b[rb + BX_Y] + b[rb + BX_H] + b[rb + BX_MB], b[rb + BX_Y] + b[rb + BX_BT] + b[rb + BX_SCH])
+        if auto_bar and not overlay and pass < 2 and (bar == 0) == (tall > vh) {
+            bar = LA_BAR - bar
+            pass = pass + 1
+            continue
+        }
+        break
+    }
+    x[0].v[LV_BAR] = if bar > 0 { 1 } else { 0 }
+    x[0].v[LV_NOREUSE] = 0
+    if full { x[0].v[LV_LIVE] = len(b) }
+}
+// Quirks: html fills the window and body fills html.
+fn la_quirkfill(h: [i64], y: [i64], b: [i64], x: [La], rb: i64, vh: i64) {
+    let rs = b[rb + BX_STYLE]
+    if not la_isauto(y[rs + SP_height]) { return }
+    b[rb + BX_H] = max(b[rb + BX_H], vh - b[rb + BX_MT] - b[rb + BX_MB])
+    let mut c = b[rb + BX_FIRST]
+    while c != 0 {
+        if b[c + BX_NODE] != 0 and la_tagname(h, b[c + BX_NODE]) == "body" and la_isauto(y[b[c + BX_STYLE] + SP_height]) and (b[c + BX_FLAGS] & (BF_OOF | BF_FLOAT)) == 0 {
+            b[c + BX_H] = max(b[c + BX_H], b[rb + BX_H] - la_bph(b, rb) - b[c + BX_MT] - b[c + BX_MB])
+        }
+        c = b[c + BX_NEXT]
+    }
+}

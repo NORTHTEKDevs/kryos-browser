@@ -1,0 +1,861 @@
+// What the browser calls: setting up, style sheets, updating the styles of a
+// document, and questions about selectors.
+use js
+use jsk
+use dom
+use style
+use csmem
+use cstok
+use csval
+use cstab
+use csprop
+use cssel
+use cssheet
+use cscompose
+use csinit
+use cscomp
+use csanim
+use csua
+use cstext
+
+let IX_STATES = 24   // bit per pseudo state code the sheets ask about
+let IX_RANKS = 25    // table layer name atom -> rank + 1
+
+// The style list. Call once, after the script memory is set up.
+@capabilities(compute)
+fn cs_new(h: [i64]) -> [i64] {
+    let y: [i64] = []
+    let mut i = 0
+    while i < CY_FIXED { push(y, 0)  i = i + 1 }
+    y[CY_ISIZE] = 1024
+    y[CY_ITAB] = cs_alloc(y, 1024)
+    y[CY_LIMIT] = 6000
+    let r = cs_alloc(y, R_SIZE)
+    y[CY_ROOT] = r
+    y[r + R_PNAME] = cs_alloc(y, CPN)
+    y[r + R_PTYPE] = cs_alloc(y, CPN)
+    y[r + R_PFLAG] = cs_alloc(y, CPN)
+    y[r + R_PKW] = cs_alloc(y, CPN)
+    y[r + R_BYNAME] = ch_new(y)
+    y[r + R_VNUM] = ch_new(y)
+    y[r + R_COLORS] = ch_new(y)
+    y[r + R_SHEETS] = cv_new(y)
+    y[r + R_IMPORTS] = cv_new(y)
+    y[r + R_FACES] = cv_new(y)
+    y[r + R_QUERY] = ch_new(y)
+    y[r + R_ANIM] = cv_new(y)
+    y[r + R_EVENTS] = cv_new(y)
+    y[r + R_REGS] = ch_new(y)
+    y[r + R_KEYF] = ch_new(y)
+    y[r + R_RECS] = cv_new(y)
+    y[r + R_METRICS] = cv_new(y)
+    let env = cs_alloc(y, EV_SIZE)
+    y[r + R_ENV] = env
+    y[env + EV_W] = 1280
+    y[env + EV_H] = 720
+    y[env + EV_SCALE] = 1000
+    y[env + EV_POINTER] = 2
+    y[env + EV_HOVER] = 1
+    cp_register(h, y)
+    ci_colors(h, y, y[r + R_COLORS])
+    y[r + R_DEFCUSTOM] = ci_refs(y)
+    let st: [i64] = []
+    ci_initial(h, y, st)
+    y[r + R_INITIAL] = ci_make(y, y[r + R_DEFCUSTOM], st)
+    y[r + R_ROOTFONT] = 16 * 64
+    let ix = cs_alloc(y, IX_SIZE)
+    y[r + R_INDEX] = ix
+    y[ix + IX_ID] = ch_new(y)
+    y[ix + IX_CLASS] = ch_new(y)
+    y[ix + IX_TAG] = ch_new(y)
+    let mut g = 0
+    while g < 3 {
+        y[ix + IX_WATCH + g * 4] = ch_new(y)
+        y[ix + IX_WATCH + g * 4 + 1] = ch_new(y)
+        y[ix + IX_WATCH + g * 4 + 2] = ch_new(y)
+        g = g + 1
+    }
+    y[ix + IX_ENTRIES] = cv_new(y)
+    y[ix + IX_SEEN] = ch_new(y)
+    y[ix + IX_RANKS] = ch_new(y)
+    y[r + R_DIRTY] = 1
+    cs_sheet(h, y, js_text(h, cs_ua_text()), 0, "", 0, 0)
+    return y
+}
+
+// The window's numbers. Scale is percent * 10 (1000 = one device pixel a px).
+fn cs_env(y: [i64], width: i64, height: i64, scale: i64, dark: i64, motion: i64, pointer: i64, hover: i64) {
+    let e = y[cs_root(y) + R_ENV]
+    let v: [i64] = [width, height, scale, dark, motion, pointer, hover]
+    let mut same = true
+    let mut i = 0
+    while i < 7 { if y[e + i] != v[i] { same = false  y[e + i] = v[i] }  i = i + 1 }
+    if not same { ch_dirty(y) }
+}
+fn ch_dirty(y: [i64]) {
+    y[cs_root(y) + R_DIRTY] = 1
+    y[cs_root(y) + R_FULL] = 1
+}
+// true when cs_update has work although no node is marked
+fn cs_pending(y: [i64]) -> bool { return y[cs_root(y) + R_DIRTY] != 0 or y[cs_root(y) + R_FULL] != 0 }
+
+// --- sheets ------------------------------------------------------------------
+fn cs_find(y: [i64], v: i64, id: i64) -> i64 {
+    let mut i = 0
+    while i < cv_len(y, v) {
+        let s = cv_at(y, v, i)
+        if y[s + HS_ID] == id { return s }
+        let got = cs_findin(y, y[s + HS_RULES], id, 0)
+        if got != 0 { return got }
+        i = i + 1
+    }
+    return 0
+}
+// sheets that came by @import
+fn cs_findin(y: [i64], rules: i64, id: i64, depth: i64) -> i64 {
+    if depth > 8 { return 0 }
+    let mut i = 0
+    while i < cv_len(y, rules) {
+        let r = cv_at(y, rules, i)
+        let k = y[r + RL_TYPE]
+        if k == RT_IMPORT and y[r + RL_EXTRA] != 0 {
+            let s = y[r + RL_EXTRA]
+            if y[s + HS_ID] == id { return s }
+            let got = cs_findin(y, y[s + HS_RULES], id, depth + 1)
+            if got != 0 { return got }
+        }
+        i = i + 1
+    }
+    return 0
+}
+fn cs_sheetof(y: [i64], id: i64) -> i64 { return cs_find(y, y[cs_root(y) + R_SHEETS], id) }
+
+fn cs_fill(h: [i64], y: [i64], s: i64, text: i64, layer: i64) {
+    let t: [i64] = []
+    ct_text(h, text, t)
+    let st: [i64] = []
+    let cx: [i64] = []
+    cr_scratch(y, st, cx)
+    cr_rules(h, y, st, cx, t, 0, len(t), y[s + HS_RULES], s, 0, layer, 0, 0)
+}
+fn cs_newsheet(h: [i64], y: [i64], origin: i64, media: str, url: i64, node: i64) -> i64 {
+    let s = cs_alloc(y, HS_SIZE)
+    y[cs_root(y) + R_SERIAL] = y[cs_root(y) + R_SERIAL] + 1
+    y[s + HS_ID] = y[cs_root(y) + R_SERIAL]
+    y[s + HS_ORIGIN] = origin
+    y[s + HS_RULES] = cv_new(y)
+    y[s + HS_URL] = if url == 0 { 0 } else { js_keep(h, url) }
+    y[s + HS_NODE] = node
+    if media != "" {
+        let t: [i64] = []
+        ct_str(h, media, t)
+        y[s + HS_MEDIA] = cr_tokblock(y, t, 0, len(t))
+    }
+    return s
+}
+// Adds a sheet at the end of its origin. origin: 0 browser, 1 user, 2 page.
+// Gives the sheet's number.
+@capabilities(compute)
+fn cs_sheet(h: [i64], y: [i64], text: i64, origin: i64, media: str, url: i64, node: i64) -> i64 {
+    let s = cs_newsheet(h, y, origin, media, url, node)
+    cs_fill(h, y, s, text, 0)
+    cv_push(y, y[cs_root(y) + R_SHEETS], s)
+    ch_dirty(y)
+    return y[s + HS_ID]
+}
+fn cs_dropimports(y: [i64], r: i64) {
+    let v = y[cs_root(y) + R_IMPORTS]
+    let mut i = cv_len(y, v) - 1
+    while i >= 0 { if cv_at(y, v, i) == r { cv_remove(y, v, i) }  i = i - 1 }
+}
+fn cs_droprule(y: [i64], r: i64, depth: i64) {
+    let kids = y[r + RL_KIDS]
+    let mut i = 0
+    while i < cv_len(y, kids) { cs_droprule(y, cv_at(y, kids, i), depth + 1)  i = i + 1 }
+    if kids != 0 { cv_free(y, kids)  y[r + RL_KIDS] = 0 }
+    if y[r + RL_TYPE] == RT_IMPORT {
+        cs_dropimports(y, r)
+        if y[r + RL_EXTRA] != 0 { cs_dropsheet(y, y[r + RL_EXTRA])  y[r + RL_EXTRA] = 0 }
+    }
+    cr_free(y, r)
+}
+fn cs_dropsheet(y: [i64], s: i64) {
+    let v = y[s + HS_RULES]
+    let mut i = 0
+    while i < cv_len(y, v) { cs_droprule(y, cv_at(y, v, i), 0)  i = i + 1 }
+    cv_free(y, v)
+    cs_free(y, y[s + HS_MEDIA])
+    cs_free(y, s)
+}
+@capabilities(compute)
+fn cs_replace(h: [i64], y: [i64], id: i64, text: i64) {
+    let s = cs_sheetof(y, id)
+    if s == 0 { return }
+    let v = y[s + HS_RULES]
+    let mut i = 0
+    while i < cv_len(y, v) { cs_droprule(y, cv_at(y, v, i), 0)  i = i + 1 }
+    y[v] = 0
+    let p = y[s + HS_PARENT]
+    cs_fill(h, y, s, text, if p == 0 { 0 } else { y[p + RL_LAYER] })
+    ch_dirty(y)
+}
+fn cs_remove(y: [i64], id: i64) {
+    let v = y[cs_root(y) + R_SHEETS]
+    let mut i = 0
+    while i < cv_len(y, v) {
+        let s = cv_at(y, v, i)
+        if y[s + HS_ID] == id { cv_remove(y, v, i)  cs_dropsheet(y, s)  ch_dirty(y)  return }
+        i = i + 1
+    }
+}
+fn cs_disable(y: [i64], id: i64, off: bool) {
+    let s = cs_sheetof(y, id)
+    if s == 0 { return }
+    let v = if off { 1 } else { 0 }
+    if y[s + HS_OFF] != v { y[s + HS_OFF] = v  ch_dirty(y) }
+}
+// Puts sheet id in front of sheet before (0: at the end).
+fn cs_move(y: [i64], id: i64, before: i64) {
+    let v = y[cs_root(y) + R_SHEETS]
+    let mut i = 0
+    let mut s = 0
+    while i < cv_len(y, v) {
+        if y[cv_at(y, v, i) + HS_ID] == id { s = cv_at(y, v, i)  cv_remove(y, v, i)  break }
+        i = i + 1
+    }
+    if s == 0 { return }
+    i = 0
+    while i < cv_len(y, v) and y[cv_at(y, v, i) + HS_ID] != before { i = i + 1 }
+    cv_insert(y, v, i, s)
+    ch_dirty(y)
+}
+fn cs_rule_count(y: [i64], id: i64) -> i64 {
+    let s = cs_sheetof(y, id)
+    return if s == 0 { 0 } else { cv_len(y, y[s + HS_RULES]) }
+}
+fn cs_rule_at(y: [i64], id: i64, index: i64) -> i64 {
+    let s = cs_sheetof(y, id)
+    if s == 0 or index < 0 or index >= cv_len(y, y[s + HS_RULES]) { return 0 }
+    return cv_at(y, y[s + HS_RULES], index)
+}
+// CSSOM insertRule. False: the text is not one rule, or the index is wrong.
+@capabilities(compute)
+fn cs_rule_insert(h: [i64], y: [i64], id: i64, index: i64, text: i64) -> bool {
+    let s = cs_sheetof(y, id)
+    if s == 0 or index < 0 or index > cv_len(y, y[s + HS_RULES]) { return false }
+    let t: [i64] = []
+    ct_text(h, text, t)
+    let st: [i64] = []
+    let cx: [i64] = []
+    cr_scratch(y, st, cx)
+    let tmp = cv_new(y)
+    cr_rules(h, y, st, cx, t, 0, len(t), tmp, s, 0, 0, 0, 0)
+    let ok = cv_len(y, tmp) == 1
+    let mut i = 0
+    if ok { cv_insert(y, y[s + HS_RULES], index, cv_at(y, tmp, 0)) }
+    else { while i < cv_len(y, tmp) { cs_droprule(y, cv_at(y, tmp, i), 0)  i = i + 1 } }
+    cv_free(y, tmp)
+    if ok { ch_dirty(y) }
+    return ok
+}
+fn cs_rule_delete(y: [i64], id: i64, index: i64) -> bool {
+    let r = cs_rule_at(y, id, index)
+    if r == 0 { return false }
+    cv_remove(y, y[cs_sheetof(y, id) + HS_RULES], index)
+    cs_droprule(y, r, 0)
+    ch_dirty(y)
+    return true
+}
+// @import: the host fetches each address and hands the text back.
+fn cs_import_count(y: [i64]) -> i64 { return cv_len(y, y[cs_root(y) + R_IMPORTS]) }
+// the address, as written in the sheet; base: cs_import_base
+fn cs_import_url(y: [i64], i: i64) -> i64 { return y[cv_at(y, y[cs_root(y) + R_IMPORTS], i) + RL_NAME] }
+fn cs_import_base(y: [i64], i: i64) -> i64 { return y[y[cv_at(y, y[cs_root(y) + R_IMPORTS], i) + RL_SHEET] + HS_URL] }
+// Hands over the text of import i and takes it off the list. Gives the sheet's number.
+@capabilities(compute)
+fn cs_import_give(h: [i64], y: [i64], i: i64, text: i64, url: i64) -> i64 {
+    let v = y[cs_root(y) + R_IMPORTS]
+    if i < 0 or i >= cv_len(y, v) { return 0 }
+    let r = cv_at(y, v, i)
+    cv_remove(y, v, i)
+    let parent = y[r + RL_SHEET]
+    // an import chain must end somewhere
+    let mut up = parent
+    let mut depth = 0
+    while up != 0 and y[up + HS_PARENT] != 0 and depth < 9 { up = y[y[up + HS_PARENT] + RL_SHEET]  depth = depth + 1 }
+    if depth >= 8 { return 0 }
+    let s = cs_newsheet(h, y, y[parent + HS_ORIGIN], "", url, 0)
+    y[s + HS_PARENT] = r
+    y[r + RL_EXTRA] = s
+    cs_fill(h, y, s, text, y[r + RL_LAYER])
+    ch_dirty(y)
+    return y[s + HS_ID]
+}
+// @font-face rules in use (after cs_update or cs_reindex)
+fn cs_face_count(y: [i64]) -> i64 { return cv_len(y, y[cs_root(y) + R_FACES]) }
+// a descriptor of face i as written, "" when not given: font-family, src,
+// font-weight, font-style, font-stretch, unicode-range, font-display
+fn cs_face_value(h: [i64], y: [i64], i: i64, name: str) -> str {
+    let r = cv_at(y, y[cs_root(y) + R_FACES], i)
+    let d = y[r + RL_DECLS]
+    if d == 0 { return "" }
+    let mut found = ""
+    let mut k = 0
+    while k < y[d] {
+        let en = d + 1 + k * 4
+        if cn_is(h, y[en + 3], name) { found = cs_tokens_str(h, y, y[en + 2]) }
+        k = k + 1
+    }
+    return found
+}
+fn cs_face_base(y: [i64], i: i64) -> i64 { return y[y[cv_at(y, y[cs_root(y) + R_FACES], i) + RL_SHEET] + HS_URL] }
+// a font's x-height and width of 0 in thousandths of the size, for ex and ch
+fn cs_metrics(h: [i64], y: [i64], family: i64, ex: i64, ch: i64) {
+    let v = y[cs_root(y) + R_METRICS]
+    let a = js_keep(h, family)
+    cv_push(y, v, a)
+    cv_push(y, v, ex)
+    cv_push(y, v, ch)
+    y[cs_root(y) + R_FULL] = 1
+}
+
+// --- the index ---------------------------------------------------------------
+fn ci_sheetlist(h: [i64], y: [i64], out: [i64]) {
+    let v = y[cs_root(y) + R_SHEETS]
+    let mut origin = 0
+    while origin < 3 {
+        let mut i = 0
+        while i < cv_len(y, v) {
+            let s = cv_at(y, v, i)
+            if y[s + HS_ORIGIN] == origin and y[s + HS_OFF] == 0 and cq_block(h, y, y[s + HS_MEDIA]) { push(out, s) }
+            i = i + 1
+        }
+        origin = origin + 1
+    }
+}
+fn ci_layername(y: [i64], names: [i64], name: i64) {
+    if name != 0 and len(names) < 2000 and not contains(names, name) { push(names, name) }
+}
+fn ci_layers(h: [i64], y: [i64], rules: i64, names: [i64], depth: i64) {
+    let mut i = 0
+    while i < cv_len(y, rules) {
+        let r = cv_at(y, rules, i)
+        let k = y[r + RL_TYPE]
+        i = i + 1
+        if k == RT_LAYERS { ci_layername(y, names, y[r + RL_NAME]) }
+        elif k == RT_LAYER { ci_layername(y, names, y[r + RL_NAME])  ci_layers(h, y, y[r + RL_KIDS], names, depth + 1) }
+        elif (k == RT_MEDIA and cq_block(h, y, y[r + RL_PRE])) or (k == RT_SUPPORTS and y[r + RL_EXTRA] == 1) or k == RT_CONTAINER { ci_layers(h, y, y[r + RL_KIDS], names, depth + 1) }
+        elif k == RT_IMPORT and depth < 24 {
+            if cq_block(h, y, y[r + RL_PRE]) {
+                ci_layername(y, names, y[r + RL_LAYER])
+                if y[r + RL_EXTRA] != 0 { ci_layers(h, y, y[y[r + RL_EXTRA] + HS_RULES], names, depth + 8) }
+            }
+        }
+    }
+}
+// Ranks: a layer's inner layers come before its own rules.
+fn ci_rank(h: [i64], y: [i64], texts: [str], names: [i64], outer: str, ranks: i64, next: [i64], depth: i64) {
+    if depth > 8 { return }
+    let mut i = 0
+    while i < len(names) {
+        let t = texts[i]
+        let bits = split(t, ".")
+        let mut parent = ""
+        let mut k = 0
+        while k + 1 < len(bits) { parent = if k == 0 { bits[0] } else { "{parent}.{bits[k]}" }  k = k + 1 }
+        if parent == outer {
+            ci_rank(h, y, texts, names, t, ranks, next, depth + 1)
+            ch_put(y, ranks, names[i], next[0] + 1)
+            next[0] = next[0] + 1
+        }
+        i = i + 1
+    }
+}
+
+fn ci_key(y: [i64], p: i64, out: [i64]) {
+    // out: kind (1 id, 2 class, 3 tag, 4 any), key, second key
+    let mut kind = 4
+    let mut key = 0
+    let mut more = 0
+    let mut k = 0
+    while k < y[p + 1] {
+        let q = p + 2 + k * 4
+        let op = y[q] & 15
+        if op == SS_ID { kind = 1  key = y[q + 1] }
+        elif op == SS_CLASS and kind > 2 { kind = 2  key = y[q + 1] }
+        elif op == SS_TAG and kind > 3 { kind = 3  key = y[q + 1]  more = y[q + 2] }
+        k = k + 1
+    }
+    out[0] = kind
+    out[1] = key
+    out[2] = more
+}
+fn ci_entry(y: [i64], ix: i64, sel: i64, rule: i64, order: i64, level: i64, cont: i64, head: i64) -> i64 {
+    let e = cs_alloc(y, 6)
+    y[e + EN_SEL] = sel
+    y[e + EN_RULE] = rule
+    y[e + EN_NEXT] = head
+    y[e + EN_ORDER] = order
+    y[e + EN_LEVEL] = level
+    y[e + EN_CONT] = cont
+    cv_push(y, y[ix + IX_ENTRIES], e)
+    return e
+}
+fn ci_chainput(y: [i64], ix: i64, t: i64, key: i64, sel: i64, rule: i64, order: i64, level: i64, cont: i64) {
+    ch_put(y, t, key, ci_entry(y, ix, sel, rule, order, level, cont, ch_get(y, t, key)))
+}
+fn ci_watch(y: [i64], ix: i64, group: i64, p: i64) {
+    let mut x = 1469598103
+    let mut k = 0
+    while k < 1 + y[p + 1] * 4 { x = cm_mix(x, y[p + 1 + k])  k = k + 1 }
+    let key = x * 4 + group + 1
+    if ch_get(y, y[ix + IX_SEEN], key) != 0 { return }
+    ch_put(y, y[ix + IX_SEEN], key, 1)
+    let out: [i64] = [0, 0, 0]
+    ci_key(y, p, out)
+    let base = ix + IX_WATCH + group * 4
+    if out[0] == 4 { y[base + 3] = ci_entry(y, ix, p, 0, 0, 0, 0, y[base + 3]) }
+    else {
+        ci_chainput(y, ix, y[base + out[0] - 1], out[1], p, 0, 0, 0, 0)
+        if out[2] != 0 and out[2] != out[1] { ci_chainput(y, ix, y[base + out[0] - 1], out[2], p, 0, 0, 0, 0) }
+    }
+}
+// Looks through a selector for everything that decides what has to be watched.
+// outer: the group its subject belongs to, -1 when it is the element itself.
+fn ci_scan(y: [i64], ix: i64, s: i64, outer: i64, depth: i64) {
+    if depth > 8 { return }
+    let mut p = s + SL_BODY
+    let mut c = 0
+    let mut link = 0
+    let mut group = outer
+    while c < y[s + SL_NCOMP] {
+        if c > 0 {
+            if link == CB_NEXT or link == CB_SUB { group = if group == 2 { 2 } else { 1 }  y[ix + IX_USES] = y[ix + IX_USES] | SU_STRUCT }
+            elif group == -1 { group = 0 }
+        }
+        if group >= 0 { ci_watch(y, ix, group, p) }
+        let n = y[p + 1]
+        let mut k = 0
+        while k < n {
+            let q = p + 2 + k * 4
+            let op = y[q] & 15
+            if op == SS_IS or op == SS_NOT or op == SS_WHERE { ci_scanlist(y, ix, y[q + 1], group, depth + 1) }
+            elif op == SS_HAS { y[ix + IX_USES] = y[ix + IX_USES] | SU_HAS | SU_STRUCT  ci_scanlist(y, ix, y[q + 1], 2, depth + 1) }
+            elif op == SS_NTH { y[ix + IX_USES] = y[ix + IX_USES] | SU_STRUCT  ci_scanlist(y, ix, y[q + 3], 1, depth + 1) }
+            elif op == SS_PSEUDO {
+                let code = y[q + 1]
+                if code >= 0 and code < 62 { y[ix + IX_STATES] = y[ix + IX_STATES] | (1 << code) }
+                if code == 2 { y[ix + IX_USES] = y[ix + IX_USES] | SU_EMPTY }
+                if code >= 3 and code <= 8 { y[ix + IX_USES] = y[ix + IX_USES] | SU_STRUCT }
+            }
+            k = k + 1
+        }
+        link = y[p]
+        p = p + 2 + n * 4
+        c = c + 1
+    }
+}
+fn ci_scanlist(y: [i64], ix: i64, list: i64, group: i64, depth: i64) {
+    if list == 0 { return }
+    let mut i = 0
+    while i < y[list] { ci_scan(y, ix, y[list + 1 + i], group, depth)  i = i + 1 }
+}
+fn ci_addrule(h: [i64], y: [i64], ix: i64, r: i64, level: i64, cont: i64, order: [i64]) {
+    let list = y[r + RL_SEL]
+    if list == 0 or y[r + RL_DECLS] == 0 {
+        order[0] = order[0] + 1
+        return
+    }
+    let mut important = 0
+    let d = y[r + RL_DECLS]
+    let mut i = 0
+    while i < y[d] { if (y[d + 2 + i * 4] & DF_IMPORTANT) != 0 { important = 1 }  i = i + 1 }
+    y[r + RL_EXTRA] = important
+    let out: [i64] = [0, 0, 0]
+    i = 0
+    while i < y[list] {
+        let s = y[list + 1 + i]
+        i = i + 1
+        if y[s + SL_PE] == 100 { continue }
+        ci_scan(y, ix, s, -1, 0)
+        ci_key(y, s + SL_BODY, out)
+        order[0] = order[0] + 1
+        if out[0] == 4 { y[ix + IX_ANY] = ci_entry(y, ix, s, r, order[0], level, cont, y[ix + IX_ANY]) }
+        else {
+            let t = if out[0] == 1 { y[ix + IX_ID] } elif out[0] == 2 { y[ix + IX_CLASS] } else { y[ix + IX_TAG] }
+            ci_chainput(y, ix, t, out[1], s, r, order[0], level, cont)
+            if out[2] != 0 and out[2] != out[1] { ci_chainput(y, ix, t, out[2], s, r, order[0], level, cont) }
+        }
+    }
+}
+fn ci_walk(h: [i64], y: [i64], ix: i64, rules: i64, origin: i64, cont: i64, order: [i64], depth: i64) {
+    let root = cs_root(y)
+    let mut i = 0
+    while i < cv_len(y, rules) {
+        let r = cv_at(y, rules, i)
+        let k = y[r + RL_TYPE]
+        i = i + 1
+        if k == RT_STYLE or k == RT_NESTED {
+            let layer = y[r + RL_LAYER]
+            let rank = if layer == 0 { y[ix + IX_LAYERS] } else { ch_get(y, y[ix + IX_RANKS], layer) - 1 }
+            ci_addrule(h, y, ix, r, if origin < 2 { origin } else { 10 + max(0, rank) }, cont, order)
+            if y[r + RL_KIDS] != 0 { ci_walk(h, y, ix, y[r + RL_KIDS], origin, cont, order, depth + 1) }
+        } elif k == RT_MEDIA { if cq_block(h, y, y[r + RL_PRE]) { ci_walk(h, y, ix, y[r + RL_KIDS], origin, cont, order, depth + 1) } }
+        elif k == RT_SUPPORTS { if y[r + RL_EXTRA] == 1 { ci_walk(h, y, ix, y[r + RL_KIDS], origin, cont, order, depth + 1) } }
+        elif k == RT_LAYER { ci_walk(h, y, ix, y[r + RL_KIDS], origin, cont, order, depth + 1) }
+        elif k == RT_CONTAINER { y[ix + IX_CONTAINER] = 1  ci_walk(h, y, ix, y[r + RL_KIDS], origin, r, order, depth + 1) }
+        elif k == RT_KEYFRAMES { ch_put(y, y[root + R_KEYF], y[r + RL_NAME], r) }
+        elif k == RT_FONTFACE { cv_push(y, y[root + R_FACES], r) }
+        elif k == RT_PROPERTY { ch_put(y, y[root + R_REGS], y[r + RL_NAME], r) }
+        elif k == RT_IMPORT {
+            if y[r + RL_EXTRA] != 0 and depth < 24 and cq_block(h, y, y[r + RL_PRE]) {
+                let s = y[r + RL_EXTRA]
+                if y[s + HS_OFF] == 0 { ci_walk(h, y, ix, y[s + HS_RULES], origin, cont, order, depth + 8) }
+            }
+        }
+    }
+}
+// Builds the rule index again when sheets or the window changed.
+@capabilities(compute)
+fn cs_reindex(h: [i64], y: [i64]) {
+    let root = cs_root(y)
+    if y[root + R_DIRTY] == 0 { return }
+    y[root + R_DIRTY] = 0
+    let ix = y[root + R_INDEX]
+    let e = y[ix + IX_ENTRIES]
+    let mut i = 0
+    while i < cv_len(y, e) { cs_free(y, cv_at(y, e, i))  i = i + 1 }
+    y[e] = 0
+    ch_clear(y, y[ix + IX_ID])
+    ch_clear(y, y[ix + IX_CLASS])
+    ch_clear(y, y[ix + IX_TAG])
+    ch_clear(y, y[ix + IX_SEEN])
+    ch_clear(y, y[ix + IX_RANKS])
+    ch_clear(y, y[root + R_KEYF])
+    ch_clear(y, y[root + R_REGS])
+    y[y[root + R_FACES]] = 0
+    let mut g = 0
+    while g < 3 {
+        ch_clear(y, y[ix + IX_WATCH + g * 4])
+        ch_clear(y, y[ix + IX_WATCH + g * 4 + 1])
+        ch_clear(y, y[ix + IX_WATCH + g * 4 + 2])
+        y[ix + IX_WATCH + g * 4 + 3] = 0
+        g = g + 1
+    }
+    y[ix + IX_ANY] = 0
+    y[ix + IX_USES] = 0
+    y[ix + IX_STATES] = 0
+    y[ix + IX_CONTAINER] = 0
+    let sheets: [i64] = []
+    ci_sheetlist(h, y, sheets)
+    let names: [i64] = []
+    i = 0
+    while i < len(sheets) {
+        if y[sheets[i] + HS_ORIGIN] == 2 { ci_layers(h, y, y[sheets[i] + HS_RULES], names, 0) }
+        i = i + 1
+    }
+    let texts: [str] = []
+    i = 0
+    while i < len(names) { push(texts, js_str(h, names[i]))  i = i + 1 }
+    let next: [i64] = [0]
+    ci_rank(h, y, texts, names, "", y[ix + IX_RANKS], next, 0)
+    y[ix + IX_LAYERS] = next[0]
+    let order: [i64] = [0]
+    i = 0
+    while i < len(sheets) {
+        let s = sheets[i]
+        ci_walk(h, y, ix, y[s + HS_RULES], y[s + HS_ORIGIN], 0, order, 0)
+        i = i + 1
+    }
+    y[y[root + R_ENV] + EV_SIZE - 1] = y[ix + IX_CONTAINER]
+}
+
+// --- freeing -----------------------------------------------------------------
+fn cu_sweep(h: [i64], y: [i64]) {
+    let root = cs_root(y)
+    y[CY_EPOCH] = y[CY_EPOCH] + 1
+    cm_mark(y, y[root + R_INITIAL])
+    ca_mark(h, y)
+    let v = y[root + R_RECS]
+    let mut i = 0
+    let mut kept = 0
+    while i < cv_len(y, v) {
+        let rec = cv_at(y, v, i)
+        let e = y[rec + ER_NODE]
+        let ours = h[e + DN_CSREC] == rec * 8 and ((h[e + 1] >> 3) & 255) == C_ELEMENT
+        if ours and dm_bit(h, e, DB_IN) {
+            cm_mark(y, h[e + DN_STYLE] >> 3)
+            cm_mark(y, y[rec + ER_BASE])
+            let mut k = 1
+            while k <= 12 { cm_mark(y, y[rec + ER_PSEUDO + k])  k = k + 1 }
+            y[y[v + 2] + kept] = rec
+            kept = kept + 1
+        } else {
+            // a node outside the document is styled again when it comes back
+            if ours { h[e + DN_STYLE] = 0  h[e + DN_CSREC] = 0 }
+            cs_declfree(y, y[rec + ER_INLINE])
+            cs_free(y, rec)
+        }
+        i = i + 1
+    }
+    y[v] = kept
+    cm_sweep(y)
+}
+
+// --- updating ----------------------------------------------------------------
+// does a change of this property need only painting again?
+fn cu_paintonly(id: i64) -> bool {
+    if id == 0 or id == SP_color or id == SP_outline_color or id == SP_column_rule_color or id == SP_text_decoration_color or id == SP_caret_color or id == SP_text_fill_color or id == SP_text_stroke_color or id == SP_text_emphasis_color { return true }
+    if id >= SP_border_top_color and id < SP_border_top_color + 4 { return true }
+    if id >= SP_border_tl_x and id <= SP_border_bl_x + 1 { return true }
+    return id == SP_background or id == SP_background_color or id == SP_box_shadow or id == SP_opacity or id == SP_cursor or id == SP_cursor_image or id == SP_outline_style or id == SP_outline_width or id == SP_outline_offset or id == SP_text_decoration_style or id == SP_fill or id == SP_stroke or id == SP_transform or id == SP_translate or id == SP_rotate or id == SP_scale or id == SP_transform_origin_x or id == SP_transform_origin_y or id == SP_transform_origin_z or id == SP_filter or id == SP_backdrop_filter or id == SP_transition or id == SP_animation or id == SP_customs or id == SP_flags or id == SP_nominal
+}
+// 0 the same, 1 layout, 2 paint only
+fn cs_diff(y: [i64], a: i64, b: i64) -> i64 {
+    if a == b { return 0 }
+    if a == 0 or b == 0 { return 1 }
+    let mut paint = 0
+    let mut i = 0
+    while i < SP_SIZE {
+        if y[a + i] != y[b + i] {
+            if not cu_paintonly(i) { return 1 }
+            paint = 2
+        }
+        i = i + 1
+    }
+    return paint
+}
+fn cu_one(h: [i64], y: [i64], w: Cw, e: i64, ps: i64, changed: [i64]) -> bool {
+    let old = h[e + DN_STYLE] >> 3
+    let rec = ce_record(h, y, e)
+    let before: [i64] = []
+    let mut k = 1
+    while k <= 12 { push(before, y[rec + ER_PSEUDO + k])  k = k + 1 }
+    let base = ce_element(h, y, w, e, ps, true)
+    let s = ca_update(h, y, w, e, ps, old, base)
+    let mut how = cs_diff(y, old, s)
+    k = 1
+    while k <= 12 {
+        let d = cs_diff(y, before[k - 1], y[rec + ER_PSEUDO + k])
+        if d == 1 or (d != 0 and how == 0) { how = d }
+        k = k + 1
+    }
+    h[e + DN_STYLE] = s * 8
+    if how != 0 {
+        push(changed, e)
+        push(changed, how)
+        if how == 1 { dm_touch(h, e) }
+    }
+    return old != s
+}
+// Every ancestor of a changed element, and the earlier neighbours of each, may
+// answer :has differently now.
+fn cu_hasmarks(h: [i64], doc: i64) {
+    let dirty: [i64] = []
+    let todo: [i64] = [doc]
+    while len(todo) > 0 {
+        let n = pop(todo)
+        if dm_bit(h, n, DB_STYLE) { push(dirty, n) }
+        if dm_bit(h, n, DB_BELOW) or n == doc {
+            let mut c = dm_first(h, n)
+            while c != 0 { if dm_iselement(h, c) { push(todo, c) }  c = dm_next(h, c) }
+        }
+    }
+    let mut i = 0
+    while i < len(dirty) and i < 2000 {
+        let mut u = dirty[i]
+        let mut n = 0
+        while u != 0 and dm_iselement(h, u) and n < 500 {
+            let mut p = dm_prevel(h, u)
+            while p != 0 { dm_restyle(h, p)  p = dm_prevel(h, p) }
+            let up = dm_parent(h, u)
+            if up != 0 and dm_iselement(h, up) { dm_restyle(h, up) }
+            u = up
+            n = n + 1
+        }
+        i = i + 1
+    }
+}
+// Works out the styles that are out of date. changed gets pairs (element,
+// 1 its boxes must be made again, 2 only painting). Gives how many elements
+// were computed.
+@capabilities(compute)
+fn cs_update(h: [i64], y: [i64], doc: i64, changed: [i64]) -> i64 {
+    let root = cs_root(y)
+    cs_reindex(h, y)
+    if y[CY_ICOUNT] > y[CY_LIMIT] { cu_sweep(h, y) }
+    let ix = y[root + R_INDEX]
+    let uses = y[ix + IX_USES]
+    let full = y[root + R_FULL] != 0
+    y[root + R_FULL] = 0
+    if (uses & SU_HAS) != 0 and not full and dm_bit(h, doc, DB_BELOW) { cu_hasmarks(h, doc) }
+    let w = cw_new()
+    let mut done = 0
+    // elements still to visit, and how: 1 compute it, 2 and everything below
+    let todo: [i64] = []
+    let how: [i64] = []
+    // the ancestors of the element at hand, counted in the filter
+    let deep: [i64] = []
+    let path: [i64] = []
+    let mut c = dm_first(h, doc)
+    while c != 0 { if dm_iselement(h, c) { push(todo, c)  push(how, if full { 2 } else { 0 })  push(deep, 0) }  c = dm_next(h, c) }
+    let kids: [i64] = []
+    while len(todo) > 0 {
+        let e = pop(todo)
+        let force = pop(how)
+        let level = pop(deep)
+        while len(path) > level { ce_bloomkeys(h, pop(path), w.bloom, 0 - 1) }
+        let old = h[e + DN_STYLE] >> 3
+        let mut sub = force == 2 or dm_bit(h, e, DB_CSSUB)
+        let mut need = force > 0 or dm_bit(h, e, DB_STYLE) or old == 0 or sub
+        let mut all = false
+        let below = dm_bit(h, e, DB_BELOW)
+        let mut rec = ce_rec(h, y, e)
+        if (uses & (SU_STRUCT | SU_EMPTY | SU_HAS)) != 0 and (need or below) {
+            if rec == 0 { rec = ce_record(h, y, e) }
+            let kh = ce_kidhash(h, e)
+            if y[rec + ER_KIDS] != kh {
+                if y[rec + ER_KIDS] != 0 { all = true  if (uses & (SU_EMPTY | SU_HAS)) != 0 { need = true } }
+                y[rec + ER_KIDS] = kh
+            }
+        }
+        let mut styled = false
+        if need {
+            let up = dm_parent(h, e)
+            let ps = if up != 0 and dm_iselement(h, up) { h[up + DN_STYLE] >> 3 } else { 0 }
+            styled = cu_one(h, y, w, e, ps, changed)
+            done = done + 1
+            rec = ce_rec(h, y, e)
+            let siga = ce_sig(h, y, e, 0)
+            if siga != y[rec + ER_SIGA] { if old != 0 { sub = true }  y[rec + ER_SIGA] = siga }
+            let sigs = ce_sig(h, y, e, 1)
+            if sigs != y[rec + ER_SIGS] {
+                if old != 0 {
+                    let mut n = dm_nextel(h, e)
+                    while n != 0 { dm_restyle(h, n)  dm_setbit(h, n, DB_CSSUB)  n = dm_nextel(h, n) }
+                }
+                y[rec + ER_SIGS] = sigs
+            }
+        }
+        dm_clearbit(h, e, DB_STYLE | DB_BELOW | DB_CSSUB)
+        let childhow = if sub { 2 } elif styled or all { 1 } else { 0 }
+        if childhow > 0 or below or (need and (uses & SU_STRUCT) != 0) {
+            ce_bloomkeys(h, e, w.bloom, 1)
+            push(path, e)
+            while len(kids) > 0 { pop(kids) }
+            let mut k = dm_first(h, e)
+            while k != 0 { if dm_iselement(h, k) { push(kids, k) }  k = dm_next(h, k) }
+            let mut i = len(kids) - 1
+            while i >= 0 { push(todo, kids[i])  push(how, childhow)  push(deep, len(path))  i = i - 1 }
+        }
+        // shadow trees take their style from the host
+        let sr = h[e + DN_SHADOW] >> 3
+        if sr != 0 and h[e + DN_NAME] != h[K_template] {
+            let mut k = dm_first(h, sr)
+            while k != 0 { if dm_iselement(h, k) { push(todo, k)  push(how, childhow)  push(deep, len(path)) }  k = dm_next(h, k) }
+        }
+    }
+    dm_clearbit(h, doc, DB_STYLE | DB_BELOW)
+    return done
+}
+// A new frame at the time given with cs_time. changed gets pairs as from
+// cs_update. Gives how many transitions and animations are still there. When an
+// inherited value moved, the children are marked: run cs_update after.
+@capabilities(compute)
+fn cs_tick(h: [i64], y: [i64], changed: [i64]) -> i64 {
+    let v = y[cs_root(y) + R_ANIM]
+    let nodes: [i64] = []
+    let seen: map<i64, i64> = {}
+    let mut i = 0
+    while i < cv_len(y, v) {
+        let e = y[cv_at(y, v, i) + AR_NODE]
+        if not contains(seen, e) { seen[e] = 1  push(nodes, e) }
+        i = i + 1
+    }
+    i = 0
+    while i < len(nodes) {
+        let e = nodes[i]
+        i = i + 1
+        let rec = ce_rec(h, y, e)
+        if rec == 0 or y[rec + ER_BASE] == 0 { continue }
+        let old = h[e + DN_STYLE] >> 3
+        let s = ca_compose(y, e, y[rec + ER_BASE])
+        let how = cs_diff(y, old, s)
+        if how == 0 { continue }
+        h[e + DN_STYLE] = s * 8
+        push(changed, e)
+        push(changed, how)
+        if how == 1 { dm_touch(h, e) }
+        let mut k = 1
+        while k < SP_OWN and y[old + k] == y[s + k] { k = k + 1 }
+        if k < SP_OWN {
+            let mut c = dm_first(h, e)
+            while c != 0 { if dm_iselement(h, c) { dm_restyle(h, c)  dm_setbit(h, c, DB_CSSUB) }  c = dm_next(h, c) }
+        }
+    }
+    return cv_len(y, v)
+}
+// The host calls this when the state of a node changed (hover, active, focus,
+// checked, ...). Nothing happens when no sheet asks about such states.
+fn cs_state(h: [i64], y: [i64], node: i64) {
+    cs_reindex(h, y)
+    if y[y[cs_root(y) + R_INDEX] + IX_STATES] == 0 { return }
+    let mut u = node
+    let mut n = 0
+    while u != 0 and n < 2000 {
+        if dm_iselement(h, u) { dm_restyle(h, u) }
+        u = dm_parent(h, u)
+        n = n + 1
+    }
+}
+// The layout tells the size (px * 64) of an element that is a query container.
+fn cs_container(h: [i64], y: [i64], e: i64, width: i64, height: i64) {
+    let r = ce_record(h, y, e)
+    if y[r + ER_HAVE] != 0 and y[r + ER_CW] == width and y[r + ER_CH] == height { return }
+    y[r + ER_HAVE] = 1
+    y[r + ER_CW] = width
+    y[r + ER_CH] = height
+    dm_restyle(h, e)
+    dm_setbit(h, e, DB_CSSUB)
+}
+// The style of one element, also outside the document. It does not store
+// anything on nodes: run cs_update first for elements of the document.
+@capabilities(compute)
+fn cs_style(h: [i64], y: [i64], e: i64) -> i64 {
+    cs_reindex(h, y)
+    let have = h[e + DN_STYLE] >> 3
+    if have != 0 and dm_bit(h, e, DB_IN) and not dm_bit(h, e, DB_STYLE) and y[cs_root(y) + R_FULL] == 0 { return have }
+    let chain: [i64] = []
+    let mut u = e
+    while u != 0 and dm_iselement(h, u) and len(chain) < 2000 { push(chain, u)  u = dm_parent(h, u) }
+    let w = cw_new()
+    let mut ps = 0
+    let mut i = len(chain) - 1
+    while i >= 0 { ps = ce_element(h, y, w, chain[i], ps, i == 0 and have == 0)  ce_bloomkeys(h, chain[i], w.bloom, 1)  i = i - 1 }
+    return ps
+}
+// The style of a pseudo element (PE_ number of style.kry) of e, 0 when it has
+// none of its own. ::before and ::after are 0 without content.
+fn cs_pseudo(h: [i64], y: [i64], e: i64, which: i64) -> i64 {
+    let r = ce_rec(h, y, e)
+    if r == 0 or which < 1 or which > 12 { return 0 }
+    return y[r + ER_PSEUDO + which]
+}
+// A style for a box that no element made: inherited values from parent, the
+// rest initial.
+fn cs_anon(y: [i64], parent: i64, display: i64, inside: i64) -> i64 {
+    let root = cs_root(y)
+    let init = y[root + R_INITIAL]
+    let st: [i64] = []
+    let mut i = 0
+    while i < SP_SIZE { push(st, y[init + i])  i = i + 1 }
+    if parent != 0 {
+        i = 1
+        while i < SP_OWN { st[i] = y[parent + i]  i = i + 1 }
+        st[0] = y[parent] & 15
+        st[SP_customs] = y[parent + SP_customs]
+    }
+    st[SP_display] = display
+    st[SP_display_inside] = inside
+    return ci_make(y, y[root + R_DEFCUSTOM], st)
+}

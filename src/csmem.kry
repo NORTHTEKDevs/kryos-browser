@@ -1,0 +1,250 @@
+// The style list y as memory: blocks with free lists, shared (interned) objects
+// that are swept when no node uses them, and small hash tables and vectors.
+//
+// A block: [capacity, payload...]; the place given out is the payload's.
+// A shared object: [mark, hash, length, kid count, chain, payload..., kids...].
+// Sweeping: everything reachable from the nodes' styles and the reader's own
+// roots is marked through the kids, the rest goes back to the free lists.
+
+use js
+
+let CY_FREE = 8        // 48 free list heads
+let CY_ITAB = 60       // intern table: place, size, count
+let CY_ISIZE = 61
+let CY_ICOUNT = 62
+let CY_EPOCH = 63
+let CY_LIMIT = 64      // sweep when more shared objects than this
+let CY_ROOT = 65       // the reader's own record (cs_new)
+let CY_FIXED = 96
+
+fn cm_class(n: i64) -> i64 {
+    if n <= 32 { return (n + 3) / 4 }
+    let mut c = 9
+    let mut s = 64
+    while s < n { s = s * 2  c = c + 1 }
+    return c
+}
+fn cm_cap(c: i64) -> i64 {
+    if c < 9 { return c * 4 }
+    return 64 << (c - 9)
+}
+// n zeroed words.
+fn cs_alloc(y: [i64], n: i64) -> i64 {
+    let c = cm_class(max(n, 4))
+    let cap = cm_cap(c)
+    if c >= 48 or cap > 33554432 { throw "style memory" }
+    let head = y[CY_FREE + c]
+    if head != 0 {
+        y[CY_FREE + c] = y[head]
+        let mut i = 0
+        while i < cap { y[head + i] = 0  i = i + 1 }
+        return head
+    }
+    if len(y) + cap > 60000000 { throw "style memory" }
+    push(y, cap)
+    let p = len(y)
+    let mut i = 0
+    while i < cap { push(y, 0)  i = i + 1 }
+    return p
+}
+fn cs_free(y: [i64], p: i64) {
+    if p == 0 { return }
+    let c = cm_class(y[p - 1])
+    y[p] = y[CY_FREE + c]
+    y[CY_FREE + c] = p
+}
+
+fn cm_mix(x: i64, w: i64) -> i64 {
+    let a = (x ^ (w & 4294967295)) & 281474976710655
+    let b = wrapping_mul(a, 16777619)
+    return (b ^ (b >> 29) ^ (w >> 32)) & 281474976710655
+}
+
+// The one object with these words. kids are places of other shared objects.
+fn cs_make(y: [i64], w: [i64], kids: [i64]) -> i64 {
+    let n = len(w)
+    let mut x = 2166136261 + n
+    let mut i = 0
+    while i < n { x = cm_mix(x, w[i])  i = i + 1 }
+    let size = y[CY_ISIZE]
+    let slot = y[CY_ITAB] + (x & (size - 1))
+    let mut p = y[slot]
+    while p != 0 {
+        if y[p - 4] == x and y[p - 3] == n {
+            let mut k = 0
+            while k < n { if y[p + k] != w[k] { break }  k = k + 1 }
+            if k == n { return p }
+        }
+        p = y[p - 1]
+    }
+    let nk = len(kids)
+    let b = cs_alloc(y, 5 + max(n, 1) + nk)
+    let q = b + 5
+    y[b] = 0
+    y[b + 1] = x
+    y[b + 2] = n
+    y[b + 3] = nk
+    y[b + 4] = y[slot]
+    i = 0
+    while i < n { y[q + i] = w[i]  i = i + 1 }
+    i = 0
+    while i < nk { y[q + n + i] = kids[i]  i = i + 1 }
+    y[slot] = q
+    y[CY_ICOUNT] = y[CY_ICOUNT] + 1
+    if y[CY_ICOUNT] > size * 2 { cm_grow(y) }
+    return q
+}
+fn cm_grow(y: [i64]) {
+    let old = y[CY_ITAB]
+    let size = y[CY_ISIZE]
+    let wide = size * 4
+    let t = cs_alloc(y, wide)
+    let mut i = 0
+    while i < size {
+        let mut p = y[old + i]
+        while p != 0 {
+            let next = y[p - 1]
+            let s = t + (y[p - 4] & (wide - 1))
+            y[p - 1] = y[s]
+            y[s] = p
+            p = next
+        }
+        i = i + 1
+    }
+    cs_free(y, old)
+    y[CY_ITAB] = t
+    y[CY_ISIZE] = wide
+}
+fn cm_mark(y: [i64], p: i64) {
+    if p == 0 { return }
+    let e = y[CY_EPOCH]
+    let todo: [i64] = [p]
+    while len(todo) > 0 {
+        let q = pop(todo)
+        if y[q - 5] == e { continue }
+        y[q - 5] = e
+        let n = y[q - 3]
+        let nk = y[q - 2]
+        let mut i = 0
+        while i < nk { if y[q + n + i] != 0 { push(todo, y[q + n + i]) }  i = i + 1 }
+    }
+}
+// Frees what was not marked since the epoch was raised.
+fn cm_sweep(y: [i64]) {
+    let e = y[CY_EPOCH]
+    let size = y[CY_ISIZE]
+    let t = y[CY_ITAB]
+    let mut i = 0
+    while i < size {
+        let mut prev = 0
+        let mut p = y[t + i]
+        while p != 0 {
+            let next = y[p - 1]
+            if y[p - 5] != e {
+                if prev == 0 { y[t + i] = next } else { y[prev - 1] = next }
+                cs_free(y, p - 5)
+                y[CY_ICOUNT] = y[CY_ICOUNT] - 1
+            } else { prev = p }
+            p = next
+        }
+        i = i + 1
+    }
+    y[CY_LIMIT] = y[CY_ICOUNT] * 2 + 4000
+}
+// A calc sum or other list of lengths inside a length word, as a kid.
+fn cm_lenkid(v: i64, kids: [i64]) {
+    let k = v & 15
+    if k == 10 or k == 12 { push(kids, v >> 4) }
+}
+
+// --- vectors: [count, room, place] ---
+fn cv_new(y: [i64]) -> i64 { return cs_alloc(y, 4) }
+fn cv_len(y: [i64], v: i64) -> i64 { if v == 0 { return 0 }  return y[v] }
+fn cv_at(y: [i64], v: i64, i: i64) -> i64 { return y[y[v + 2] + i] }
+fn cv_insert(y: [i64], v: i64, i: i64, x: i64) {
+    let n = y[v]
+    if n >= y[v + 1] {
+        let room = max(4, n * 2)
+        let p = cs_alloc(y, room)
+        let mut k = 0
+        while k < n { y[p + k] = y[y[v + 2] + k]  k = k + 1 }
+        cs_free(y, y[v + 2])
+        y[v + 1] = y[p - 1]
+        y[v + 2] = p
+    }
+    let at = y[v + 2]
+    let mut k = n
+    while k > i { y[at + k] = y[at + k - 1]  k = k - 1 }
+    y[at + i] = x
+    y[v] = n + 1
+}
+fn cv_push(y: [i64], v: i64, x: i64) { cv_insert(y, v, y[v], x) }
+fn cv_remove(y: [i64], v: i64, i: i64) {
+    let n = y[v]
+    let at = y[v + 2]
+    let mut k = i
+    while k + 1 < n { y[at + k] = y[at + k + 1]  k = k + 1 }
+    y[v] = n - 1
+}
+fn cv_free(y: [i64], v: i64) {
+    if v == 0 { return }
+    cs_free(y, y[v + 2])
+    cs_free(y, v)
+}
+
+// --- hash tables from a number (not 0) to a number: [count, room, place] ---
+fn ch_new(y: [i64]) -> i64 { return cs_alloc(y, 4) }
+fn ch_slot(key: i64, room: i64) -> i64 { return ((wrapping_mul(key, 2654435761) >> 13) & (room - 1)) }
+fn ch_get(y: [i64], t: i64, key: i64) -> i64 {
+    let room = y[t + 1]
+    if room == 0 { return 0 }
+    let p = y[t + 2]
+    let mut i = ch_slot(key, room)
+    while true {
+        let k = y[p + i * 2]
+        if k == key { return y[p + i * 2 + 1] }
+        if k == 0 { return 0 }
+        i = (i + 1) & (room - 1)
+    }
+    return 0
+}
+fn ch_put(y: [i64], t: i64, key: i64, val: i64) {
+    let mut room = y[t + 1]
+    if (y[t] + 1) * 2 > room {
+        let wide = max(16, room * 2)
+        let q = cs_alloc(y, wide * 2)
+        let old = y[t + 2]
+        let mut k = 0
+        while k < room {
+            if y[old + k * 2] != 0 {
+                let mut j = ch_slot(y[old + k * 2], wide)
+                while y[q + j * 2] != 0 { j = (j + 1) & (wide - 1) }
+                y[q + j * 2] = y[old + k * 2]
+                y[q + j * 2 + 1] = y[old + k * 2 + 1]
+            }
+            k = k + 1
+        }
+        cs_free(y, old)
+        y[t + 1] = wide
+        y[t + 2] = q
+        room = wide
+    }
+    let p = y[t + 2]
+    let mut i = ch_slot(key, room)
+    while y[p + i * 2] != 0 and y[p + i * 2] != key { i = (i + 1) & (room - 1) }
+    if y[p + i * 2] == 0 { y[t] = y[t] + 1 }
+    y[p + i * 2] = key
+    y[p + i * 2 + 1] = val
+}
+fn ch_clear(y: [i64], t: i64) {
+    cs_free(y, y[t + 2])
+    y[t] = 0
+    y[t + 1] = 0
+    y[t + 2] = 0
+}
+
+// one unit of a text that may still be in pieces
+fn cs_at(h: [i64], v: i64, i: i64) -> i64 {
+    let f = js_flat(h, v)
+    return js_get(h, f, i)
+}

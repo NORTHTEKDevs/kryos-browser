@@ -1,0 +1,444 @@
+// Longhand values: from tokens to what a style holds. The same code checks a
+// declaration when the sheet is read (on a scratch style) and computes it.
+use js
+use jsk
+use style
+use csmem
+use cstok
+use csval
+use cstab
+
+let CBAD = -1        // not a length word (LK_PX is -16, -32, ...)
+
+fn pk_end(t: [i64], a: i64, z: i64) -> i64 { return ct_next(t, a, z) }
+// the V number of the identifier at i, 0 when it is none we know
+fn pk_kw(y: [i64], t: [i64], i: i64, z: i64) -> i64 {
+    if i >= z or (t[i] & 255) != CSK_IDENT { return 0 }
+    return cp_vnum(y, t[i + 2])
+}
+// identifiers starting with "-" are stored in V_ without it
+fn pk_kwv(h: [i64], y: [i64], t: [i64], i: i64, z: i64) -> i64 {
+    if i >= z or (t[i] & 255) != CSK_IDENT { return 0 }
+    let a = t[i + 2]
+    let v = cp_vnum(y, a)
+    if v != 0 { return v }
+    if js_len(h, a) > 1 and cs_at(h, a, 0) == 45 { return cp_vnum(y, js_atom(h, js_part(h, a, 1, js_len(h, a)))) }
+    return 0
+}
+fn pk_word(h: [i64], t: [i64], i: i64, z: i64) -> str {
+    if i >= z or (t[i] & 255) != CSK_IDENT { return "" }
+    return cn_name(h, t[i + 2])
+}
+fn pk_count(t: [i64], a: i64, z: i64) -> i64 {
+    let mut n = 0
+    let mut p = a
+    while p < z { n = n + 1  p = ct_next(t, p, z) }
+    return n
+}
+// where the value starting at a ends at the next comma (or z)
+fn pk_comma(t: [i64], a: i64, z: i64) -> i64 {
+    let mut p = a
+    while p < z and (t[p] & 255) != CSK_COMMA { p = ct_next(t, p, z) }
+    return p
+}
+fn pk_isdelim(t: [i64], i: i64, z: i64, c: i64) -> bool { return i < z and (t[i] & 255) == CSK_DELIM and t[i + 1] == c }
+// the inside of the function or bracket at i
+fn pk_inner(t: [i64], i: i64, z: i64) -> i64 {
+    let e = ct_next(t, i, z)
+    if (t[i] >> 16) != 0 and i + (t[i] >> 16) * 3 < z { return e - 3 }
+    return e
+}
+
+// A length or percentage at t[i]. flags: LF_. Words are not taken here.
+fn pk_len(h: [i64], y: [i64], cx: [i64], t: [i64], i: i64, z: i64, flags: i64) -> i64 {
+    if i >= z { return CBAD }
+    let k = t[i] & 255
+    if k == CSK_NUM {
+        if (flags & LF_NUM) != 0 { if t[i + 2] < 0 and (flags & LF_NEG) == 0 { return CBAD }  return (t[i + 2] / 1000) * 16 + LK_NUM }
+        if t[i + 2] == 0 { return 0 }
+        if (flags & LF_QUIRKPX) != 0 and cx[CX_FLAGS] >= 256 { return max(-2147483648, min(2147483647, cn_round((t[i + 2] as f64) * 0.000064))) * 16 }
+        return CBAD
+    }
+    if k == CSK_PCT and (flags & LF_PCT) == 0 { return CBAD }
+    if k == CSK_PCT {
+        // stays a percentage also when it is 0
+        if t[i + 2] < 0 and (flags & LF_NEG) == 0 { return CBAD }
+        return max(-4000000000, min(4000000000, t[i + 2] / 100)) * 16 + LK_PCT
+    }
+    if k != CSK_PCT and k != CSK_DIM and not cn_ismath(h, t, i) { return CBAD }
+    let math = k == CSK_FUNC
+    let c = cn_value(h, y, cx, t, i, z, if (flags & LF_PCT) != 0 { 1 } else { -1 })
+    if c.u == 0 and c.tree == 0 {
+        if (flags & LF_NUM) != 0 { return cn_round(c.n * 1000.0) * 16 + LK_NUM }
+        return CBAD
+    }
+    if c.u != 1 { return CBAD }
+    if (flags & LF_NEG) == 0 and c.tree == 0 {
+        // a negative value is wrong when written, but only clipped from calc()
+        if not math and (c.n < 0.0 or c.p < 0.0) { return CBAD }
+        if c.p == 0.0 and c.n < 0.0 { return 0 }
+        if c.n == 0.0 and c.p < 0.0 { return 1 }
+    }
+    return cn_word(y, c)
+}
+fn pk_lenword(h: [i64], y: [i64], cx: [i64], t: [i64], i: i64, z: i64, flags: i64) -> i64 {
+    if i < z and (t[i] & 255) == CSK_IDENT {
+        let s = cn_name(h, t[i + 2])
+        if s == "auto" { return LK_AUTO }
+        if s == "none" { return LK_NONE }
+        if s == "normal" { return LK_NORMAL }
+        if s == "min-content" or s == "-webkit-min-content" { return LK_MIN }
+        if s == "max-content" or s == "-webkit-max-content" { return LK_MAX }
+        if s == "fit-content" or s == "-webkit-fit-content" { return LK_FIT }
+        if s == "stretch" or s == "-webkit-fill-available" { return LK_STRETCH }
+        if s == "content" { return LK_CONTENT }
+        let v = pk_kwv(h, y, t, i, z)
+        if v != 0 { return v * 16 + LK_WORD }
+        return CBAD
+    }
+    if i < z and (t[i] & 255) == CSK_FUNC and cn_is(h, t[i + 2], "fit-content") {
+        let v = pk_len(h, y, cx, t, i + 3, pk_inner(t, i, z), LF_PCT)
+        if v == CBAD { return CBAD }
+        let w: [i64] = [v]
+        let kids: [i64] = []
+        cm_lenkid(v, kids)
+        return cs_make(y, w, kids) * 16 + LK_FITARG
+    }
+    return pk_len(h, y, cx, t, i, z, flags)
+}
+// thin medium thick or a length, in 1/64 px as a length word
+fn pk_width(h: [i64], y: [i64], cx: [i64], t: [i64], i: i64, z: i64) -> i64 {
+    let w = pk_word(h, t, i, z)
+    if w == "thin" { return 64 * 16 }
+    if w == "medium" { return 192 * 16 }
+    if w == "thick" { return 320 * 16 }
+    let v = pk_len(h, y, cx, t, i, z, cp_quirk(cx))
+    if v == CBAD or (v & 15) != 0 { return CBAD }
+    // borders snap to whole device pixels, never below one when not zero
+    let p = v >> 4
+    if p <= 0 { return 0 }
+    if p < 64 { return 64 * 16 }
+    return (p / 64) * 64 * 16
+}
+fn cp_quirk(cx: [i64]) -> i64 { return if cx[CX_FLAGS] >= 256 { LF_QUIRKPX } else { 0 } }
+fn pk_color(h: [i64], y: [i64], cx: [i64], t: [i64], i: i64, z: i64) -> i64 {
+    let c = cc_parse(h, y, y[cs_root(y) + R_COLORS], cx, t, i, z)
+    if not c.ok { return -1 }
+    return cc_argb(c)
+}
+// a plain number (or calc) times 1000; NONUM when it is none
+let NONUM = -9000000000000000
+fn pk_num(h: [i64], y: [i64], cx: [i64], t: [i64], i: i64, z: i64, pct: bool) -> i64 {
+    if i >= z { return NONUM }
+    let k = t[i] & 255
+    if k == CSK_NUM { return t[i + 2] / 1000 }
+    if k == CSK_PCT { if pct { return t[i + 2] / 100000 }  return NONUM }
+    if not cn_ismath(h, t, i) { return NONUM }
+    let c = cn_value(h, y, cx, t, i, z, if pct { 0 } else { -1 })
+    if c.u != 0 or c.tree != 0 { return NONUM }
+    return cn_round(c.n * 1000.0)
+}
+fn pk_angle(h: [i64], y: [i64], cx: [i64], t: [i64], i: i64, z: i64) -> i64 {
+    if i >= z { return NONUM }
+    if (t[i] & 255) == CSK_NUM and t[i + 2] == 0 { return 0 }
+    let c = cn_value(h, y, cx, t, i, z, -1)
+    if c.u != 2 { return NONUM }
+    return cn_round(c.n * 1000.0)
+}
+// microseconds
+fn pk_time(h: [i64], y: [i64], cx: [i64], t: [i64], i: i64, z: i64) -> i64 {
+    if i >= z { return NONUM }
+    let c = cn_value(h, y, cx, t, i, z, -1)
+    if c.u != 3 { return NONUM }
+    return cn_round(c.n * 1000.0)
+}
+fn pk_text(h: [i64], s: str) -> i64 { return js_keep(h, js_text(h, s)) }
+fn pk_isurl(h: [i64], t: [i64], i: i64, z: i64) -> bool {
+    if i >= z { return false }
+    if (t[i] & 255) == CSK_URL { return true }
+    return (t[i] & 255) == CSK_FUNC and cn_is(h, t[i + 2], "url") and i + 3 < z and (t[i + 3] & 255) == CSK_STR
+}
+fn pk_url(t: [i64], i: i64) -> i64 { if (t[i] & 255) == CSK_URL { return t[i + 1] }  return t[i + 4] }
+
+fn pk_make(y: [i64], w: [i64]) -> i64 {
+    let kids: [i64] = []
+    return cs_make(y, w, kids)
+}
+
+// --- positions ---------------------------------------------------------------
+// One or two (or with edges three or four) values; puts x and y into out.
+fn pk_position(h: [i64], y: [i64], cx: [i64], t: [i64], a: i64, z: i64, out: [i64]) -> bool {
+    let kind: [i64] = []
+    let val: [i64] = []
+    let mut p = a
+    while p < z and len(val) < 5 {
+        let w = pk_word(h, t, p, z)
+        if w == "left" { push(kind, 1)  push(val, 0) }
+        elif w == "right" { push(kind, 2)  push(val, 100 * 10000 * 16 + LK_PCT) }
+        elif w == "top" { push(kind, 3)  push(val, 0) }
+        elif w == "bottom" { push(kind, 4)  push(val, 100 * 10000 * 16 + LK_PCT) }
+        elif w == "center" { push(kind, 5)  push(val, 50 * 10000 * 16 + LK_PCT) }
+        else {
+            let v = pk_len(h, y, cx, t, p, z, LF_NEG | LF_PCT)
+            if v == CBAD { return false }
+            push(kind, 0)
+            push(val, v)
+        }
+        p = ct_next(t, p, z)
+    }
+    let n = len(val)
+    let mid = 50 * 10000 * 16 + LK_PCT
+    if n == 1 {
+        let k = kind[0]
+        if k == 3 or k == 4 { push(out, mid)  push(out, val[0]) } else { push(out, val[0])  push(out, mid) }
+        return true
+    }
+    if n == 2 {
+        let k = kind[0]
+        let m = kind[1]
+        if (k == 3 or k == 4 or m == 1 or m == 2) {
+            // swapped: keywords only
+            if k == 0 or m == 0 or k == 1 or k == 2 or m == 3 or m == 4 { return false }
+            push(out, val[1])
+            push(out, val[0])
+            return true
+        }
+        push(out, val[0])
+        push(out, val[1])
+        return true
+    }
+    if n < 3 or n > 4 { return false }
+    let mut xv = CBAD
+    let mut yv = CBAD
+    let mut i = 0
+    let mut centre = 0
+    while i < n {
+        let k = kind[i]
+        if k == 0 { return false }
+        let mut v = val[i]
+        if k != 5 and i + 1 < n and kind[i + 1] == 0 {
+            v = val[i + 1]
+            if k == 2 or k == 4 {
+                let parts: [i64] = [100 * 10000 * 16 + LK_PCT, pk_neg(y, val[i + 1])]
+                v = cn_node(y, CO_SUM, parts)
+            }
+            i = i + 1
+        }
+        if k == 1 or k == 2 { if xv != CBAD { return false }  xv = v }
+        elif k == 3 or k == 4 { if yv != CBAD { return false }  yv = v }
+        else { centre = centre + 1 }
+        i = i + 1
+    }
+    while centre > 0 {
+        if xv == CBAD { xv = mid } elif yv == CBAD { yv = mid } else { return false }
+        centre = centre - 1
+    }
+    if xv == CBAD or yv == CBAD { return false }
+    push(out, xv)
+    push(out, yv)
+    return true
+}
+fn pk_neg(y: [i64], v: i64) -> i64 {
+    if (v & 15) == 0 or (v & 15) == 1 { return (0 - (v >> 4)) * 16 + (v & 15) }
+    let parts: [i64] = [v]
+    return cn_node(y, CO_NEG, parts)
+}
+
+// --- images ------------------------------------------------------------------
+// The place of an IMAGE record; 0 for "none"; -1 when it is not an image.
+fn pk_image(h: [i64], y: [i64], cx: [i64], t: [i64], i: i64, z: i64) -> i64 {
+    if i >= z { return -1 }
+    if pk_word(h, t, i, z) == "none" { return 0 }
+    let w: [i64] = [0, 0, 0, 0, 0, 0, 0, 0, 0]
+    let kids: [i64] = []
+    if pk_isurl(h, t, i, z) {
+        w[0] = 1
+        w[2] = pk_url(t, i)
+        return cs_make(y, w, kids)
+    }
+    if (t[i] & 255) != CSK_FUNC { return -1 }
+    let mut f = cn_name(h, t[i + 2])
+    let inner = pk_inner(t, i, z)
+    let mut a = i + 3
+    if f == "image-set" or f == "-webkit-image-set" {
+        // the first candidate for the scale of the screen
+        let mut best = -1
+        while a < inner {
+            let e = pk_comma(t, a, inner)
+            if best < 0 { best = a }
+            let q = ct_next(t, a, e)
+            if q < e and (t[q] & 255) == CSK_DIM { let d = cn_value(h, y, cx, t, q, e, -1)  if d.u == 5 and d.n <= 1.0 { best = a } }
+            a = e + 3
+        }
+        if best < 0 { return -1 }
+        if (t[best] & 255) == CSK_STR { w[0] = 1  w[2] = t[best + 1]  return cs_make(y, w, kids) }
+        return pk_image(h, y, cx, t, best, inner)
+    }
+    let mut old = false
+    if starts_with(f, "-webkit-") { f = substr(f, 8, len(f))  old = true }
+    if starts_with(f, "repeating-") { w[1] = 1  f = substr(f, 10, len(f)) }
+    let mut kind = 0
+    if f == "linear-gradient" { kind = 2 }
+    elif f == "radial-gradient" { kind = 3 }
+    elif f == "conic-gradient" { kind = 4 }
+    else { return -1 }
+    w[0] = kind
+    let first_end = pk_comma(t, a, inner)
+    // the settings before the first colour
+    let mut space = -1
+    let mut hue = 0
+    let mut used = false
+    let mut p = a
+    let pos: [i64] = []
+    let mut angle = 180000
+    let mut corner = 0
+    let mut shape = -1
+    let mut sizekw = 0
+    let mut rx = CBAD
+    let mut ry = CBAD
+    let mut from = 0
+    let mid = 50 * 10000 * 16 + LK_PCT
+    let mut px = mid
+    let mut py = mid
+    let mut steps = 0
+    while p < first_end and steps < 16 {
+        steps = steps + 1
+        let s = pk_word(h, t, p, first_end)
+        if s == "in" {
+            space = cc_space(h, t[p + 5])
+            if space < 0 { return -1 }
+            p = p + 6
+            let q = pk_word(h, t, p, first_end)
+            if q == "shorter" or q == "longer" or q == "increasing" or q == "decreasing" {
+                hue = if q == "longer" { 1 } elif q == "increasing" { 2 } elif q == "decreasing" { 3 } else { 0 }
+                p = p + 6
+            }
+            used = true
+        } elif kind == 2 and s == "to" {
+            p = p + 3
+            let mut k = 0
+            while p < first_end and k < 2 {
+                let q = pk_word(h, t, p, first_end)
+                let bit = if q == "top" { 1 } elif q == "right" { 2 } elif q == "bottom" { 4 } elif q == "left" { 8 } else { 0 }
+                if bit == 0 { break }
+                corner = corner | bit
+                p = p + 3
+                k = k + 1
+            }
+            if corner == 0 or (corner & 5) == 5 or (corner & 10) == 10 { return -1 }
+            if corner == 1 { angle = 0  corner = 0 } elif corner == 2 { angle = 90000  corner = 0 } elif corner == 4 { angle = 180000  corner = 0 } elif corner == 8 { angle = 270000  corner = 0 }
+            used = true
+        } elif kind == 2 and pk_angle(h, y, cx, t, p, first_end) != NONUM {
+            angle = pk_angle(h, y, cx, t, p, first_end)
+            if old { angle = 90000 - angle }
+            p = ct_next(t, p, first_end)
+            used = true
+        } elif kind == 2 and old and (s == "top" or s == "left" or s == "right" or s == "bottom") {
+            // the old form names the side it starts from
+            angle = if s == "top" { 180000 } elif s == "left" { 90000 } elif s == "right" { 270000 } else { 0 }
+            p = p + 3
+            used = true
+        } elif kind == 3 and (s == "circle" or s == "ellipse") { shape = if s == "circle" { 0 } else { 1 }  p = p + 3  used = true }
+        elif kind == 3 and (s == "closest-side" or s == "closest-corner" or s == "farthest-side" or s == "farthest-corner") {
+            sizekw = if s == "closest-side" { 1 } elif s == "closest-corner" { 2 } elif s == "farthest-side" { 3 } else { 4 }
+            p = p + 3
+            used = true
+        } elif kind == 4 and s == "from" {
+            from = pk_angle(h, y, cx, t, p + 3, first_end)
+            if from == NONUM { return -1 }
+            p = ct_next(t, p + 3, first_end)
+            used = true
+        } elif (kind == 3 or kind == 4) and s == "at" {
+            let mut q = p + 3
+            while q < first_end and pk_word(h, t, q, first_end) != "in" { q = ct_next(t, q, first_end) }
+            if not pk_position(h, y, cx, t, p + 3, q, pos) { return -1 }
+            px = pos[0]
+            py = pos[1]
+            p = q
+            used = true
+        } elif kind == 3 {
+            let v = pk_len(h, y, cx, t, p, first_end, LF_PCT)
+            if v == CBAD { break }
+            if rx == CBAD { rx = v } else { ry = v }
+            p = ct_next(t, p, first_end)
+            used = true
+        } else { break }
+    }
+    if used {
+        if p < first_end { return -1 }
+        a = first_end + 3
+    }
+    // colour stops
+    let stops: [i64] = []
+    let mut count = 0
+    let mut legacy = true
+    while a < inner and count < 200 {
+        let e = pk_comma(t, a, inner)
+        let mut col = -1
+        let mut q = a
+        let mut p1 = LK_AUTO
+        let mut p2 = CBAD
+        let mut have = 0
+        while q < e {
+            let mut v = CBAD
+            if kind == 4 {
+                let ang = pk_angle(h, y, cx, t, q, e)
+                if ang != NONUM and (t[q] & 255) != CSK_PCT { v = (ang * 1000000 / 360000) * 16 + LK_PCT }
+                elif (t[q] & 255) == CSK_PCT { v = (t[q + 2] / 100) * 16 + LK_PCT }
+            } else { v = pk_len(h, y, cx, t, q, e, LF_NEG | LF_PCT) }
+            if v != CBAD {
+                if have == 0 { p1 = v } elif have == 1 { p2 = v } else { return -1 }
+                have = have + 1
+            } else {
+                if col >= 0 { return -1 }
+                col = pk_color(h, y, cx, t, q, e)
+                if col < 0 { return -1 }
+                let k = t[q] & 255
+                if k == CSK_FUNC { let n = cn_name(h, t[q + 2])  if n != "rgb" and n != "rgba" and n != "hsl" and n != "hsla" and n != "hwb" { legacy = false } }
+            }
+            q = ct_next(t, q, e)
+        }
+        if col < 0 {
+            if have != 1 or count == 0 or e >= inner { return -1 }
+            push(stops, 1)
+            push(stops, 0)
+            push(stops, p1)
+            count = count + 1
+        } else {
+            push(stops, 0)
+            push(stops, col)
+            push(stops, p1)
+            count = count + 1
+            if p2 != CBAD { push(stops, 0)  push(stops, col)  push(stops, p2)  count = count + 1 }
+        }
+        a = e + 3
+    }
+    if count < 1 { return -1 }
+    if space < 0 { space = if legacy { 0 } else { 2 } }
+    w[1] = w[1] | (space << 8) | (hue << 16)
+    if kind == 2 { w[2] = angle  w[3] = corner }
+    elif kind == 3 {
+        if rx != CBAD {
+            sizekw = 0
+            if ry == CBAD { if shape == 1 { return -1 }  shape = 0  ry = rx } elif shape == 0 { return -1 } else { shape = 1 }
+        } else { if sizekw == 0 { sizekw = 4 }  if shape < 0 { shape = 1 }  rx = 0  ry = 0 }
+        w[2] = shape
+        w[3] = sizekw
+        w[4] = rx
+        w[5] = ry
+        w[6] = px
+        w[7] = py
+        cm_lenkid(rx, kids)
+        cm_lenkid(ry, kids)
+    } else { w[2] = from  w[6] = px  w[7] = py }
+    cm_lenkid(px, kids)
+    cm_lenkid(py, kids)
+    w[8] = count
+    let mut k = 0
+    while k < len(stops) {
+        push(w, stops[k])
+        if k % 3 == 2 { cm_lenkid(stops[k], kids) }
+        k = k + 1
+    }
+    return cs_make(y, w, kids)
+}

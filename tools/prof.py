@@ -11,6 +11,8 @@ k.GetThreadContext.argtypes = [W.HANDLE, C.c_void_p]; k.Thread32First.argtypes =
 k.Module32FirstW.argtypes = k.Module32NextW.argtypes = [W.HANDLE, C.POINTER(ME)]
 exe = sys.argv[1]
 syms = sorted((int(m[3], 16), m[2]) for m in re.finditer(r"^ ([0-9a-f]{4}:[0-9a-f]{8})\s+(\S+)\s+([0-9a-f]{16})", open(exe[:-4] + ".map").read(), re.M) if m[1].startswith("0001"))
+deep = __import__("os").environ.get("IN")   # IN=function: where inside of it, for llvm-objdump
+spots = collections.Counter()
 pref = int(re.search(r"Preferred load address is ([0-9a-f]+)", open(exe[:-4] + ".map").read())[1], 16)
 keys = [a for a, _ in syms]
 p = subprocess.Popen(sys.argv[1:], stdout=subprocess.DEVNULL); time.sleep(0.05)
@@ -25,8 +27,11 @@ while p.poll() is None and time.time() < end:
     for h in ts[:1]:
         k.SuspendThread(h); C.c_uint32.from_buffer(raw, off + 48).value = 0x100001; k.GetThreadContext(h, C.byref(raw, off)); rip = C.c_uint64.from_buffer(raw, off + 248).value; k.ResumeThread(h)
         n += 1; mod = next((x for x in mods if x[0] <= rip < x[0] + x[1]), None)
-        if mod and mod[0] == base: hit[syms[bisect.bisect(keys, rip - base + pref) - 1][1]] += 1
+        if mod and mod[0] == base: 
+            f = syms[bisect.bisect(keys, rip - base + pref) - 1][1]; hit[f] += 1
+            if f == deep: spots[rip - base + pref] += 1
         else: hit[mod[2] if mod else "?"] += 1
     time.sleep(0.001)
 p.kill()
 for f, c in hit.most_common(18): print(f"{100 * c / n:5.1f} %  {f}")
+for a, c in sorted(spots.most_common(60)): print(f"{100 * c / n:5.1f} %  {a:x}")

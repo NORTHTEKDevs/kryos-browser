@@ -1,0 +1,746 @@
+// Values as text, the way Chrome's getComputedStyle writes them.
+use js
+use jsk
+use dom
+use style
+use csmem
+use cstok
+use csval
+use cstab
+use csprop
+use csshort
+use cssheet
+use cscomp
+use std::math::{sin, cos, sqrt}
+
+// --- numbers and colours -----------------------------------------------------
+// v is the number * 1000000. Six significant digits, no trailing zeros.
+fn cv_micro(v: i64) -> str {
+    let neg = v < 0
+    let mut a = if neg { 0 - v } else { v }
+    let mut unit = 1
+    while a / unit >= 1000000 { unit = unit * 10 }
+    if unit > 1 { a = (a + unit / 2) / unit * unit }
+    let whole = a / 1000000
+    let mut frac = a % 1000000
+    if whole == 0 and frac == 0 { return "0" }
+    let sign = if neg { "-" } else { "" }
+    if frac == 0 { return "{sign}{whole}" }
+    let mut digits = "{1000000 + frac}"
+    digits = substr(digits, 1, len(digits))
+    let mut n = len(digits)
+    while n > 0 and byte_at(digits, n - 1) == 48 { n = n - 1 }
+    let tail = substr(digits, 0, n)
+    return "{sign}{whole}.{tail}"
+}
+fn cv_thousand(v: i64) -> str { return cv_micro(max(-4000000000000, min(4000000000000, v)) * 1000) }
+// 1/64 px
+fn cv_px(v: i64) -> str {
+    let n = cv_micro(v * 15625)
+    return "{n}px"
+}
+fn cv_float(x: f64) -> str { return cv_micro(cn_round(x * 1000000.0)) }
+fn cv_color(c: i64) -> str {
+    let a = (c >> 24) & 255
+    let r = (c >> 16) & 255
+    let g = (c >> 8) & 255
+    let b = c & 255
+    if a == 255 { return "rgb({r}, {g}, {b})" }
+    let two = (a * 100 + 127) / 255
+    let alpha = if (two * 255 + 50) / 100 == a { two * 10000 } else { (a * 1000 + 127) / 255 * 1000 }
+    let t = cv_micro(alpha)
+    return "rgba({r}, {g}, {b}, {t})"
+}
+fn cv_word(h: [i64], v: i64) -> str {
+    if v <= 0 or v > V_COUNT { return "" }
+    if v == V_lightdark { return "light dark" }
+    let s = js_str(h, h[V_TEXT + v])
+    if starts_with(s, "webkit-") or starts_with(s, "moz-") { return "-{s}" }
+    return s
+}
+// a string as CSS writes it
+fn cv_quote(s: str) -> str {
+    let mut t = replace(s, "\\", "\\\\")
+    t = replace(t, "\"", "\\\"")
+    t = replace(t, "\n", "\\a ")
+    t = replace(t, "\r", "\\d ")
+    t = replace(t, "\t", "\\9 ")
+    return "\"{t}\""
+}
+fn cv_str(h: [i64], v: i64) -> str { return if v == 0 { "" } else { js_str(h, v) } }
+fn cv_url(h: [i64], v: i64) -> str {
+    let q = cv_quote(cv_str(h, v))
+    return "url({q})"
+}
+fn cv_t(h: [i64], v: i64) -> str { return if v < 65536 { cv_word(h, v) } else { cv_quote(js_str(h, v)) } }
+
+fn cv_length(h: [i64], y: [i64], v: i64) -> str {
+    let k = v & 15
+    let a = v >> 4
+    if k == LK_PX { return cv_px(a) }
+    if k == LK_PCT { let n = cv_micro(a * 100)  return "{n}%" }
+    if k == LK_AUTO { return "auto" }
+    if k == LK_NONE { return "none" }
+    if k == LK_NORMAL { return "normal" }
+    if k == LK_MIN { return "min-content" }
+    if k == LK_MAX { return "max-content" }
+    if k == LK_FIT { return "fit-content" }
+    if k == LK_STRETCH { return "stretch" }
+    if k == LK_CONTENT { return "content" }
+    if k == LK_FR { let n = cv_thousand(a)  return "{n}fr" }
+    if k == LK_NUM { return cv_thousand(a) }
+    if k == LK_WORD { return cv_word(h, a) }
+    if k == LK_FITARG { let n = cv_length(h, y, y[a])  return "fit-content({n})" }
+    if k == LK_CALC {
+        let s = cv_calc(h, y, a, 0)
+        if y[a] == CO_SUM or y[a] == CO_TIMES or y[a] == CO_NEG { return "calc({s})" }
+        return s
+    }
+    return ""
+}
+fn cv_calc(h: [i64], y: [i64], p: i64, depth: i64) -> str {
+    let op = y[p]
+    let n = y[p + 1]
+    if depth > 16 or n == 0 { return "0px" }
+    let parts: [str] = []
+    let mut i = 0
+    while i < n {
+        let v = y[p + 2 + i]
+        if op == CO_TIMES and i == 1 { push(parts, cv_thousand(v >> 4)) }
+        elif (v & 15) == LK_CALC {
+            let s = cv_calc(h, y, v >> 4, depth + 1)
+            let q = v >> 4
+            if (op == CO_TIMES or op == CO_NEG) and y[q] == CO_SUM { push(parts, "({s})") } else { push(parts, s) }
+        } else { push(parts, cv_length(h, y, v)) }
+        i = i + 1
+    }
+    if op == CO_SUM {
+        let mut out = parts[0]
+        i = 1
+        while i < len(parts) {
+            let s = parts[i]
+            if len(s) > 1 and starts_with(s, "-") {
+                let r = substr(s, 1, len(s))
+                out = "{out} - {r}"
+            } else { out = "{out} + {s}" }
+            i = i + 1
+        }
+        return out
+    }
+    if op == CO_NEG { let a = parts[0]  return "-1 * {a}" }
+    if op == CO_TIMES { let a = parts[0]  let b = parts[1]  return "{a} * {b}" }
+    let all = join(parts, ", ")
+    if op == CO_MIN { return "min({all})" }
+    if op == CO_MAX { return "max({all})" }
+    return "clamp({all})"
+}
+
+// --- lists -------------------------------------------------------------------
+fn cv_family(h: [i64], y: [i64], p: i64) -> str {
+    let out: [str] = []
+    if p == 0 { return "" }
+    let mut i = 0
+    while i < y[p] {
+        let generic = y[p + 1 + i * 2]
+        let name = cv_str(h, y[p + 2 + i * 2])
+        if generic != 0 or cv_isident(name) { push(out, name) } else { push(out, cv_quote(name)) }
+        i = i + 1
+    }
+    return join(out, ", ")
+}
+fn cv_isident(s: str) -> bool {
+    let su: [i64] = []
+    js_units(s, su)
+    let n = len(su)
+    if n == 0 { return false }
+    let mut i = 0
+    while i < n {
+        let c = su[i]
+        if not ((c >= 97 and c <= 122) or (c >= 65 and c <= 90) or c == 45 or c == 95 or c >= 128 or (c >= 48 and c <= 57 and i > 0)) { return false }
+        i = i + 1
+    }
+    return true
+}
+fn cv_shadows(h: [i64], y: [i64], p: i64, box: bool) -> str {
+    if p == 0 or y[p] == 0 { return "none" }
+    let out: [str] = []
+    let mut i = 0
+    while i < y[p] {
+        let q = p + 1 + i * 6
+        let c = cv_color(y[q + 4])
+        let a = cv_length(h, y, y[q])
+        let b = cv_length(h, y, y[q + 1])
+        let d = cv_length(h, y, y[q + 2])
+        if box {
+            let e = cv_length(h, y, y[q + 3])
+            let inset = if y[q + 5] != 0 { " inset" } else { "" }
+            push(out, "{c} {a} {b} {d} {e}{inset}")
+        } else { push(out, "{c} {a} {b} {d}") }
+        i = i + 1
+    }
+    return join(out, ", ")
+}
+fn cv_stops(h: [i64], y: [i64], p: i64, out: [str], conic: bool) {
+    let n = y[p + 8]
+    let mut i = 0
+    while i < n {
+        let q = p + 9 + i * 3
+        let kind = y[q]
+        let pos = y[q + 2]
+        let mut at = if (pos & 15) == LK_AUTO { "" } else { cv_length(h, y, pos) }
+        if conic and (pos & 15) == LK_PCT {
+            let d = cv_micro((pos >> 4) * 360)
+            at = "{d}deg"
+        }
+        if kind == 1 { push(out, at) }
+        else {
+            let c = cv_color(y[q + 1])
+            push(out, if at == "" { c } else { "{c} {at}" })
+        }
+        i = i + 1
+    }
+}
+fn cv_position(h: [i64], y: [i64], x: i64, yy: i64) -> str {
+    let a = cv_length(h, y, x)
+    let b = cv_length(h, y, yy)
+    return "{a} {b}"
+}
+fn cv_image(h: [i64], y: [i64], p: i64) -> str {
+    if p == 0 { return "none" }
+    let kind = y[p]
+    if kind == 1 { return cv_url(h, y[p + 2]) }
+    let repeat = if (y[p + 1] & 1) != 0 { "repeating-" } else { "" }
+    let parts: [str] = []
+    let spaces = split("x srgb-linear oklab oklch hsl lab lch hwb xyz", " ")
+    let space = (y[p + 1] >> 8) & 255
+    let way = (y[p + 1] >> 16) & 3
+    let mut mix = ""
+    if space > 0 and space < len(spaces) {
+        let s = spaces[space]
+        let w = if way == 1 { " longer hue" } elif way == 2 { " increasing hue" } elif way == 3 { " decreasing hue" } else { "" }
+        mix = "in {s}{w}"
+    }
+    if kind == 2 {
+        let bits = y[p + 3]
+        let mut head = ""
+        if bits != 0 {
+            let words: [str] = ["to"]
+            if (bits & 8) != 0 { push(words, "left") }
+            if (bits & 2) != 0 { push(words, "right") }
+            if (bits & 1) != 0 { push(words, "top") }
+            if (bits & 4) != 0 and bits != 4 { push(words, "bottom") }
+            head = if bits == 4 { "" } else { join(words, " ") }
+        } elif y[p + 2] != 180000 {
+            let d = cv_thousand(y[p + 2])
+            head = "{d}deg"
+        }
+        if mix != "" { head = if head == "" { mix } else { "{head} {mix}" } }
+        if head != "" { push(parts, head) }
+        cv_stops(h, y, p, parts, false)
+        let all = join(parts, ", ")
+        return "{repeat}linear-gradient({all})"
+    }
+    let cx = y[p + 6]
+    let cyy = y[p + 7]
+    let centred = cx == LK_PCT + (500000 << 4) and cyy == LK_PCT + (500000 << 4)
+    let head: [str] = []
+    if kind == 3 {
+        let circle = y[p + 2] == 0
+        let size = y[p + 3]
+        if circle and size != 0 { push(head, "circle") }
+        if size == 1 { push(head, "closest-side") }
+        if size == 2 { push(head, "closest-corner") }
+        if size == 3 { push(head, "farthest-side") }
+        if size == 0 { push(head, cv_length(h, y, y[p + 4]))  if not circle { push(head, cv_length(h, y, y[p + 5])) } }
+        if not centred { let at = cv_position(h, y, cx, cyy)  push(head, "at {at}") }
+    } else {
+        if y[p + 2] != 0 { let d = cv_thousand(y[p + 2])  push(head, "from {d}deg") }
+        if not centred { let at = cv_position(h, y, cx, cyy)  push(head, "at {at}") }
+    }
+    if mix != "" { push(head, mix) }
+    if len(head) > 0 { push(parts, join(head, " ")) }
+    cv_stops(h, y, p, parts, kind == 4)
+    let all = join(parts, ", ")
+    let fname = if kind == 3 { "radial-gradient" } else { "conic-gradient" }
+    return "{repeat}{fname}({all})"
+}
+// one property of every background (or mask) layer
+fn cv_layers(h: [i64], y: [i64], p: i64, part: i64, mask: bool) -> str {
+    let n = if p == 0 { 1 } else { y[p] }
+    let out: [str] = []
+    let mut i = 0
+    while i < n {
+        let q = p + 1 + i * 12
+        if part == 0 { push(out, if p == 0 { "none" } else { cv_image(h, y, y[q]) }) }
+        elif part == 1 { push(out, if p == 0 { "0%" } else { cv_length(h, y, y[q + 1]) }) }
+        elif part == 2 { push(out, if p == 0 { "0%" } else { cv_length(h, y, y[q + 2]) }) }
+        elif part == 3 {
+            if p == 0 { push(out, "auto") }
+            elif y[q + 3] == 1 { push(out, "cover") }
+            elif y[q + 3] == 2 { push(out, "contain") }
+            else {
+                let w = cv_length(h, y, y[q + 4])
+                let t = cv_length(h, y, y[q + 5])
+                push(out, if t == "auto" { w } else { "{w} {t}" })
+            }
+        } elif part == 4 {
+            if p == 0 { push(out, "repeat") }
+            else {
+                let a = y[q + 6]
+                let b = y[q + 7]
+                let x = cv_word(h, a)
+                let z = cv_word(h, b)
+                if a == b { push(out, x) }
+                elif x == "repeat" and z == "no-repeat" { push(out, "repeat-x") }
+                elif x == "no-repeat" and z == "repeat" { push(out, "repeat-y") }
+                else { push(out, "{x} {z}") }
+            }
+        } elif part == 5 { push(out, if p == 0 { "scroll" } else { cv_word(h, y[q + 8]) }) }
+        elif part == 6 { push(out, if p == 0 { if mask { "border-box" } else { "padding-box" } } else { cv_word(h, y[q + 9]) }) }
+        elif part == 7 { push(out, if p == 0 { "border-box" } else { cv_word(h, y[q + 10]) }) }
+        else { push(out, if p == 0 { if mask { "match-source" } else { "normal" } } else { cv_word(h, y[q + 11]) }) }
+        i = i + 1
+    }
+    return join(out, ", ")
+}
+// The transform list as a matrix: 16 numbers, column by column. bw, bh in px.
+fn cv_identity() -> [f64] { return [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0] }
+fn cv_matmul(a: [f64], b: [f64]) -> [f64] {
+    let out: [f64] = []
+    let mut c = 0
+    while c < 4 {
+        let mut r = 0
+        while r < 4 {
+            push(out, a[r] * b[c * 4] + a[4 + r] * b[c * 4 + 1] + a[8 + r] * b[c * 4 + 2] + a[12 + r] * b[c * 4 + 3])
+            r = r + 1
+        }
+        c = c + 1
+    }
+    return out
+}
+fn cv_funcmatrix(y: [i64], q: i64, bw: i64, bh: i64) -> [f64] {
+    let kind = y[q]
+    let a = q + 2
+    let m = cv_identity()
+    let rad = 3.14159265358979323846 / 180000.0
+    if kind == 1 {
+        m[12] = (sp_len(y, y[a], bw) as f64) / 64.0
+        m[13] = (sp_len(y, y[a + 1], bh) as f64) / 64.0
+        m[14] = (sp_len(y, y[a + 2], 0) as f64) / 64.0
+    } elif kind == 2 {
+        m[0] = (y[a] as f64) / 1000000.0
+        m[5] = (y[a + 1] as f64) / 1000000.0
+        m[10] = (y[a + 2] as f64) / 1000000.0
+    } elif kind == 3 or kind == 4 {
+        let mut vx = 0.0
+        let mut vy = 0.0
+        let mut vz = 1.0
+        let mut deg = y[a]
+        if kind == 4 {
+            vx = (y[a] as f64) / 1000000.0
+            vy = (y[a + 1] as f64) / 1000000.0
+            vz = (y[a + 2] as f64) / 1000000.0
+            deg = y[a + 3]
+        }
+        let n = sqrt(vx * vx + vy * vy + vz * vz)
+        if n > 0.0 {
+            vx = vx / n
+            vy = vy / n
+            vz = vz / n
+            let t = (deg as f64) * rad
+            let s = sin(t)
+            let c = cos(t)
+            let k = 1.0 - c
+            m[0] = c + vx * vx * k
+            m[1] = vy * vx * k + vz * s
+            m[2] = vz * vx * k - vy * s
+            m[4] = vx * vy * k - vz * s
+            m[5] = c + vy * vy * k
+            m[6] = vz * vy * k + vx * s
+            m[8] = vx * vz * k + vy * s
+            m[9] = vy * vz * k - vx * s
+            m[10] = c + vz * vz * k
+        }
+    } elif kind == 5 {
+        let ax = (y[a] as f64) * rad
+        let ay = (y[a + 1] as f64) * rad
+        m[4] = sin(ax) / cos(ax)
+        m[1] = sin(ay) / cos(ay)
+    } elif kind == 6 {
+        m[0] = (y[a] as f64) / 1000000.0
+        m[1] = (y[a + 1] as f64) / 1000000.0
+        m[4] = (y[a + 2] as f64) / 1000000.0
+        m[5] = (y[a + 3] as f64) / 1000000.0
+        m[12] = (y[a + 4] as f64) / 1000000.0
+        m[13] = (y[a + 5] as f64) / 1000000.0
+    } elif kind == 7 {
+        let mut i = 0
+        while i < 16 { m[i] = (y[a + i] as f64) / 1000000.0  i = i + 1 }
+    } elif kind == 8 {
+        if (y[a] & 15) == LK_PX {
+            let d = ((y[a] >> 4) as f64) / 64.0
+            m[11] = -1.0 / (if d < 1.0 { 1.0 } else { d })
+        }
+    }
+    return m
+}
+fn cv_matrix(y: [i64], p: i64, bw: i64, bh: i64) -> [f64] {
+    let mut m = cv_identity()
+    if p == 0 { return m }
+    let mut q = p + 1
+    let mut i = 0
+    while i < y[p] {
+        m = cv_matmul(m, cv_funcmatrix(y, q, bw, bh))
+        q = q + 2 + y[q + 1]
+        i = i + 1
+    }
+    return m
+}
+fn cv_matrixtext(m: [f64]) -> str {
+    let flat = m[2] == 0.0 and m[3] == 0.0 and m[6] == 0.0 and m[7] == 0.0 and m[8] == 0.0 and m[9] == 0.0 and m[10] == 1.0 and m[11] == 0.0 and m[14] == 0.0 and m[15] == 1.0
+    let out: [str] = []
+    if flat {
+        let ix: [i64] = [0, 1, 4, 5, 12, 13]
+        let mut i = 0
+        while i < 6 { push(out, cv_float(m[ix[i]]))  i = i + 1 }
+        let all = join(out, ", ")
+        return "matrix({all})"
+    }
+    let mut i = 0
+    while i < 16 { push(out, cv_float(m[i]))  i = i + 1 }
+    let all = join(out, ", ")
+    return "matrix3d({all})"
+}
+fn cv_tracks(h: [i64], y: [i64], p: i64, words: i64, depth: i64, out: [str]) {
+    let mut q = p
+    let end = p + words
+    while q < end and depth < 3 {
+        let k = y[q]
+        if k == 1 {
+            let a = y[q + 1]
+            let b = y[q + 2]
+            if a == b { push(out, cv_length(h, y, a)) }
+            elif (a & 15) == LK_AUTO and ((b & 15) == LK_FR or (b & 15) == LK_FITARG) { push(out, cv_length(h, y, b)) }
+            else {
+                let x = cv_length(h, y, a)
+                let z = cv_length(h, y, b)
+                push(out, "minmax({x}, {z})")
+            }
+            q = q + 3
+        } elif k == 2 {
+            let names: [str] = []
+            let mut i = 0
+            while i < y[q + 1] { push(names, cv_str(h, y[q + 2 + i]))  i = i + 1 }
+            let all = join(names, " ")
+            push(out, "[{all}]")
+            q = q + 2 + y[q + 1]
+        } else {
+            let inner: [str] = []
+            cv_tracks(h, y, q + 3, y[q + 2], depth + 1, inner)
+            let all = join(inner, " ")
+            let times = if y[q + 1] == -1 { "auto-fill" } elif y[q + 1] == -2 { "auto-fit" } else { "{y[q + 1]}" }
+            push(out, "repeat({times}, {all})")
+            q = q + 3 + y[q + 2]
+        }
+    }
+}
+fn cv_grid(h: [i64], y: [i64], p: i64, empty: str) -> str {
+    if p == 0 { return empty }
+    let out: [str] = []
+    if (y[p] & 1) != 0 { push(out, "subgrid") }
+    if (y[p] & 2) != 0 { push(out, "masonry") }
+    cv_tracks(h, y, p + 2, y[p + 1], 0, out)
+    return join(out, " ")
+}
+fn cv_gridline(h: [i64], y: [i64], p: i64) -> str {
+    if p == 0 { return "auto" }
+    let kind = y[p]
+    let n = y[p + 1]
+    let name = cv_str(h, y[p + 2])
+    if kind == 3 { return name }
+    if kind == 2 { return if name == "" { "span {n}" } elif n == 1 { "span {name}" } else { "span {n} {name}" } }
+    return if name == "" { "{n}" } else { "{n} {name}" }
+}
+fn cv_areas(h: [i64], y: [i64], p: i64) -> str {
+    if p == 0 { return "none" }
+    let rows = y[p]
+    let cols = y[p + 1]
+    let cells = p + 3 + y[p + 2] * 5
+    let out: [str] = []
+    let mut r = 0
+    while r < rows {
+        let line: [str] = []
+        let mut c = 0
+        while c < cols {
+            let v = y[cells + r * cols + c]
+            push(line, if v == 0 { "." } else { cv_str(h, v) })
+            c = c + 1
+        }
+        push(out, cv_quote(join(line, " ")))
+        r = r + 1
+    }
+    return join(out, " ")
+}
+fn cv_content(h: [i64], y: [i64], p: i64) -> str {
+    if p == 0 { return "normal" }
+    if y[p] == 0 { return "none" }
+    let out: [str] = []
+    let mut i = 0
+    while i < y[p] {
+        let q = p + 1 + i * 4
+        let k = y[q]
+        let a = y[q + 1]
+        if k == 1 { push(out, cv_quote(cv_str(h, a))) }
+        elif k == 2 { push(out, cv_image(h, y, a)) }
+        elif k == 3 {
+            let name = cv_str(h, a)
+            let style = y[q + 3]
+            let st = cv_t(h, y[q + 2 + (if style == 0 { 0 } else { 0 })])
+            push(out, if st == "" or st == "decimal" { "counter({name})" } else { "counter({name}, {st})" })
+        } elif k == 4 {
+            let name = cv_str(h, a)
+            let sep = cv_quote(cv_str(h, y[q + 2]))
+            let st = cv_t(h, y[q + 3])
+            push(out, if st == "" or st == "decimal" { "counters({name}, {sep})" } else { "counters({name}, {sep}, {st})" })
+        } elif k == 5 { push(out, "open-quote") }
+        elif k == 6 { push(out, "close-quote") }
+        elif k == 7 { push(out, "no-open-quote") }
+        elif k == 8 { push(out, "no-close-quote") }
+        else { let t = cv_quote(cv_str(h, a))  push(out, "/ {t}") }
+        i = i + 1
+    }
+    return join(out, " ")
+}
+fn cv_counters(h: [i64], y: [i64], p: i64) -> str {
+    if p == 0 or y[p] == 0 { return "none" }
+    let out: [str] = []
+    let mut i = 0
+    while i < y[p] {
+        let q = p + 1 + i * 3
+        let name = cv_str(h, y[q])
+        let n = y[q + 1]
+        push(out, if y[q + 2] != 0 { "reversed({name}) {n}" } else { "{name} {n}" })
+        i = i + 1
+    }
+    return join(out, " ")
+}
+fn cv_radii(h: [i64], y: [i64], p: i64) -> str {
+    let out: [str] = []
+    let mut same = true
+    let mut i = 0
+    while i < 4 { if y[p + i * 2] != y[p + i * 2 + 1] { same = false }  i = i + 1 }
+    let xs: [str] = [cv_length(h, y, y[p]), cv_length(h, y, y[p + 2]), cv_length(h, y, y[p + 4]), cv_length(h, y, y[p + 6])]
+    let a = cv_four(xs[0], xs[1], xs[2], xs[3])
+    if same { return a }
+    let b = cv_four(cv_length(h, y, y[p + 1]), cv_length(h, y, y[p + 3]), cv_length(h, y, y[p + 5]), cv_length(h, y, y[p + 7]))
+    return "{a} / {b}"
+}
+fn cv_four(t: str, r: str, b: str, l: str) -> str {
+    if l != r { return "{t} {r} {b} {l}" }
+    if b != t { return "{t} {r} {b}" }
+    if r != t { return "{t} {r}" }
+    return t
+}
+fn cv_two(a: str, b: str) -> str { return if a == b { a } else { "{a} {b}" } }
+fn cv_clip(h: [i64], y: [i64], p: i64) -> str {
+    if p == 0 { return "none" }
+    let kind = y[p]
+    let boxes: str = if y[p + 1] == 0 { "" } else { cv_word(h, y[p + 1]) }
+    if kind == 7 { return boxes }
+    let mut s = ""
+    if kind == 1 { s = cv_url(h, y[p + 2]) }
+    elif kind == 2 {
+        let side = cv_four(cv_length(h, y, y[p + 2]), cv_length(h, y, y[p + 3]), cv_length(h, y, y[p + 4]), cv_length(h, y, y[p + 5]))
+        let r = cv_radii(h, y, p + 6)
+        s = if r == "0px" { "inset({side})" } else { "inset({side} round {r})" }
+    } elif kind == 3 or kind == 4 {
+        let n = if kind == 3 { 1 } else { 2 }
+        let r = cv_length(h, y, y[p + 2])
+        let size = if kind == 3 { if r == "closest-side" { "" } else { r } } else { let r2 = cv_length(h, y, y[p + 3])  if r == "closest-side" and r2 == "closest-side" { "" } else { "{r} {r2}" } }
+        let at = cv_position(h, y, y[p + 2 + n], y[p + 3 + n])
+        let all = if size == "" { "at {at}" } else { "{size} at {at}" }
+        s = if kind == 3 { "circle({all})" } else { "ellipse({all})" }
+    } elif kind == 5 {
+        let out: [str] = []
+        if y[p + 2] == V_evenodd { push(out, "evenodd") }
+        let mut i = 0
+        while i < y[p + 3] { push(out, cv_position(h, y, y[p + 4 + i * 2], y[p + 5 + i * 2]))  i = i + 1 }
+        let all = join(out, ", ")
+        s = "polygon({all})"
+    } elif kind == 6 {
+        let d = cv_quote(cv_str(h, y[p + 3]))
+        s = if y[p + 2] == V_evenodd { "path(evenodd, {d})" } else { "path({d})" }
+    }
+    return if boxes == "" or boxes == "border-box" { s } else { "{s} {boxes}" }
+}
+fn cv_filters(h: [i64], y: [i64], p: i64) -> str {
+    if p == 0 or y[p] == 0 { return "none" }
+    let names = split("x blur brightness contrast grayscale invert opacity saturate sepia hue-rotate drop-shadow url", " ")
+    let out: [str] = []
+    let mut i = 0
+    while i < y[p] {
+        let q = p + 1 + i * 5
+        let f = y[q]
+        i = i + 1
+        if f < 1 or f > 11 { continue }
+        let name = names[f]
+        if f == 1 { let v = cv_length(h, y, y[q + 1])  push(out, "blur({v})") }
+        elif f == 9 { let v = cv_thousand(y[q + 1])  push(out, "hue-rotate({v}deg)") }
+        elif f == 10 {
+            let c = cv_color(y[q + 4])
+            let a = cv_length(h, y, y[q + 1])
+            let b = cv_length(h, y, y[q + 2])
+            let d = cv_length(h, y, y[q + 3])
+            push(out, "drop-shadow({c} {a} {b} {d})")
+        } elif f == 11 { push(out, cv_url(h, y[q + 1])) }
+        else { let v = cv_thousand(y[q + 1])  push(out, "{name}({v})") }
+    }
+    return join(out, " ")
+}
+fn cv_timing(h: [i64], y: [i64], p: i64) -> str {
+    if p == 0 { return "ease" }
+    let kind = y[p]
+    if kind == 1 {
+        let a = y[p + 1]
+        let b = y[p + 2]
+        let c = y[p + 3]
+        let d = y[p + 4]
+        if a == 250000 and b == 100000 and c == 250000 and d == 1000000 { return "ease" }
+        if a == 0 and b == 0 and c == 1000000 and d == 1000000 { return "linear" }
+        if a == 420000 and b == 0 and c == 1000000 and d == 1000000 { return "ease-in" }
+        if a == 0 and b == 0 and c == 580000 and d == 1000000 { return "ease-out" }
+        if a == 420000 and b == 0 and c == 580000 and d == 1000000 { return "ease-in-out" }
+        let s = join([cv_micro(a), cv_micro(b), cv_micro(c), cv_micro(d)], ", ")
+        return "cubic-bezier({s})"
+    }
+    if kind == 2 {
+        let n = y[p + 1]
+        let j = y[p + 2]
+        if j == V_jump_end { return "steps({n})" }
+        let w = cv_word(h, j)
+        return "steps({n}, {w})"
+    }
+    let out: [str] = []
+    let mut i = 0
+    let mut line = y[p + 1] == 2
+    while i < y[p + 1] {
+        let v = cv_micro(y[p + 2 + i * 2])
+        let at = cv_micro(y[p + 3 + i * 2] * 100)
+        push(out, "{v} {at}%")
+        i = i + 1
+    }
+    if line and y[p + 2] == 0 and y[p + 4] == 1000000 and y[p + 3] == 0 and y[p + 5] == 1000000 { return "linear" }
+    let all = join(out, ", ")
+    return "linear({all})"
+}
+fn cv_seconds(us: i64) -> str {
+    let n = cv_micro(us)
+    return "{n}s"
+}
+fn cv_transition(h: [i64], y: [i64], p: i64, part: i64) -> str {
+    if p == 0 { return if part == 0 { "all" } elif part == 3 { "ease" } elif part == 4 { "normal" } else { "0s" } }
+    let out: [str] = []
+    let mut i = 0
+    while i < y[p] {
+        let q = p + 1 + i * 5
+        if part == 0 { push(out, cv_str(h, y[q])) }
+        elif part == 1 { push(out, cv_seconds(y[q + 1])) }
+        elif part == 2 { push(out, cv_seconds(y[q + 2])) }
+        elif part == 3 { push(out, cv_timing(h, y, y[q + 3])) }
+        else { push(out, if y[q + 4] != 0 { "allow-discrete" } else { "normal" }) }
+        i = i + 1
+    }
+    return join(out, ", ")
+}
+fn cv_animation(h: [i64], y: [i64], p: i64, part: i64) -> str {
+    if p == 0 {
+        let d = split("none 0s 0s 1 normal none running ease replace", " ")
+        return d[part]
+    }
+    let out: [str] = []
+    let mut i = 0
+    while i < y[p] {
+        let q = p + 1 + i * 9
+        if part == 0 { push(out, if y[q] == 0 { "none" } else { cv_str(h, y[q]) }) }
+        elif part == 1 { push(out, if y[q + 1] < 0 { "auto" } else { cv_seconds(y[q + 1]) }) }
+        elif part == 2 { push(out, cv_seconds(y[q + 2])) }
+        elif part == 3 { push(out, if y[q + 3] < 0 { "infinite" } else { cv_thousand(y[q + 3]) }) }
+        elif part == 7 { push(out, cv_timing(h, y, y[q + 7])) }
+        else { push(out, cv_word(h, y[q + part])) }
+        i = i + 1
+    }
+    return join(out, ", ")
+}
+fn cv_borderimage(h: [i64], y: [i64], p: i64, part: i64) -> str {
+    if part == 0 { return if p == 0 { "none" } else { cv_image(h, y, y[p]) } }
+    if p == 0 {
+        if part == 1 { return "100%" }
+        if part == 2 { return "1" }
+        if part == 3 { return "0" }
+        return "stretch"
+    }
+    if part == 1 {
+        let s = cv_four(cv_length(h, y, y[p + 1]), cv_length(h, y, y[p + 2]), cv_length(h, y, y[p + 3]), cv_length(h, y, y[p + 4]))
+        return if y[p + 5] != 0 { "{s} fill" } else { s }
+    }
+    if part == 2 { return cv_four(cv_length(h, y, y[p + 6]), cv_length(h, y, y[p + 7]), cv_length(h, y, y[p + 8]), cv_length(h, y, y[p + 9])) }
+    if part == 3 { return cv_four(cv_length(h, y, y[p + 10]), cv_length(h, y, y[p + 11]), cv_length(h, y, y[p + 12]), cv_length(h, y, y[p + 13])) }
+    return cv_two(cv_word(h, y[p + 14]), cv_word(h, y[p + 15]))
+}
+fn cv_paint(h: [i64], y: [i64], p: i64) -> str {
+    if p == 0 { return "none" }
+    let kind = y[p]
+    if kind == 1 { return cv_color(y[p + 1]) }
+    if kind == 2 {
+        let u = cv_url(h, y[p + 2])
+        if y[p + 3] == 0 { return u }
+        let c = cv_color(y[p + 1])
+        return "{u} {c}"
+    }
+    return if kind == 3 { "context-fill" } else { "context-stroke" }
+}
+fn cv_bits(v: i64, words: str, empty: str) -> str {
+    let w = split(words, " ")
+    let out: [str] = []
+    let mut i = 0
+    while i < len(w) { if (v & (1 << i)) != 0 { push(out, w[i]) }  i = i + 1 }
+    return if len(out) == 0 { empty } else { join(out, " ") }
+}
+fn cv_decolines(v: i64) -> str { return cv_bits(v, "underline overline line-through blink", "none") }
+
+// --- tokens ------------------------------------------------------------------
+fn cs_tokens_str(h: [i64], y: [i64], block: i64) -> str {
+    if block == 0 { return "" }
+    return cv_tokens(h, y, block + 1, block + 1 + y[block] * 3)
+}
+fn cv_tokens(h: [i64], t: [i64], a: i64, z: i64) -> str {
+    let out: [str] = []
+    let mut i = a
+    while i < z and len(out) < 100000 {
+        let k = t[i] & 255
+        if (t[i] & 256) != 0 and i > a { push(out, " ") }
+        if k == CSK_IDENT { push(out, cv_str(h, t[i + 1])) }
+        elif k == CSK_FUNC { let n = cv_str(h, t[i + 1])  push(out, "{n}(") }
+        elif k == CSK_AT { let n = cv_str(h, t[i + 1])  push(out, "@{n}") }
+        elif k == CSK_HASH { let n = cv_str(h, t[i + 1])  push(out, "#{n}") }
+        elif k == CSK_STR { push(out, cv_quote(cv_str(h, t[i + 1]))) }
+        elif k == CSK_URL { push(out, cv_url(h, t[i + 1])) }
+        elif k == CSK_DELIM { push(out, chr(t[i + 1])) }
+        elif k == CSK_NUM { push(out, cv_micro(t[i + 2])) }
+        elif k == CSK_PCT { let n = cv_micro(t[i + 2])  push(out, "{n}%") }
+        elif k == CSK_DIM { let n = cv_micro(t[i + 2])  let u = cv_str(h, t[i + 1])  push(out, "{n}{u}") }
+        elif k == CSK_COLON { push(out, ":") }
+        elif k == CSK_SEMI { push(out, ";") }
+        elif k == CSK_COMMA { push(out, ",") }
+        elif k == CSK_LBRACK { push(out, "[") }
+        elif k == CSK_RBRACK { push(out, "]") }
+        elif k == CSK_LPAREN { push(out, "(") }
+        elif k == CSK_RPAREN { push(out, ")") }
+        elif k == CSK_LBRACE { push(out, "\{") }
+        elif k == CSK_RBRACE { push(out, "\}") }
+        elif k == CSK_CDO { push(out, "<!--") }
+        elif k == CSK_CDC { push(out, "-->") }
+        i = i + 3
+    }
+    return join(out, "")
+}

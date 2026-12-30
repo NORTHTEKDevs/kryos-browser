@@ -1,0 +1,948 @@
+// Tables: the automatic and the fixed algorithm, spans, collapsed borders,
+// captions, as Edge lays them out.
+use lablock
+use lagrid
+use laline
+use latext
+use latab
+use labidi
+use style
+use dom
+use js
+use jsk
+use font
+use shape
+use cshost
+use la
+use lagen
+use laflex
+
+// a column: least, most, percent * 10000 (-1 none), fixed width given, size, place, box
+let CL_N = 7
+let CL_MIN = 0
+let CL_MAX = 1
+let CL_PCT = 2
+let CL_FIXED = 3
+let CL_W = 4
+let CL_X = 5
+let CL_BOX = 6
+// a cell: box, row, column, rows, columns
+let CE_N = 5
+let LA_COLS = 1000
+
+struct Table { rows: [i64], groups: [i64], cells: [i64], captions: [i64], cols: [i64], colboxes: [i64] }
+
+// Rows in the order shown (head, bodies, foot) and every cell's slot.
+fn la_grid_of(y: [i64], b: [i64], box: i64, t: [Table]) -> i64 {
+    let groups: [i64] = []
+    let head: [i64] = []
+    let foot: [i64] = []
+    let mut ncols = 0
+    let mut c = b[box + BX_FIRST]
+    while c != 0 {
+        let k = b[c + BX_KIND]
+        if (b[c + BX_FLAGS] & BF_OOF) != 0 { }
+        elif k == BK_GROUP {
+            let d = y[b[c + BX_STYLE] + SP_display]
+            if d == V_table_header_group and len(head) == 0 { push(head, c) }
+            elif d == V_table_footer_group and len(foot) == 0 { push(foot, c) }
+            else { push(groups, c) }
+        } elif k == BK_COL {
+            if b[c + BX_FIRST] != 0 {
+                let mut col = b[c + BX_FIRST]
+                while col != 0 {
+                    let mut n = 0
+                    while n < b[col + BX_COLSPAN] and len(t[0].colboxes) < LA_COLS { push(t[0].colboxes, col)  n = n + 1 }
+                    col = b[col + BX_NEXT]
+                }
+            } else {
+                let mut n = 0
+                while n < b[c + BX_COLSPAN] and len(t[0].colboxes) < LA_COLS { push(t[0].colboxes, c)  n = n + 1 }
+            }
+        } else { push(t[0].captions, c) }
+        c = b[c + BX_NEXT]
+    }
+    if len(head) > 0 { push(t[0].groups, head[0]) }
+    let mut i = 0
+    while i < len(groups) { push(t[0].groups, groups[i])  i = i + 1 }
+    if len(foot) > 0 { push(t[0].groups, foot[0]) }
+    let taken: map<i64, i64> = {}
+    i = 0
+    let mut row = 0
+    while i < len(t[0].groups) {
+        let g = t[0].groups[i]
+        let mut last = row
+        let mut r = b[g + BX_FIRST]
+        while r != 0 { if b[r + BX_KIND] == BK_ROW { last = last + 1 }  r = b[r + BX_NEXT] }
+        r = b[g + BX_FIRST]
+        while r != 0 {
+            if b[r + BX_KIND] == BK_ROW and row < 100000 {
+                push(t[0].rows, r)
+                let mut col = 0
+                let mut cell = b[r + BX_FIRST]
+                while cell != 0 {
+                    if b[cell + BX_KIND] == BK_CELL and (b[cell + BX_FLAGS] & BF_OOF) == 0 {
+                        while col < LA_COLS and contains(taken, row * 2048 + col) { col = col + 1 }
+                        let cs = max(1, min(LA_COLS - col, b[cell + BX_COLSPAN]))
+                        let mut rs = b[cell + BX_ROWSPAN]
+                        if rs <= 0 { rs = last - row }
+                        rs = max(1, min(rs, last - row))
+                        if col < LA_COLS {
+                            push(t[0].cells, cell)
+                            push(t[0].cells, row)
+                            push(t[0].cells, col)
+                            push(t[0].cells, rs)
+                            push(t[0].cells, cs)
+                            let mut dr = 1
+                            while dr < rs and len(taken) < 200000 {
+                                let mut dc = 0
+                                while dc < cs { taken[(row + dr) * 2048 + col + dc] = 1  dc = dc + 1 }
+                                dr = dr + 1
+                            }
+                        }
+                        col = col + cs
+                        ncols = max(ncols, min(col, LA_COLS))
+                    }
+                    cell = b[cell + BX_NEXT]
+                }
+                row = row + 1
+            }
+            r = b[r + BX_NEXT]
+        }
+        i = i + 1
+    }
+    return max(ncols, len(t[0].colboxes))
+}
+
+fn la_table_new() -> [Table] {
+    let rows: [i64] = []
+    let groups: [i64] = []
+    let cells: [i64] = []
+    let captions: [i64] = []
+    let cols: [i64] = []
+    let colboxes: [i64] = []
+    return [Table { rows: rows, groups: groups, cells: cells, captions: captions, cols: cols, colboxes: colboxes }]
+}
+
+fn la_collapsed(y: [i64], b: [i64], box: i64) -> bool { return y[b[box + BX_STYLE] + SP_border_collapse] == V_collapse }
+
+// Cell edges. In the collapsed model each cell owns half of the widest border
+// that runs along its side.
+fn la_celledges(y: [i64], b: [i64], x: [La], box: i64, t: [Table], ncols: i64, cbw: i64, half: [i64]) {
+    let collapse = la_collapsed(y, b, box)
+    let cells = len(t[0].cells)
+    let mut i = 0
+    while i < cells {
+        let c = t[0].cells[i]
+        la_edges(y, b, c, cbw)
+        la_bars(y, b, c)
+        b[c + BX_MT] = 0
+        b[c + BX_MB] = 0
+        b[c + BX_ML] = 0
+        b[c + BX_MR] = 0
+        i = i + CE_N
+    }
+    if not collapse { return }
+    let nrows = len(t[0].rows)
+    let s = b[box + BX_STYLE]
+    // widest border on every line between columns and between rows
+    let v: map<i64, i64> = {}
+    let h: map<i64, i64> = {}
+    i = 0
+    while i < cells {
+        let c = t[0].cells[i]
+        let r = t[0].cells[i + 1]
+        let k = t[0].cells[i + 2]
+        let cs = b[c + BX_STYLE]
+        let row = t[0].rows[r]
+        let rs = b[row + BX_STYLE]
+        let mut q = 0
+        while q < t[0].cells[i + 3] {
+            la_widest(v, (r + q) * 2048 + k, max(b[c + BX_BL], if k == 0 { la_border(y, rs, 3) } else { 0 }))
+            la_widest(v, (r + q) * 2048 + k + t[0].cells[i + 4], max(b[c + BX_BR], if k + t[0].cells[i + 4] == ncols { la_border(y, rs, 1) } else { 0 }))
+            q = q + 1
+        }
+        q = 0
+        while q < t[0].cells[i + 4] {
+            la_widest(h, r * 2048 + k + q, max(b[c + BX_BT], la_border(y, rs, 0)))
+            la_widest(h, (r + t[0].cells[i + 3]) * 2048 + k + q, max(b[c + BX_BB], la_border(y, b[t[0].rows[r + t[0].cells[i + 3] - 1] + BX_STYLE], 2)))
+            q = q + 1
+        }
+        i = i + CE_N
+    }
+    let tl = la_border(y, s, 3)
+    let tr = la_border(y, s, 1)
+    let tt = la_border(y, s, 0)
+    let tb = la_border(y, s, 2)
+    let mut r = 0
+    let mut maxl = tl
+    let mut maxr = tr
+    while r < nrows {
+        la_widest(v, r * 2048, tl)
+        la_widest(v, r * 2048 + ncols, tr)
+        r = r + 1
+    }
+    let mut k = 0
+    let mut maxt = tt
+    let mut maxb = tb
+    while k < ncols {
+        la_widest(h, k, tt)
+        la_widest(h, nrows * 2048 + k, tb)
+        maxt = max(maxt, la_at(h, k))
+        maxb = max(maxb, la_at(h, nrows * 2048 + k))
+        k = k + 1
+    }
+    if nrows > 0 { maxl = max(tl, la_at(v, 0))  maxr = max(tr, la_at(v, ncols)) }
+    i = 0
+    while i < cells {
+        let c = t[0].cells[i]
+        let row = t[0].cells[i + 1]
+        let col = t[0].cells[i + 2]
+        let rs = t[0].cells[i + 3]
+        let cs = t[0].cells[i + 4]
+        let l = la_at(v, row * 2048 + col)
+        let rr = la_at(v, row * 2048 + col + cs)
+        let top = la_at(h, row * 2048 + col)
+        let bot = la_at(h, (row + rs) * 2048 + col)
+        // each side of a line takes half of it, without snapping to pixels
+        b[c + BX_BL] = l / 2
+        b[c + BX_BR] = rr / 2
+        b[c + BX_BT] = top / 2
+        b[c + BX_BB] = bot / 2
+        i = i + CE_N
+    }
+    half[0] = maxt / 2
+    half[1] = maxr / 2
+    half[2] = maxb / 2
+    half[3] = maxl / 2
+}
+fn la_widest(m: map<i64, i64>, k: i64, w: i64) { if not contains(m, k) { m[k] = w } elif m[k] < w { m[k] = w } }
+fn la_at(m: map<i64, i64>, k: i64) -> i64 { if contains(m, k) { return m[k] }  return 0 }
+
+// Column widths asked for by cells and col elements.
+fn la_columns_of(h: [i64], y: [i64], b: [i64], x: [La], fs: Fonts, box: i64, t: [Table], ncols: i64, spacing: i64) {
+    let fixed = y[b[box + BX_STYLE] + SP_table_layout] == V_fixed and not la_isauto(y[b[box + BX_STYLE] + SP_width])
+    let mut i = 0
+    while i < ncols {
+        push(t[0].cols, 0)
+        push(t[0].cols, 0)
+        push(t[0].cols, -1)
+        push(t[0].cols, 0)
+        push(t[0].cols, 0)
+        push(t[0].cols, 0)
+        let col = if i < len(t[0].colboxes) { t[0].colboxes[i] } else { 0 }
+        push(t[0].cols, col)
+        if col != 0 {
+            let v = y[b[col + BX_STYLE] + SP_width]
+            if (v & 15) == LK_PX and v > 0 { t[0].cols[i * CL_N + CL_MAX] = v >> 4  t[0].cols[i * CL_N + CL_FIXED] = 1  if fixed { t[0].cols[i * CL_N + CL_MIN] = v >> 4 } }
+            elif (v & 15) == LK_PCT and v > 0 { t[0].cols[i * CL_N + CL_PCT] = v >> 4 }
+        }
+        i = i + 1
+    }
+    let n = len(t[0].cells)
+    let mut pass = 0
+    while pass < 2 {
+        i = 0
+        while i < n {
+            let c = t[0].cells[i]
+            let row = t[0].cells[i + 1]
+            let col = t[0].cells[i + 2]
+            let span = t[0].cells[i + 4]
+            if (span == 1) == (pass == 0) and (not fixed or row == 0) {
+                let cs = b[c + BX_STYLE]
+                let bp = la_bpw(b, c)
+                let v = y[cs + SP_width]
+                let mut lo = 0
+                let mut hi = 0
+                if not fixed {
+                    let keep = c
+                    b[c + BX_MINC] = -1
+                    let l = la_cellcontent(h, y, b, x, fs, c)
+                    lo = b[c + BX_MINC] + l
+                    hi = b[c + BX_MAXC] + l
+                }
+                let mut given = -1
+                if (v & 15) == LK_PX { given = la_given(y, b, c, v, -1, bp) }
+                let mw = la_given(y, b, c, y[cs + SP_min_width], -1, bp)
+                if mw >= 0 { lo = max(lo, mw) }
+                if given >= 0 {
+                    // a cell's width is a wish: the content may want more
+                    hi = max(lo, given)
+                    if fixed { lo = given  hi = given }
+                }
+                let pct = if (v & 15) == LK_PCT { v >> 4 } else { -1 }
+                if span == 1 {
+                    let at = col * CL_N
+                    t[0].cols[at + CL_MIN] = max(t[0].cols[at + CL_MIN], lo)
+                    if given >= 0 and t[0].cols[at + CL_FIXED] == 0 { t[0].cols[at + CL_FIXED] = 1 }
+                    t[0].cols[at + CL_MAX] = max(t[0].cols[at + CL_MAX], max(hi, t[0].cols[at + CL_MIN]))
+                    if pct >= 0 { t[0].cols[at + CL_PCT] = max(t[0].cols[at + CL_PCT], pct) }
+                } else { la_spread(t, col, span, lo, max(lo, hi), pct, spacing) }
+            }
+            i = i + CE_N
+        }
+        pass = pass + 1
+    }
+    // percentages past the whole are cut
+    let mut total = 0
+    i = 0
+    while i < ncols {
+        let at = i * CL_N
+        if t[0].cols[at + CL_PCT] >= 0 {
+            t[0].cols[at + CL_PCT] = max(0, min(t[0].cols[at + CL_PCT], 1000000 - total))
+            total = total + t[0].cols[at + CL_PCT]
+        }
+        t[0].cols[at + CL_MAX] = max(t[0].cols[at + CL_MAX], t[0].cols[at + CL_MIN])
+        i = i + 1
+    }
+}
+// Sets the cell's BX_MINC and BX_MAXC to its content's widths; gives the
+// padding and border to add.
+fn la_cellcontent(h: [i64], y: [i64], b: [i64], x: [La], fs: Fonts, c: i64) -> i64 {
+    let s = b[c + BX_STYLE]
+    let keep: [i64] = []
+    let mut i = 0
+    while i < 4 { push(keep, b[c + BX_BT + i])  i = i + 1 }
+    b[c + BX_MINC] = -1
+    let w = y[s + SP_width]
+    if (w & 15) == LK_PX {
+        // measured as if it had no width of its own
+        let t = len(y)
+        i = 0
+        while i < SP_SIZE { push(y, y[s + i])  i = i + 1 }
+        y[t + SP_width] = LK_AUTO
+        b[c + BX_STYLE] = t
+        la_minmax(h, y, b, x, fs, c)
+        b[c + BX_STYLE] = s
+        i = 0
+        while i < SP_SIZE { pop(y)  i = i + 1 }
+    } else { la_minmax(h, y, b, x, fs, c) }
+    let mbp = la_bpw(b, c)
+    b[c + BX_MINC] = b[c + BX_MINC] - mbp
+    b[c + BX_MAXC] = b[c + BX_MAXC] - mbp
+    i = 0
+    while i < 4 { b[c + BX_BT + i] = keep[i]  i = i + 1 }
+    if y[s + SP_white_space_collapse] == V_collapse and y[s + SP_text_wrap] == V_nowrap and (w & 15) == LK_PX { b[c + BX_MINC] = min(b[c + BX_MAXC], max(b[c + BX_MINC], la_given(y, b, c, w, -1, 0))) }
+    return la_bpw(b, c)
+}
+// A cell over several columns widens them in proportion to what they have.
+fn la_spread(t: [Table], col: i64, span: i64, lo: i64, hi: i64, pct: i64, spacing: i64) {
+    let mut mins = spacing * (span - 1)
+    let mut maxs = spacing * (span - 1)
+    let mut pcts = 0
+    let mut nopct = 0
+    let mut nopctmax = 0
+    let mut i = col
+    while i < col + span {
+        let at = i * CL_N
+        mins = mins + t[0].cols[at + CL_MIN]
+        maxs = maxs + max(t[0].cols[at + CL_MAX], t[0].cols[at + CL_MIN])
+        if t[0].cols[at + CL_PCT] >= 0 { pcts = pcts + t[0].cols[at + CL_PCT] }
+        else { nopct = nopct + 1  nopctmax = nopctmax + t[0].cols[at + CL_MAX] }
+        i = i + 1
+    }
+    if pct > pcts and nopct > 0 {
+        let extra = pct - pcts
+        i = col
+        while i < col + span {
+            let at = i * CL_N
+            if t[0].cols[at + CL_PCT] < 0 { t[0].cols[at + CL_PCT] = if nopctmax > 0 { extra * t[0].cols[at + CL_MAX] / nopctmax } else { extra / nopct } }
+            i = i + 1
+        }
+    }
+    // columns with a width of their own only grow when no other is there
+    let mut autos = 0
+    let mut autosum = 0
+    i = col
+    while i < col + span {
+        let at = i * CL_N
+        if t[0].cols[at + CL_FIXED] == 0 and t[0].cols[at + CL_PCT] < 0 { autos = autos + 1  autosum = autosum + max(t[0].cols[at + CL_MAX], t[0].cols[at + CL_MIN]) }
+        i = i + 1
+    }
+    let addmax = hi - maxs
+    if addmax > 0 {
+        let mut left = addmax
+        let mut bleft = if autos > 0 { autosum } else { maxs - spacing * (span - 1) }
+        let mut k = if autos > 0 { autos } else { span }
+        i = col
+        while i < col + span {
+            let at = i * CL_N
+            if autos == 0 or (t[0].cols[at + CL_FIXED] == 0 and t[0].cols[at + CL_PCT] < 0) {
+                let have = max(t[0].cols[at + CL_MAX], t[0].cols[at + CL_MIN])
+                let part = if bleft > 0 { left * have / bleft } else { left / max(1, k) }
+                t[0].cols[at + CL_MAX] = have + part
+                left = left - part
+                bleft = bleft - have
+                k = k - 1
+            }
+            i = i + 1
+        }
+    }
+    // the least width goes out as a table's width would: first the columns
+    // with a width of their own reach it, then the others their wishes, and
+    // what is left goes to those without a width
+    let mut left = lo - mins
+    let mut step = 0
+    while step < 2 and left > 0 {
+        let mut room = 0
+        i = col
+        while i < col + span {
+            let at = i * CL_N
+            if (t[0].cols[at + CL_FIXED] == 1) == (step == 0) { room = room + max(0, t[0].cols[at + CL_MAX] - t[0].cols[at + CL_MIN]) }
+            i = i + 1
+        }
+        let take = min(left, room)
+        let mut pool = take
+        let mut rleft = room
+        i = col
+        while i < col + span {
+            let at = i * CL_N
+            if (t[0].cols[at + CL_FIXED] == 1) == (step == 0) and rleft > 0 {
+                let r = max(0, t[0].cols[at + CL_MAX] - t[0].cols[at + CL_MIN])
+                let part = pool * r / rleft
+                t[0].cols[at + CL_MIN] = t[0].cols[at + CL_MIN] + part
+                pool = pool - part
+                rleft = rleft - r
+            }
+            i = i + 1
+        }
+        left = left - take
+        step = step + 1
+    }
+    if left > 0 {
+        let mut total = 0
+        let mut count = 0
+        i = col
+        while i < col + span {
+            let at = i * CL_N
+            if autos == 0 or (t[0].cols[at + CL_FIXED] == 0 and t[0].cols[at + CL_PCT] < 0) { total = total + t[0].cols[at + CL_MAX]  count = count + 1 }
+            i = i + 1
+        }
+        i = col
+        while i < col + span {
+            let at = i * CL_N
+            if autos == 0 or (t[0].cols[at + CL_FIXED] == 0 and t[0].cols[at + CL_PCT] < 0) {
+                let mx = t[0].cols[at + CL_MAX]
+                let part = if total > 0 { left * mx / total } else { left / max(1, count) }
+                t[0].cols[at + CL_MIN] = t[0].cols[at + CL_MIN] + part
+                t[0].cols[at + CL_MAX] = max(mx, t[0].cols[at + CL_MIN])
+                left = left - part
+                total = total - mx
+                count = count - 1
+            }
+            i = i + 1
+        }
+    }
+}
+
+// Grid widths the content asks for, without the table's own border and padding.
+fn la_wants(t: [Table], ncols: i64, spacing: i64, out: [i64]) {
+    let mut lo = spacing * (ncols + 1)
+    let mut hi = lo
+    let mut pct = 0
+    let mut pctneed = 0
+    let mut rest = 0
+    let mut i = 0
+    while i < ncols {
+        let at = i * CL_N
+        lo = lo + t[0].cols[at + CL_MIN]
+        let mx = t[0].cols[at + CL_MAX]
+        let p = t[0].cols[at + CL_PCT]
+        if p >= 0 {
+            pct = pct + p
+            if p > 0 { pctneed = max(pctneed, mx * 1000000 / p) }
+        } else { rest = rest + mx }
+        hi = hi + mx
+        i = i + 1
+    }
+    let mut wide = hi
+    if pct > 0 {
+        wide = max(wide, pctneed + spacing * (ncols + 1))
+        if pct < 1000000 and rest > 0 { wide = max(wide, rest * 1000000 / (1000000 - pct) + spacing * (ncols + 1)) }
+        elif rest > 0 { wide = 1073741824 }
+    }
+    if ncols == 0 { lo = 0  hi = 0  wide = 0 }
+    out[0] = lo
+    out[1] = max(lo, wide)
+}
+
+fn la_spacing_of(y: [i64], b: [i64], box: i64, vertical: bool) -> i64 {
+    let s = b[box + BX_STYLE]
+    if y[s + SP_border_collapse] == V_collapse { return 0 }
+    return max(0, la_len(y, y[s + (if vertical { SP_border_spacing_y } else { SP_border_spacing_x })], -1, 0))
+}
+
+fn la_table_minmax(h: [i64], y: [i64], b: [i64], x: [La], fs: Fonts, box: i64) {
+    let t = la_table_new()
+    let ncols = la_grid_of(y, b, box, t)
+    let half: [i64] = [0, 0, 0, 0]
+    la_celledges(y, b, x, box, t, ncols, 0, half)
+    let spacing = la_spacing_of(y, b, box, false)
+    la_columns_of(h, y, b, x, fs, box, t, ncols, spacing)
+    let out: [i64] = [0, 0]
+    la_wants(t, ncols, spacing, out)
+    la_edges(y, b, box, 0)
+    let mut bp = la_bpw(b, box)
+    if la_collapsed(y, b, box) { bp = half[1] + half[3] }
+    let mut lo = out[0] + bp
+    let mut hi = out[1] + bp
+    let mut i = 0
+    while i < len(t[0].captions) {
+        let c = t[0].captions[i]
+        la_minmax(h, y, b, x, fs, c)
+        lo = max(lo, b[c + BX_MINC])
+        i = i + 1
+    }
+    let w = la_given(y, b, box, y[b[box + BX_STYLE] + SP_width], -1, bp)
+    if w >= 0 { lo = max(lo, w)  hi = lo }
+    b[box + BX_MINC] = lo
+    b[box + BX_MAXC] = max(lo, hi)
+}
+
+// Shares `room` among the columns (not counting spacing).
+fn la_distribute(t: [Table], ncols: i64, room: i64, fixed: bool) {
+    // four guesses, each wider than the one before
+    let g: [i64] = []
+    let sums: [i64] = [0, 0, 0, 0]
+    let mut i = 0
+    while i < ncols {
+        let at = i * CL_N
+        let lo = t[0].cols[at + CL_MIN]
+        let hi = t[0].cols[at + CL_MAX]
+        let p = t[0].cols[at + CL_PCT]
+        let fx = t[0].cols[at + CL_FIXED] == 1
+        let pw = if p >= 0 { max(lo, room * p / 1000000) } else { lo }
+        push(g, lo)
+        push(g, pw)
+        push(g, if p >= 0 { pw } elif fx { hi } else { lo })
+        push(g, if p >= 0 { pw } else { hi })
+        sums[0] = sums[0] + lo
+        sums[1] = sums[1] + pw
+        sums[2] = sums[2] + g[i * 4 + 2]
+        sums[3] = sums[3] + g[i * 4 + 3]
+        i = i + 1
+    }
+    if ncols == 0 { return }
+    if room <= sums[0] {
+        i = 0
+        while i < ncols { t[0].cols[i * CL_N + CL_W] = g[i * 4]  i = i + 1 }
+        return
+    }
+    let mut k = 0
+    while k < 3 {
+        if room <= sums[k + 1] {
+            let span = sums[k + 1] - sums[k]
+            let mut left = room - sums[k]
+            let mut dleft = span
+            i = 0
+            while i < ncols {
+                let d = g[i * 4 + k + 1] - g[i * 4 + k]
+                let part = if dleft > 0 { left * d / dleft } else { 0 }
+                t[0].cols[i * CL_N + CL_W] = g[i * 4 + k] + part
+                left = left - part
+                dleft = dleft - d
+                i = i + 1
+            }
+            return
+        }
+        k = k + 1
+    }
+    // more than asked for: who gets the rest
+    let mut auto_w = 0
+    let mut autos = 0
+    let mut fixed_w = 0
+    let mut fixeds = 0
+    let mut pct_w = 0
+    i = 0
+    while i < ncols {
+        let at = i * CL_N
+        t[0].cols[at + CL_W] = g[i * 4 + 3]
+        if t[0].cols[at + CL_PCT] >= 0 { pct_w = pct_w + t[0].cols[at + CL_PCT] }
+        elif t[0].cols[at + CL_FIXED] == 1 { fixed_w = fixed_w + t[0].cols[at + CL_MAX]  fixeds = fixeds + 1 }
+        else { auto_w = auto_w + t[0].cols[at + CL_MAX]  autos = autos + 1 }
+        i = i + 1
+    }
+    let mut left = room - sums[3]
+    let which = if autos > 0 { 0 } elif fixeds > 0 { 1 } else { 2 }
+    let mut total = if which == 0 { auto_w } elif which == 1 { fixed_w } else { pct_w }
+    let mut count = if which == 0 { autos } elif which == 1 { fixeds } else { ncols }
+    i = 0
+    while i < ncols {
+        let at = i * CL_N
+        let p = t[0].cols[at + CL_PCT]
+        let mine = if which == 0 { p < 0 and t[0].cols[at + CL_FIXED] == 0 } elif which == 1 { p < 0 } else { p >= 0 }
+        if mine {
+            let w = if which == 2 { p } else { t[0].cols[at + CL_MAX] }
+            let part = if fixed and which == 1 { left / max(1, count) } elif total > 0 { left * w / total } else { left / max(1, count) }
+            t[0].cols[at + CL_W] = t[0].cols[at + CL_W] + part
+            left = left - part
+            total = total - w
+            count = count - 1
+        }
+        i = i + 1
+    }
+}
+
+fn la_table(h: [i64], y: [i64], b: [i64], x: [La], fs: Fonts, box: i64, cbw: i64, cbh: i64, fw: i64, fh: i64, mode: i64) {
+    let s = b[box + BX_STYLE]
+    let t = la_table_new()
+    let ncols = la_grid_of(y, b, box, t)
+    let nrows = len(t[0].rows)
+    let collapse = la_collapsed(y, b, box)
+    let half: [i64] = [0, 0, 0, 0]
+    la_celledges(y, b, x, box, t, ncols, cbw, half)
+    if collapse {
+        let mut i = 0
+        while i < 4 { b[box + BX_BT + i] = half[i]  b[box + BX_PT + i] = 0  i = i + 1 }
+    }
+    let hs = la_spacing_of(y, b, box, false)
+    let vs = la_spacing_of(y, b, box, true)
+    la_columns_of(h, y, b, x, fs, box, t, ncols, hs)
+    let wants: [i64] = [0, 0]
+    la_wants(t, ncols, hs, wants)
+    let bp = la_bpw(b, box)
+    let fixed = y[s + SP_table_layout] == V_fixed and not la_isauto(y[s + SP_width])
+    let mut capmin = 0
+    let mut i = 0
+    while i < len(t[0].captions) {
+        let c = t[0].captions[i]
+        la_minmax(h, y, b, x, fs, c)
+        capmin = max(capmin, b[c + BX_MINC])
+        i = i + 1
+    }
+    let v = y[s + SP_width]
+    let avail = max(0, cbw - b[box + BX_ML] - b[box + BX_MR])
+    let mut width = 0
+    if fw >= 0 { width = fw }
+    elif not la_isauto(v) {
+        width = la_given(y, b, box, v, cbw, bp)
+        if width < 0 { width = la_keyword_w(h, y, b, x, fs, box, v, cbw) }
+    } else { width = min(wants[1] + bp, avail) }
+    let mx = la_given(y, b, box, y[s + SP_max_width], cbw, bp)
+    if mx >= 0 and fw < 0 { width = min(width, mx) }
+    let mn = la_given(y, b, box, y[s + SP_min_width], cbw, bp)
+    if mn >= 0 and fw < 0 { width = max(width, mn) }
+    width = max(width, max((if fixed { 0 } else { wants[0] }) + bp, capmin))
+    la_distribute(t, ncols, max(0, width - bp - hs * (ncols + 1)), fixed)
+    if fixed and ncols > 0 {
+        let mut used = hs * (ncols + 1) + bp
+        i = 0
+        while i < ncols { used = used + t[0].cols[i * CL_N + CL_W]  i = i + 1 }
+        width = max(width, used)
+    }
+    b[box + BX_W] = la_cap(width)
+    // captions above the grid
+    let mut top = 0
+    i = 0
+    while i < len(t[0].captions) {
+        let c = t[0].captions[i]
+        if y[b[c + BX_STYLE] + SP_caption_side] != V_bottom {
+            top = la_caption(h, y, b, x, fs, box, c, width, top)
+        }
+        i = i + 1
+    }
+    let left = b[box + BX_BL] + b[box + BX_PL]
+    let inner = max(0, width - bp)
+    let mut at = left + hs
+    i = 0
+    while i < ncols { t[0].cols[i * CL_N + CL_X] = at  at = at + t[0].cols[i * CL_N + CL_W] + hs  i = i + 1 }
+    let rtl = y[s + SP_direction] == V_rtl
+    if rtl {
+        i = 0
+        while i < ncols { t[0].cols[i * CL_N + CL_X] = width - t[0].cols[i * CL_N + CL_X] - t[0].cols[i * CL_N + CL_W]  i = i + 1 }
+    }
+    // the table's own height
+    let bph = la_bph(b, box)
+    let mut th = if fh >= 0 { fh } else { -1 }
+    if th < 0 {
+        let hv = y[s + SP_height]
+        th = la_given(y, b, box, hv, cbh, bph)
+    }
+    let minh = la_given(y, b, box, y[s + SP_min_height], cbh, bph)
+    if minh >= 0 { th = max(th, minh) }
+    // lay out the cells and find the row heights
+    let rh: [i64] = []        // height, baseline, has a set height
+    i = 0
+    while i < nrows {
+        let row = t[0].rows[i]
+        let rv = y[b[row + BX_STYLE] + SP_height]
+        let want = if (rv & 15) == LK_PX { max(0, rv >> 4) } else { 0 }
+        push(rh, want)
+        push(rh, 0)
+        push(rh, if want > 0 { 1 } else { 0 })
+        i = i + 1
+    }
+    let n = len(t[0].cells)
+    let asc: [i64] = []
+    let desc: [i64] = []
+    i = 0
+    while i < nrows { push(asc, 0)  push(desc, 0)  i = i + 1 }
+    let own: [i64] = []       // content height of each cell
+    i = 0
+    while i < n {
+        let c = t[0].cells[i]
+        let row = t[0].cells[i + 1]
+        let col = t[0].cells[i + 2]
+        let span = t[0].cells[i + 4]
+        let mut w = hs * (span - 1)
+        let mut k = col
+        while k < col + span and k < ncols { w = w + t[0].cols[k * CL_N + CL_W]  k = k + 1 }
+        let cs = b[c + BX_STYLE]
+        b[c + BX_CKMODE] = -1
+        la_cellbox(h, y, b, x, fs, c, w, -1)
+        let content = b[c + BX_H]
+        push(own, content)
+        let hv = y[cs + SP_height]
+        let mut hh = content
+        if (hv & 15) == LK_PX {
+            // a cell's height holds its padding and border too (content box)
+            let g = la_given(y, b, c, hv, -1, la_bph(b, c))
+            hh = max(hh, g)
+            if t[0].cells[i + 3] == 1 { rh[row * 3 + 2] = 1 }
+        }
+        if t[0].cells[i + 3] == 1 {
+            let va = y[cs + SP_vertical_align]
+            if (va & 15) == LK_WORD and (va >> 4) == V_baseline and b[c + BX_BASE] != LA_NONE {
+                asc[row] = max(asc[row], b[c + BX_BASE])
+                desc[row] = max(desc[row], hh - b[c + BX_BASE])
+            }
+            rh[row * 3] = max(rh[row * 3], hh)
+        }
+        own[len(own) - 1] = hh
+        i = i + CE_N
+    }
+    i = 0
+    while i < nrows {
+        rh[i * 3] = max(rh[i * 3], asc[i] + desc[i])
+        rh[i * 3 + 1] = asc[i]
+        i = i + 1
+    }
+    // cells over several rows
+    i = 0
+    let mut k = 0
+    while i < n {
+        let row = t[0].cells[i + 1]
+        let span = t[0].cells[i + 3]
+        if span > 1 {
+            let mut have = vs * (span - 1)
+            let mut q = row
+            while q < row + span and q < nrows { have = have + rh[q * 3]  q = q + 1 }
+            let need = own[k] - have
+            if need > 0 {
+                let base = have - vs * (span - 1)
+                let mut left_over = need
+                let mut bleft = base
+                q = row
+                while q < row + span and q < nrows {
+                    let part = if base == 0 { if q == row + span - 1 { left_over } else { 0 } } elif bleft > 0 { left_over * rh[q * 3] / bleft } else { left_over }
+                    bleft = bleft - rh[q * 3]
+                    rh[q * 3] = rh[q * 3] + part
+                    left_over = left_over - part
+                    q = q + 1
+                }
+            }
+        }
+        i = i + CE_N
+        k = k + 1
+    }
+    // a taller table stretches its rows
+    let mut grid = bph + (if nrows > 0 { vs * (nrows + 1) } else { 0 })
+    i = 0
+    while i < nrows { grid = grid + rh[i * 3]  i = i + 1 }
+    let mut extra = if th >= 0 { th - grid } else { 0 }
+    if extra > 0 and nrows > 0 {
+        let mut autos = 0
+        let mut base = 0
+        i = 0
+        // with a tbody, head and foot rows keep their height
+        let takes: [i64] = []
+        let mut hasbody = false
+        i = 0
+        while i < nrows {
+            let g = b[t[0].rows[i] + BX_PARENT]
+            let gd = if g != 0 { y[b[g + BX_STYLE] + SP_display] } else { 0 }
+            let part = gd == V_table_header_group or gd == V_table_footer_group
+            if not part { hasbody = true }
+            push(takes, if part { 0 } else { 1 })
+            i = i + 1
+        }
+        if not hasbody { i = 0  while i < nrows { takes[i] = 1  i = i + 1 } }
+        i = 0
+        while i < nrows { if takes[i] == 1 and rh[i * 3 + 2] == 0 { autos = autos + 1  base = base + rh[i * 3] }  i = i + 1 }
+        let every = autos == 0
+        if every { i = 0  while i < nrows { if takes[i] == 1 { base = base + rh[i * 3]  autos = autos + 1 }  i = i + 1 } }
+        let mut left_over = extra
+        i = 0
+        while i < nrows {
+            if takes[i] == 1 and (every or rh[i * 3 + 2] == 0) {
+                let part = if base > 0 { left_over * rh[i * 3] / base } else { left_over / autos }
+                base = base - rh[i * 3]
+                rh[i * 3] = rh[i * 3] + part
+                left_over = left_over - part
+                autos = autos - 1
+            }
+            i = i + 1
+        }
+        grid = th
+    }
+    if nrows == 0 and th >= 0 { grid = max(grid, th) }
+    // place groups, rows and cells
+    let gridtop = top
+    let rowy: [i64] = []
+    let mut yy = top + b[box + BX_BT] + b[box + BX_PT] + vs
+    i = 0
+    while i < nrows { push(rowy, yy)  yy = yy + rh[i * 3] + vs  i = i + 1 }
+    let mut first_base = LA_NONE
+    let rx = if ncols > 0 { min(t[0].cols[CL_X], t[0].cols[(ncols - 1) * CL_N + CL_X]) } else { left }
+    let rw = max(0, inner - hs * 2)
+    let mut row = 0
+    i = 0
+    let mut gy = top + b[box + BX_BT] + b[box + BX_PT] + vs
+    while i < len(t[0].groups) {
+        let g = t[0].groups[i]
+        let from = row
+        let mut r = b[g + BX_FIRST]
+        while r != 0 {
+            if b[r + BX_KIND] == BK_ROW and row < nrows { row = row + 1 }
+            r = b[r + BX_NEXT]
+        }
+        b[g + BX_REL] = box
+        b[g + BX_X] = rx
+        b[g + BX_Y] = if from < nrows { rowy[from] } else { gy }
+        b[g + BX_W] = if nrows > 0 { rw } else { inner }
+        b[g + BX_H] = if row > from { rowy[row - 1] + rh[(row - 1) * 3] - rowy[from] } else { 0 }
+        gy = b[g + BX_Y] + b[g + BX_H]
+        la_relative(y, b, g, inner, -1)
+        let mut q = from
+        r = b[g + BX_FIRST]
+        while r != 0 {
+            if b[r + BX_KIND] == BK_ROW and q < nrows {
+                b[r + BX_REL] = g
+                b[r + BX_X] = 0
+                b[r + BX_Y] = rowy[q] - rowy[from]
+                b[r + BX_W] = rw
+                b[r + BX_H] = rh[q * 3]
+                la_relative(y, b, r, inner, -1)
+                q = q + 1
+            }
+            r = b[r + BX_NEXT]
+        }
+        i = i + 1
+    }
+    i = 0
+    k = 0
+    while i < n {
+        let c = t[0].cells[i]
+        let r = t[0].cells[i + 1]
+        let col = t[0].cells[i + 2]
+        let rs = t[0].cells[i + 3]
+        let span = t[0].cells[i + 4]
+        let mut w = hs * (span - 1)
+        let mut q = col
+        while q < col + span and q < ncols { w = w + t[0].cols[q * CL_N + CL_W]  q = q + 1 }
+        let mut hh = vs * (rs - 1)
+        q = r
+        while q < r + rs and q < nrows { hh = hh + rh[q * 3]  q = q + 1 }
+        let cs = b[c + BX_STYLE]
+        let natural = b[c + BX_H]
+        let base = b[c + BX_BASE]
+        // percentages inside a cell of known height need another look
+        let mut again = false
+        let mut kid = b[c + BX_FIRST]
+        while kid != 0 { if sp_haspct(y, y[b[kid + BX_STYLE] + SP_height]) { again = true }  kid = b[kid + BX_NEXT] }
+        if again { la_cellbox(h, y, b, x, fs, c, w, hh) }
+        b[c + BX_H] = hh
+        let va = y[cs + SP_vertical_align]
+        let word = if (va & 15) == LK_WORD { va >> 4 } else { V_baseline }
+        let free = hh - (if again { b[c + BX_CKH] } else { natural })
+        let mut off = 0
+        if not again {
+            if word == V_middle { off = free / 2 }
+            elif word == V_bottom { off = free }
+            elif word == V_top { off = 0 }
+            elif base != LA_NONE { off = rh[r * 3 + 1] - base }
+        }
+        if off > 0 { la_shift(b, c, 0, off) }
+        let row_box = t[0].rows[r]
+        b[c + BX_REL] = row_box
+        b[c + BX_X] = (if rtl { t[0].cols[min(ncols - 1, col + span - 1) * CL_N + CL_X] } else { t[0].cols[col * CL_N + CL_X] }) - rx
+        b[c + BX_Y] = 0
+        b[c + BX_W] = w
+        if b[row_box + BX_BASE] == LA_NONE and word == V_baseline and b[c + BX_BASE] != LA_NONE { b[row_box + BX_BASE] = b[c + BX_BASE] }
+        if r == 0 and first_base == LA_NONE and b[c + BX_BASE] != LA_NONE { first_base = rowy[0] + b[c + BX_BASE] }
+        la_scrollsize(y, b, c)
+        i = i + CE_N
+        k = k + 1
+    }
+    // columns
+    i = 0
+    while i < len(t[0].colboxes) and i < ncols {
+        let c = t[0].colboxes[i]
+        let cx = t[0].cols[i * CL_N + CL_X]
+        if i == 0 or t[0].colboxes[i - 1] != c {
+            b[c + BX_REL] = box
+            b[c + BX_X] = cx
+            b[c + BX_Y] = if nrows > 0 { rowy[0] } else { top }
+            b[c + BX_W] = t[0].cols[i * CL_N + CL_W]
+            b[c + BX_H] = if nrows > 0 { rowy[nrows - 1] + rh[(nrows - 1) * 3] - rowy[0] } else { 0 }
+        } else { b[c + BX_W] = cx + t[0].cols[i * CL_N + CL_W] - b[c + BX_X] }
+        let parent = b[c + BX_PARENT]
+        if parent != box {
+            b[parent + BX_REL] = box
+            if b[parent + BX_FIRST] == c { b[parent + BX_X] = b[c + BX_X]  b[parent + BX_Y] = b[c + BX_Y]  b[parent + BX_H] = b[c + BX_H] }
+            b[parent + BX_W] = b[c + BX_X] + b[c + BX_W] - b[parent + BX_X]
+            b[c + BX_REL] = box
+        }
+        i = i + 1
+    }
+    top = gridtop + grid
+    b[box + BX_AUX] = gridtop
+    b[box + BX_AUX2] = grid
+    i = 0
+    while i < len(t[0].captions) {
+        let c = t[0].captions[i]
+        if y[b[c + BX_STYLE] + SP_caption_side] == V_bottom { top = la_caption(h, y, b, x, fs, box, c, width, top) }
+        i = i + 1
+    }
+    b[box + BX_H] = la_cap(top)
+    b[box + BX_BASE] = first_base
+    b[box + BX_LASTBASE] = first_base
+}
+fn la_caption(h: [i64], y: [i64], b: [i64], x: [La], fs: Fonts, box: i64, c: i64, width: i64, top: i64) -> i64 {
+    la_box(h, y, b, x, fs, c, width, -1, -1, -1, 0, 0, 0)
+    b[c + BX_REL] = box
+    b[c + BX_X] = b[c + BX_ML]
+    b[c + BX_Y] = top + b[c + BX_MT]
+    return top + b[c + BX_MT] + b[c + BX_H] + b[c + BX_MB]
+}
+// A cell laid out at its column width; its height is what the content takes.
+fn la_cellbox(h: [i64], y: [i64], b: [i64], x: [La], fs: Fonts, c: i64, w: i64, hh: i64) {
+    let keep: [i64] = []
+    let mut i = 0
+    while i < 4 { push(keep, b[c + BX_BT + i])  i = i + 1 }
+    let s = b[c + BX_STYLE]
+    b[c + BX_CKMODE] = -1
+    let floats = len(x[0].floats)
+    let waiting = len(x[0].oof)
+    let old = x[0].v[LV_FBASE]
+    x[0].v[LV_FBASE] = floats
+    b[c + BX_W] = w
+    b[c + BX_BASE] = LA_NONE
+    b[c + BX_LASTBASE] = LA_NONE
+    b[c + BX_LINES] = 0
+    let cw = max(0, w - la_bpw(b, c))
+    let top = b[c + BX_BT] + b[c + BX_PT]
+    let left = b[c + BX_BL] + b[c + BX_PL]
+    let inner = if hh >= 0 { max(0, hh - la_bph(b, c)) } else { -1 }
+    let content = if (b[c + BX_FLAGS] & BF_INLINES) != 0 { la_inlines(h, y, b, x, fs, c, left, top, cw, inner, 0, 0) } else { la_blockchildren(h, y, b, x, fs, c, 0, left, top, cw, inner, 0, 0) }
+    b[c + BX_H] = content + la_bph(b, c)
+    b[c + BX_CKH] = b[c + BX_H]
+    // a cell with nothing in it takes its baseline from its bottom
+    if b[c + BX_BASE] == LA_NONE and content == 0 { b[c + BX_BASE] = top }
+    if (b[c + BX_FLAGS] & BF_HOLDS) != 0 {
+        if hh >= 0 { b[c + BX_H] = hh }
+        la_positioned(h, y, b, x, fs, c, waiting)
+    }
+    while len(x[0].floats) > floats { pop(x[0].floats) }
+    x[0].v[LV_FBASE] = old
+}

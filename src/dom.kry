@@ -35,7 +35,7 @@ let DN_BOX = 20        // number * 8: its first box in the layout list, 0 none
 let DN_MORE = 21       // what this kind of element remembers (internal block): value, checked, ...
 let DN_SHADOW = 22     // shadow root, or for a template its content (a fragment)
 let DN_PREFIX = 23     // unique text or 0
-let DN_SPARE = 24
+let DN_EXTRA = 24      // list block kind, value, kind, value ... (EX_ in bnode.kry), or 0
 let DN_ELEMENT = 25    // words of an element
 // text, comment, processing instruction
 let DN_DATA = 14       // the text
@@ -55,6 +55,14 @@ let DN_FOCUS = 20
 let DN_WINDOW = 21
 let DN_KIND = 22       // number * 8: 0 HTML, 1 XML
 let DN_STATE = 23      // number * 8: 0 loading, 1 interactive, 2 complete
+let DN_PARSERCACHE = 24 // the HTML reader's kept buffers
+let DN_DOCEXTRA = 25   // what DN_EXTRA is for elements
+let DN_TYPE = 26       // its content type (a text)
+let DN_CHARSET = 27    // name of its encoding (a text)
+let DN_REFERRER = 28
+let DN_IMPL = 29       // document.implementation
+let DN_PARSER = 30     // the parser at work (for document.write), or 0
+let DN_READY = 31      // number * 8: bits, DR_... in bpage.kry
 let DN_DOCSIZE = 32
 
 let DS_HTML = 0
@@ -81,16 +89,26 @@ let DB_TARGET = 32768
 
 // Forms (js.kry: which properties an object has) for each kind of node. Until the
 // script world exists they have no prototype; dm_forms is filled when it is made.
-let H_DOMFORMS = 29    // map block: tag number -> form; made by the script world
-let H_DOMPLAIN = 30    // form used without a script world
+let H_DOMFORMS = 29    // block: tag number -> form, and further back the interface; made by the script world
+let H_DOMPLAIN = 348   // form used without a script world
 let H_DOC = 31         // the document
 let H_STYLECHANGED = 32 // grows with every change that can matter to styles
+let H_TREECHANGED = 342 // number * 8: grows when nodes come or go
+let H_ATTRCHANGED = 343 // number * 8: grows when attributes change
+let DM_FORMS = 512     // numbers in H_DOMFORMS; the interfaces (number << 19) follow after them
 
 fn dm_form(h: [i64], tag: i64) -> i64 {
     let t = h[H_DOMFORMS] >> 3
-    if t != 0 { let f = h[t + 1 + tag]  if f != 0 { return f >> 3 } }
+    if t != 0 { let f = h[t + 1 + tag]  if f != 0 { return f >> 3 }  return h[t + 3] >> 3 }
     if h[H_DOMPLAIN] == 0 { h[H_DOMPLAIN] = j_ref(sh_root(h, NULL)) }
     return h[H_DOMPLAIN] >> 3
+}
+// The interface of a node of this kind, as it stands in the class word.
+fn dm_mark(h: [i64], tag: i64) -> i64 {
+    let t = h[H_DOMFORMS] >> 3
+    if t == 0 { return 0 }
+    let m = h[t + 1 + DM_FORMS + tag]
+    return if m != 0 { m } else { h[t + 3 + DM_FORMS] }
 }
 // Number of a known tag name (TAG_xxx, made by tools/names.py), 0 for others.
 fn dm_tag(h: [i64], name: i64) -> i64 {
@@ -100,8 +118,18 @@ fn dm_tag(h: [i64], name: i64) -> i64 {
     return dm_oddtag(w)
 }
 
+// A name with "-" in it can belong to a custom element.
+fn dm_dashed(h: [i64], name: i64) -> bool {
+    let n = js_len(h, name)
+    let f = js_flat(h, name)
+    let mut i = 1
+    while i < n { if js_get(h, f, i) == 45 { return true }  i = i + 1 }
+    return false
+}
+
 fn dm_document(h: [i64], url: i64) -> i64 {
     let d = jo_make(h, C_DOC, dm_form(h, 1), DN_DOCSIZE - 6, 0)
+    h[d + 1] = h[d + 1] | dm_mark(h, 1)
     h[d + DN_URL] = url
     h[d + DN_BASE] = url
     h[d + DN_BITS] = DB_IN * 8
@@ -111,7 +139,9 @@ fn dm_document(h: [i64], url: i64) -> i64 {
 // name: unique text. Attributes come later.
 fn dm_element(h: [i64], doc: i64, name: i64, space: i64) -> i64 {
     let tag = if space == DS_HTML { dm_tag(h, name) - 1000 } else { 2 + space }
-    let e = jo_make(h, C_ELEMENT, dm_form(h, if space == DS_HTML { if tag < 0 { 2 } else { tag + 16 } } else { tag }), DN_ELEMENT - 6, 0)
+    let form = if space == DS_HTML { if tag < 0 { if dm_dashed(h, name) { 13 } else { 2 } } else { tag + 16 } } else { tag }
+    let e = jo_make(h, C_ELEMENT, dm_form(h, form), DN_ELEMENT - 6, 0)
+    h[e + 1] = h[e + 1] | dm_mark(h, form)
     h[e + DN_DOC] = doc * 8 + 1
     h[e + DN_NAME] = name
     h[e + DN_SPACE] = space * 8
@@ -120,6 +150,7 @@ fn dm_element(h: [i64], doc: i64, name: i64, space: i64) -> i64 {
 }
 fn dm_chars(h: [i64], doc: i64, class: i64, text: i64) -> i64 {
     let e = jo_make(h, class, dm_form(h, class - C_TEXT + 6), DN_CHARS - 6, 0)
+    h[e + 1] = h[e + 1] | dm_mark(h, class - C_TEXT + 6)
     h[e + DN_DOC] = doc * 8 + 1
     h[e + DN_DATA] = text
     h[e + DN_BITS] = DB_LAYOUT * 8
@@ -135,6 +166,7 @@ fn dm_doctype(h: [i64], doc: i64, name: i64, public: i64, system: i64) -> i64 {
 }
 fn dm_fragment(h: [i64], doc: i64) -> i64 {
     let e = jo_make(h, C_FRAGMENT, dm_form(h, 9), DN_CHARS - 6, 0)
+    h[e + 1] = h[e + 1] | dm_mark(h, 9)
     h[e + DN_DOC] = doc * 8 + 1
     return e
 }
@@ -199,6 +231,7 @@ fn dm_restyle(h: [i64], n: i64) {
 }
 // Puts c into p in front of `before` (0: at the end). c must have no parent.
 fn dm_insert(h: [i64], p: i64, c: i64, before: i64) {
+    h[H_TREECHANGED] = h[H_TREECHANGED] + 8
     let prev = if before != 0 { h[before + 10] >> 3 } else { h[p + 8] >> 3 }
     h[c + 6] = p * 8 + 1
     if prev != 0 { h[c + 10] = prev * 8 + 1  h[prev + 9] = c * 8 + 1 } else { h[c + 10] = 0  h[p + 7] = c * 8 + 1 }
@@ -211,6 +244,7 @@ fn dm_append(h: [i64], p: i64, c: i64) { dm_insert(h, p, c, 0) }
 fn dm_remove(h: [i64], c: i64) {
     let p = h[c + 6] >> 3
     if p == 0 { return }
+    h[H_TREECHANGED] = h[H_TREECHANGED] + 8
     let a = h[c + 10] >> 3
     let b = h[c + 9] >> 3
     if a != 0 { h[a + 9] = h[c + 9] } else { h[p + 7] = h[c + 9] }
@@ -294,6 +328,7 @@ fn dm_delattr(h: [i64], e: i64, name: i64) {
     }
 }
 fn dm_attrchanged(h: [i64], e: i64, name: i64, value: i64) {
+    h[H_ATTRCHANGED] = h[H_ATTRCHANGED] + 8
     if name == h[K_id] { h[e + 17] = if value == 0 { 0 } else { js_atom(h, value) } }
     if name == h[K_class] { h[e + 18] = if value == 0 { 0 } else { dm_wordsof(h, value) } }
     if (h[e + 12] & 128) != 0 { dm_restyle(h, e)  dm_touch(h, e) }
