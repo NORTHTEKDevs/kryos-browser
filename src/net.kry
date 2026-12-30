@@ -8,6 +8,7 @@
 // ends; reply bodies become the caller's, see net_free).
 use raw
 use url
+use agent
 use http
 use cook
 use stash
@@ -40,8 +41,9 @@ let NET_DOWNLOAD = 7
 
 // headers: name, value, name, value... top: address of the page in the tab.
 // from: the referrer. redirect: 0 follow, 1 error, 2 manual.
-// cache: 0 normal, 1 reload, 2 only-if-cached, 3 no-store. file: downloads.
-struct Ask { method: str, url: str, headers: [str], body: [i64], kind: i64, top: str, from: str, creds: bool, redirect: i64, cache: i64, file: str }
+// cache: 0 normal, 1 reload, 2 only-if-cached, 3 no-store, 4 what is stored even if it is old. file: downloads.
+// cors: 1 the site is told who asks, 2 the question before a request, 3 who asks stays unknown ("null"), -1 never told for a plain GET, 0 as the kind has it.
+struct Ask { method: str, url: str, headers: [str], body: [i64], kind: i64, top: str, from: str, creds: bool, redirect: i64, cache: i64, file: str, cors: i64 }
 
 // body is raw memory of `size` bytes owned by the caller (net_free).
 // status 0 means it failed; error then says why.
@@ -50,7 +52,7 @@ struct Reply { id: i64, status: i64, url: str, headers: [str], body: i64, size: 
 struct Net { s: i64, next: i64, open: bool }
 
 fn net_req(url: str, kind: i64, top: str) -> Ask {
-    return Ask { method: "GET", url: url, headers: [], body: [], kind: kind, top: top, from: "", creds: true, redirect: 0, cache: 0, file: "" }
+    return Ask { method: "GET", url: url, headers: [], body: [], kind: kind, top: top, from: "", creds: true, redirect: 0, cache: 0, file: "", cors: 0 }
 }
 
 // --- the shared block --------------------------------------------------------
@@ -189,6 +191,7 @@ fn net_ask(n: [Net], q: Ask) -> i64 {
     pk_int(b, q.redirect)
     pk_int(b, q.cache)
     pk_str(b, q.file)
+    pk_int(b, q.cors)
     pk_post(read_i64(n[0].s + NX_CMD), b)
     return id
 }
@@ -828,7 +831,7 @@ fn nx_worker(s: i64, me: i64) {
 // --- boss --------------------------------------------------------------------
 
 // state: 0 free, 1 waiting, 2 with a worker, 3 stopped but still with a worker
-struct Req { state: i64, id: i64, seq: i64, prio: i64, method: str, url: str, frag: str, headers: [str], body: i64, bodyn: i64, kind: i64, top: str, from: str, creds: bool, redirect: i64, cache: i64, file: str, hops: i64, upgraded: bool, crossed: bool, worker: i64, sent: i64, reval: bool, origin: str }
+struct Req { state: i64, id: i64, seq: i64, prio: i64, method: str, url: str, frag: str, headers: [str], body: i64, bodyn: i64, kind: i64, top: str, from: str, creds: bool, redirect: i64, cache: i64, file: str, hops: i64, upgraded: bool, crossed: bool, worker: i64, sent: i64, reval: bool, origin: str, cors: i64 }
 
 struct Boss {
     s: i64, folder: str, jobs: [Req], seq: i64,
@@ -1102,13 +1105,14 @@ fn nx_asked(b: [Boss], r: [i64]) {
     let redirect = rd_int(r)
     let cache = rd_int(r)
     let file = rd_str(r)
+    let cors = rd_int(r)
     rd_end(r)
     let up = to_upper(method)
     if up == "GET" or up == "HEAD" or up == "POST" or up == "PUT" or up == "DELETE" or up == "OPTIONS" or up == "PATCH" { method = up }
     let mut frag = ""
     if contains(url, "#") { frag = substr(url, len(split(url, "#")[0]), len(url)) }
     b[0].seq = b[0].seq + 1
-    let q = Req { state: 1, id: id, seq: b[0].seq, prio: nx_prio(kind), method: method, url: url, frag: frag, headers: headers, body: body, bodyn: bodyn, kind: kind, top: top, from: from, creds: creds, redirect: redirect, cache: cache, file: file, hops: 0, upgraded: false, crossed: false, worker: -1, sent: 0, reval: false, origin: "" }
+    let q = Req { state: 1, id: id, seq: b[0].seq, prio: nx_prio(kind), method: method, url: url, frag: frag, headers: headers, body: body, bodyn: bodyn, kind: kind, top: top, from: from, creds: creds, redirect: redirect, cache: cache, file: file, hops: 0, upgraded: false, crossed: false, worker: -1, sent: 0, reval: false, origin: "", cors: cors }
     let mut slot = 0
     while slot < len(b[0].jobs) { if b[0].jobs[slot].state == 0 { break }  slot = slot + 1 }
     if slot < len(b[0].jobs) { b[0].jobs[slot] = q } else { push(b[0].jobs, q) }
@@ -1204,13 +1208,13 @@ fn nx_prepare(b: [Boss], slot: i64) {
         return
     }
     b[0].jobs[slot].reval = false
-    if q.method == "GET" and (q.cache == 0 or q.cache == 2) and q.kind != NET_DOWNLOAD and not nx_conditional(q.headers) {
+    if q.method == "GET" and (q.cache == 0 or q.cache == 2 or q.cache == 4) and q.kind != NET_DOWNLOAD and not nx_conditional(q.headers) {
         let key = nx_key(b, b[0].jobs[slot], u)
         let e = st_get(b[0].cache, key)
         if e.ok {
             let asked = nx_author(q.headers, "cache-control")
             if nx_varies(b, slot, u, e.vary) {
-                if q.cache == 2 or st_fresh(e.status, e.names, e.values, e.req_t, e.resp_t, time_now(), asked) {
+                if q.cache == 2 or q.cache == 4 or st_fresh(e.status, e.names, e.values, e.req_t, e.resp_t, time_now(), asked) {
                     nx_arrived(b, slot, u, e.status, nx_pairs(e.names, e.values), e.body, e.size, true, false)
                     return
                 }
@@ -1325,11 +1329,11 @@ fn nx_headers(b: [Boss], slot: i64, u: Url) -> [str] {
     let mut i = 0
     while i + 1 < len(q.headers) {
         let n = hp_lower(q.headers[i])
-        if hp_is_token(n) and hp_is_value(q.headers[i + 1]) and not nx_forbidden(n) { push(own, n)  push(own, q.headers[i + 1]) }
+        if hp_is_token(n) and hp_is_value(q.headers[i + 1]) and (not nx_forbidden(n) or (q.cors == 2 or q.cors == 3 and q.method == "OPTIONS") and starts_with(n, "access-control-request-")) { push(own, n)  push(own, q.headers[i + 1]) }
         i = i + 2
     }
     let mut h: [str] = ["Host", url_hostport(u), "Connection", "keep-alive"]
-    nx_default(h, own, "User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Kryos/1.0")
+    nx_default(h, own, "User-Agent", "Mozilla/" + UA_VERSION)
     nx_default(h, own, "Accept", nx_kind_accept(q.kind))
     nx_default(h, own, "Accept-Language", "en-US,en;q=0.9")
     push(h, "Accept-Encoding")
@@ -1351,8 +1355,8 @@ fn nx_headers(b: [Boss], slot: i64, u: Url) -> [str] {
         else { push(h, url_origin(r) + "/") }
     }
     let unsafe_way = q.method != "GET" and q.method != "HEAD"
-    if unsafe_way or (q.kind == NET_FETCH and f.ok and not same_origin) or q.kind == NET_FONT {
-        if f.ok { push(h, "Origin")  push(h, if q.crossed { "null" } else { url_origin(f) }) }
+    if unsafe_way or q.cors > 0 or (q.kind == NET_FETCH and f.ok and not same_origin) and q.cors == 0 or q.kind == NET_FONT {
+        if f.ok { push(h, "Origin")  push(h, if q.crossed or q.cors == 3 { "null" } else { url_origin(f) }) }
     }
     let who = nx_who(b, q, u)
     if len(who.host) > 0 {
@@ -1364,7 +1368,7 @@ fn nx_headers(b: [Boss], slot: i64, u: Url) -> [str] {
         push(h, "Sec-Fetch-Dest")
         push(h, nx_kind_dest(q.kind))
         push(h, "Sec-Fetch-Mode")
-        push(h, if pageish or q.kind == NET_FRAME { "navigate" } elif q.kind == NET_FETCH or q.kind == NET_FONT { "cors" } else { "no-cors" })
+        push(h, if pageish or q.kind == NET_FRAME { "navigate" } elif q.cors > 0 or (q.kind == NET_FETCH and q.cors == 0) or q.kind == NET_FONT { "cors" } else { "no-cors" })
         push(h, "Sec-Fetch-Site")
         push(h, site)
         if q.kind == NET_PAGE and len(q.from) == 0 and not unsafe_way { push(h, "Sec-Fetch-User")  push(h, "?1") }

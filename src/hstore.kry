@@ -1,0 +1,617 @@
+// What the browser remembers: settings, history, bookmarks, open tabs, downloads, what sites keep.
+// Text files in the person's own folder; none at all when there is no folder. Prefix hs_.
+use std::ffi::{call1, call2, call3, read_i32}
+use raw
+use prc
+use stash
+use url
+use net
+use bwin
+use pgproc
+use wnd
+use host
+use hnet
+use hui
+
+struct Seen { url: str, title: str, low: str, count: i64, last: i64, typed: i64 }
+struct Mark { no: i64, up: i64, title: str, url: str }          // url "": a folder
+struct Area { key: str, origin: str, names: [str], values: [str], at: map<str, i64>, size: i64, dirty: bool, gone: i64 }
+
+let HSET: map<str, str> = {}
+let HH: [Seen] = []
+let HHAT: map<str, i64> = {}
+let HB: [Mark] = []
+let HA: [Area] = []
+let HAAT: map<str, i64> = {}
+let HICON: map<str, str> = {}
+let HSN: [i64] = [0, 0, 0, 0, 0, 0]     // next number of a bookmark, icons changed, when to look at what sites keep, marks changed, lines in the history file
+let HS_MOST = 20000                     // so many addresses are remembered
+let HS_QUOTA = 10485760                 // bytes one origin may keep
+
+@capabilities(all)
+fn hs_env(name: str) -> str {
+    let n = wn_wide(name)
+    let b = wn_zero(65536)
+    let r = call3(wn_k("GetEnvironmentVariableW"), n, b, 32000) & 4294967295
+    let s = if r == 0 or r > 32000 { "" } else { wn_text(b, r) }
+    free_bytes(b, 65536)
+    wn_drop(n, name)
+    return s
+}
+fn hs_there(path: str) -> bool { return file_exists(path) == 1 }
+fn hs_file(name: str) -> str { return HS[1] + "/" + name }
+@capabilities(all)
+fn hs_write(name: str, s: str) -> bool {
+    if HS[1] == "" { return false }
+    if not st_put_text(hs_file(name + ".new"), 1, s) { return false }
+    return st_rename(hs_file(name + ".new"), hs_file(name))
+}
+@capabilities(all)
+fn hs_add(name: str, s: str) { if HS[1] != "" { st_put_text(hs_file(name), 2, s) } }
+@capabilities(all)
+fn hs_read(name: str) -> [str] {
+    let none_: [str] = []
+    if HS[1] == "" { return none_ }
+    let f = st_get_file(hs_file(name), 268435456)
+    if f[1] <= 0 { if f[1] == 0 { st_free(f[0], 0) }  return none_ }
+    let s = st_text(f[0], f[1])
+    st_free(f[0], f[1])
+    return split(s, "\n")
+}
+fn hs_flat(s: str) -> str { return if contains(s, "\t") or contains(s, "\n") or contains(s, "\r") { replace(replace(replace(s, "\t", " "), "\n", " "), "\r", " ") } else { s } }
+// A whole number, 0 when it is none. Never fails, whatever stands there.
+fn hs_int(s: str) -> i64 {
+    let n = len(s)
+    if n == 0 or n > 18 { return 0 }
+    let down = byte_at(s, 0) == 45
+    let mut i = if down { 1 } else { 0 }
+    let mut r = 0
+    while i < n { let c = byte_at(s, i)  if c < 48 or c > 57 { return 0 }  r = r * 10 + c - 48  i = i + 1 }
+    return if down { 0 - r } else { r }
+}
+
+@capabilities(all)
+fn hs_begin(folder: str) {
+    HSN[0] = 1
+    if folder == "" { return }
+    st_mkdir(folder)
+    st_mkdir(folder + "/sites")
+    for l in hs_read("settings.txt") { let f = split(l, "\t")  if len(f) == 2 { HSET[f[0]] = f[1] } }
+    hs_loadhistory()
+    for l in hs_read("bookmarks.txt") {
+        let f = split(l, "\t")
+        if len(f) == 4 { push(HB, Mark { no: hs_int(f[0]), up: hs_int(f[1]), title: f[2], url: f[3] })  HSN[0] = max(HSN[0], hs_int(f[0]) + 1) }
+    }
+    for l in hs_read("icons.txt") { let f = split(l, "\t")  if len(f) == 2 { HICON[f[0]] = f[1] } }
+    for l in hs_read("downloads.txt") {
+        let f = split(l, "\t")
+        if len(f) == 7 { push(ND, Down { no: ho_no(), url: f[3], name: f[4], path: f[5], state: hs_int(f[0]), got: hs_int(f[1]), total: hs_int(f[1]), wish: 0, began: 0 - hs_int(f[2]), why: f[6], private: 0, size: hs_int(f[1]) }) }
+    }
+}
+
+// --- settings ----------------------------------------------------------------
+
+fn hs_get(key: str) -> str { return if contains(HSET, key) { HSET[key] } else { "" } }
+@capabilities(all)
+fn hs_put_setting(key: str, v: str) {
+    if hs_get(key) == v { return }
+    if v == "" { map_delete(HSET, key) } else { HSET[key] = hs_flat(v) }
+    let l: [str] = []
+    for k in keys(HSET) { push(l, k + "\t" + HSET[k]) }
+    hs_write("settings.txt", join(l, "\n") + "\n")
+}
+fn hs_newtab() -> str { return "kryos:newtab" }
+fn hs_home() -> str { let h = hs_get("home")  return if h == "" { hs_newtab() } else { h } }
+// The address that looks for words.
+fn hs_search(words: str) -> str {
+    let q = hs_query(words)
+    return match hs_get("search") {
+        "google" => "https://www.google.com/search?q=" + q,
+        "bing" => "https://www.bing.com/search?q=" + q,
+        "brave" => "https://search.brave.com/search?q=" + q,
+        "startpage" => "https://www.startpage.com/do/search?q=" + q,
+        "ecosia" => "https://www.ecosia.org/search?q=" + q,
+        "wikipedia" => "https://en.wikipedia.org/w/index.php?search=" + q,
+        _ => "https://duckduckgo.com/?q=" + q
+    }
+}
+fn hs_searchname() -> str { return match hs_get("search") { "google" => "Google", "bing" => "Bing", "brave" => "Brave", "startpage" => "Startpage", "ecosia" => "Ecosia", "wikipedia" => "Wikipedia", _ => "DuckDuckGo" } }
+fn hs_query(s: str) -> str {
+    let r: [str] = []
+    let d = split("0 1 2 3 4 5 6 7 8 9 A B C D E F", " ")
+    for c in raw_codes(s) {
+        if c >= 48 and c <= 57 or c >= 65 and c <= 90 or c >= 97 and c <= 122 or c == 45 or c == 46 or c == 95 or c == 126 { push(r, char_from(c)) }
+        elif c == 32 { push(r, "+") } else { push(r, "%" + d[c >> 4 & 15] + d[c & 15]) }
+    }
+    return join(r, "")
+}
+fn hs_hostof(url: str) -> str { let u = url_parse(url, "")  return if u.ok { u.host } else { "" } }
+fn hs_zoom(url: str) -> i64 { let z = hs_get("zoom:" + hs_hostof(url))  return if z == "" { if hs_get("zoom") == "" { 100 } else { max(25, min(500, hs_int(hs_get("zoom")))) } } else { max(25, min(500, hs_int(z))) } }
+@capabilities(all)
+fn hs_setzoom(url: str, n: i64) {
+    let usual = if hs_get("zoom") == "" { 100 } else { hs_int(hs_get("zoom")) }
+    hs_put_setting("zoom:" + hs_hostof(url), if n == usual { "" } else { "{n}" })
+}
+
+// --- history -----------------------------------------------------------------
+
+// The file has a line for each visit (V time url title), each title (T url title) and, after it was
+// written anew, one for each address (E last count typed url title).
+@capabilities(all)
+fn hs_loadhistory() {
+    let l = hs_read("history.txt")
+    for x in l {
+        let f = split(x, "\t")
+        if len(f) == 6 and f[0] == "E" { let i = hs_seen(f[4])  HH[i].last = hs_int(f[1])  HH[i].count = hs_int(f[2])  HH[i].typed = hs_int(f[3])  hs_named(i, f[5]) }
+        elif len(f) == 4 and f[0] == "V" { let i = hs_seen(f[2])  HH[i].last = hs_int(f[1])  HH[i].count = HH[i].count + 1  if f[3] != "" { hs_named(i, f[3]) } }
+        elif len(f) == 3 and f[0] == "T" { if contains(HHAT, f[1]) { hs_named(HHAT[f[1]], f[2]) } }
+        elif len(f) == 2 and f[0] == "D" { hs_unsee(f[1]) }
+    }
+    HSN[4] = len(l)
+    if len(l) > len(HH) + len(HH) / 2 + 500 or len(HH) > HS_MOST { hs_rewrite() }
+}
+fn hs_seen(url: str) -> i64 {
+    if contains(HHAT, url) { return HHAT[url] }
+    push(HH, Seen { url: url, title: "", low: to_lower(url), count: 0, last: 0, typed: 0 })
+    HHAT[url] = len(HH) - 1
+    return len(HH) - 1
+}
+fn hs_named(i: i64, title: str) { if HH[i].title != title { HH[i].title = title  HH[i].low = to_lower(HH[i].url + " " + title) } }
+fn hs_unsee(url: str) {
+    if not contains(HHAT, url) { return }
+    let i = HHAT[url]
+    map_delete(HHAT, url)
+    HH[i].url = ""
+    HH[i].low = ""
+    HH[i].title = ""
+    HH[i].count = 0
+    HH[i].last = 0
+}
+@capabilities(all)
+fn hs_visit(url: str, title: str) {
+    if not starts_with(url, "http") and not starts_with(url, "file:") or len(url) > 4000 or hs_get("history") == "off" { return }
+    let i = hs_seen(url)
+    HH[i].count = HH[i].count + 1
+    HH[i].last = time_now()
+    if title != "" { hs_named(i, hs_flat(title)) }
+    hs_add("history.txt", "V\t{HH[i].last}\t" + url + "\t" + hs_flat(title) + "\n")
+}
+@capabilities(all)
+fn hs_title(url: str, title: str) {
+    if not contains(HHAT, url) { return }
+    let i = HHAT[url]
+    let t = hs_flat(title)
+    if HH[i].title == t { return }
+    hs_named(i, t)
+    hs_add("history.txt", "T\t" + url + "\t" + t + "\n")
+}
+fn hs_wastyped(url: str) { if contains(HHAT, url) { HH[HHAT[url]].typed = HH[HHAT[url]].typed + 1 } }
+@capabilities(all)
+fn hs_forgeturl(url: str) { hs_unsee(url)  hs_add("history.txt", "D\t" + url + "\n") }
+// Everything since then (seconds) is forgotten.
+@capabilities(all)
+fn hs_forgetsince(when: i64) {
+    let mut i = 0
+    while i < len(HH) { if HH[i].url != "" and HH[i].last >= when { hs_unsee(HH[i].url) }  i = i + 1 }
+    while len(HCLOSED) > 0 { pop(HCLOSED) }
+    hs_rewrite()
+}
+// The places in HH, last visit first.
+fn hs_order() -> [i64] {
+    let mut a: [i64] = []
+    let mut i = 0
+    while i < len(HH) { if HH[i].url != "" { push(a, HH[i].last << 20 | i) }  i = i + 1 }
+    let s = hs_sorted(a)
+    let r: [i64] = []
+    i = len(s) - 1
+    while i >= 0 { push(r, s[i] & 1048575)  i = i - 1 }
+    return r
+}
+fn hs_sorted(a: [i64]) -> [i64] {
+    let n = len(a)
+    let mut from: [i64] = []
+    for x in a { push(from, x) }
+    let mut to: [i64] = []
+    for x in a { push(to, 0) }
+    let mut w = 1
+    while w < n {
+        let mut i = 0
+        while i < n {
+            let m = min(i + w, n)
+            let z = min(i + 2 * w, n)
+            let mut p = i
+            let mut q = m
+            let mut o = i
+            while o < z {
+                if p < m and (q >= z or from[min(p, n - 1)] <= from[min(q, n - 1)]) { to[o] = from[p]  p = p + 1 } else { to[o] = from[q]  q = q + 1 }
+                o = o + 1
+            }
+            i = i + 2 * w
+        }
+        let t = from
+        from = to
+        to = t
+        w = w * 2
+    }
+    return from
+}
+@capabilities(all)
+fn hs_rewrite() {
+    let o = hs_order()
+    let l: [str] = []
+    let keep: [Seen] = []
+    let mut i = min(len(o), HS_MOST) - 1
+    while i >= 0 {
+        let s = HH[o[i]]
+        push(keep, s)
+        push(l, "E\t{s.last}\t{s.count}\t{s.typed}\t" + s.url + "\t" + s.title)
+        i = i - 1
+    }
+    while len(HH) > 0 { pop(HH) }
+    for k in keys(HHAT) { map_delete(HHAT, k) }
+    for s in keep { push(HH, s)  HHAT[s.url] = len(HH) - 1 }
+    if HS[1] != "" { hs_write("history.txt", if len(l) == 0 { "" } else { join(l, "\n") + "\n" }) }
+}
+// The best places in the history for what is typed: places in HH, the best first.
+fn hs_find(words: str, most: i64) -> [i64] {
+    let low = to_lower(trim(words))
+    let r: [i64] = []
+    if low == "" { return r }
+    let parts: [str] = []
+    for p in split(low, " ") { if p != "" { push(parts, p) } }
+    let now = time_now()
+    let best: [i64] = []
+    let mut i = 0
+    while i < len(HH) {
+        let mut ok = HH[i].url != ""
+        if ok { for p in parts { if not contains(HH[i].low, p) { ok = false } } }
+        if ok {
+            let days = (now - HH[i].last) / 86400
+            let bare = hs_bare(HH[i].url)
+            let mut n = min(HH[i].count, 40) * 4 + min(HH[i].typed, 20) * 20 + (if days < 1 { 60 } elif days < 7 { 40 } elif days < 30 { 20 } else { 0 })
+            if starts_with(to_lower(bare), low) { n = n + 300 - min(100, len(bare)) }
+            elif contains(split(to_lower(bare), "/")[0], low) { n = n + 100 }
+            // the few best, in order
+            let v = n << 20 | i
+            let mut j = len(best)
+            if j < most or v > best[max(j - 1, 0)] {
+                push(best, v)
+                while j > 0 { if best[j - 1] >= best[j] { break }  let t = best[j - 1]  best[j - 1] = best[j]  best[j] = t  j = j - 1 }
+                if len(best) > most { pop(best) }
+            }
+        }
+        i = i + 1
+    }
+    for v in best { push(r, v & 1048575) }
+    return r
+}
+// An address without what nobody reads.
+fn hs_bare(url: str) -> str {
+    let mut s = url
+    if starts_with(s, "https://") { s = substr(s, 8, len(s)) } elif starts_with(s, "http://") { s = substr(s, 7, len(s)) }
+    if starts_with(s, "www.") { s = substr(s, 4, len(s)) }
+    if ends_with(s, "/") and index_of(s, "/") == len(s) - 1 { s = substr(s, 0, len(s) - 1) }
+    return s
+}
+
+// --- pictures of sites -------------------------------------------------------
+
+@capabilities(all)
+fn hs_icon(url: str, data: str) {
+    let h = hs_hostof(url)
+    if h == "" or len(data) > 60000 { return }
+    if contains(HICON, h) { if HICON[h] == data { return } }
+    HICON[h] = data
+    HSN[1] = 1
+}
+fn hs_iconof(url: str) -> str { let h = hs_hostof(url)  return if contains(HICON, h) { HICON[h] } else { "" } }
+
+// --- bookmarks ---------------------------------------------------------------
+
+@capabilities(all)
+fn hs_markssave() {
+    let l: [str] = []
+    for m in HB { push(l, "{m.no}\t{m.up}\t" + m.title + "\t" + m.url) }
+    hs_write("bookmarks.txt", join(l, "\n") + "\n")
+    hu_marks()
+}
+fn hs_marked(url: str) -> i64 { for m in HB { if m.url == url and url != "" { return m.no } }  return 0 }
+fn hs_markat(no: i64) -> i64 { let mut i = 0  while i < len(HB) { if HB[i].no == no { return i }  i = i + 1 }  return -1 }
+@capabilities(all)
+fn hs_addmark(title: str, url: str, up: i64) -> i64 {
+    let no = HSN[0]
+    HSN[0] = no + 1
+    push(HB, Mark { no: no, up: up, title: hs_flat(if title == "" { hs_bare(url) } else { title }), url: hs_flat(url) })
+    hs_markssave()
+    return no
+}
+@capabilities(all)
+fn hs_setmark(no: i64, title: str, url: str, up: i64) {
+    let i = hs_markat(no)
+    if i < 0 { return }
+    // a folder cannot be put into itself
+    let mut a = up
+    while a != 0 { if a == no { return }  let j = hs_markat(a)  if j < 0 { break }  a = HB[j].up }
+    HB[i].title = hs_flat(title)
+    if HB[i].url != "" { HB[i].url = hs_flat(url) }
+    HB[i].up = up
+    hs_markssave()
+}
+@capabilities(all)
+fn hs_dropmark(no: i64) {
+    let gone: map<i64, i64> = {}
+    gone[no] = 1
+    let mut more = true
+    while more { more = false  for m in HB { if contains(gone, m.up) and not contains(gone, m.no) { gone[m.no] = 1  more = true } } }
+    let l: [Mark] = []
+    for m in HB { if not contains(gone, m.no) { push(l, m) } }
+    while len(HB) > 0 { pop(HB) }
+    for m in l { push(HB, m) }
+    hs_markssave()
+}
+// Moves one before another (0: to the end) of the same folder.
+@capabilities(all)
+fn hs_movemark(no: i64, before: i64) {
+    let i = hs_markat(no)
+    if i < 0 or no == before { return }
+    let m = HB[i]
+    let l: [Mark] = []
+    for x in HB { if x.no == before { push(l, m) }  if x.no != no { push(l, x) } }
+    if hs_markat(before) < 0 { push(l, m) }
+    while len(HB) > 0 { pop(HB) }
+    for x in l { push(HB, x) }
+    hs_markssave()
+}
+
+// --- which tabs are open -----------------------------------------------------
+
+@capabilities(all)
+fn hs_session() {
+    if HS[1] == "" { return }
+    let l: [str] = []
+    let mut k = 0
+    while k < len(HW) {
+        if HW[k].slot >= 0 and HW[k].private == 0 and len(HW[k].order) > 0 {
+            let p = wd_where(k)
+            push(l, "W\t{p[0]}\t{p[1]}\t{p[2]}\t{p[3]}\t{p[4]}\t{wd_get(k, WV_SCALE)}\t{max(0, ho_placeof(k, HW[k].tab))}")
+            for t in HW[k].order {
+                push(l, "T\t{if HT[t].pinned { 1 } else { 0 }}\t{HT[t].at}")
+                // the last steps are enough
+                let mut i = max(0, HT[t].at - 10)
+                push(l, "A\t{HT[t].at - i}")
+                while i < len(HT[t].steps) and i <= HT[t].at + 5 { let s = HT[t].steps[i]  push(l, "S\t" + hs_flat(s.url) + "\t" + hs_flat(s.title) + "\t{s.sx}\t{s.sy}")  i = i + 1 }
+            }
+        }
+        k = k + 1
+    }
+    if len(l) > 0 { hs_write("session.txt", join(l, "\n") + "\n") }
+}
+// Opens what was open last time. false: there was nothing.
+@capabilities(all)
+fn hs_reopen() -> bool {
+    let l = hs_read("session.txt")
+    let mut k = -1
+    let mut t = -1
+    let mut want = 0
+    let mut some = false
+    for x in l {
+        let f = split(x, "\t")
+        if f[0] == "W" and len(f) == 8 {
+            if k >= 0 { hs_show(k, want) }
+            want = hs_int(f[7])
+            k = ho_window(0, [hs_int(f[1]), hs_int(f[2]), hs_int(f[3]), hs_int(f[4]), hs_int(f[5]), hs_int(f[6])])
+        } elif f[0] == "T" and k >= 0 { t = ho_tab(k, -1)  HT[t].pinned = f[1] == "1" }
+        elif f[0] == "A" and t >= 0 { HT[t].at = hs_int(f[1]) }
+        elif f[0] == "S" and len(f) == 5 and t >= 0 {
+            let s = Step { url: f[1], title: f[2], doc: 0 - ho_no(), state: [], sx: hs_int(f[3]), sy: hs_int(f[4]), post: false }
+            push(HT[t].steps, s)
+            if len(HT[t].steps) == HT[t].at + 1 { HT[t].title = f[2]  HT[t].icon = hs_iconof(f[1]) }
+            some = true
+        }
+    }
+    if k >= 0 { hs_show(k, want) }
+    return some
+}
+@capabilities(all)
+fn hs_show(k: i64, want: i64) {
+    let l: [i64] = []
+    for t in HW[k].order { push(l, t) }
+    // tabs without an address are not worth keeping
+    for t in l { if len(HT[t].steps) == 0 { let s = Step { url: hs_newtab(), title: "", doc: 0 - ho_no(), state: [], sx: -1, sy: -1, post: false }  push(HT[t].steps, s)  HT[t].at = 0 } else { HT[t].at = max(0, min(HT[t].at, len(HT[t].steps) - 1)) } }
+    if len(l) == 0 { let t = ho_tab(k, -1)  ho_select(t)  ho_go(t, hs_newtab(), 0)  return }
+    ho_select(l[max(0, min(want, len(l) - 1))])
+}
+
+// --- downloads ---------------------------------------------------------------
+
+@capabilities(all)
+fn hs_downs() {
+    let l: [str] = []
+    let mut i = max(0, len(ND) - 300)
+    while i < len(ND) { let d = ND[i]  if d.private == 0 and d.state != 0 { push(l, "{d.state}\t{d.size}\t{hs_downtime(d)}\t" + hs_flat(d.url) + "\t" + hs_flat(d.name) + "\t" + hs_flat(d.path) + "\t" + hs_flat(d.why)) }  i = i + 1 }
+    hs_write("downloads.txt", join(l, "\n") + "\n")
+}
+// When it began, seconds. (Those of earlier days keep that as a number below 0.)
+@capabilities(all)
+fn hs_downtime(d: Down) -> i64 { return if d.began <= 0 { 0 - d.began } else { time_now() - (raw_ms() - d.began) / 1000 } }
+
+// --- what sites keep ---------------------------------------------------------
+
+// Letters that would break the lines of a file.
+fn hs_esc(s: str) -> str { return replace(replace(replace(replace(s, "\\", "\\\\"), "\n", "\\n"), "\t", "\\t"), "\r", "\\r") }
+fn hs_unesc(s: str) -> str {
+    if not contains(s, "\\") { return s }
+    let p = split(s, "\\\\")
+    let r: [str] = []
+    for x in p { push(r, replace(replace(replace(x, "\\n", "\n"), "\\t", "\t"), "\\r", "\r")) }
+    return join(r, "\\")
+}
+fn hs_hash(s: str) -> str {
+    let mut a = 7
+    let mut b = 11
+    for c in raw_codes(s) { a = (a * 131 + c) % 1000000007  b = (b * 137 + c) % 998244353 }
+    return "{a}-{b}"
+}
+// The place in HA of what origin keeps. key: origin, or with a tab or "private" in front.
+@capabilities(all)
+fn hs_area(key: str, origin: str, disk: bool) -> i64 {
+    if contains(HAAT, key) { return HAAT[key] }
+    let e: map<str, i64> = {}
+    push(HA, Area { key: key, origin: origin, names: [], values: [], at: e, size: 0, dirty: false, gone: 0 })
+    let i = len(HA) - 1
+    HAAT[key] = i
+    if disk and HS[1] != "" {
+        let l = split(nx_unseal_file(hs_file("sites/" + hs_hash(origin) + ".txt")), "\n")
+        if len(l) > 0 { if l[0] == origin {
+            let mut j = 1
+            while j < len(l) { let f = split(l[j], "\t")  if len(f) == 2 { hs_keep(i, hs_unesc(f[0]), hs_unesc(f[1])) }  j = j + 1 }
+        } }
+    }
+    HA[i].dirty = false
+    return i
+}
+fn hs_keep(i: i64, name: str, v: str) -> bool {
+    let grow = len(name) + len(v)
+    if contains(HA[i].at, name) {
+        let j = HA[i].at[name]
+        let more = len(v) - len(HA[i].values[j])
+        if more > 0 and HA[i].size + more > HS_QUOTA { return false }
+        HA[i].values[j] = v
+        HA[i].size = HA[i].size + more
+    } else {
+        if HA[i].size + grow > HS_QUOTA { return false }
+        push(HA[i].names, name)
+        push(HA[i].values, v)
+        HA[i].at[name] = len(HA[i].names) - 1
+        HA[i].size = HA[i].size + grow
+    }
+    HA[i].dirty = true
+    return true
+}
+fn hs_unkeep(i: i64, name: str) {
+    if not contains(HA[i].at, name) { return }
+    let j = HA[i].at[name]
+    HA[i].size = HA[i].size - len(name) - len(HA[i].values[j])
+    map_delete(HA[i].at, name)
+    // the order of the others stays; empty places go when it is written
+    HA[i].names[j] = "\n"
+    HA[i].values[j] = ""
+    HA[i].gone = HA[i].gone + 1
+    HA[i].dirty = true
+}
+fn hs_empty(i: i64) {
+    let a: [str] = []
+    let b: [str] = []
+    let e: map<str, i64> = {}
+    HA[i].names = a
+    HA[i].values = b
+    HA[i].at = e
+    HA[i].size = 0
+    HA[i].gone = 0
+    HA[i].dirty = true
+}
+fn hs_isgone(i: i64, j: i64) -> bool { return if HA[i].names[j] != "\n" { false } elif contains(HA[i].at, "\n") { HA[i].at["\n"] != j } else { true } }
+fn hs_areaof(p: i64, which: i64) -> i64 {
+    let o = HP[p].origin
+    if which == 2 { return hs_area("tab {HT[max(HP[p].tab, 0)].no} " + o, o, false) }
+    return if HP[p].private == 1 { hs_area("private " + o, o, false) } else { hs_area(o, o, true) }
+}
+@capabilities(all)
+fn hs_pairs(u: [i64], p: i64, which: i64) {
+    if HP[p].origin == "null" or which == 2 and HP[p].tab < 0 { push(u, 0)  return }
+    let i = hs_areaof(p, which)
+    push(u, len(HA[i].names) - HA[i].gone)
+    let mut j = 0
+    while j < len(HA[i].names) { if not hs_isgone(i, j) { ms_puttext(u, HA[i].names[j])  ms_puttext(u, HA[i].values[j]) }  j = j + 1 }
+}
+@capabilities(all)
+fn hs_put(p: i64, which: i64, what: i64, name: str, v: str) {
+    if which == 2 and HP[p].tab < 0 { return }
+    let i = hs_areaof(p, which)
+    if what == 1 { hs_keep(i, name, v) } elif what == 2 { hs_unkeep(i, name) } elif what == 3 { hs_empty(i) }
+    if HSN[2] == 0 { HSN[2] = raw_ms() + 2000 }
+}
+@capabilities(all)
+fn hs_savearea(i: i64) {
+    HA[i].dirty = false
+    if starts_with(HA[i].key, "tab ") or starts_with(HA[i].key, "private ") or HS[1] == "" { return }
+    let l: [str] = [HA[i].origin]
+    let mut j = 0
+    while j < len(HA[i].names) { if not hs_isgone(i, j) { push(l, hs_esc(HA[i].names[j]) + "\t" + hs_esc(HA[i].values[j])) }  j = j + 1 }
+    let path = hs_file("sites/" + hs_hash(HA[i].origin) + ".txt")
+    if len(l) == 1 { st_remove(path)  return }
+    let s = join(l, "\n")
+    // only this person's account can read it
+    let d = nx_dpapi("CryptProtectData", str_to_ptr(s), len(s))
+    if d[1] < 0 { return }
+    if st_put_file(path + ".new", 1, d[0], d[1]) { st_rename(path + ".new", path) }
+    st_free(d[0], d[1])
+}
+// Private windows are closed: what sites kept there is gone.
+fn hs_forget() { hs_dropareas("private ") }
+fn hs_dropareas(begin: str) {
+    let l: [Area] = []
+    for a in HA { if not starts_with(a.key, begin) { push(l, a) } }
+    while len(HA) > 0 { pop(HA) }
+    for k in keys(HAAT) { map_delete(HAAT, k) }
+    for a in l { push(HA, a)  HAAT[a.key] = len(HA) - 1 }
+}
+// Everything sites keep here is removed.
+@capabilities(all)
+fn hs_forgetsites() {
+    let mut i = 0
+    while i < len(HA) { if not starts_with(HA[i].key, "private ") { hs_empty(i)  hs_savearea(i) }  i = i + 1 }
+    if HS[1] == "" { return }
+    for f in hs_list(HS[1] + "\\sites\\*.txt") { st_remove(hs_file("sites/" + f)) }
+}
+// Names of the files that fit a pattern.
+@capabilities(all)
+fn hs_list(pattern: str) -> [str] {
+    let r: [str] = []
+    let n = wn_wide(pattern)
+    let b = wn_zero(1024)
+    let f = call2(wn_k("FindFirstFileW"), n, b)
+    if f != 0 - 1 {
+        while true {
+            if (read_i32(b) & 16) == 0 { push(r, wn_text(b + 44, -1)) }
+            if (call2(wn_k("FindNextFileW"), f, b) & 4294967295) == 0 { break }
+        }
+        call1(wn_k("FindClose"), f)
+    }
+    free_bytes(b, 1024)
+    wn_drop(n, pattern)
+    return r
+}
+
+// --- from time to time -------------------------------------------------------
+
+@capabilities(all)
+fn hs_tick(now: i64) {
+    if HSN[2] == 0 or now < HSN[2] { return }
+    HSN[2] = 0
+    hs_flush()
+}
+@capabilities(all)
+fn hs_flush() {
+    let mut i = 0
+    let mut dead = false
+    while i < len(HA) { if HA[i].dirty { hs_savearea(i) }  i = i + 1 }
+    // what tabs kept that are closed
+    for a in HA { if starts_with(a.key, "tab ") { let no = hs_int(split(a.key, " ")[1])  let mut there = false  for t in HT { if t.no == no { there = true } }  if not there { hs_dropareas("tab {no} ")  break } } }
+    if HSN[1] == 1 {
+        HSN[1] = 0
+        let l: [str] = []
+        for k in keys(HICON) { if HICON[k] != "" { push(l, k + "\t" + HICON[k]) } }
+        while len(l) > 1500 { pop(l) }
+        hs_write("icons.txt", join(l, "\n") + "\n")
+    }
+}
+// Something for whoever looks for a fault. No addresses.
+@capabilities(all)
+fn hs_log(s: str) {
+    if HX[HX_SEEN] == 0 { println("log " + s) }
+    if HS[1] == "" { return }
+    let p = hs_file("log.txt")
+    if hs_there(p) { if file_size(p) > 262144 { st_remove(p) } }
+    hs_add("log.txt", "{time_now()} " + s + "\n")
+}

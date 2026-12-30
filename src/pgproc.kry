@@ -43,6 +43,8 @@ use btab
 use field
 use jdate
 use jprop
+use bown
+use path
 
 // To the page. Words, then the texts (each: length, UTF-16 units), then the bytes.
 let PM_START = 1       // see pg_start
@@ -71,6 +73,10 @@ let PM_MOVED = 23      // the history went to another entry of this page: place,
 let PM_POSTED = 24     // from page, words ...; origin
 let PM_CAST = 25       // length of the name, name, words
 let PM_FRAGMENT = 26   // go to this place of the page: text address
+let PM_SET = 27        // changes in a page of the browser itself: how many; id, what, value of each (iu_set)
+let PM_LEAVE = 28      // the page is left: its last chance to save something. It answers HM_LEFT
+let PM_FILES = 30      // for a field that wanted files: how many; size, when changed (seconds), name, type of each; all their bytes
+let PM_ZOOM = 29       // scale * 1000: the same window, everything larger
 
 // From the page
 let HM_QUEUE = 1       // what stands in w[WQ]: QM_ kind, count, words ...
@@ -82,6 +88,7 @@ let HM_KEYBACK = 6     // number of the key press nobody wanted
 let HM_PASTE = 7       // the page wants what is on the clipboard: 1 as plain text
 let HM_CARET = 8       // where the caret is, for the input of other languages: x, y, height (1/64 px of the window)
 let HM_ENDED = 9       // text: why it stops
+let HM_LEFT = 10       // it may be ended now
 
 let PW: [Wire] = []
 let PS: [i64] = []
@@ -118,6 +125,7 @@ let PS_VERSION = 25        // PG_LAID of the last picture
 let PS_PAGE = 26           // 1: the network part of the page is complete
 let PS_CARETX = 27         // what the browser was told about the caret
 let PS_CARETY = 28
+let PS_MODE = 29           // 1 a page of the browser itself, 2 the bar around the pages
 let PS_SIZE = 32
 
 @capabilities(all)
@@ -175,7 +183,7 @@ fn pg_say(w: World) {
 // --- the start ---------------------------------------------------------------
 
 // words: 0 width 1 height (CSS px) 2 scale 3 flags 4 entries of the history 5 which 6 7 size of the screen
-// 8 cores 9 10 size of the picture 11 its memory 12 13 where to scroll (-1) 14 words of the state of the history entry, they;
+// 8 cores 9 10 size of the picture 11 its memory 12 13 where to scroll (-1) 14 1 a page of the browser, 2 its bar 15 words of the state of the history entry, they;
 // texts: address, type, charset, referrer, cookies; then how many pairs localStorage has, they, the same for sessionStorage
 @capabilities(all)
 fn pg_start(h: [i64], w: World, m: i64, zone: JZone) {
@@ -184,8 +192,8 @@ fn pg_start(h: [i64], w: World, m: i64, zone: JZone) {
     w[WN][WN_WIDTH] = ms_at(m, 0)
     w[WN][WN_HEIGHT] = ms_at(m, 1)
     w[WN][WN_SCALE] = ms_at(m, 2)
-    let st = ms_at(m, 14)
-    let at = [15 + st]
+    let st = ms_at(m, 15)
+    let at = [16 + st]
     let address = ms_text(m, at)
     let type_ = ms_text(m, at)
     let charset = ms_text(m, at)
@@ -212,12 +220,14 @@ fn pg_start(h: [i64], w: World, m: i64, zone: JZone) {
     if st > 0 {
         let u: [i64] = []
         let mut i = 0
-        while i < st { push(u, ms_at(m, 15 + i))  i = i + 1 }
+        while i < st { push(u, ms_at(m, 16 + i))  i = i + 1 }
         bl_put(h, PG_STATE, bk_read(h, w, u))
     }
     pg_memory(ms_at(m, 9), ms_at(m, 10), ms_at(m, 11))
     PS[PS_WANTX] = ms_at(m, 12)
     PS[PS_WANTY] = ms_at(m, 13)
+    PS[PS_MODE] = ms_at(m, 14)
+    if PS[PS_MODE] != 0 { bl_put(h, PG_INSIDE, PS[PS_MODE] * 8) }
     let bytes = ms_bytes(m)
     fo_scan(bytes)
     pg_fonts(true)
@@ -316,6 +326,7 @@ fn pg_do(h: [i64], w: World, m: i64) {
         7 => { PS[PS_WANTY] = -1  mo_wheel(h, w, ms_at(m, 0), ms_at(m, 1), ms_at(m, 2), ms_at(m, 3), ms_at(m, 4), ms_at(m, 5) == 1) }
         8 => {
             pg_blink()
+            if PS[PS_MODE] != 0 and ms_at(m, 0) == 0 { if iu_key(h, w, ms_at(m, 1), ms_at(m, 3)) { return } }
             let r = ky_key(h, w, ms_at(m, 0), ms_at(m, 1), ms_at(m, 2), ms_at(m, 3), ms_text(m, [5]))
             if r == 0 { wr_say(PW, HM_KEYBACK, [ms_at(m, 4)]) } elif r >= 2 { wr_say(PW, HM_PASTE, [if r == 3 { 1 } else { 0 }]) }
         }
@@ -364,6 +375,44 @@ fn pg_do(h: [i64], w: World, m: i64) {
             bw_posted(h, w, u, ms_text(m, [2 + ms_at(m, 1)]), ms_at(m, 0))
         }
         26 => { bw_fragment(h, w, js_text(h, ms_text(m, [0])), 0) }
+        27 => {
+            let at = [1]
+            let mut i = 0
+            while i < ms_at(m, 0) and PS[PS_MODE] != 0 { let id = ms_text(m, at)  let what = ms_text(m, at)  iu_set(h, w, id, what, ms_text(m, at))  i = i + 1 }
+        }
+        28 => {
+            w[WN][WN_FLAGS] = w[WN][WN_FLAGS] | 1
+            try {
+                be_fire(h, w, h[H_GLOBAL] >> 3, js_atomof(h, "pagehide"), false, false)
+                be_fire(h, w, h[H_DOC] >> 3, js_atomof(h, "visibilitychange"), true, false)
+                be_fire(h, w, h[H_GLOBAL] >> 3, js_atomof(h, "unload"), false, false)
+            } catch e {}
+            pg_say(w)
+            wr_say(PW, HM_LEFT, [])
+        }
+        30 => {
+            let at = [1]
+            let names: [str] = []
+            let types: [str] = []
+            let nums: [i64] = []
+            let mut i = 0
+            while i < ms_at(m, 0) {
+                push(nums, ms_at(m, at[0]))
+                push(nums, ms_at(m, at[0] + 1))
+                at[0] = at[0] + 2
+                push(names, ms_text(m, at))
+                push(types, ms_text(m, at))
+                i = i + 1
+            }
+            mo_files(h, w, names, types, nums, ms_bytes(m))
+        }
+        29 => {
+            let s = ms_at(m, 0)
+            w[WN][WN_SCALE] = s
+            w[WN][WN_WIDTH] = max(1, PS[PS_W] * 1000 / s)
+            w[WN][WN_HEIGHT] = max(1, PS[PS_H] * 1000 / s)
+            bl_put(h, PG_SHOWN, 8)
+        }
         _ => {}
     }
 }
@@ -425,6 +474,7 @@ fn pg_loop(h: [i64], w: World) {
             pg_do(h, w, m)
             ms_free(m)
             active = true
+            if PS[PS_MODE] != 0 { iu_watch(h, w) }
             m = pg_next()
         }
         let hidden = (w[WN][WN_FLAGS] & 1) != 0
@@ -464,6 +514,7 @@ fn pg_frame(h: [i64], w: World) {
         let ok = bv_put(h, w, 0, PS[PS_WANTX], PS[PS_WANTY])
         if w[WN][WN_SCROLLY] == PS[PS_WANTY] { PS[PS_WANTX] = -1  PS[PS_WANTY] = -1 }
     }
+    if PS[PS_MODE] == 2 { iu_rects(h, w) }
     if PS[PS_MAP] != 0 and len(w[bv_b(h)]) > 0 { pg_paint(h, w, must) }
 }
 
@@ -541,8 +592,13 @@ fn pg_paint(h: [i64], w: World, must: bool) {
         let bx = rects[q + 2]
         let by = rects[q + 3]
         q = q + 4
-        pt_draw(h, w, w[y], w[b], VX[i], VF[0], VP[i], PX, pw, ph, k, w[WN][WN_SCROLLX], w[WN][WN_SCROLLY], ax, ay, bx - ax, by - ay)
-        pg_copy(ax, ay, bx, by)
+        if PS[PS_MODE] == 2 {
+            // the bar is clear where nothing is: the browser lays it over the pages
+            if VP[i][0].gfx[0].w != pw or VP[i][0].gfx[0].h != ph { let g = pa_new(pw, ph, true)  VP[i][0].gfx = g }
+            pg_clear(ax, ay, bx, by)
+            pt_into(h, w, w[y], w[b], VX[i], VF[0], VP[i], PX, pw, ph, k, w[WN][WN_SCROLLX], w[WN][WN_SCROLLY], 0, 0, ax, ay, bx, by)
+        } else { pt_draw(h, w, w[y], w[b], VX[i], VF[0], VP[i], PX, pw, ph, k, w[WN][WN_SCROLLX], w[WN][WN_SCROLLY], ax, ay, bx - ax, by - ay) }
+        pg_copy(ax, ay, bx, by, if PS[PS_MODE] == 2 { 4294967295 } else { 16777215 })
         x0 = min(x0, ax)
         y0 = min(y0, ay)
         x1 = max(x1, bx)
@@ -553,7 +609,7 @@ fn pg_paint(h: [i64], w: World, must: bool) {
     PS[PS_CW] = c[2]
     PS[PS_CH] = c[3]
     if c[3] != 0 {
-        pg_fill(c[0], c[1], c[2], c[3], c[4])
+        pg_fill(c[0], c[1], c[2], c[3], c[4] | 4278190080)
         x0 = min(x0, c[0])
         y0 = min(y0, c[1])
         x1 = max(x1, c[0] + c[2])
@@ -605,7 +661,17 @@ fn pg_shift(dy: i64) {
     if dy > 0 { wn_copy(p, p + dy * row, (PS[PS_H] - dy) * row) } else { wn_copy(p - dy * row, p, (PS[PS_H] + dy) * row) }
 }
 @capabilities(all)
-fn pg_copy(x0: i64, y0: i64, x1: i64, y1: i64) {
+fn pg_clear(x0: i64, y0: i64, x1: i64, y1: i64) {
+    let mut y = y0
+    while y < y1 {
+        let mut i = y * PS[PS_W] + x0
+        let end = i + x1 - x0
+        while i < end { PX[i] = 0  i = i + 1 }
+        y = y + 1
+    }
+}
+@capabilities(all)
+fn pg_copy(x0: i64, y0: i64, x1: i64, y1: i64, keep: i64) {
     let wide = PS[PS_W]
     let p = PS[PS_MAP]
     let mut y = y0
@@ -613,8 +679,8 @@ fn pg_copy(x0: i64, y0: i64, x1: i64, y1: i64) {
         let mut i = y * wide + x0
         let end = y * wide + x1
         let mut o = p + i * 4
-        while i + 1 < end { raw_put8(o, PX[i] & 16777215 | (PX[i + 1] & 16777215) << 32)  i = i + 2  o = o + 8 }
-        if i < end { raw_put4(o, PX[i] & 16777215) }
+        while i + 1 < end { raw_put8(o, PX[i] & keep | (PX[i + 1] & keep) << 32)  i = i + 2  o = o + 8 }
+        if i < end { raw_put4(o, PX[i] & keep) }
         y = y + 1
     }
 }
