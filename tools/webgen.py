@@ -225,6 +225,10 @@ class Web:
                 mem.append((5 if st else 1, self.name(nm), g * 8, s * 8, 2 if un else 6))
                 if "Unscopable" in x: unscop.append(nm)
                 if m.get("sp") == "stringifier": mem.append((0, self.name("toString"), g * 8, 0, 7))
+            elif k == "async_iterable":
+                f = find("op", o, "values")
+                if f: mem.append((9, self.name("values"), self.op("native", f[0] + 65536 * f[1], n, 0, 0, "values", args(m.get("a", [])), here) * 8, 0, 7))
+                else: self.missing.append(f"{n}[async_iterable]")
             elif k == "iterable" and len(m["t"]) == 1: mem.append((4, self.name("values"), 1 * 8, 0, 7))
             elif k == "iterable":
                 f = find("pairs", o, "") or (self.used.add(("pairs", n)) or (self.impl["pairs", n], 0) if ("pairs", n) in self.impl else None)

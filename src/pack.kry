@@ -1,0 +1,138 @@
+// Packs bytes as deflate does (RFC 1951): looks for repeats in the last 32 KB, fixed codes.
+// Used for CompressionStream and for the pictures scripts save (canvas.toBlob).
+use http
+
+struct Bits { word: i64, count: i64 }
+fn pk_put(out: [i64], s: [i64], v: i64, n: i64) {
+    s[0] = s[0] | (v << s[1])
+    s[1] = s[1] + n
+    while s[1] >= 8 { push(out, s[0] & 255)  s[0] = s[0] >> 8  s[1] = s[1] - 8 }
+}
+fn pk_turn(v: i64, n: i64) -> i64 {
+    let mut r = 0
+    let mut x = v
+    let mut i = 0
+    while i < n { r = (r << 1) | (x & 1)  x = x >> 1  i = i + 1 }
+    return r
+}
+// The fixed codes: code | length << 16 for each of the 288 symbols
+fn pk_codes() -> [i64] {
+    let t: [i64] = []
+    let mut i = 0
+    while i < 288 {
+        push(t, if i < 144 { pk_turn(48 + i, 8) | (8 << 16) } elif i < 256 { pk_turn(400 + i - 144, 9) | (9 << 16) } elif i < 280 { pk_turn(i - 256, 7) | (7 << 16) } else { pk_turn(192 + i - 280, 8) | (8 << 16) })
+        i = i + 1
+    }
+    return t
+}
+@capabilities(compute)
+fn pk_deflate(b: [i64], out: [i64]) {
+    let base = [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258, 999]
+    let more = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0]
+    let dbase = [1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577, 99999]
+    let codes = pk_codes()
+    let far: [i64] = []
+    let mut i = 0
+    while i < 30 { push(far, pk_turn(i, 5))  i = i + 1 }
+    let s = [0, 0]
+    let n = len(b)
+    // the last place of each three bytes, and the one before each place
+    let head: [i64] = []
+    i = 0
+    while i < 32768 { push(head, -1)  i = i + 1 }
+    let prev: [i64] = []
+    i = 0
+    while i < 32768 { push(prev, -1)  i = i + 1 }
+    pk_put(out, s, 1, 1)
+    pk_put(out, s, 1, 2)
+    i = 0
+    while i < n {
+        let mut best = 0
+        let mut dist = 0
+        if i + 3 <= n {
+            let k = ((b[i] << 10) ^ (b[i + 1] << 5) ^ b[i + 2]) & 32767
+            let mut p = head[k]
+            let mut tries = 24
+            let most = min(258, n - i)
+            while p >= 0 and i - p <= 32768 and tries > 0 {
+                if best == 0 or b[p + best - 1] == b[i + best - 1] {
+                    let mut m = 0
+                    while m < most { if b[p + m] != b[i + m] { break }  m = m + 1 }
+                    if m > best { best = m  dist = i - p  if m == most { break } }
+                }
+                let q = prev[p & 32767]
+                if q >= p { break }
+                p = q
+                tries = tries - 1
+            }
+        }
+        if best < 3 { best = 0 }
+        if best == 0 {
+            let c = codes[b[i] & 255]
+            pk_put(out, s, c & 65535, c >> 16)
+        } else {
+            let mut l = 0
+            while base[l + 1] <= best { l = l + 1 }
+            let c = codes[257 + l]
+            pk_put(out, s, c & 65535, c >> 16)
+            if more[l] > 0 { pk_put(out, s, best - base[l], more[l]) }
+            let mut d = 0
+            while dbase[d + 1] <= dist { d = d + 1 }
+            pk_put(out, s, far[d], 5)
+            if d > 3 { pk_put(out, s, dist - dbase[d], (d - 2) / 2) }
+        }
+        let end = i + max(1, best)
+        while i < end {
+            if i + 3 <= n {
+                let k = ((b[i] << 10) ^ (b[i + 1] << 5) ^ b[i + 2]) & 32767
+                prev[i & 32767] = head[k]
+                head[k] = i
+            }
+            i = i + 1
+        }
+    }
+    pk_put(out, s, codes[256] & 65535, codes[256] >> 16)
+    if s[1] > 0 { pk_put(out, s, 0, 8 - s[1]) }
+}
+fn pk_crctable() -> [i64] {
+    let t: [i64] = []
+    let mut i = 0
+    while i < 256 {
+        let mut c = i
+        let mut k = 0
+        while k < 8 { c = if (c & 1) != 0 { 3988292384 ^ (c >> 1) } else { c >> 1 }  k = k + 1 }
+        push(t, c)
+        i = i + 1
+    }
+    return t
+}
+fn pk_crc(t: [i64], b: [i64], from: i64, start: i64) -> i64 {
+    let mut c = start ^ 4294967295
+    let n = len(b)
+    let mut i = from
+    while i < n { c = t[(c ^ b[i]) & 255] ^ (c >> 8)  i = i + 1 }
+    return c ^ 4294967295
+}
+// form: 0 deflate alone, 1 gzip, 2 zlib ("deflate")
+fn pk_pack(b: [i64], form: i64) -> [i64] {
+    let out: [i64] = []
+    if form == 1 { for x in [31, 139, 8, 0, 0, 0, 0, 0, 0, 10] { push(out, x) } }
+    if form == 2 { push(out, 120)  push(out, 156) }
+    pk_deflate(b, out)
+    if form == 1 {
+        let c = pk_crc(pk_crctable(), b, 0, 0)
+        let n = len(b)
+        let mut i = 0
+        while i < 32 { push(out, (c >> i) & 255)  i = i + 8 }
+        i = 0
+        while i < 32 { push(out, (n >> i) & 255)  i = i + 8 }
+    }
+    if form == 2 { let a = hp_adler(b)  let mut i = 24  while i >= 0 { push(out, (a >> i) & 255)  i = i - 8 } }
+    return out
+}
+// The bytes, or one -1 when they are damaged.
+fn pk_unpack(b: [i64], form: i64) -> [i64] {
+    if len(b) == 0 { return [-1] }
+    let r = if form == 0 { hp_blow(b, 0, len(b) * 4, 268435456) } else { hp_unpack(b, if form == 1 { "gzip" } else { "deflate" }, 268435456, []) }
+    return if r.ok { r.data } else { [-1] }
+}

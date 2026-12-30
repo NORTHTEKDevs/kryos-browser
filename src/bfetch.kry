@@ -1,0 +1,1365 @@
+// The web platform for scripts, part 16: Headers, Request, Response, fetch, XMLHttpRequest.
+// The network itself is in another process: ft_send asks for a load (QM_FETCH), the answers
+// come to bl_head (status and header lines) and bl_data (bytes).
+use bwait
+use js
+use jsk
+use jval
+use jprop
+use jrun
+use jgen
+use jnum
+use jjson
+use jworld
+use jbase
+use dom
+use url
+use bbytes
+use bevent
+use bload
+use bnode
+use bpage
+use bparse
+use bstream
+use btab
+use burl
+use bweb
+use bwin
+use jtyped
+use raw
+
+//web show Headers Request Response XMLHttpRequest XMLHttpRequestUpload XMLHttpRequestEventTarget
+
+// --- Headers: 6 list block name, value, ..., 7 guard * 8 ------------------------------
+
+let HG_NONE = 0
+let HG_REQUEST = 1
+let HG_NOCORS = 2
+let HG_RESPONSE = 3
+let HG_FIXED = 4
+
+fn ft_headers(h: [i64], l: i64, guard: i64) -> i64 {
+    let o = bx_new(h, IF_Headers, 8)
+    h[o + 6] = j_ref(l)
+    h[o + 7] = guard * 8
+    return o
+}
+fn ft_token(s: str) -> bool {
+    let n = len(s)
+    if n == 0 { return false }
+    let mut i = 0
+    while i < n {
+        let c = byte_at(s, i)
+        i = i + 1
+        if url_alpha(c) or url_digit(c) or c == 33 or (c >= 35 and c <= 39) or c == 42 or c == 43 or c == 45 or c == 46 or (c >= 94 and c <= 96) or c == 124 or c == 126 { continue }
+        return false
+    }
+    return true
+}
+// The value without blanks around it.
+fn ft_value(h: [i64], v: i64) -> i64 {
+    let f = js_flat(h, v)
+    let mut a = 0
+    let mut z = js_len(h, v)
+    while a < z and ft_blank(js_get(h, f, a)) { a = a + 1 }
+    while z > a and ft_blank(js_get(h, f, z - 1)) { z = z - 1 }
+    return if a == 0 and z == js_len(h, v) { v } else { js_part(h, v, a, z) }
+}
+fn ft_blank(c: i64) -> bool { return c == 32 or c == 9 or c == 10 or c == 13 }
+fn ft_goodvalue(h: [i64], v: i64) -> bool {
+    let f = js_flat(h, v)
+    let n = js_len(h, v)
+    let mut i = 0
+    while i < n { let c = js_get(h, f, i)  if c == 0 or c == 10 or c == 13 or c > 255 { return false }  i = i + 1 }
+    return true
+}
+fn ft_low(h: [i64], v: i64) -> i64 { return js_text(h, to_lower(js_str(h, v))) }
+fn ft_isforbidden(name: str, value: str) -> bool {
+    if contains(" accept-charset accept-encoding access-control-request-headers access-control-request-method access-control-request-private-network connection content-length cookie cookie2 date dnt expect host keep-alive origin referer set-cookie te trailer transfer-encoding upgrade via ", " " + name + " ") { return true }
+    if starts_with(name, "proxy-") or starts_with(name, "sec-") { return true }
+    if name == "x-http-method" or name == "x-http-method-override" or name == "x-method-override" {
+        for p in split(value, ",") { let m = to_lower(trim(p))  if m == "connect" or m == "trace" or m == "track" { return true } }
+    }
+    return false
+}
+// Headers that never make a page ask first.
+fn ft_issafe(name: str, value: str) -> bool {
+    if len(value) > 128 { return false }
+    if name == "accept" or name == "accept-language" or name == "content-language" or name == "range" { return true }
+    if name != "content-type" { return false }
+    let t = to_lower(trim(split(value, ";")[0]))
+    return t == "application/x-www-form-urlencoded" or t == "multipart/form-data" or t == "text/plain"
+}
+// May this header be written into o? 1 yes, 0 silently not; throws when it is wrong.
+fn ft_may(h: [i64], at: i64, o: i64, name: str, v: i64) -> bool {
+    if not ft_token(name) { bx_type(h, at, "Invalid name") }
+    if not ft_goodvalue(h, v) { bx_type(h, at, "Invalid value") }
+    let g = h[o + 7] >> 3
+    if g == HG_FIXED { bx_type(h, at, "Headers are immutable") }
+    if g == HG_REQUEST { return not ft_isforbidden(name, js_str(h, v)) }
+    if g == HG_NOCORS { return ft_issafe(name, js_str(h, v)) and name != "range" }
+    if g == HG_RESPONSE { return name != "set-cookie" and name != "set-cookie2" }
+    return true
+}
+fn ft_find(h: [i64], l: i64, name: str) -> i64 {
+    let n = jl_len(h, l)
+    let mut i = 0
+    while i < n { if js_str(h, h[l + 2 + i]) == name { return i }  i = i + 2 }
+    return -1
+}
+// All values of a header with ", " between them, or 0.
+fn ft_get(h: [i64], l: i64, name: str) -> i64 {
+    let n = jl_len(h, l)
+    let mut r = 0
+    let mut i = 0
+    while i < n {
+        if js_str(h, h[l + 2 + i]) == name { r = if r == 0 { h[l + 3 + i] } else { js_join(h, js_join(h, r, js_text(h, ", ")), h[l + 3 + i]) } }
+        i = i + 2
+    }
+    return r
+}
+fn ft_put(h: [i64], l: i64, name: str, v: i64) -> i64 {
+    let a = js_atomof(h, name)
+    return jl_push(h, jl_push(h, l, a), v)
+}
+// Replaces all of that name by one.
+fn ft_set(h: [i64], l: i64, name: str, v: i64) -> i64 {
+    let i = ft_find(h, l, name)
+    if i < 0 { return ft_put(h, l, name, v) }
+    h[l + 3 + i] = v
+    ft_drop(h, l, name, i + 2)
+    return l
+}
+fn ft_drop(h: [i64], l: i64, name: str, from: i64) {
+    let n = jl_len(h, l)
+    let mut i = from
+    let mut k = from
+    while i < n {
+        if js_str(h, h[l + 2 + i]) != name { h[l + 2 + k] = h[l + 2 + i]  h[l + 3 + k] = h[l + 3 + i]  k = k + 2 }
+        i = i + 2
+    }
+    h[l + 1] = k * 8
+}
+fn ft_add(h: [i64], at: i64, o: i64, name: i64, value: i64) {
+    let v = ft_value(h, value)
+    let k = to_lower(js_str(h, name))
+    if ft_may(h, at, o, k, v) { h[o + 6] = j_ref(ft_put(h, h[o + 6] >> 3, k, v)) }
+}
+// Fills o with what a script gave: Headers, pairs or an object.
+fn ft_fill(h: [i64], w: World, at: i64, o: i64, v: i64) {
+    if v == UNDEF { return }
+    if not j_isobj(v) { bx_type(h, at, "The provided value is not of type '(record<ByteString, ByteString> or sequence<sequence<ByteString>>)'.")  return }
+    let it = jp_get(h, w, v, h[Y_iterator], v)
+    let l = (if it != UNDEF and it != NULL { bu_pairs(h, w, at, v) } else { bu_record(h, w, v) }) >> 3
+    j_hold(h, j_ref(l))
+    let n = jl_len(h, l)
+    let mut i = 0
+    while i < n {
+        if not ft_bytes(h, h[l + 2 + i]) or not ft_bytes(h, h[l + 3 + i]) { bx_type(h, at, "String contains non ISO-8859-1 code point.") }
+        ft_add(h, at, o, h[l + 2 + i], h[l + 3 + i])
+        i = i + 2
+    }
+}
+fn ft_bytes(h: [i64], v: i64) -> bool {
+    let f = js_flat(h, v)
+    let n = js_len(h, v)
+    let mut i = 0
+    while i < n { if js_get(h, f, i) > 255 { return false }  i = i + 1 }
+    return true
+}
+//web new Headers
+fn b_newHeaders(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let o = bx_made(h, w, at, IF_Headers, 8)
+    j_hold(h, o * 8 + 1)
+    h[o + 6] = j_ref(jl_new(h, 8))
+    if h[at] == NULL { return bx_type(h, at, "The provided value is not of type '(record<ByteString, ByteString> or sequence<sequence<ByteString>>)'.") }
+    ft_fill(h, w, at, o, h[at])
+    return o * 8 + 1
+}
+//web Headers.append #0
+//web Headers.set #1
+fn b_h_put(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let o = h[at - 5] >> 3
+    if bx_k(h, at) == 0 { ft_add(h, at, o, h[at], h[at + 1])  return UNDEF }
+    let v = ft_value(h, h[at + 1])
+    let k = to_lower(js_str(h, h[at]))
+    if ft_may(h, at, o, k, v) { h[o + 6] = j_ref(ft_set(h, h[o + 6] >> 3, k, v)) }
+    return UNDEF
+}
+//web Headers.delete #0
+//web Headers.get #1
+//web Headers.has #2
+fn b_h_find(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let o = h[at - 5] >> 3
+    let k = to_lower(js_str(h, h[at]))
+    let l = h[o + 6] >> 3
+    if bx_k(h, at) == 0 {
+        if ft_may(h, at, o, k, h[H_BASE]) or (h[o + 7] >> 3) == HG_NOCORS { ft_drop(h, l, k, 0) }
+        return UNDEF
+    }
+    if not ft_token(k) { return bx_type(h, at, "Invalid name") }
+    if bx_k(h, at) == 2 { return j_bool(ft_find(h, l, k) >= 0) }
+    let v = ft_get(h, l, k)
+    return if v == 0 { NULL } else { v }
+}
+//web Headers.getSetCookie
+fn b_h_cookies(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let l = h[(h[at - 5] >> 3) + 6] >> 3
+    let mut r = jl_new(h, 2)
+    let c = jl_len(h, l)
+    let mut i = 0
+    while i < c { if js_str(h, h[l + 2 + i]) == "set-cookie" { r = jl_push(h, r, h[l + 3 + i]) }  i = i + 2 }
+    return by_array(h, r)
+}
+//web pairs Headers
+fn b_h_pairs(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    // in the order of the names, one line each except for cookies
+    let l = h[(h[at - 5] >> 3) + 6] >> 3
+    let c = jl_len(h, l)
+    let names: [str] = []
+    let mut i = 0
+    while i < c {
+        let s = js_str(h, h[l + 2 + i])
+        i = i + 2
+        let mut k = len(names)
+        while k > 0 { if names[k - 1] <= s { break }  k = k - 1 }
+        if k > 0 { if names[k - 1] == s { continue } }
+        push(names, s)
+        let mut j = len(names) - 1
+        while j > k { names[j] = names[j - 1]  j = j - 1 }
+        names[k] = s
+    }
+    let mut r = jl_new(h, 8)
+    for s in names {
+        if s != "set-cookie" { r = ft_put(h, r, s, ft_get(h, l, s))  continue }
+        i = 0
+        while i < c { if js_str(h, h[l + 2 + i]) == s { r = ft_put(h, r, s, h[l + 3 + i]) }  i = i + 2 }
+    }
+    return j_ref(r)
+}
+
+// --- bodies ----------------------------------------------------------------------------
+
+// Request and Response have these words:
+let BY_DATA = 18        // the block with the bytes, or 0
+let BY_FROM = 19
+let BY_SIZE = 20        // number * 8; -8: there is no body
+let BY_USED = 21        // TRUE when somebody read it
+let BY_STREAM = 22      // its ReadableStream once somebody asked for it (or gave it)
+let BY_MORE = 23        // 0 all is here, 8 more is coming, 16 it broke
+let BY_PARTS = 24       // list block of blocks and lengths that came so far
+let BY_WAIT = 25        // list block: promise, kind * 8 of those who wait for the end
+let BY_WHY = 26         // what broke it
+let BY_WORDS = 28       // 27 is free for each
+
+// Takes what a script gave as a body into o; gives the type that belongs to it, or 0.
+fn ft_body(h: [i64], w: World, at: i64, o: i64, v: i64) -> i64 {
+    h[o + BY_SIZE] = 0
+    let b = jt_bytes(h, v)
+    if len(b) > 0 {
+        let d = jt_block(h, b[2], 0)
+        jt_copy(h, d, 0, b[0], b[1], b[2])
+        ft_bodyis(h, o, d, 0, b[2])
+        return 0
+    }
+    if by_isblob(h, v) {
+        let q = v >> 3
+        ft_bodyis(h, o, by_place(h, q), h[q + BB_FROM] >> 3, h[q + BB_SIZE] >> 3)
+        return if js_len(h, h[q + BB_TYPE]) == 0 { 0 } else { h[q + BB_TYPE] }
+    }
+    if bx_is(h, v, IF_FormData, IT_FormData) {
+        let mark = by_mark()
+        let p = by_multipart(h, w, h[(v >> 3) + 6] >> 3, mark)
+        ft_bodyis(h, o, p[0], 0, p[1])
+        return js_text(h, "multipart/form-data; boundary=" + mark)
+    }
+    if bs_isstream(h, v) {
+        if bs_islocked(h, v) or bs_isused(h, v) { return bx_type(h, at, "Response body object should not be disturbed or locked") }
+        h[o + BY_STREAM] = v
+        h[o + BY_MORE] = 8
+        return 0
+    }
+    let params = bx_is(h, v, IF_URLSearchParams, IT_URLSearchParams)
+    let s = if params { js_text(h, bu_joined(h, h[(v >> 3) + 6] >> 3)) } else { bx_scalar(h, jr_str(h, w, v)) }
+    let n = by_size8(h, s)
+    let d = jt_block(h, n, 0)
+    let e = by_put8(h, d, 0, s)
+    ft_bodyis(h, o, d, 0, n)
+    return js_text(h, if params { "application/x-www-form-urlencoded;charset=UTF-8" } else { "text/plain;charset=UTF-8" })
+}
+fn ft_bodyis(h: [i64], o: i64, d: i64, from: i64, n: i64) {
+    h[o + BY_DATA] = j_ref(d - 2)
+    h[o + BY_FROM] = from * 8
+    h[o + BY_SIZE] = n * 8
+}
+fn ft_isused(h: [i64], o: i64) -> bool {
+    if h[o + BY_USED] == TRUE { return true }
+    return h[o + BY_STREAM] != 0 and bs_isused(h, h[o + BY_STREAM])
+}
+//web get Request.bodyUsed
+//web get Response.bodyUsed
+fn b_bodyUsed(h: [i64], w: World, at: i64, n: i64) -> i64 { return j_bool(ft_isused(h, h[at - 5] >> 3)) }
+//web get Request.body
+//web get Response.body
+fn b_bodystream(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let o = h[at - 5] >> 3
+    if h[o + BY_SIZE] < 0 { return NULL }
+    if h[o + BY_STREAM] == 0 { h[o + BY_STREAM] = bs_ofbody(h, w, o) }
+    return h[o + BY_STREAM]
+}
+//web Request.arrayBuffer #1
+//web Response.arrayBuffer #1
+//web Request.bytes #2
+//web Response.bytes #2
+//web Request.blob #3
+//web Response.blob #3
+//web Request.json #4
+//web Response.json #4
+//web Request.text #0
+//web Response.text #0
+//web Request.formData #5
+//web Response.formData #5
+fn b_body_read(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let o = h[at - 5] >> 3
+    let k = bx_k(h, at)
+    if ft_isused(h, o) { return bx_type(h, at, "body stream already read") }
+    if h[o + BY_STREAM] != 0 { if bs_islocked(h, h[o + BY_STREAM]) { return bx_type(h, at, "body stream is locked") } }
+    let p = jq_new(h)
+    j_hold(h, p * 8 + 1)
+    if h[o + BY_SIZE] >= 0 { h[o + BY_USED] = TRUE }
+    if h[o + BY_STREAM] != 0 { bs_drain(h, w, h[o + BY_STREAM], o, p, k)  return p * 8 + 1 }
+    if h[o + BY_MORE] == 8 {
+        let l = if h[o + BY_WAIT] == 0 { jl_new(h, 2) } else { h[o + BY_WAIT] >> 3 }
+        h[o + BY_WAIT] = j_ref(jl_push(h, jl_push(h, l, p * 8 + 1), k * 8))
+        return p * 8 + 1
+    }
+    ft_give(h, w, o, p, k)
+    return p * 8 + 1
+}
+fn ft_type(h: [i64], o: i64) -> str { let v = ft_get(h, h[(h[o + 8] >> 3) + 6] >> 3, "content-type")  return if v == 0 { "" } else { js_str(h, v) } }
+// All bytes are here (or it broke): the promise gets what it was made for.
+fn ft_give(h: [i64], w: World, o: i64, p: i64, k: i64) {
+    if h[o + BY_MORE] == 16 { jq_reject(h, w, p, h[o + BY_WHY])  return }
+    ft_join(h, o)
+    let sp = h[H_SP]
+    try {
+        let v = ft_made(h, w, o, k)
+        jq_resolve(h, w, p, v)
+    } catch e {
+        if e != "js" { throw e }
+        let v = h[H_EXC]
+        h[H_EXC] = 0
+        h[H_SP] = sp
+        jq_reject(h, w, p, v)
+    }
+}
+fn ft_made(h: [i64], w: World, o: i64, k: i64) -> i64 {
+    if h[o + BY_DATA] == 0 { let d = jt_block(h, 0, 0)  ft_bodyis(h, o, d, 0, 0)  if h[o + BY_USED] != TRUE { h[o + BY_SIZE] = -8 } }
+    let d = (h[o + BY_DATA] >> 3) + 2
+    let a = h[o + BY_FROM] >> 3
+    let n = max(0, h[o + BY_SIZE] >> 3)
+    match k {
+        1 => { return by_buffer(h, d, a, n) }
+        2 => { return by_uint8(h, d, a, n) }
+        3 => { return by_blob(h, d, a, n, ft_mime(h, ft_type(h, o))) * 8 + 1 }
+        4 => { let rec: [i64] = []  let s = by_text(h, w, d, a, n, true)  j_hold(h, s)  return jj_parse(h, w, s, rec) }
+        5 => {
+            let t = ft_type(h, o)
+            let kind_ = to_lower(trim(split(t, ";")[0]))
+            if kind_ == "application/x-www-form-urlencoded" { return by_formdata(h, bu_split(h, by_text(h, w, d, a, n, true)) >> 3) * 8 + 1 }
+            if kind_ == "multipart/form-data" { let l = by_unpart(h, w, by_list(h, d, a, n), by_param(t, "boundary"))  if l != 0 { return by_formdata(h, l) * 8 + 1 } }
+            return jr_type(h, "Failed to fetch: could not parse content as FormData.")
+        }
+        _ => { return by_text(h, w, d, a, n, true) }
+    }
+    return UNDEF
+}
+// A type written the usual way: "text/html;charset=utf-8"
+fn ft_mime(h: [i64], t: str) -> i64 {
+    let p = split(t, ";")
+    let kind_ = to_lower(trim(p[0]))
+    let k = index_of(kind_, "/")
+    if k < 1 { return h[H_BASE] }
+    if not ft_token(substr(kind_, 0, k)) or not ft_token(substr(kind_, k + 1, len(kind_))) { return h[H_BASE] }
+    let out: [str] = [kind_]
+    let seen: [str] = []
+    let mut i = 1
+    while i < len(p) {
+        let e = index_of(p[i], "=")
+        if e > 0 {
+            let name = to_lower(trim(substr(p[i], 0, e)))
+            let mut v = trim(substr(p[i], e + 1, len(p[i])))
+            let quoted = starts_with(v, "\"")
+            if quoted { v = replace(replace(v, "\"", ""), "\\", "") }
+            if ft_token(name) and (v != "" or quoted) and index_of("\n" + join(seen, "\n") + "\n", "\n" + name + "\n") < 0 {
+                push(seen, name)
+                push(out, name + "=" + (if ft_token(v) { v } else { "\"" + v + "\"" }))
+            }
+        }
+        i = i + 1
+    }
+    return js_text(h, join(out, ";"))
+}
+// The parts that came become one block.
+fn ft_join(h: [i64], o: i64) {
+    let l = h[o + BY_PARTS] >> 3
+    if l == 0 { return }
+    let n = jl_len(h, l)
+    let mut size = 0
+    let mut i = 0
+    while i < n { size = size + (h[l + 3 + i] >> 3)  i = i + 2 }
+    let d = if n == 2 { (h[l + 2] >> 3) + 2 } else { jt_block(h, size, 0) }
+    if n != 2 {
+        let mut p = 0
+        i = 0
+        while i < n { let c = h[l + 3 + i] >> 3  jt_copy(h, d, p, (h[l + 2 + i] >> 3) + 2, 0, c)  p = p + c  i = i + 2 }
+    }
+    ft_bodyis(h, o, d, 0, size)
+    h[o + BY_PARTS] = 0
+}
+
+// --- Request -----------------------------------------------------------------------------
+
+// 6 method, 7 url, 8 headers, 9 mode, 10 credentials, 11 cache, 12 redirect, 13 referrer, 14 referrerPolicy,
+// 15 integrity, 16 keepalive, 17 signal; 18 up: the body; 27 destination
+//web field Request method=6 url=7 headers=8 mode=9 credentials=10 cache=11 redirect=12 referrerPolicy=14 integrity=15 keepalive=16 signal=17
+//web get Request.destination #0
+//web get Request.duplex #1
+//web get Request.isReloadNavigation #2
+//web get Request.isHistoryNavigation #2
+fn b_rq_const(h: [i64], w: World, at: i64, n: i64) -> i64 { return match bx_k(h, at) { 0 => h[H_BASE], 1 => js_text(h, "half"), _ => FALSE } }
+//web get Request.referrer
+fn b_rq_referrer(h: [i64], w: World, at: i64, n: i64) -> i64 { let v = h[(h[at - 5] >> 3) + 13]  return if js_str(h, v) == "client" { js_text(h, "about:client") } elif js_str(h, v) == "no-referrer" { h[H_BASE] } else { v } }
+fn ft_isreq(h: [i64], v: i64) -> bool { return bx_is(h, v, IF_Request, IT_Request) }
+fn ft_enum(h: [i64], w: World, at: i64, q: i64, key: i64, list: str, name: str) -> i64 {
+    let v = bd_get(h, w, q, key)
+    if v == UNDEF { return UNDEF }
+    let s = jr_str(h, w, v)
+    let t = js_str(h, s)
+    if contains(t, " ") or index_of(" " + list + " ", " " + t + " ") < 0 { return bx_type(h, at, "Failed to read the '" + js_str(h, key) + "' property from 'RequestInit': The provided value '" + t + "' is not a valid enum value of type " + name + ".") }
+    return js_atom(h, s)
+}
+// A Request out of what fetch() and new Request() are given. "at" is where the arguments are.
+fn ft_request(h: [i64], w: World, at: i64, input: i64, q: i64) -> i64 {
+    let r = bx_new(h, IF_Request, BY_WORDS)
+    j_hold(h, r * 8 + 1)
+    h[r + BY_SIZE] = -8
+    let from = if ft_isreq(h, input) { input >> 3 } else { 0 }
+    let hs = ft_headers(h, jl_new(h, 8), HG_REQUEST)
+    h[r + 8] = hs * 8 + 1
+    if from != 0 {
+        let mut i = 6
+        while i < 18 { if i != 8 { h[r + i] = h[from + i] }  i = i + 1 }
+    } else {
+        let s = js_str(h, bx_scalar(h, jr_str(h, w, input)))
+        let u = url_parse(s, js_str(h, bh_base(h, h[H_DOC] >> 3)))
+        if not u.ok { return bx_type(h, at, "Failed to parse URL from " + s) }
+        if u.user != "" or u.pass != "" { return bx_type(h, at, "Request cannot be constructed from a URL that includes credentials: " + s) }
+        h[r + 6] = js_text(h, "GET")
+        h[r + 7] = js_text(h, url_href(u))
+        h[r + 9] = js_text(h, "cors")
+        h[r + 10] = js_text(h, "same-origin")
+        h[r + 11] = js_text(h, "default")
+        h[r + 12] = js_text(h, "follow")
+        h[r + 13] = js_text(h, "client")
+        h[r + 14] = h[H_BASE]
+        h[r + 15] = h[H_BASE]
+        h[r + 16] = FALSE
+    }
+    let mut body = UNDEF
+    let mut heads = UNDEF
+    let mut signal = UNDEF
+    if q != UNDEF {
+        // in the order of the alphabet, as the standard reads them
+        body = bd_get(h, w, q, h[K_body])
+        j_hold(h, body)
+        let cache = ft_enum(h, w, at, q, h[K_cache], "default no-store reload no-cache force-cache only-if-cached", "RequestCache")
+        if cache != UNDEF { h[r + 11] = cache }
+        let cred = ft_enum(h, w, at, q, h[K_credentials], "omit same-origin include", "RequestCredentials")
+        if cred != UNDEF { h[r + 10] = cred }
+        let duplex = ft_enum(h, w, at, q, h[K_duplex], "half", "RequestDuplex")
+        heads = bd_get(h, w, q, h[K_headers])
+        j_hold(h, heads)
+        let sum = bd_str(h, w, q, h[K_integrity], UNDEF)
+        if sum != UNDEF { h[r + 15] = sum }
+        let keep = bd_get(h, w, q, h[K_keepalive])
+        if keep != UNDEF { h[r + 16] = j_bool(jr_bool(h, keep)) }
+        let method = bd_str(h, w, q, h[K_method], UNDEF)
+        if method != UNDEF {
+            let m = js_str(h, method)
+            let up = ft_upper(m)
+            if not ft_token(m) { return bx_type(h, at, "'" + m + "' is not a valid HTTP method.") }
+            if up == "CONNECT" or up == "TRACE" or up == "TRACK" { return bx_type(h, at, "'" + m + "' HTTP method is unsupported.") }
+            h[r + 6] = js_text(h, if up == "GET" or up == "POST" or up == "HEAD" or up == "PUT" or up == "DELETE" or up == "OPTIONS" { up } else { m })
+        }
+        let mode = ft_enum(h, w, at, q, h[K_mode], "navigate same-origin no-cors cors", "RequestMode")
+        if mode != UNDEF {
+            if js_str(h, mode) == "navigate" { return bx_type(h, at, "Cannot construct a Request with a RequestInit whose mode member is set as 'navigate'.") }
+            h[r + 9] = mode
+        }
+        let priority = ft_enum(h, w, at, q, h[K_priority], "high low auto", "RequestPriority")
+        let redir = ft_enum(h, w, at, q, h[K_redirect], "follow error manual", "RequestRedirect")
+        if redir != UNDEF { h[r + 12] = redir }
+        let ref = bd_str(h, w, q, h[K_referrer], UNDEF)
+        if ref != UNDEF {
+            let s = js_str(h, ref)
+            if s == "" { h[r + 13] = js_text(h, "no-referrer") } else {
+                let u = url_parse(s, js_str(h, bh_base(h, h[H_DOC] >> 3)))
+                if not u.ok { return bx_type(h, at, "Referrer '" + s + "' is not a valid URL.") }
+                h[r + 13] = if s == "about:client" or url_origin(u) != js_str(h, bw_origin(h)) { js_text(h, "client") } else { js_text(h, url_href(u)) }
+            }
+        }
+        let policy = ft_enum(h, w, at, q, h[K_referrerPolicy], " no-referrer no-referrer-when-downgrade same-origin origin strict-origin origin-when-cross-origin strict-origin-when-cross-origin unsafe-url", "ReferrerPolicy")
+        if policy != UNDEF { h[r + 14] = policy }
+        signal = bd_get(h, w, q, h[K_signal])
+        if signal != UNDEF and signal != NULL and not bx_is(h, signal, IF_AbortSignal, IT_AbortSignal) { return bx_type(h, at, "Failed to read the 'signal' property from 'RequestInit': Failed to convert value to 'AbortSignal'.") }
+        let win = bd_get(h, w, q, h[K_window])
+        if win != UNDEF and win != NULL { return bx_type(h, at, "RequestInit's window is not null.") }
+        if js_str(h, h[r + 11]) == "only-if-cached" and js_str(h, h[r + 9]) != "same-origin" { return bx_type(h, at, "'only-if-cached' can be set only with 'same-origin' mode") }
+        if from != 0 and js_str(h, h[r + 9]) == "navigate" { h[r + 9] = js_text(h, "same-origin") }
+    }
+    // it has a signal of its own that follows the given one
+    let own = bb_signal(h)
+    h[r + 17] = own * 8 + 1
+    let above = if signal != UNDEF { signal } elif from != 0 { h[from + 17] } else { UNDEF }
+    if above != UNDEF and above != NULL { bb_follow(h, own, above >> 3) }
+    if js_str(h, h[r + 9]) == "no-cors" {
+        let m = js_str(h, h[r + 6])
+        if m != "GET" and m != "HEAD" and m != "POST" { return bx_type(h, at, "'" + m + "' is unsupported in no-cors mode.") }
+        h[hs + 7] = HG_NOCORS * 8
+    }
+    if heads != UNDEF { ft_fill(h, w, at, hs, heads) } elif from != 0 {
+        let l = h[(h[from + 8] >> 3) + 6] >> 3
+        let n = jl_len(h, l)
+        let mut i = 0
+        while i < n { ft_add(h, at, hs, h[l + 2 + i], h[l + 3 + i])  i = i + 2 }
+    }
+    let m = js_str(h, h[r + 6])
+    let given = body != UNDEF and body != NULL
+    if (given or (from != 0 and body == UNDEF and h[from + BY_SIZE] >= 0)) and (m == "GET" or m == "HEAD") { return bx_type(h, at, "Request with GET/HEAD method cannot have body.") }
+    if given {
+        let t = ft_body(h, w, at, r, body)
+        if t != 0 and ft_find(h, h[hs + 6] >> 3, "content-type") < 0 { ft_add(h, at, hs, js_text(h, "content-type"), t) }
+        if h[r + BY_STREAM] != 0 and bd_get(h, w, q, h[K_duplex]) == UNDEF { return bx_type(h, at, "The `duplex` member must be specified for a request with a streaming body") }
+    } elif from != 0 and body == UNDEF and h[from + BY_SIZE] >= 0 {
+        if ft_isused(h, from) { return bx_type(h, at, "Cannot construct a Request with a Request object that has already been used.") }
+        let mut i = BY_DATA
+        while i < 27 { h[r + i] = h[from + i]  i = i + 1 }
+        h[r + BY_USED] = 0
+        h[from + BY_USED] = TRUE
+    }
+    return r
+}
+fn ft_upper(s: str) -> str {
+    let o: [str] = []
+    let n = len(s)
+    let mut i = 0
+    while i < n { let c = byte_at(s, i)  push(o, if c >= 97 and c <= 122 { char_from(c - 32) } else { substr(s, i, i + 1) })  i = i + 1 }
+    return join(o, "")
+}
+//web new Request
+fn b_newRequest(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let r = ft_request(h, w, at, h[at], h[at + 1])
+    bn_newproto(h, w, at, r)
+    return r * 8 + 1
+}
+//web Request.clone
+//web Response.clone
+fn b_body_clone(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let o = h[at - 5] >> 3
+    if ft_isused(h, o) { return bx_type(h, at, if bx_iface(h, o) == IF_Request { "Request body is already used" } else { "Response body is already used" }) }
+    if h[o + BY_STREAM] != 0 { if bs_islocked(h, h[o + BY_STREAM]) { return bx_type(h, at, "body stream is locked") } }
+    let c = bx_new(h, bx_iface(h, o), BY_WORDS)
+    j_hold(h, c * 8 + 1)
+    let mut i = 6
+    while i < BY_WORDS { h[c + i] = h[o + i]  i = i + 1 }
+    let hs = h[o + 8] >> 3
+    let l = h[hs + 6] >> 3
+    let m = jl_len(h, l)
+    let mut k = jl_new(h, m)
+    i = 0
+    while i < m { k = jl_push(h, k, h[l + 2 + i])  i = i + 1 }
+    h[c + 8] = ft_headers(h, k, h[hs + 7] >> 3) * 8 + 1
+    if bx_iface(h, o) == IF_Request {
+        let s = bb_signal(h)
+        bb_follow(h, s, h[o + 17] >> 3)
+        h[c + 17] = s * 8 + 1
+    }
+    h[c + BY_WAIT] = 0
+    if h[o + BY_STREAM] != 0 {
+        let two = bs_tee(h, w, h[o + BY_STREAM])
+        h[o + BY_STREAM] = two[0]
+        h[c + BY_STREAM] = two[1]
+    } elif h[o + BY_MORE] == 8 {
+        // both get what is still to come
+        if h[o + BY_PARTS] != 0 {
+            let a = h[o + BY_PARTS] >> 3
+            let mut b = jl_new(h, 8)
+            i = 0
+            while i < jl_len(h, a) { b = jl_push(h, b, h[a + 2 + i])  i = i + 1 }
+            h[c + BY_PARTS] = j_ref(b)
+        }
+        h[c + 27] = h[o + 27]
+        h[o + 27] = c * 8 + 1
+    }
+    return c * 8 + 1
+}
+
+// --- Response ------------------------------------------------------------------------------
+
+// 6 type, 7 url, 8 headers, 9 status, 10 statusText, 11 redirected; 18 up: the body; 27 a clone that is fed too
+//web field Response type=6 url=7 headers=8 status=9 statusText=10 redirected=11
+fn ft_response(h: [i64], type_: str, status: i64, text: i64, l: i64, guard: i64) -> i64 {
+    let o = bx_new(h, IF_Response, BY_WORDS)
+    h[o + 6] = js_text(h, type_)
+    h[o + 7] = h[H_BASE]
+    h[o + 9] = j_int(status)
+    h[o + 10] = text
+    h[o + 11] = FALSE
+    h[o + 8] = ft_headers(h, l, guard) * 8 + 1
+    h[o + BY_SIZE] = -8
+    return o
+}
+//web get Response.ok
+fn b_rs_ok(h: [i64], w: World, at: i64, n: i64) -> i64 { let s = j_toint(h[(h[at - 5] >> 3) + 9])  return j_bool(s >= 200 and s < 300) }
+// status, statusText and headers out of an options object
+fn ft_init(h: [i64], w: World, at: i64, o: i64, q: i64) {
+    if q == UNDEF { return }
+    let heads = bd_get(h, w, q, h[K_headers])
+    j_hold(h, heads)
+    let st = bd_get(h, w, q, h[K_status])
+    if st != UNDEF {
+        let x = jn_trunc(j_f64(jr_num(h, w, st)))
+        if not (x >= 200.0 and x <= 599.0) { jr_range(h, bx_where(h, bx_op(h, at)) + "The status provided (" + js_str(h, jr_str(h, w, st)) + ") is outside the range [200, 599].") }
+        h[o + 9] = j_int(x as i64)
+    }
+    let text = bd_str(h, w, q, h[K_statusText], h[H_BASE])
+    if not ft_goodvalue(h, text) { bx_type(h, at, "Invalid statusText") }
+    h[o + 10] = text
+    if heads != UNDEF { ft_fill(h, w, at, h[o + 8] >> 3, heads) }
+}
+fn ft_nullbody(s: i64) -> bool { return s == 101 or s == 103 or s == 204 or s == 205 or s == 304 }
+//web new Response
+fn b_newResponse(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let o = ft_response(h, "default", 200, h[H_BASE], jl_new(h, 4), HG_RESPONSE)
+    j_hold(h, o * 8 + 1)
+    ft_init(h, w, at, o, h[at + 1])
+    if h[at] != NULL and h[at] != UNDEF {
+        if ft_nullbody(j_toint(h[o + 9])) { return bx_type(h, at, "Response with null body status cannot have body") }
+        let t = ft_body(h, w, at, o, h[at])
+        let hs = h[o + 8] >> 3
+        if t != 0 and ft_find(h, h[hs + 6] >> 3, "content-type") < 0 { h[hs + 6] = j_ref(ft_put(h, h[hs + 6] >> 3, "content-type", t)) }
+    }
+    bn_newproto(h, w, at, o)
+    return o * 8 + 1
+}
+//web static Response.error
+fn b_rs_error(h: [i64], w: World, at: i64, n: i64) -> i64 { return ft_response(h, "error", 0, h[H_BASE], jl_new(h, 1), HG_FIXED) * 8 + 1 }
+//web static Response.redirect
+fn b_rs_redirect(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let u = url_parse(js_str(h, h[at]), js_str(h, bh_base(h, h[H_DOC] >> 3)))
+    if not u.ok { return bx_type(h, at, "Failed to parse URL from " + js_str(h, h[at])) }
+    let s = j_toint(h[at + 1])
+    if s != 301 and s != 302 and s != 303 and s != 307 and s != 308 { return jr_range(h, "Failed to execute 'redirect' on 'Response': Invalid status code") }
+    return ft_response(h, "default", s, h[H_BASE], ft_put(h, jl_new(h, 2), "location", js_text(h, url_href(u))), HG_FIXED) * 8 + 1
+}
+//web static Response.json
+fn b_rs_json(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let s = ft_jsontext(h, w, h[at])
+    if s == UNDEF { return bx_type(h, at, "The data is not JSON serializable") }
+    j_hold(h, s)
+    let o = ft_response(h, "default", 200, h[H_BASE], jl_new(h, 4), HG_RESPONSE)
+    j_hold(h, o * 8 + 1)
+    ft_init(h, w, at, o, h[at + 1])
+    if ft_nullbody(j_toint(h[o + 9])) { return bx_type(h, at, "Response with null body status cannot have body") }
+    let t = ft_body(h, w, at, o, s)
+    let hs = h[o + 8] >> 3
+    if ft_find(h, h[hs + 6] >> 3, "content-type") < 0 { h[hs + 6] = j_ref(ft_put(h, h[hs + 6] >> 3, "content-type", js_text(h, "application/json"))) }
+    return o * 8 + 1
+}
+fn ft_jsontext(h: [i64], w: World, v: i64) -> i64 {
+    let f = bx_own(h, h[P_JSON] >> 3, h[K_stringify])
+    return jc_call1(h, w, f, UNDEF, v)
+}
+
+// --- asking the network ------------------------------------------------------------------------
+
+let LD_REQUEST = 9      // a load of fetch() or XMLHttpRequest: whom promise or XMLHttpRequest, a Request, b Response
+let QM_FETCH = 23       // number, bits, bytes of the body, how many words follow, the bytes 8 to a word; text: method, address, referrer, policy, integrity, header lines
+// bits: 1 same-origin 2 no-cors 3 cors | credentials 4 same-origin 8 include | redirect 16 error 32 manual | cache * 64 (0 default 1 no-store 2 reload 3 no-cache 4 force-cache 5 only-if-cached) | 512 keepalive | 1024 has a body | 2048 XMLHttpRequest | 4096 ask first (somebody listens to the upload)
+
+fn ft_send(h: [i64], w: World, r: i64, whom: i64, extra: i64) -> i64 {
+    let no = (bl_pg(h, PG_LOADNO) >> 3) + 1
+    bl_put(h, PG_LOADNO, no * 8)
+    let mut l = bl_list(h, PG_LOADS)
+    l = jl_push(h, l, no * 8)
+    l = jl_push(h, l, LD_REQUEST * 8)
+    l = jl_push(h, l, whom)
+    l = jl_push(h, l, r * 8 + 1)
+    l = jl_push(h, l, 0)
+    bl_put(h, PG_LOADS, j_ref(l))
+    let url = js_str(h, h[r + 7])
+    if ft_islocal(url) { bl_task(h, TK_INTERNAL, BT_LOCAL * 8, no * 8, r * 8 + 1)  return no }
+    let mode = js_str(h, h[r + 9])
+    let cred = js_str(h, h[r + 10])
+    let redir = js_str(h, h[r + 12])
+    let cache = js_str(h, h[r + 11])
+    let mut bits = extra | (if mode == "same-origin" { 1 } elif mode == "no-cors" { 2 } else { 3 }) | (if cred == "include" { 8 } elif cred == "same-origin" { 4 } else { 0 }) | (if redir == "error" { 16 } elif redir == "manual" { 32 } else { 0 })
+    bits = bits | ((if cache == "no-store" { 1 } elif cache == "reload" { 2 } elif cache == "no-cache" { 3 } elif cache == "force-cache" { 4 } elif cache == "only-if-cached" { 5 } else { 0 }) << 6) | (if h[r + 16] == TRUE { 512 } else { 0 })
+    let nums: [i64] = [no, bits, 0, 0]
+    if h[r + BY_SIZE] >= 0 {
+        ft_join(h, r)
+        nums[1] = bits | 1024
+        if h[r + BY_DATA] != 0 {
+            let d = (h[r + BY_DATA] >> 3) + 2
+            let a = h[r + BY_FROM] >> 3
+            let n = h[r + BY_SIZE] >> 3
+            nums[2] = n
+            nums[3] = (n + 7) / 8
+            let mut i = 0
+            if (a & 7) == 0 { while i < n { push(nums, h[d + ((a + i) >> 3)])  i = i + 8 } } else {
+                while i < n {
+                    let mut x = 0
+                    let mut k = 0
+                    while k < 8 and i + k < n { x = x | (jt_getbyte(h, d, a + i + k) << (k * 8))  k = k + 1 }
+                    push(nums, x)
+                    i = i + 8
+                }
+            }
+        }
+    }
+    let lines: [str] = [js_str(h, h[r + 6]), url, js_str(h, h[r + 13]), js_str(h, h[r + 14]), js_str(h, h[r + 15])]
+    let hl = h[(h[r + 8] >> 3) + 6] >> 3
+    let hn = jl_len(h, hl)
+    let mut i = 0
+    while i < hn { push(lines, js_str(h, h[hl + 2 + i]) + ": " + js_str(h, h[hl + 3 + i]))  i = i + 2 }
+    bq_say(h, w, QM_FETCH, nums, js_text(h, join(lines, "\n")))
+    return no
+}
+//web Window.fetch
+fn b_fetch(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let r = ft_request(h, w, at, h[at], h[at + 1])
+    j_hold(h, r * 8 + 1)
+    let p = jq_new(h)
+    let s = h[r + 17] >> 3
+    if h[s + AS_REASON] != UNDEF { jq_reject(h, w, p, h[s + AS_REASON])  return p * 8 + 1 }
+    if h[r + BY_SIZE] >= 0 { h[r + BY_USED] = TRUE }
+    if h[r + BY_STREAM] != 0 {
+        // a body that is still being written: wait for its end, then send
+        let q = jq_new(h)
+        bs_drain(h, w, h[r + BY_STREAM], r, q, 1)
+        h[r + 27] = p * 8 + 1
+        jq_wait(h, q, JOB_FETCH, r * 8 + 1, 0, 0)
+        return p * 8 + 1
+    }
+    let no = ft_send(h, w, r, p * 8 + 1, 0)
+    bb_after(h, s, AB_FETCH, no * 8, 0)
+    return p * 8 + 1
+}
+let AB_FETCH = 2        // bp_aborted: load number a is not wanted any more
+let AB_NEVER = 0
+let BT_LOCAL = 9        // bp_task: load number a of an address without network, b its Request
+let JOB_FETCH = 13
+// Where load number no is in the list, or -1.
+fn ft_at(h: [i64], no: i64) -> i64 {
+    let l = bl_pg(h, PG_LOADS) >> 3
+    if l == 0 { return -1 }
+    let n = jl_len(h, l)
+    let mut i = 0
+    while i < n { if h[l + 2 + i] == no * 8 { return i }  i = i + 5 }
+    return -1
+}
+fn ft_error(h: [i64], msg: str) -> i64 { return jr_error(h, jr_errproto(h, 1), js_text(h, msg)) }
+// A script does not want load no any more.
+fn ft_aborted(h: [i64], w: World, no: i64, reason: i64) {
+    let i = ft_at(h, no)
+    if i < 0 { return }
+    let l = bl_pg(h, PG_LOADS) >> 3
+    let p = h[l + 4 + i]
+    let o = h[l + 6 + i] >> 3
+    let sp = h[H_SP]
+    j_hold(h, p)
+    j_hold(h, h[l + 6 + i])
+    bl_cut(h, l, i, 5)
+    bq_say(h, w, QM_CANCEL, [no], 0)
+    if o == 0 { jq_reject(h, w, p >> 3, reason) } else { ft_broken(h, w, o, reason) }
+    h[H_SP] = sp
+}
+// A stream was cancelled: the load of body o stops.
+fn ft_unwanted(h: [i64], w: World, o: i64) {
+    let l = bl_pg(h, PG_LOADS) >> 3
+    if l == 0 { return }
+    let n = jl_len(h, l)
+    let mut i = 0
+    while i < n { if h[l + 6 + i] == o * 8 + 1 and h[l + 3 + i] == LD_REQUEST * 8 { let no = h[l + 2 + i] >> 3  bl_cut(h, l, i, 5)  bq_say(h, w, QM_CANCEL, [no], 0)  return }  i = i + 5 }
+}
+// A request body that was a stream is complete (or failed with v): now it can be sent.
+fn ft_complete(h: [i64], w: World, r: i64, v: i64, bad: bool) {
+    let p = h[r + 27] >> 3
+    h[r + 27] = 0
+    if bad { jq_reject(h, w, p, ft_error(h, "Failed to fetch"))  return }
+    h[r + BY_STREAM] = 0
+    let no = ft_send(h, w, r, p * 8 + 1, 0)
+    bb_after(h, h[r + 17] >> 3, AB_FETCH, no * 8, 0)
+}
+// The rest of a body will not come.
+fn ft_broken(h: [i64], w: World, o0: i64, why: i64) {
+    let mut o = o0
+    while o != 0 {
+        if h[o + BY_MORE] == 8 {
+            h[o + BY_MORE] = 16
+            h[o + BY_WHY] = why
+            ft_tell(h, w, o)
+            if h[o + BY_STREAM] != 0 { bs_error(h, w, h[o + BY_STREAM], why) }
+        }
+        o = h[o + 27] >> 3
+    }
+}
+fn ft_tell(h: [i64], w: World, o: i64) {
+    let l = h[o + BY_WAIT] >> 3
+    if l == 0 { return }
+    h[o + BY_WAIT] = 0
+    j_hold(h, j_ref(l))
+    let n = jl_len(h, l)
+    let mut i = 0
+    while i < n { ft_give(h, w, o, h[l + 2 + i] >> 3, h[l + 3 + i] >> 3)  i = i + 2 }
+}
+// The host has the first part of an answer. status 0: there is none, text says why.
+// bits: 1 basic 2 cors 3 opaque 4 opaqueredirect | 8 it was sent elsewhere | 16 no body will follow
+fn bl_head(h: [i64], w: World, no: i64, status: i64, text: str, url: str, bits: i64, lines: [str]) {
+    let i = ft_at(h, no)
+    if i < 0 { return }
+    let l = bl_pg(h, PG_LOADS) >> 3
+    let whom = h[l + 4 + i]
+    let sp = h[H_SP]
+    j_hold(h, whom)
+    j_hold(h, h[l + 5 + i])
+    let isx = bx_is(h, whom, IF_XMLHttpRequest, IT_XMLHttpRequest)
+    let kind_ = bits & 7
+    if status == 0 and kind_ < 3 {
+        bl_cut(h, l, i, 5)
+        if isx { fx_failed(h, w, whom >> 3, h[K_error]) } else { jq_reject(h, w, whom >> 3, ft_error(h, "Failed to fetch")) }
+        h[H_SP] = sp
+        return
+    }
+    let mut hl = jl_new(h, 16)
+    for s in lines {
+        let c = index_of(s, ":")
+        if c > 0 { hl = ft_put(h, hl, to_lower(substr(s, 0, c)), js_text(h, trim(substr(s, c + 1, len(s))))) }
+    }
+    let o = ft_response(h, match kind_ { 2 => "cors", 3 => "opaque", 4 => "opaqueredirect", _ => "basic" }, status, js_text(h, text), hl, HG_FIXED)
+    j_hold(h, o * 8 + 1)
+    h[o + 7] = js_text(h, if kind_ == 3 { "" } else { split(url, "#")[0] })
+    h[o + 11] = j_bool((bits & 8) != 0 and kind_ != 3)
+    if (bits & 16) == 0 and not ft_nullbody(status) and kind_ < 3 { h[o + BY_SIZE] = 0  h[o + BY_MORE] = 8 }
+    h[(bl_pg(h, PG_LOADS) >> 3) + 6 + ft_at(h, no)] = o * 8 + 1
+    if isx { fx_head(h, w, whom >> 3, o) } else { jq_fulfill(h, whom >> 3, o * 8 + 1) }
+    h[H_SP] = sp
+}
+// More bytes of an answer. state: 0 there will be more, 1 that was all, 2 it broke off.
+fn bl_data(h: [i64], w: World, no: i64, bytes: [i64], state: i64) {
+    let i = ft_at(h, no)
+    if i < 0 { return }
+    let l = bl_pg(h, PG_LOADS) >> 3
+    let whom = h[l + 4 + i]
+    let o = h[l + 6 + i] >> 3
+    let sp = h[H_SP]
+    j_hold(h, whom)
+    j_hold(h, o * 8 + 1)
+    if state != 0 { bl_cut(h, l, i, 5) }
+    if o == 0 { h[H_SP] = sp  return }
+    let n = len(bytes)
+    if n > 0 {
+        let d = by_block(h, bytes)
+        let mut c = o
+        while c != 0 {
+            if h[c + BY_MORE] == 8 {
+                if h[c + BY_STREAM] != 0 { bs_feed(h, w, h[c + BY_STREAM], d, n) } else {
+                    h[c + BY_PARTS] = j_ref(jl_push(h, jl_push(h, if h[c + BY_PARTS] == 0 { jl_new(h, 8) } else { h[c + BY_PARTS] >> 3 }, j_ref(d - 2)), n * 8))
+                }
+            }
+            c = h[c + 27] >> 3
+        }
+    }
+    if state == 1 {
+        let mut c = o
+        while c != 0 {
+            if h[c + BY_MORE] == 8 {
+                h[c + BY_MORE] = 0
+                ft_tell(h, w, c)
+                if h[c + BY_STREAM] != 0 { bs_end(h, w, h[c + BY_STREAM]) }
+            }
+            c = h[c + 27] >> 3
+        }
+    }
+    if state == 2 { ft_broken(h, w, o, ft_error(h, "network error")) }
+    if bx_is(h, whom, IF_XMLHttpRequest, IT_XMLHttpRequest) { fx_data(h, w, whom >> 3, n, state) }
+    h[H_SP] = sp
+}
+fn ft_islocal(url: str) -> bool { return starts_with(url, "blob:") or starts_with(url, "data:") or starts_with(url, "about:") }
+let BT_NEAR = 11        // bp_task: load number a of the page itself (a script, a sheet, a picture) from a data: or blob: address b
+fn ft_near(h: [i64], w: World, no: i64, u: i64) {
+    let url = js_str(h, u)
+    let mut t = ""
+    let mut good = false
+    let mut b: [i64] = []
+    if starts_with(url, "data:") { let v = by_data(h, url)  good = v.ok  t = v.type_  b = v.bytes } else {
+        let o = by_find(h, w, url)
+        if o != 0 { good = true  t = js_str(h, h[o + BB_TYPE])  b = by_list(h, by_place(h, o), h[o + BB_FROM] >> 3, h[o + BB_SIZE] >> 3) }
+    }
+    bl_answer(h, w, no, if good { 200 } else { 0 }, to_lower(trim(split(t + ";", ";")[0])), by_param(t, "charset"), url, b)
+}
+// blob:, data: and about: need no network.
+fn ft_local(h: [i64], w: World, no: i64, r: i64) {
+    let url = js_str(h, h[r + 7])
+    if starts_with(url, "data:") {
+        let v = by_data(h, url)
+        if not v.ok { bl_head(h, w, no, 0, "", url, 1, [])  return }
+        bl_head(h, w, no, 200, "OK", url, 1, ["content-type: " + js_str(h, ft_mime(h, v.type_))])
+        bl_data(h, w, no, v.bytes, 1)
+        return
+    }
+    let b = by_find(h, w, url)
+    if b == 0 or js_str(h, h[r + 6]) != "GET" { bl_head(h, w, no, 0, "", url, 1, [])  return }
+    let size = h[b + BB_SIZE] >> 3
+    let t = js_str(h, h[b + BB_TYPE])
+    bl_head(h, w, no, 200, "OK", url, 1, if t == "" { ["content-length: {size}"] } else { ["content-length: {size}", "content-type: " + t] })
+    bl_data(h, w, no, by_list(h, by_place(h, b), h[b + BB_FROM] >> 3, size), 1)
+}
+
+// --- XMLHttpRequest ----------------------------------------------------------------------------
+
+let XR_STATE = 14       // number * 8
+let XR_METHOD = 15
+let XR_URL = 16
+let XR_HEADERS = 17     // Headers
+let XR_BITS = 18        // number * 8: XB_...
+let XR_TYPE = 19        // responseType
+let XR_NO = 20          // number * 8 of the load
+let XR_ANSWER = 21      // Response or 0
+let XR_HAVE = 22        // number * 8: bytes that came
+let XR_ALL = 23         // number * 8: bytes that will come, -8 unknown
+let XR_MADE = 24        // the response once it was asked for
+let XR_TIMEOUT = 25     // ms, a script number
+let XR_CREDS = 26       // withCredentials
+let XR_UPLOAD = 27
+let XR_MIME = 28        // overrideMimeType or 0
+let XR_TIMER = 29
+let XR_MADEAT = 30      // number * 8: how many bytes XR_MADE was made of
+let XR_SENT = 31        // number * 8: bytes of the body
+let XR_LAST = 32        // when the last progress event was (ms * 8)
+let XR_XMLDOC = 33         // responseXML
+let XR_WORDS = 34
+let XB_SYNC = 1
+let XB_SENT = 2         // send() was called and it is not over
+let XB_ERROR = 4
+let XB_UPDONE = 8       // the upload is over
+let XB_UPTOLD = 16      // the upload has listeners
+let BT_LATE = 10        // bp_task: the time of request a is over, b a list block with its load
+
+//web new XMLHttpRequest
+fn b_newXHR(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let o = bx_made(h, w, at, IF_XMLHttpRequest, XR_WORDS)
+    j_hold(h, o * 8 + 1)
+    let u = bx_new(h, IF_XMLHttpRequestUpload, 14)
+    h[o + XR_UPLOAD] = u * 8 + 1
+    h[o + XR_TYPE] = h[H_BASE]
+    h[o + XR_TIMEOUT] = JZERO
+    h[o + XR_CREDS] = FALSE
+    h[o + XR_ALL] = -8
+    return o * 8 + 1
+}
+//web field XMLHttpRequest upload=27
+//web get XMLHttpRequest.readyState
+fn b_xr_state(h: [i64], w: World, at: i64, n: i64) -> i64 { return j_int(h[(h[at - 5] >> 3) + XR_STATE] >> 3) }
+fn fx_bits(h: [i64], o: i64, on: i64, off: i64) { h[o + XR_BITS] = ((h[o + XR_BITS] >> 3) & ~off | on) * 8 }
+fn fx_has(h: [i64], o: i64, b: i64) -> bool { return ((h[o + XR_BITS] >> 3) & b) != 0 }
+fn fx_stop(h: [i64], w: World, o: i64) {
+    let no = h[o + XR_NO] >> 3
+    if no == 0 { return }
+    h[o + XR_NO] = 0
+    let i = ft_at(h, no)
+    if i >= 0 { bl_cut(h, bl_pg(h, PG_LOADS) >> 3, i, 5)  bq_say(h, w, QM_CANCEL, [no], 0) }
+}
+//web XMLHttpRequest.open
+fn b_xr_open(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let o = h[at - 5] >> 3
+    let method = js_str(h, jr_str(h, w, h[at]))
+    let s = js_str(h, bx_scalar(h, jr_str(h, w, h[at + 1])))
+    let later = n < 3 or jr_bool(h, h[at + 2])
+    if not ft_token(method) { return bx_error(h, at, "SyntaxError", "'" + method + "' is not a valid HTTP method.") }
+    let up = ft_upper(method)
+    if up == "CONNECT" or up == "TRACE" or up == "TRACK" { return bx_error(h, at, "SecurityError", "'" + method + "' HTTP method is unsupported.") }
+    let mut u = url_parse(s, js_str(h, bh_base(h, h[H_DOC] >> 3)))
+    if not u.ok { return bx_error(h, at, "SyntaxError", "Invalid URL") }
+    if n > 3 and h[at + 3] != NULL and h[at + 3] != UNDEF { u = url_set(u, "username", js_str(h, jr_str(h, w, h[at + 3]))) }
+    if n > 4 and h[at + 4] != NULL and h[at + 4] != UNDEF { u = url_set(u, "password", js_str(h, jr_str(h, w, h[at + 4]))) }
+    if not later and (j_f64(h[o + XR_TIMEOUT]) != 0.0 or js_len(h, h[o + XR_TYPE]) != 0) { return bx_error(h, at, "InvalidAccessError", "Synchronous requests must not set a timeout or a response type.") }
+    fx_stop(h, w, o)
+    h[o + XR_METHOD] = js_text(h, if contains(" GET POST HEAD PUT DELETE OPTIONS ", " " + up + " ") { up } else { method })
+    h[o + XR_URL] = js_text(h, url_href(u))
+    h[o + XR_HEADERS] = ft_headers(h, jl_new(h, 8), HG_REQUEST) * 8 + 1
+    h[o + XR_BITS] = if later { 0 } else { XB_SYNC * 8 }
+    h[o + XR_ANSWER] = 0
+    h[o + XR_MADE] = 0
+    h[o + XR_XMLDOC] = 0
+    h[o + XR_HAVE] = 0
+    h[o + XR_ALL] = -8
+    if h[o + XR_STATE] != 8 { h[o + XR_STATE] = 8  be_fire(h, w, o, h[K_readystatechange], false, false) }
+    return UNDEF
+}
+//web XMLHttpRequest.setRequestHeader
+fn b_xr_header(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let o = h[at - 5] >> 3
+    if h[o + XR_STATE] != 8 or fx_has(h, o, XB_SENT) { return bx_error(h, at, "InvalidStateError", "The object's state must be OPENED.") }
+    let v = ft_value(h, h[at + 1])
+    let k = to_lower(js_str(h, h[at]))
+    if not ft_token(k) { return bx_error(h, at, "SyntaxError", "'" + js_str(h, h[at]) + "' is not a valid HTTP header field name.") }
+    if not ft_goodvalue(h, v) { return bx_error(h, at, "SyntaxError", "'" + js_str(h, v) + "' is not a valid HTTP header field value.") }
+    if ft_isforbidden(k, js_str(h, v)) { return UNDEF }
+    let hs = h[o + XR_HEADERS] >> 3
+    let old = ft_get(h, h[hs + 6] >> 3, k)
+    h[hs + 6] = j_ref(ft_set(h, h[hs + 6] >> 3, k, if old == 0 { v } else { js_join(h, js_join(h, old, js_text(h, ", ")), v) }))
+    return UNDEF
+}
+//web field XMLHttpRequest withCredentials=26
+//web set XMLHttpRequest.withCredentials
+fn b_xr_setcreds(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let o = h[at - 5] >> 3
+    if h[o + XR_STATE] > 8 or fx_has(h, o, XB_SENT) { return bx_error(h, at, "InvalidStateError", "The value may only be set if the object's state is UNSENT or OPENED.") }
+    h[o + XR_CREDS] = h[at]
+    return UNDEF
+}
+//web field XMLHttpRequest timeout=25
+//web set XMLHttpRequest.timeout
+fn b_xr_settimeout(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let o = h[at - 5] >> 3
+    if fx_has(h, o, XB_SYNC) and h[o + XR_STATE] == 8 { return bx_error(h, at, "InvalidAccessError", "Timeouts cannot be set for synchronous requests made from a document.") }
+    h[o + XR_TIMEOUT] = h[at]
+    if fx_has(h, o, XB_SENT) { fx_timer(h, w, o) }
+    return UNDEF
+}
+fn fx_timer(h: [i64], w: World, o: i64) {
+    let ms = j_f64(h[o + XR_TIMEOUT])
+    let l = jl_push(h, jl_new(h, 1), h[o + XR_NO])
+    if ms > 0.0 { let t = bp_timer(h, w, BT_LATE, o * 8 + 1, ms, j_ref(l)) }
+}
+// The time is over (if it still means this load).
+fn fx_late(h: [i64], w: World, o: i64, no: i64) {
+    if no == 0 or h[o + XR_NO] != no or not fx_has(h, o, XB_SENT) { return }
+    fx_stop(h, w, o)
+    fx_failed(h, w, o, h[K_timeout])
+}
+//web field XMLHttpRequest responseType=19
+//web set XMLHttpRequest.responseType
+fn b_xr_settype(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let o = h[at - 5] >> 3
+    if h[o + XR_STATE] >= 24 { return bx_error(h, at, "InvalidStateError", "The response type cannot be set if the object's state is LOADING or DONE.") }
+    if fx_has(h, o, XB_SYNC) and h[o + XR_STATE] == 8 { return bx_error(h, at, "InvalidAccessError", "The response type cannot be changed for synchronous requests made from a document.") }
+    h[o + XR_TYPE] = h[at]
+    return UNDEF
+}
+//web XMLHttpRequest.overrideMimeType
+fn b_xr_mime(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let o = h[at - 5] >> 3
+    if h[o + XR_STATE] >= 24 { return bx_error(h, at, "InvalidStateError", "MimeType cannot be overridden when the state is LOADING or DONE.") }
+    let m = ft_mime(h, js_str(h, h[at]))
+    h[o + XR_MIME] = if js_len(h, m) == 0 { js_text(h, "application/octet-stream") } else { m }
+    return UNDEF
+}
+//web XMLHttpRequest.send
+fn b_xr_send(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let o = h[at - 5] >> 3
+    if h[o + XR_STATE] != 8 or fx_has(h, o, XB_SENT) { return bx_error(h, at, "InvalidStateError", "The object's state must be OPENED.") }
+    let r = bx_new(h, IF_Request, BY_WORDS)
+    j_hold(h, r * 8 + 1)
+    h[r + 6] = h[o + XR_METHOD]
+    h[r + 7] = h[o + XR_URL]
+    h[r + 8] = h[o + XR_HEADERS]
+    h[r + 9] = js_text(h, "cors")
+    h[r + 10] = js_text(h, if h[o + XR_CREDS] == TRUE { "include" } else { "same-origin" })
+    h[r + 11] = js_text(h, "default")
+    h[r + 12] = js_text(h, "follow")
+    h[r + 13] = js_text(h, "client")
+    h[r + 14] = h[H_BASE]
+    h[r + 15] = h[H_BASE]
+    h[r + BY_SIZE] = -8
+    let m = js_str(h, h[o + XR_METHOD])
+    let mut size = 0
+    if h[at] != NULL and h[at] != UNDEF and m != "GET" and m != "HEAD" {
+        let v = h[at]
+        let mut t = 0
+        if bx_is(h, v, IF_Document, IT_Document) {
+            let d = v >> 3
+            let markup = ft_document(h, w, d)
+            t = ft_body(h, w, at, r, markup)
+            t = js_text(h, if h[d + DN_KIND] == 0 { "text/html;charset=UTF-8" } else { "application/xml;charset=UTF-8" })
+        } else { t = ft_body(h, w, at, r, v) }
+        size = h[r + BY_SIZE] >> 3
+        let hs = h[o + XR_HEADERS] >> 3
+        let had = ft_get(h, h[hs + 6] >> 3, "content-type")
+        if had == 0 and t != 0 { h[hs + 6] = j_ref(ft_put(h, h[hs + 6] >> 3, "content-type", t)) }
+        elif had != 0 and (j_isstr(v) or bx_is(h, v, IF_Document, IT_Document)) {
+            // the text goes out as UTF-8 whatever the script wrote there
+            let s = js_str(h, had)
+            let c = by_param(s, "charset")
+            if c != "" and to_lower(c) != "utf-8" { h[hs + 6] = j_ref(ft_set(h, h[hs + 6] >> 3, "content-type", js_text(h, ft_withcharset(h, s)))) }
+        }
+    }
+    h[o + XR_SENT] = size * 8
+    let up = h[o + XR_UPLOAD] >> 3
+    let heard = h[up + 13] != 0
+    fx_bits(h, o, XB_SENT | (if h[r + BY_SIZE] < 0 { XB_UPDONE } else { 0 }) | (if heard { XB_UPTOLD } else { 0 }), XB_ERROR)
+    h[o + XR_NO] = ft_send(h, w, r, o * 8 + 1, 2048 | (if heard { 4096 } else { 0 })) * 8
+    let no = h[o + XR_NO]
+    if fx_has(h, o, XB_SYNC) {
+        if ft_islocal(js_str(h, h[r + 7])) { ft_local(h, w, no >> 3, r) } else { bl_sync(h, w, no >> 3) }
+        if fx_has(h, o, XB_ERROR) { return bx_error(h, at, "NetworkError", "Failed to load '" + js_str(h, h[o + XR_URL]) + "'.") }
+        return UNDEF
+    }
+    by_progress(h, w, o, h[K_loadstart], 0, 0)
+    if not fx_has(h, o, XB_UPDONE) and heard { by_progress(h, w, up, h[K_loadstart], 0, size) }
+    if h[o + XR_NO] != no or h[o + XR_STATE] != 8 { return UNDEF }
+    fx_timer(h, w, o)
+    return UNDEF
+}
+fn ft_withcharset(h: [i64], s: str) -> str {
+    let p = split(s, ";")
+    let mut i = 1
+    while i < len(p) { if starts_with(to_lower(trim(p[i])), "charset=") { p[i] = "charset=UTF-8" }  i = i + 1 }
+    return join(p, ";")
+}
+fn ft_document(h: [i64], w: World, d: i64) -> i64 { return bz_markup(h, w, d) }
+fn fx_uploaded(h: [i64], w: World, o: i64) {
+    if fx_has(h, o, XB_UPDONE) { return }
+    fx_bits(h, o, XB_UPDONE, 0)
+    if not fx_has(h, o, XB_UPTOLD) { return }
+    let up = h[o + XR_UPLOAD] >> 3
+    let n = h[o + XR_SENT] >> 3
+    by_progress(h, w, up, h[K_progress], n, n)
+    by_progress(h, w, up, h[K_load], n, n)
+    by_progress(h, w, up, h[K_loadend], n, n)
+}
+fn fx_head(h: [i64], w: World, o: i64, r: i64) {
+    h[o + XR_ANSWER] = r * 8 + 1
+    if h[r + BY_SIZE] < 0 { h[r + BY_SIZE] = 0  h[r + BY_MORE] = 8 }
+    let c = ft_get(h, h[(h[r + 8] >> 3) + 6] >> 3, "content-length")
+    let k = if c == 0 { -1 } else { be_int(js_str(h, c)) }
+    h[o + XR_ALL] = (if ft_get(h, h[(h[r + 8] >> 3) + 6] >> 3, "content-encoding") != 0 { -1 } else { k }) * 8
+    if fx_has(h, o, XB_SYNC) { h[o + XR_STATE] = 16  return }
+    let no = h[o + XR_NO]
+    fx_uploaded(h, w, o)
+    if h[o + XR_NO] != no { return }
+    h[o + XR_STATE] = 16
+    be_fire(h, w, o, h[K_readystatechange], false, false)
+}
+fn fx_data(h: [i64], w: World, o: i64, n: i64, state: i64) {
+    h[o + XR_HAVE] = h[o + XR_HAVE] + n * 8
+    let no = h[o + XR_NO]
+    if state == 2 { h[o + XR_NO] = 0  fx_failed(h, w, o, h[K_error])  return }
+    let sync = fx_has(h, o, XB_SYNC)
+    let have = h[o + XR_HAVE] >> 3
+    let all = h[o + XR_ALL] >> 3
+    if n > 0 and not sync {
+        let now = raw_ms()
+        if state == 1 or now - (h[o + XR_LAST] >> 3) >= 50 {
+            h[o + XR_LAST] = now * 8
+            h[o + XR_STATE] = 24
+            be_fire(h, w, o, h[K_readystatechange], false, false)
+            if h[o + XR_NO] != no { return }
+            by_progress(h, w, o, h[K_progress], have, all)
+            if h[o + XR_NO] != no { return }
+        }
+    }
+    if state == 0 { return }
+    h[o + XR_NO] = 0
+    h[o + XR_STATE] = 32
+    fx_bits(h, o, 0, XB_SENT)
+    let r = h[o + XR_ANSWER]
+    be_fire(h, w, o, h[K_readystatechange], false, false)
+    if h[o + XR_ANSWER] != r { return }
+    by_progress(h, w, o, h[K_load], have, all)
+    if h[o + XR_ANSWER] != r { return }
+    by_progress(h, w, o, h[K_loadend], have, all)
+}
+// It ended without an answer: kind_ is error, timeout or abort.
+fn fx_failed(h: [i64], w: World, o: i64, kind_: i64) {
+    h[o + XR_NO] = 0
+    h[o + XR_STATE] = 32
+    h[o + XR_ANSWER] = 0
+    h[o + XR_MADE] = 0
+    h[o + XR_HAVE] = 0
+    let was = h[o + XR_BITS] >> 3
+    fx_bits(h, o, XB_ERROR | XB_UPDONE, XB_SENT)
+    if (was & XB_SYNC) != 0 { return }
+    be_fire(h, w, o, h[K_readystatechange], false, false)
+    if h[o + XR_STATE] != 32 { return }
+    if (was & (XB_UPDONE | XB_UPTOLD)) == XB_UPTOLD {
+        let up = h[o + XR_UPLOAD] >> 3
+        by_progress(h, w, up, kind_, 0, 0)
+        by_progress(h, w, up, h[K_loadend], 0, 0)
+    }
+    if h[o + XR_STATE] != 32 { return }
+    by_progress(h, w, o, kind_, 0, 0)
+    if h[o + XR_STATE] != 32 { return }
+    by_progress(h, w, o, h[K_loadend], 0, 0)
+}
+//web XMLHttpRequest.abort
+fn b_xr_abort(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let o = h[at - 5] >> 3
+    let sent = fx_has(h, o, XB_SENT)
+    let st = h[o + XR_STATE] >> 3
+    fx_stop(h, w, o)
+    if (st == 1 and sent) or st == 2 or st == 3 { fx_failed(h, w, o, h[K_abort]) }
+    if h[o + XR_STATE] == 32 { h[o + XR_STATE] = 0  h[o + XR_ANSWER] = 0  h[o + XR_MADE] = 0  h[o + XR_HAVE] = 0 }
+    return UNDEF
+}
+//web get XMLHttpRequest.responseURL #0
+//web get XMLHttpRequest.status #1
+//web get XMLHttpRequest.statusText #2
+fn b_xr_get(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let k = bx_k(h, at)
+    let r = h[(h[at - 5] >> 3) + XR_ANSWER] >> 3
+    if r == 0 { return if k == 1 { JZERO } else { h[H_BASE] } }
+    return h[r + (match k { 0 => 7, 1 => 9, _ => 10 })]
+}
+//web XMLHttpRequest.getResponseHeader
+fn b_xr_gethead(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let r = h[(h[at - 5] >> 3) + XR_ANSWER] >> 3
+    if r == 0 { return NULL }
+    let k = to_lower(js_str(h, h[at]))
+    if k == "set-cookie" or k == "set-cookie2" { return NULL }
+    let v = ft_get(h, h[(h[r + 8] >> 3) + 6] >> 3, k)
+    return if v == 0 { NULL } else { v }
+}
+//web XMLHttpRequest.getAllResponseHeaders
+fn b_xr_allheads(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let r = h[(h[at - 5] >> 3) + XR_ANSWER] >> 3
+    if r == 0 { return h[H_BASE] }
+    let l = h[(h[r + 8] >> 3) + 6] >> 3
+    let c = jl_len(h, l)
+    let names: [str] = []
+    let mut i = 0
+    while i < c {
+        let s = js_str(h, h[l + 2 + i])
+        i = i + 2
+        if s == "set-cookie" or s == "set-cookie2" { continue }
+        let mut k = len(names)
+        while k > 0 { if names[k - 1] <= s { break }  k = k - 1 }
+        if k > 0 { if names[k - 1] == s { continue } }
+        push(names, s)
+        let mut j = len(names) - 1
+        while j > k { names[j] = names[j - 1]  j = j - 1 }
+        names[k] = s
+    }
+    let out: [str] = []
+    for s in names { push(out, s + ": " + js_str(h, ft_get(h, l, s)) + "\r\n") }
+    return js_text(h, join(out, ""))
+}
+// The type of the answer: what the script said, else what the server said.
+fn fx_mime(h: [i64], o: i64) -> str {
+    if h[o + XR_MIME] != 0 { return js_str(h, h[o + XR_MIME]) }
+    let t = js_str(h, ft_mime(h, ft_type(h, h[o + XR_ANSWER] >> 3)))
+    return if t == "" { "text/xml" } else { t }
+}
+fn fx_charset(h: [i64], o: i64) -> str {
+    if h[o + XR_MIME] != 0 { let c = by_param(js_str(h, h[o + XR_MIME]), "charset")  if c != "" { return c } }
+    return by_param(ft_type(h, h[o + XR_ANSWER] >> 3), "charset")
+}
+// The bytes that are here so far
+fn fx_bytes(h: [i64], o: i64) -> [i64] {
+    let r = h[o + XR_ANSWER] >> 3
+    let u: [i64] = []
+    let l = h[r + BY_PARTS] >> 3
+    if l != 0 {
+        let n = jl_len(h, l)
+        let mut i = 0
+        while i < n {
+            let p = by_list(h, (h[l + 2 + i] >> 3) + 2, 0, h[l + 3 + i] >> 3)
+            if n == 2 { return p }
+            for b in p { push(u, b) }
+            i = i + 2
+        }
+        return u
+    }
+    if h[r + BY_DATA] != 0 { return by_list(h, (h[r + BY_DATA] >> 3) + 2, h[r + BY_FROM] >> 3, h[r + BY_SIZE] >> 3) }
+    return u
+}
+fn fx_text(h: [i64], w: World, o: i64) -> i64 {
+    if h[o + XR_ANSWER] == 0 or h[o + XR_STATE] < 24 { return h[H_BASE] }
+    if h[o + XR_MADE] != 0 and h[o + XR_MADEAT] == h[o + XR_HAVE] { return h[o + XR_MADE] }
+    let t = to_lower(split(fx_mime(h, o), ";")[0])
+    let xml = js_len(h, h[o + XR_TYPE]) == 0 and (ends_with(t, "+xml") or t == "text/xml" or t == "application/xml")
+    let b = fx_bytes(h, o)
+    let v = bl_decode(h, w, b, fx_charset(h, o), if xml { bz_xmlcharset(b) } else { "" })
+    h[o + XR_MADE] = v
+    h[o + XR_MADEAT] = h[o + XR_HAVE]
+    return v
+}
+//web get XMLHttpRequest.responseText
+fn b_xr_text(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let o = h[at - 5] >> 3
+    let t = js_str(h, h[o + XR_TYPE])
+    if t != "" and t != "text" { return bx_error(h, at, "InvalidStateError", "The value is only accessible if the object's 'responseType' is '' or 'text' (was '" + t + "').") }
+    return fx_text(h, w, o)
+}
+fn fx_document(h: [i64], w: World, o: i64) -> i64 {
+    if h[o + XR_MADE] != 0 { return h[o + XR_MADE] }
+    let full = fx_mime(h, o)
+    let t = to_lower(split(full, ";")[0])
+    let ishtml = t == "text/html"
+    if not ishtml and t != "text/xml" and t != "application/xml" and not ends_with(t, "+xml") { return NULL }
+    if ishtml and js_len(h, h[o + XR_TYPE]) == 0 { return NULL }
+    let b = fx_bytes(h, o)
+    if len(b) == 0 { return NULL }
+    let s = bl_decode(h, w, b, fx_charset(h, o), if ishtml { "" } else { bz_xmlcharset(b) })
+    let d = bz_parse(h, w, s, t, js_str(h, h[(h[o + XR_ANSWER] >> 3) + 7]))
+    // damaged XML gives nothing
+    let root = bn_docroot(h, d)
+    let bad = root == 0 or (not ishtml and bz_isbroken(h, root))
+    h[o + XR_MADE] = if bad { NULL } else { d * 8 + 1 }
+    return h[o + XR_MADE]
+}
+//web get XMLHttpRequest.responseXML
+fn b_xr_xml(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let o = h[at - 5] >> 3
+    let t = js_str(h, h[o + XR_TYPE])
+    if t != "" and t != "document" { return bx_error(h, at, "InvalidStateError", "The value is only accessible if the object's 'responseType' is '' or 'document' (was '" + t + "').") }
+    if h[o + XR_STATE] != 32 or h[o + XR_ANSWER] == 0 { return NULL }
+    if t == "document" { return fx_document(h, w, o) }
+    // the text has its own place
+    if h[o + XR_XMLDOC] == 0 {
+        let text = h[o + XR_MADE]
+        h[o + XR_MADE] = 0
+        h[o + XR_XMLDOC] = fx_document(h, w, o)
+        h[o + XR_MADE] = text
+    }
+    return h[o + XR_XMLDOC]
+}
+//web get XMLHttpRequest.response
+fn b_xr_response(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let o = h[at - 5] >> 3
+    let t = js_str(h, h[o + XR_TYPE])
+    if t == "" or t == "text" { return fx_text(h, w, o) }
+    if h[o + XR_STATE] != 32 or h[o + XR_ANSWER] == 0 { return NULL }
+    if t == "document" { return fx_document(h, w, o) }
+    if h[o + XR_MADE] != 0 { return h[o + XR_MADE] }
+    let r = h[o + XR_ANSWER] >> 3
+    ft_join(h, r)
+    if h[r + BY_DATA] == 0 { ft_bodyis(h, r, jt_block(h, 0, 0), 0, 0) }
+    let d = (h[r + BY_DATA] >> 3) + 2
+    let a = h[r + BY_FROM] >> 3
+    let c = h[r + BY_SIZE] >> 3
+    let v = match t {
+        "arraybuffer" => by_buffer(h, d, a, c),
+        "blob" => by_blob(h, d, a, c, js_text(h, fx_mime(h, o))) * 8 + 1,
+        _ => fx_json(h, w, by_text(h, w, d, a, c, true)),
+    }
+    h[o + XR_MADE] = v
+    return v
+}
+fn fx_json(h: [i64], w: World, s: i64) -> i64 {
+    let rec: [i64] = []
+    try { return jj_parse(h, w, s, rec) } catch e { if e != "js" { throw e }  h[H_EXC] = 0 }
+    return NULL
+}

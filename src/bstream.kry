@@ -1,0 +1,1523 @@
+// The web platform for scripts, part 17: streams, as in the Streams standard. Streams of bytes are
+// ordinary streams here: "byob" readers are not there. The bodies of fetch() come through bs_ofbody,
+// bs_feed, bs_end and bs_error; bs_drain reads a stream to its end.
+use js
+use jsk
+use jval
+use jprop
+use jrun
+use jgen
+use jnum
+use jworld
+use jbase
+use bbytes
+use bevent
+use bfetch
+use bload
+use btab
+use bweb
+use encode
+use jhost
+use jtyped
+use pack
+
+//web show ReadableStream ReadableStreamDefaultReader ReadableStreamDefaultController WritableStream WritableStreamDefaultWriter WritableStreamDefaultController
+//web show TransformStream TransformStreamDefaultController ByteLengthQueuingStrategy CountQueuingStrategy TextDecoderStream TextEncoderStream CompressionStream DecompressionStream
+
+// Readable stream: 6 state * 8, 7 its reader, 8 what broke it, 9 TRUE when somebody used it, 10 controller
+let RS_STATE = 6        // 0 readable, 1 closed, 2 broken
+let RS_READER = 7
+let RS_WHY = 8
+let RS_USED = 9
+let RS_CTRL = 10
+// Its controller
+let RC_STREAM = 6
+let RC_QUEUE = 7        // list block: piece, size, ...
+let RC_HEAD = 8         // number * 8: words of the queue that are done
+let RC_TOTAL = 9        // sum of the sizes, a script number
+let RC_BITS = 10        // number * 8: 1 started 2 close was asked for 4 pull again 8 pulling 16 pieces must be bytes
+let RC_HIGH = 11
+let RC_SIZE = 12        // function or UNDEF
+let RC_KIND = 13        // number * 8: where it comes from, SK_...
+let RC_PULL = 14        // function or UNDEF; for own kinds what they need
+let RC_CANCEL = 15
+let RC_SOURCE = 16
+let SK_SCRIPT = 0
+let SK_FED = 1          // a body: bs_feed gives it more
+let SK_TRANSFORM = 2    // RC_PULL is the TransformStream
+let SK_TEE = 3          // RC_PULL is the list block of the pair, RC_CANCEL which of the two * 8
+let SK_FROM = 4         // RC_PULL is an iterator, RC_CANCEL its next function
+// Reader: 6 stream or 0, 7 promise closed, 8 list block of those who wait: kind * 8, whom
+let RQ_PROMISE = 0
+let RQ_PIPE = 1
+let RQ_TEE = 2
+let RQ_DRAIN = 3
+let RQ_ITER = 4
+
+// Steps after a promise: a job JOB_STREAM with one of these
+let JOB_STREAM = 12
+let ST_STARTED = 1      // of a readable controller
+let ST_PULLED = 2
+let ST_NOTHING = 3      // promise a is settled with nothing, or with the reason
+let ST_WSTARTED = 4     // of a writable controller
+let ST_WROTE = 5
+let ST_CLOSED = 6
+let ST_ABORTED = 7
+let ST_PIPE = 8         // the pipe looks again
+let ST_PIPEEND = 9      // what was to be done at the end of a pipe is done
+let ST_TSTARTED = 10    // start() of a transformer
+let ST_TWRITE = 11      // the other side takes more now: transform the piece
+let ST_TDONE = 12       // transform() is over
+let ST_TFLUSHED = 13
+let ST_TCANCELED = 14
+let ST_TABORTED = 15
+let ST_FROM = 16        // an iterator answered
+let ST_FROMVALUE = 17
+let ST_FROMEND = 18
+let ST_TEEEND = 19
+let ST_NEXT = 20        // the step before of an async iterator is over
+let ST_PIPEWAIT = 21
+
+fn bs_isstream(h: [i64], v: i64) -> bool { return bx_is(h, v, IF_ReadableStream, IT_ReadableStream) }
+fn bs_islocked(h: [i64], v: i64) -> bool { return h[(v >> 3) + RS_READER] != 0 }
+fn bs_isused(h: [i64], v: i64) -> bool { return h[(v >> 3) + RS_USED] != 0 }
+// What was thrown, for good. Errors that end the page go on.
+fn st_caught(h: [i64], e: str) -> i64 {
+    if e != "js" { jr_convert(h, e)  if h[H_STOPPED] != 0 { throw "stop" } }
+    let x = h[H_EXC]
+    h[H_EXC] = 0
+    return x
+}
+fn st_kept(h: [i64]) -> i64 { let p = jq_new(h)  jq_fulfill(h, p, UNDEF)  return p }
+fn st_refused(h: [i64], w: World, why: i64) -> i64 { let p = jq_new(h)  jq_reject(h, w, p, why)  return p }
+fn st_quiet(h: [i64], p: i64) { if (h[p + PX_STATE] >> 3) == 2 and h[p + PX_SEEN] == 0 { jh_caught(h, p) }  h[p + PX_SEEN] = 8 }
+fn st_after(h: [i64], p: i64, step: i64, a: i64) { jq_wait(h, p, JOB_STREAM, a, step * 8, 0) }
+fn st_error(h: [i64], msg: str) -> i64 { return jr_error(h, jr_errproto(h, 1), js_text(h, msg)) }
+// Calls a function of a source or sink and makes a promise of what it gives.
+fn st_call(h: [i64], w: World, f: i64, this: i64, a: i64, b: i64, n: i64) -> i64 {
+    if f == UNDEF or f == 0 { return st_kept(h) }
+    let sp = h[H_SP]
+    j_hold(h, f)
+    j_hold(h, this)
+    j_hold(h, a)
+    j_hold(h, b)
+    let mut p = 0
+    try {
+        let v = if n == 0 { jc_call0(h, w, f, this) } elif n == 1 { jc_call1(h, w, f, this, a) } else { jc_call2(h, w, f, this, a, b) }
+        j_hold(h, v)
+        p = jq_from(h, w, v)
+    } catch e { let x = st_caught(h, e)  p = st_refused(h, w, x) }
+    h[H_SP] = sp
+    return p
+}
+fn st_method(h: [i64], w: World, at: i64, o: i64, key: i64) -> i64 {
+    if o == UNDEF { return UNDEF }
+    let f = jp_get(h, w, o, key, o)
+    if f != UNDEF and not jr_callable(h, f) { return bx_type(h, at, "member " + js_str(h, key) + " is not a function.") }
+    j_hold(h, f)
+    return f
+}
+// highWaterMark and size of a strategy
+fn st_high(h: [i64], w: World, q: i64, other: f64) -> i64 {
+    let v = bd_get(h, w, q, h[K_highWaterMark])
+    if v == UNDEF { return j_num(other) }
+    let x = jr_num(h, w, v)
+    if not (j_f64(x) >= 0.0) { return jr_range(h, "Failed to construct a stream: the highWaterMark is not a number that can be used.") }
+    return x
+}
+
+// --- queues ------------------------------------------------------------------------
+
+fn st_put(h: [i64], c: i64, v: i64, size: i64) {
+    let l = if h[c + RC_QUEUE] == 0 { jl_new(h, 8) } else { h[c + RC_QUEUE] >> 3 }
+    h[c + RC_QUEUE] = j_ref(jl_push(h, jl_push(h, l, v), size))
+    h[c + RC_TOTAL] = j_num(j_f64(h[c + RC_TOTAL]) + j_f64(size))
+}
+fn st_empty(h: [i64], c: i64) -> bool { return h[c + RC_QUEUE] == 0 }
+fn st_front(h: [i64], c: i64) -> i64 { return h[(h[c + RC_QUEUE] >> 3) + 2 + (h[c + RC_HEAD] >> 3)] }
+fn st_take(h: [i64], c: i64) -> i64 {
+    let l = h[c + RC_QUEUE] >> 3
+    let at = h[c + RC_HEAD] >> 3
+    let v = h[l + 2 + at]
+    let left = j_f64(h[c + RC_TOTAL]) - j_f64(h[l + 3 + at])
+    h[l + 2 + at] = 0
+    h[l + 3 + at] = 0
+    if at + 2 >= jl_len(h, l) { h[c + RC_QUEUE] = 0  h[c + RC_HEAD] = 0 } else {
+        h[c + RC_HEAD] = (at + 2) * 8
+        if at > 200 and at * 2 > jl_len(h, l) { bl_cut(h, l, 0, at + 2)  h[c + RC_HEAD] = 0 }
+    }
+    h[c + RC_TOTAL] = j_num(if left < 0.0 { 0.0 } else { left })
+    return v
+}
+fn st_clear(h: [i64], c: i64) { h[c + RC_QUEUE] = 0  h[c + RC_HEAD] = 0  h[c + RC_TOTAL] = JZERO }
+// The size of a piece: 1, or what the strategy says. Throws when that is no size.
+fn st_size(h: [i64], w: World, f: i64, v: i64) -> i64 {
+    if f == UNDEF or f == 0 { return j_int(1) }
+    let r = jr_num(h, w, jc_call1(h, w, f, UNDEF, v))
+    let x = j_f64(r)
+    if not (x >= 0.0) or not jn_finite(x) { return jr_range(h, "The return value of a queuing strategy's size function must be a finite, non-NaN, non-negative number") }
+    return r
+}
+
+// --- readable: inside ----------------------------------------------------------------
+
+fn rs_make(h: [i64], kind: i64, high: i64, size: i64) -> i64 {
+    let s = bx_new(h, IF_ReadableStream, 11)
+    rs_control(h, s, kind, high, size)
+    return s
+}
+fn rs_control(h: [i64], s: i64, kind: i64, high: i64, size: i64) -> i64 {
+    let c = bx_new(h, IF_ReadableStreamDefaultController, 17)
+    h[s + RS_CTRL] = c * 8 + 1
+    h[c + RC_STREAM] = s * 8 + 1
+    h[c + RC_TOTAL] = JZERO
+    h[c + RC_HIGH] = high
+    h[c + RC_SIZE] = size
+    h[c + RC_KIND] = kind * 8
+    h[c + RC_PULL] = UNDEF
+    h[c + RC_CANCEL] = UNDEF
+    h[c + RC_SOURCE] = UNDEF
+    return c
+}
+fn rc_bit(h: [i64], c: i64, b: i64) -> bool { return ((h[c + RC_BITS] >> 3) & b) != 0 }
+fn rc_set(h: [i64], c: i64, b: i64) { h[c + RC_BITS] = h[c + RC_BITS] | (b * 8) }
+fn rc_unset(h: [i64], c: i64, b: i64) { h[c + RC_BITS] = h[c + RC_BITS] & ~(b * 8) }
+fn rc_stream(h: [i64], c: i64) -> i64 { return h[c + RC_STREAM] >> 3 }
+fn rs_ctrl(h: [i64], s: i64) -> i64 { return h[s + RS_CTRL] >> 3 }
+fn rs_waiting(h: [i64], s: i64) -> bool {
+    if h[s + RS_READER] == 0 { return false }
+    return h[(h[s + RS_READER] >> 3) + 8] != 0
+}
+fn rc_open(h: [i64], c: i64) -> bool { return h[rc_stream(h, c) + RS_STATE] == 0 and not rc_bit(h, c, 2) }
+fn rc_wants(h: [i64], c: i64) -> f64 { return j_f64(h[c + RC_HIGH]) - j_f64(h[c + RC_TOTAL]) }
+fn rc_pull(h: [i64], w: World, c: i64) {
+    if not rc_open(h, c) or not rc_bit(h, c, 1) { return }
+    if not rs_waiting(h, rc_stream(h, c)) and not (rc_wants(h, c) > 0.0) { return }
+    if rc_bit(h, c, 8) { rc_set(h, c, 4)  return }
+    rc_set(h, c, 8)
+    let sp = h[H_SP]
+    j_hold(h, c * 8 + 1)
+    let p = match h[c + RC_KIND] >> 3 {
+        0 => st_call(h, w, h[c + RC_PULL], h[c + RC_SOURCE], c * 8 + 1, 0, 1),
+        2 => { tf_pressure(h, w, h[c + RC_PULL] >> 3, false)  h[(h[c + RC_PULL] >> 3) + TF_CHANGE] >> 3 }
+        3 => { te_pull(h, w, h[c + RC_PULL] >> 3)  st_kept(h) }
+        4 => rf_pull(h, w, c),
+        _ => st_kept(h),
+    }
+    st_after(h, p, ST_PULLED, c * 8 + 1)
+    h[H_SP] = sp
+}
+fn rc_forget(h: [i64], c: i64) { h[c + RC_PULL] = UNDEF  h[c + RC_CANCEL] = UNDEF  h[c + RC_SIZE] = UNDEF  h[c + RC_KIND] = SK_FED * 8 }
+fn rc_close(h: [i64], w: World, c: i64) {
+    if not rc_open(h, c) { return }
+    rc_set(h, c, 2)
+    if st_empty(h, c) { let s = rc_stream(h, c)  rc_forget(h, c)  rs_close(h, w, s) }
+}
+fn rc_enqueue(h: [i64], w: World, c: i64, v: i64) {
+    if not rc_open(h, c) { return }
+    let s = rc_stream(h, c)
+    if rs_waiting(h, s) { rs_answer(h, w, s, v, false) } else {
+        let sp = h[H_SP]
+        j_hold(h, c * 8 + 1)
+        j_hold(h, v)
+        try { let n = st_size(h, w, h[c + RC_SIZE], v)  st_put(h, c, v, n) } catch e {
+            let x = st_caught(h, e)
+            j_hold(h, x)
+            rc_error(h, w, c, x)
+            h[H_EXC] = x
+            throw "js"
+        }
+        h[H_SP] = sp
+    }
+    rc_pull(h, w, c)
+}
+fn rc_error(h: [i64], w: World, c: i64, why: i64) {
+    let s = rc_stream(h, c)
+    if h[s + RS_STATE] != 0 { return }
+    st_clear(h, c)
+    rc_forget(h, c)
+    rs_broke(h, w, s, why)
+}
+// The first who waits gets a piece, or the news that there are none.
+fn rs_answer(h: [i64], w: World, s: i64, v: i64, done: bool) {
+    let r = h[s + RS_READER] >> 3
+    let l = h[r + 8] >> 3
+    let kind = h[l + 2] >> 3
+    let whom = h[l + 3]
+    if jl_len(h, l) == 2 { h[r + 8] = 0 } else { bl_cut(h, l, 0, 2) }
+    rq_step(h, w, kind, whom, v, if done { 1 } else { 0 })
+}
+// how: 0 a piece, 1 the end, 2 it broke with v
+fn rq_step(h: [i64], w: World, kind: i64, whom: i64, v: i64, how: i64) {
+    let o = whom >> 3
+    match kind {
+        1 => { pp_got(h, w, o, v, how) }
+        2 => { te_got(h, w, o, v, how) }
+        3 => { dr_got(h, w, o, v, how) }
+        4 => { ri_got(h, w, o, v, how) }
+        _ => { if how == 2 { jq_reject(h, w, o, v) } else { jq_fulfill(h, o, ji_result(h, if how == 1 { UNDEF } else { v }, how == 1)) } }
+    }
+}
+fn rs_close(h: [i64], w: World, s: i64) {
+    h[s + RS_STATE] = 8
+    let r = h[s + RS_READER] >> 3
+    if r == 0 { return }
+    jq_fulfill(h, h[r + 7] >> 3, UNDEF)
+    while h[r + 8] != 0 { rs_answer(h, w, s, UNDEF, true) }
+}
+fn rs_broke(h: [i64], w: World, s: i64, why: i64) {
+    h[s + RS_STATE] = 16
+    h[s + RS_WHY] = why
+    let r = h[s + RS_READER] >> 3
+    if r == 0 { return }
+    h[(h[r + 7] >> 3) + PX_SEEN] = 8
+    jq_reject(h, w, h[r + 7] >> 3, why)
+    rr_refuse(h, w, r, why)
+}
+fn rr_refuse(h: [i64], w: World, r: i64, why: i64) {
+    let l = h[r + 8] >> 3
+    if l == 0 { return }
+    h[r + 8] = 0
+    j_hold(h, j_ref(l))
+    let n = jl_len(h, l)
+    let mut i = 0
+    while i < n { rq_step(h, w, h[l + 2 + i] >> 3, h[l + 3 + i], why, 2)  i = i + 2 }
+}
+// A promise of its cancelling.
+fn rs_cancel(h: [i64], w: World, s: i64, why: i64) -> i64 {
+    h[s + RS_USED] = TRUE
+    if h[s + RS_STATE] == 8 { return st_kept(h) }
+    if h[s + RS_STATE] == 16 { return st_refused(h, w, h[s + RS_WHY]) }
+    let c = rs_ctrl(h, s)
+    rs_close(h, w, s)
+    st_clear(h, c)
+    let sp = h[H_SP]
+    j_hold(h, c * 8 + 1)
+    let kind = h[c + RC_KIND] >> 3
+    let q = match kind {
+        0 => st_call(h, w, h[c + RC_CANCEL], h[c + RC_SOURCE], why, 0, 1),
+        1 => { bs_stopped(h, w, c)  st_kept(h) }
+        2 => tf_canceled(h, w, h[c + RC_PULL] >> 3, why),
+        3 => te_cancel(h, w, h[c + RC_PULL] >> 3, h[c + RC_CANCEL] >> 3, why),
+        4 => rf_cancel(h, w, c, why),
+        _ => st_kept(h),
+    }
+    rc_forget(h, c)
+    let p = jq_new(h)
+    st_after(h, q, ST_NOTHING, p * 8 + 1)
+    h[H_SP] = sp
+    return p
+}
+fn rs_reader(h: [i64], w: World, s: i64) -> i64 {
+    let r = bx_new(h, IF_ReadableStreamDefaultReader, 9)
+    rr_lock(h, w, r, s)
+    return r
+}
+fn rr_lock(h: [i64], w: World, r: i64, s: i64) {
+    h[r + 6] = s * 8 + 1
+    h[s + RS_READER] = r * 8 + 1
+    let p = jq_new(h)
+    h[p + PX_SEEN] = 8
+    h[r + 7] = p * 8 + 1
+    if h[s + RS_STATE] == 8 { jq_fulfill(h, p, UNDEF) } elif h[s + RS_STATE] == 16 { jq_reject(h, w, p, h[s + RS_WHY]) }
+}
+fn rr_read(h: [i64], w: World, r: i64, kind: i64, whom: i64) {
+    let s = h[r + 6] >> 3
+    h[s + RS_USED] = TRUE
+    if h[s + RS_STATE] == 8 { rq_step(h, w, kind, whom, UNDEF, 1)  return }
+    if h[s + RS_STATE] == 16 { rq_step(h, w, kind, whom, h[s + RS_WHY], 2)  return }
+    let c = rs_ctrl(h, s)
+    if not st_empty(h, c) {
+        let v = st_take(h, c)
+        let sp = h[H_SP]
+        j_hold(h, v)
+        if rc_bit(h, c, 2) and st_empty(h, c) { rc_forget(h, c)  rs_close(h, w, s) } else { rc_pull(h, w, c) }
+        rq_step(h, w, kind, whom, v, 0)
+        h[H_SP] = sp
+        return
+    }
+    let l = if h[r + 8] == 0 { jl_new(h, 4) } else { h[r + 8] >> 3 }
+    h[r + 8] = j_ref(jl_push(h, jl_push(h, l, kind * 8), whom))
+    rc_pull(h, w, c)
+}
+fn rr_release(h: [i64], w: World, r: i64) {
+    let s = h[r + 6] >> 3
+    if s == 0 { return }
+    let why = st_error(h, "Releasing Default reader")
+    let p = h[r + 7] >> 3
+    if h[p + PX_STATE] == 0 { h[p + PX_SEEN] = 8  jq_reject(h, w, p, why) } else {
+        let q = jq_new(h)
+        h[q + PX_SEEN] = 8
+        jq_reject(h, w, q, why)
+        h[r + 7] = q * 8 + 1
+    }
+    h[s + RS_READER] = 0
+    h[r + 6] = 0
+    rr_refuse(h, w, r, why)
+}
+
+// --- readable: what scripts see ----------------------------------------------------------
+
+//web new ReadableStream
+fn b_newReadable(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let o = h[at]
+    let q = h[at + 1]
+    let s = bx_made(h, w, at, IF_ReadableStream, 11)
+    j_hold(h, s * 8 + 1)
+    let auto = bd_get(h, w, o, h[K_autoAllocateChunkSize])
+    let cancel = st_method(h, w, at, o, h[K_cancel])
+    let pull = st_method(h, w, at, o, h[K_pull])
+    let start = st_method(h, w, at, o, h[K_start])
+    let t = bd_get(h, w, o, h[K_type])
+    let bytes = if t == UNDEF { false } else { js_str(h, jr_str(h, w, t)) == "bytes" }
+    if t != UNDEF and not bytes { return bx_type(h, at, "The provided value '" + js_str(h, jr_str(h, w, t)) + "' is not a valid enum value of type ReadableStreamType.") }
+    let size = st_method(h, w, at, q, h[K_size])
+    if bytes and size != UNDEF { return jr_range(h, "Failed to construct 'ReadableStream': Cannot specify size for a byte stream") }
+    let high = st_high(h, w, q, if bytes { 0.0 } else { 1.0 })
+    let c = rs_control(h, s, SK_SCRIPT, high, size)
+    if bytes { rc_set(h, c, 16) }
+    h[c + RC_PULL] = pull
+    h[c + RC_CANCEL] = cancel
+    h[c + RC_SOURCE] = o
+    let r = if start == UNDEF { UNDEF } else { jc_call1(h, w, start, o, c * 8 + 1) }
+    j_hold(h, r)
+    st_after(h, jq_from(h, w, r), ST_STARTED, c * 8 + 1)
+    return s * 8 + 1
+}
+//web get ReadableStream.locked
+fn b_rs_locked(h: [i64], w: World, at: i64, n: i64) -> i64 { return j_bool(bs_islocked(h, h[at - 5])) }
+//web ReadableStream.cancel
+fn b_rs_cancel(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    if bs_islocked(h, h[at - 5]) { return bx_type(h, at, "Cannot cancel a locked stream") }
+    return rs_cancel(h, w, h[at - 5] >> 3, h[at]) * 8 + 1
+}
+//web ReadableStream.getReader
+fn b_rs_getReader(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let m = bd_get(h, w, h[at], h[K_mode])
+    if m != UNDEF { let t = js_str(h, jr_str(h, w, m))  return bx_type(h, at, if t == "byob" { "Cannot use a BYOB reader with a non-byte stream" } else { "The provided value '" + t + "' is not a valid enum value of type ReadableStreamReaderMode." }) }
+    if bs_islocked(h, h[at - 5]) { return bx_type(h, at, "ReadableStreamDefaultReader constructor can only accept readable streams that are not yet locked to a reader") }
+    return rs_reader(h, w, h[at - 5] >> 3) * 8 + 1
+}
+//web new ReadableStreamDefaultReader
+fn b_newReader(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    if bs_islocked(h, h[at]) { return bx_type(h, at, "ReadableStreamDefaultReader constructor can only accept readable streams that are not yet locked to a reader") }
+    let r = bx_made(h, w, at, IF_ReadableStreamDefaultReader, 9)
+    rr_lock(h, w, r, h[at] >> 3)
+    return r * 8 + 1
+}
+//web get ReadableStreamDefaultReader.closed
+fn b_rr_closed(h: [i64], w: World, at: i64, n: i64) -> i64 { return h[(h[at - 5] >> 3) + 7] }
+//web ReadableStreamDefaultReader.read
+fn b_rr_read(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let r = h[at - 5] >> 3
+    if h[r + 6] == 0 { return bx_type(h, at, "This readable stream reader has been released and cannot be used to read from its previous owner stream") }
+    let p = jq_new(h)
+    j_hold(h, p * 8 + 1)
+    rr_read(h, w, r, RQ_PROMISE, p * 8 + 1)
+    return p * 8 + 1
+}
+//web ReadableStreamDefaultReader.cancel
+fn b_rr_cancel(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let r = h[at - 5] >> 3
+    if h[r + 6] == 0 { return bx_type(h, at, "This readable stream reader has been released and cannot be used to cancel its previous owner stream") }
+    return rs_cancel(h, w, h[r + 6] >> 3, h[at]) * 8 + 1
+}
+//web ReadableStreamDefaultReader.releaseLock
+fn b_rr_release(h: [i64], w: World, at: i64, n: i64) -> i64 { rr_release(h, w, h[at - 5] >> 3)  return UNDEF }
+//web get ReadableStreamDefaultController.desiredSize
+fn b_rc_desired(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let c = h[at - 5] >> 3
+    let st = h[rc_stream(h, c) + RS_STATE]
+    return if st == 16 { NULL } elif st == 8 { JZERO } else { j_num(rc_wants(h, c)) }
+}
+//web ReadableStreamDefaultController.close
+fn b_rc_close(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let c = h[at - 5] >> 3
+    if not rc_open(h, c) { return bx_type(h, at, "Cannot close a readable stream that has already been requested to be closed") }
+    rc_close(h, w, c)
+    return UNDEF
+}
+//web ReadableStreamDefaultController.enqueue
+fn b_rc_enqueue(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let c = h[at - 5] >> 3
+    if not rc_open(h, c) { return bx_type(h, at, if h[rc_stream(h, c) + RS_STATE] == 0 { "Cannot enqueue a chunk into a readable stream that is closed or has been requested to be closed" } else { "Cannot enqueue a chunk into an errored readable stream" }) }
+    if rc_bit(h, c, 16) {
+        let b = jt_bytes(h, h[at])
+        if len(b) == 0 { return bx_type(h, at, "parameter 1 is not of type 'ArrayBufferView'.") }
+        if b[2] == 0 { return bx_type(h, at, "chunk is empty") }
+        rc_enqueue(h, w, c, by_uint8(h, b[0], b[1], b[2]))
+        return UNDEF
+    }
+    rc_enqueue(h, w, c, h[at])
+    return UNDEF
+}
+//web ReadableStreamDefaultController.error
+fn b_rc_error(h: [i64], w: World, at: i64, n: i64) -> i64 { rc_error(h, w, h[at - 5] >> 3, h[at])  return UNDEF }
+
+// Going through a stream with for await: an object with 6 reader, 7 promise of the last step or 0, 8 TRUE: do not cancel, 9 TRUE when over
+//web ReadableStream.values
+fn b_rs_values(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let keep = bd_bool(h, w, h[at], h[K_preventCancel], false)
+    if bs_islocked(h, h[at - 5]) { return bx_type(h, at, "ReadableStreamDefaultReader constructor can only accept readable streams that are not yet locked to a reader") }
+    if bl_pg(h, PG_STREAMITER) == 0 {
+        let p = jo_new(h, h[P_AsyncIteratorPrototype])
+        jo_add(h, p, h[K_next], jr_native(h, NATIVE_streamnext, h[K_next], 0, false) * 8 + 1, 7)
+        jo_add(h, p, h[K_return], jr_native(h, NATIVE_streamreturn, h[K_return], 1, false) * 8 + 1, 7)
+        jo_add(h, p, h[Y_toStringTag], js_text(h, "ReadableStream AsyncIterator"), A_C)
+        bl_put(h, PG_STREAMITER, p * 8 + 1)
+    }
+    let o = jo_make(h, C_STREAMITER, sh_root(h, bl_pg(h, PG_STREAMITER)), 4, 0)
+    j_hold(h, o * 8 + 1)
+    h[o + 6] = rs_reader(h, w, h[at - 5] >> 3) * 8 + 1
+    h[o + 8] = j_bool(keep)
+    return o * 8 + 1
+}
+let PG_STREAMITER = 57
+let C_STREAMITER = 52
+fn ri_this(h: [i64], v: i64) -> bool { return j_isobj(v) and ((h[(v >> 3) + 1] >> 3) & 255) == C_STREAMITER }
+//js hidden streamnext/0
+fn n_streamnext(h: [i64], w: World, at: i64, n: i64) -> i64 { return ri_step(h, w, h[at - 5], UNDEF, 0) }
+//js hidden streamreturn/1
+fn n_streamreturn(h: [i64], w: World, at: i64, n: i64) -> i64 { return ri_step(h, w, h[at - 5], h[at], 1) }
+// Steps wait for each other: a pending one is a list block promise, kind * 8, value
+fn ri_step(h: [i64], w: World, this: i64, v: i64, kind: i64) -> i64 {
+    if not ri_this(h, this) { return st_refused(h, w, st_error(h, "Illegal invocation")) * 8 + 1 }
+    let o = this >> 3
+    let p = jq_new(h)
+    j_hold(h, p * 8 + 1)
+    let last = h[o + 7] >> 3
+    h[o + 7] = p * 8 + 1
+    let l = jl_push(h, jl_push(h, jl_push(h, jl_push(h, jl_new(h, 4), this), p * 8 + 1), kind * 8), v)
+    if last != 0 { if h[last + PX_STATE] == 0 { st_after(h, last, ST_NEXT, j_ref(l))  return p * 8 + 1 } }
+    ri_do(h, w, l)
+    return p * 8 + 1
+}
+fn ri_do(h: [i64], w: World, l: i64) {
+    let o = h[l + 2] >> 3
+    let p = h[l + 3] >> 3
+    if h[o + 9] == TRUE { jq_fulfill(h, p, ji_result(h, if h[l + 4] == 0 { UNDEF } else { h[l + 5] }, true))  return }
+    let r = h[o + 6] >> 3
+    if h[l + 4] == 0 { rr_read(h, w, r, RQ_ITER, j_ref(l))  return }
+    h[o + 9] = TRUE
+    let s = h[r + 6] >> 3
+    if h[o + 8] == TRUE or s == 0 { rr_release(h, w, r)  jq_fulfill(h, p, ji_result(h, h[l + 5], true))  return }
+    let q = rs_cancel(h, w, s, h[l + 5])
+    rr_release(h, w, r)
+    st_after(h, q, ST_NEXT, j_ref(jl_push(h, l, 8)))
+}
+fn ri_got(h: [i64], w: World, l: i64, v: i64, how: i64) {
+    let o = h[l + 2] >> 3
+    let p = h[l + 3] >> 3
+    if how == 0 { jq_fulfill(h, p, ji_result(h, v, false))  return }
+    h[o + 9] = TRUE
+    rr_release(h, w, h[o + 6] >> 3)
+    if how == 1 { jq_fulfill(h, p, ji_result(h, UNDEF, true)) } else { jq_reject(h, w, p, v) }
+}
+
+// --- from anything that can be gone through ---------------------------------------------------
+
+//web static ReadableStream.from
+fn b_rs_from(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let v = h[at]
+    if not j_isobj(v) and not j_isstr(v) { return bx_type(h, at, "The provided value is not iterable") }
+    let mut m = jp_getv(h, w, v, h[Y_asyncIterator])
+    if m == UNDEF or m == NULL { m = jp_getv(h, w, v, h[Y_iterator]) }
+    if not jr_callable(h, m) { return bx_type(h, at, "The object is not iterable") }
+    let it = jc_call0(h, w, m, v)
+    if not j_isobj(it) { return bx_type(h, at, "The iterator is not an object") }
+    j_hold(h, it)
+    let next = jp_get(h, w, it, h[K_next], it)
+    j_hold(h, next)
+    let s = rs_make(h, SK_FROM, JZERO, UNDEF)
+    let c = rs_ctrl(h, s)
+    h[c + RC_PULL] = it
+    h[c + RC_CANCEL] = next
+    rc_set(h, c, 1)
+    return s * 8 + 1
+}
+fn rf_pull(h: [i64], w: World, c: i64) -> i64 {
+    let p = jq_new(h)
+    let q = st_call(h, w, h[c + RC_CANCEL], h[c + RC_PULL], 0, 0, 0)
+    st_after(h, q, ST_FROM, j_ref(jl_push(h, jl_push(h, jl_new(h, 2), c * 8 + 1), p * 8 + 1)))
+    return p
+}
+fn rf_answer(h: [i64], w: World, l: i64, v: i64, bad: bool) {
+    let c = h[l + 2] >> 3
+    let p = h[l + 3] >> 3
+    if bad { jq_reject(h, w, p, v)  return }
+    if not j_isobj(v) { jq_reject(h, w, p, st_error(h, "The promise returned by the iterator.next() method must fulfill with an object"))  return }
+    try {
+        if jr_bool(h, jp_get(h, w, v, h[K_done], v)) { rc_close(h, w, c)  jq_fulfill(h, p, UNDEF) } else {
+            let x = jp_get(h, w, v, h[K_value], v)
+            j_hold(h, x)
+            st_after(h, jq_from(h, w, x), ST_FROMVALUE, j_ref(l))
+        }
+    } catch e { let x = st_caught(h, e)  jq_reject(h, w, p, x) }
+}
+fn rf_cancel(h: [i64], w: World, c: i64, why: i64) -> i64 {
+    let it = h[c + RC_PULL]
+    let mut q = 0
+    try {
+        let f = jp_get(h, w, it, h[K_return], it)
+        if f == UNDEF or f == NULL { return st_kept(h) }
+        q = jq_from(h, w, jc_call1(h, w, f, it, why))
+    } catch e { let x = st_caught(h, e)  return st_refused(h, w, x) }
+    let p = jq_new(h)
+    st_after(h, q, ST_FROMEND, p * 8 + 1)
+    return p
+}
+
+// --- tee ------------------------------------------------------------------------------------------
+
+// The pair (a block): 1 reader, 2 stream one, 3 stream two, 4 bits * 8: 1 reading 2 read again 4 one is cancelled 8 two is, 5 6 the reasons, 7 promise of the cancelling
+//web ReadableStream.tee
+fn b_rs_tee(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    if bs_islocked(h, h[at - 5]) { return bx_type(h, at, "Cannot tee a locked stream") }
+    let t = bs_tee(h, w, h[at - 5])
+    return by_array(h, jl_push(h, jl_push(h, jl_new(h, 2), t[0]), t[1]))
+}
+fn bs_tee(h: [i64], w: World, v: i64) -> [i64] {
+    let t = j_alloc(h, 8, T_VALS)
+    j_hold(h, j_ref(t))
+    h[t + 1] = rs_reader(h, w, v >> 3) * 8 + 1
+    h[t + 7] = jq_new(h) * 8 + 1
+    let a = rs_make(h, SK_TEE, j_int(1), UNDEF)
+    let b = rs_make(h, SK_TEE, j_int(1), UNDEF)
+    h[t + 2] = a * 8 + 1
+    h[t + 3] = b * 8 + 1
+    h[rs_ctrl(h, a) + RC_PULL] = j_ref(t)
+    h[rs_ctrl(h, a) + RC_CANCEL] = 0
+    h[rs_ctrl(h, b) + RC_PULL] = j_ref(t)
+    h[rs_ctrl(h, b) + RC_CANCEL] = 8
+    st_after(h, st_kept(h), ST_STARTED, h[a + RS_CTRL])
+    st_after(h, st_kept(h), ST_STARTED, h[b + RS_CTRL])
+    st_after(h, h[(h[t + 1] >> 3) + 7] >> 3, ST_TEEEND, j_ref(t))
+    return [a * 8 + 1, b * 8 + 1]
+}
+fn te_pull(h: [i64], w: World, t: i64) {
+    if (h[t + 4] & 8) != 0 { h[t + 4] = h[t + 4] | 16  return }
+    h[t + 4] = h[t + 4] | 8
+    rr_read(h, w, h[t + 1] >> 3, RQ_TEE, j_ref(t))
+}
+fn te_got(h: [i64], w: World, t: i64, v: i64, how: i64) {
+    let a = h[t + 2] >> 3
+    let b = h[t + 3] >> 3
+    let bits = h[t + 4] >> 3
+    if how == 2 { h[t + 4] = h[t + 4] & ~8  return }
+    if how == 1 {
+        h[t + 4] = h[t + 4] & ~8
+        if (bits & 4) == 0 { rc_close(h, w, rs_ctrl(h, a)) }
+        if (bits & 8) == 0 { rc_close(h, w, rs_ctrl(h, b)) }
+        if (bits & 12) != 12 { jq_fulfill(h, h[t + 7] >> 3, UNDEF) }
+        return
+    }
+    h[t + 4] = h[t + 4] & ~16
+    if (bits & 4) == 0 { rc_enqueue(h, w, rs_ctrl(h, a), v) }
+    if (bits & 8) == 0 { rc_enqueue(h, w, rs_ctrl(h, b), v) }
+    h[t + 4] = h[t + 4] & ~8
+    if (h[t + 4] & 16) != 0 { te_pull(h, w, t) }
+}
+fn te_cancel(h: [i64], w: World, t: i64, which: i64, why: i64) -> i64 {
+    h[t + 4] = h[t + 4] | (if which == 0 { 32 } else { 64 })
+    h[t + 5 + which] = why
+    if (h[t + 4] & 96) == 96 {
+        let both = by_array(h, jl_push(h, jl_push(h, jl_new(h, 2), h[t + 5]), h[t + 6]))
+        let q = rs_cancel(h, w, h[(h[t + 1] >> 3) + 6] >> 3, both)
+        jq_resolve(h, w, h[t + 7] >> 3, q * 8 + 1)
+    }
+    return h[t + 7] >> 3
+}
+
+// --- writable: inside -------------------------------------------------------------------------------
+
+let WS_STATE = 6        // 0 writable, 1 closed, 2 breaking, 3 broken
+let WS_WRITER = 7
+let WS_WHY = 8
+let WS_CTRL = 9
+let WS_WAIT = 10        // list block of the promises of write()
+let WS_NOW = 11         // promise of the write that runs
+let WS_CLOSE = 12       // promise of close()
+let WS_CLOSENOW = 13
+let WS_ABORT = 14       // list block: promise, reason, TRUE when it was breaking already
+let WS_FULL = 15        // TRUE: writers should wait
+let WC_STREAM = 6       // 7 to 12 as RC_
+let WC_STARTED = 10
+let WC_KIND = 13        // number * 8: 0 a script's sink, 1 the writable side of a TransformStream (WC_WRITE)
+let WC_WRITE = 14
+let WC_CLOSE = 15
+let WC_ABORT = 16
+let WC_SINK = 17
+let WC_SIGNAL = 18
+
+fn ws_make(h: [i64], s: i64, kind: i64, high: i64, size: i64) -> i64 {
+    let c = bx_new(h, IF_WritableStreamDefaultController, 19)
+    h[s + WS_CTRL] = c * 8 + 1
+    h[c + WC_STREAM] = s * 8 + 1
+    h[c + RC_TOTAL] = JZERO
+    h[c + RC_HIGH] = high
+    h[c + RC_SIZE] = size
+    h[c + WC_KIND] = kind * 8
+    let mut i = WC_WRITE
+    while i < WC_SIGNAL { h[c + i] = UNDEF  i = i + 1 }
+    h[c + WC_SIGNAL] = bb_signal(h) * 8 + 1
+    ws_pressure(h, s, not (j_f64(high) > 0.0))
+    return c
+}
+fn wc_wants(h: [i64], c: i64) -> f64 { return j_f64(h[c + RC_HIGH]) - j_f64(h[c + RC_TOTAL]) }
+fn ws_closing(h: [i64], s: i64) -> bool { return h[s + WS_CLOSE] != 0 or h[s + WS_CLOSENOW] != 0 }
+fn ws_pressure(h: [i64], s: i64, full: bool) {
+    let r = h[s + WS_WRITER] >> 3
+    if r != 0 and full != (h[s + WS_FULL] == TRUE) {
+        if full { h[r + 8] = jq_new(h) * 8 + 1 } else { jq_fulfill(h, h[r + 8] >> 3, UNDEF) }
+    }
+    h[s + WS_FULL] = j_bool(full)
+}
+fn ws_abort(h: [i64], w: World, s: i64, why0: i64) -> i64 {
+    if h[s + WS_STATE] == 8 or h[s + WS_STATE] == 24 { return st_kept(h) }
+    let c = h[s + WS_CTRL] >> 3
+    bb_abort(h, w, h[c + WC_SIGNAL] >> 3, why0)
+    let st = h[s + WS_STATE]
+    if st == 8 or st == 24 { return st_kept(h) }
+    if h[s + WS_ABORT] != 0 { return h[(h[s + WS_ABORT] >> 3) + 2] >> 3 }
+    let was = st == 16
+    let p = jq_new(h)
+    h[s + WS_ABORT] = j_ref(jl_push(h, jl_push(h, jl_push(h, jl_new(h, 3), p * 8 + 1), if was { UNDEF } else { why0 }), j_bool(was)))
+    if not was { ws_breaking(h, w, s, why0) }
+    return p
+}
+fn ws_close(h: [i64], w: World, s: i64) -> i64 {
+    let p = jq_new(h)
+    h[s + WS_CLOSE] = p * 8 + 1
+    let r = h[s + WS_WRITER] >> 3
+    if r != 0 and h[s + WS_FULL] == TRUE and h[s + WS_STATE] == 0 { jq_fulfill(h, h[r + 8] >> 3, UNDEF) }
+    let c = h[s + WS_CTRL] >> 3
+    st_put(h, c, 0, JZERO)
+    wc_go(h, w, c)
+    return p
+}
+fn ws_breaking(h: [i64], w: World, s: i64, why: i64) {
+    let c = h[s + WS_CTRL] >> 3
+    h[s + WS_STATE] = 16
+    h[s + WS_WHY] = why
+    let r = h[s + WS_WRITER] >> 3
+    if r != 0 { wr_notready(h, w, r, why) }
+    if h[s + WS_NOW] == 0 and h[s + WS_CLOSENOW] == 0 and h[c + WC_STARTED] == TRUE { ws_broken(h, w, s) }
+}
+fn ws_trouble(h: [i64], w: World, s: i64, why: i64) { if h[s + WS_STATE] == 0 { ws_breaking(h, w, s, why) } elif h[s + WS_STATE] == 16 { ws_broken(h, w, s) } }
+fn ws_broken(h: [i64], w: World, s: i64) {
+    h[s + WS_STATE] = 24
+    let c = h[s + WS_CTRL] >> 3
+    st_clear(h, c)
+    let why = h[s + WS_WHY]
+    let l = h[s + WS_WAIT] >> 3
+    h[s + WS_WAIT] = 0
+    if l != 0 {
+        let n = jl_len(h, l)
+        let mut i = 0
+        while i < n { jq_reject(h, w, h[l + 2 + i] >> 3, why)  i = i + 1 }
+    }
+    let a = h[s + WS_ABORT] >> 3
+    if a == 0 { ws_tellclosed(h, w, s)  return }
+    h[s + WS_ABORT] = 0
+    if h[a + 4] == TRUE { jq_reject(h, w, h[a + 2] >> 3, why)  ws_tellclosed(h, w, s)  return }
+    let q = if (h[c + WC_KIND] >> 3) == 1 { tf_aborted(h, w, h[c + WC_WRITE] >> 3, h[a + 3]) } else { st_call(h, w, h[c + WC_ABORT], h[c + WC_SINK], h[a + 3], 0, 1) }
+    wc_forget(h, c)
+    st_after(h, q, ST_ABORTED, j_ref(jl_push(h, jl_push(h, jl_new(h, 2), s * 8 + 1), h[a + 2])))
+}
+fn wc_forget(h: [i64], c: i64) { let mut i = WC_WRITE  while i < WC_SINK { h[c + i] = UNDEF  i = i + 1 }  h[c + RC_SIZE] = UNDEF  h[c + WC_KIND] = 16 }
+fn ws_tellclosed(h: [i64], w: World, s: i64) {
+    if h[s + WS_CLOSE] != 0 { jq_reject(h, w, h[s + WS_CLOSE] >> 3, h[s + WS_WHY])  h[s + WS_CLOSE] = 0 }
+    let r = h[s + WS_WRITER] >> 3
+    if r != 0 { let p = h[r + 7] >> 3  st_quiet(h, p)  jq_reject(h, w, p, h[s + WS_WHY]) }
+}
+fn wr_notready(h: [i64], w: World, r: i64, why: i64) {
+    let p = h[r + 8] >> 3
+    if h[p + PX_STATE] == 0 { h[p + PX_SEEN] = 8  jq_reject(h, w, p, why)  return }
+    let q = jq_new(h)
+    h[q + PX_SEEN] = 8
+    jq_reject(h, w, q, why)
+    h[r + 8] = q * 8 + 1
+}
+// The next piece goes to the sink if nothing runs.
+fn wc_go(h: [i64], w: World, c: i64) {
+    let s = h[c + WC_STREAM] >> 3
+    if h[c + WC_STARTED] != TRUE or h[s + WS_NOW] != 0 { return }
+    if h[s + WS_STATE] == 16 { ws_broken(h, w, s)  return }
+    if h[s + WS_STATE] != 0 or st_empty(h, c) or h[s + WS_CLOSENOW] != 0 { return }
+    let v = st_front(h, c)
+    let own = (h[c + WC_KIND] >> 3) == 1
+    let sp = h[H_SP]
+    j_hold(h, c * 8 + 1)
+    if v == 0 {
+        h[s + WS_CLOSENOW] = h[s + WS_CLOSE]
+        h[s + WS_CLOSE] = 0
+        let gone = st_take(h, c)
+        let q = if own { tf_closed(h, w, h[c + WC_WRITE] >> 3) } else { st_call(h, w, h[c + WC_CLOSE], h[c + WC_SINK], 0, 0, 0) }
+        wc_forget(h, c)
+        st_after(h, q, ST_CLOSED, c * 8 + 1)
+    } else {
+        let l = h[s + WS_WAIT] >> 3
+        h[s + WS_NOW] = h[l + 2]
+        if jl_len(h, l) == 1 { h[s + WS_WAIT] = 0 } else { bl_cut(h, l, 0, 1) }
+        let q = if own { tf_write(h, w, h[c + WC_WRITE] >> 3, v) } else { st_call(h, w, h[c + WC_WRITE], h[c + WC_SINK], v, c * 8 + 1, 2) }
+        st_after(h, q, ST_WROTE, c * 8 + 1)
+    }
+    h[H_SP] = sp
+}
+fn wc_wrote(h: [i64], w: World, c: i64, v: i64, bad: bool) {
+    let s = h[c + WC_STREAM] >> 3
+    let p = h[s + WS_NOW] >> 3
+    h[s + WS_NOW] = 0
+    if bad {
+        jq_reject(h, w, p, v)
+        if h[s + WS_STATE] == 0 { wc_forget(h, c) }
+        ws_trouble(h, w, s, v)
+        return
+    }
+    jq_fulfill(h, p, UNDEF)
+    let st = h[s + WS_STATE]
+    if not st_empty(h, c) { let gone = st_take(h, c) }
+    if not ws_closing(h, s) and st == 0 { ws_pressure(h, s, not (wc_wants(h, c) > 0.0)) }
+    wc_go(h, w, c)
+}
+fn wc_closed(h: [i64], w: World, c: i64, v: i64, bad: bool) {
+    let s = h[c + WC_STREAM] >> 3
+    let p = h[s + WS_CLOSENOW] >> 3
+    h[s + WS_CLOSENOW] = 0
+    if bad {
+        jq_reject(h, w, p, v)
+        if h[s + WS_ABORT] != 0 { jq_reject(h, w, h[(h[s + WS_ABORT] >> 3) + 2] >> 3, v)  h[s + WS_ABORT] = 0 }
+        ws_trouble(h, w, s, v)
+        return
+    }
+    jq_fulfill(h, p, UNDEF)
+    if h[s + WS_STATE] == 16 {
+        h[s + WS_WHY] = 0
+        if h[s + WS_ABORT] != 0 { jq_fulfill(h, h[(h[s + WS_ABORT] >> 3) + 2] >> 3, UNDEF)  h[s + WS_ABORT] = 0 }
+    }
+    h[s + WS_STATE] = 8
+    let r = h[s + WS_WRITER] >> 3
+    if r != 0 { jq_fulfill(h, h[r + 7] >> 3, UNDEF) }
+}
+fn wc_error(h: [i64], w: World, c: i64, why: i64) {
+    let s = h[c + WC_STREAM] >> 3
+    if h[s + WS_STATE] != 0 { return }
+    wc_forget(h, c)
+    ws_breaking(h, w, s, why)
+}
+fn ws_writer(h: [i64], w: World, s: i64) -> i64 { let r = bx_new(h, IF_WritableStreamDefaultWriter, 9)  wr_lock(h, w, r, s)  return r }
+fn wr_lock(h: [i64], w: World, r: i64, s: i64) {
+    h[r + 6] = s * 8 + 1
+    h[s + WS_WRITER] = r * 8 + 1
+    let c = jq_new(h)
+    let y = jq_new(h)
+    h[r + 7] = c * 8 + 1
+    h[r + 8] = y * 8 + 1
+    let st = h[s + WS_STATE] >> 3
+    if st == 0 { if ws_closing(h, s) or h[s + WS_FULL] != TRUE { jq_fulfill(h, y, UNDEF) }  return }
+    if st == 1 { jq_fulfill(h, y, UNDEF)  jq_fulfill(h, c, UNDEF)  return }
+    h[y + PX_SEEN] = 8
+    jq_reject(h, w, y, h[s + WS_WHY])
+    if st == 3 { h[c + PX_SEEN] = 8  jq_reject(h, w, c, h[s + WS_WHY]) }
+}
+fn wr_write(h: [i64], w: World, r: i64, v: i64) -> i64 {
+    let s = h[r + 6] >> 3
+    let c = h[s + WS_CTRL] >> 3
+    let mut size = j_int(1)
+    let sp = h[H_SP]
+    j_hold(h, r * 8 + 1)
+    j_hold(h, v)
+    j_hold(h, s * 8 + 1)
+    if h[c + RC_SIZE] != UNDEF { try { size = st_size(h, w, h[c + RC_SIZE], v) } catch e { let x = st_caught(h, e)  j_hold(h, x)  wc_error(h, w, c, x) } }
+    j_hold(h, size)
+    if h[r + 6] != s * 8 + 1 { h[H_SP] = sp  return st_refused(h, w, st_error(h, "Cannot write to a stream using a released writer")) }
+    let st = h[s + WS_STATE] >> 3
+    if st == 3 or st == 2 { h[H_SP] = sp  return st_refused(h, w, h[s + WS_WHY]) }
+    if st == 1 or ws_closing(h, s) { h[H_SP] = sp  return st_refused(h, w, st_error(h, "Cannot write to a closing writable stream")) }
+    let p = jq_new(h)
+    h[s + WS_WAIT] = j_ref(jl_push(h, if h[s + WS_WAIT] == 0 { jl_new(h, 4) } else { h[s + WS_WAIT] >> 3 }, p * 8 + 1))
+    st_put(h, c, v, size)
+    if not ws_closing(h, s) and h[s + WS_STATE] == 0 { ws_pressure(h, s, not (wc_wants(h, c) > 0.0)) }
+    wc_go(h, w, c)
+    h[H_SP] = sp
+    return p
+}
+fn wr_release(h: [i64], w: World, r: i64) {
+    let s = h[r + 6] >> 3
+    if s == 0 { return }
+    let why = st_error(h, "This writable stream writer has been released and cannot be used to monitor the stream's state")
+    wr_notready(h, w, r, why)
+    let p = h[r + 7] >> 3
+    if h[p + PX_STATE] == 0 { h[p + PX_SEEN] = 8  jq_reject(h, w, p, why) } else {
+        let q = jq_new(h)
+        h[q + PX_SEEN] = 8
+        jq_reject(h, w, q, why)
+        h[r + 7] = q * 8 + 1
+    }
+    h[s + WS_WRITER] = 0
+    h[r + 6] = 0
+}
+
+// --- writable: what scripts see -----------------------------------------------------------------------
+
+//web new WritableStream
+fn b_newWritable(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let o = h[at]
+    let q = h[at + 1]
+    let s = bx_made(h, w, at, IF_WritableStream, 16)
+    j_hold(h, s * 8 + 1)
+    let abort = st_method(h, w, at, o, h[K_abort])
+    let close = st_method(h, w, at, o, h[K_close])
+    let start = st_method(h, w, at, o, h[K_start])
+    if bd_get(h, w, o, h[K_type]) != UNDEF { return jr_range(h, "Failed to construct 'WritableStream': Invalid type is specified") }
+    let write = st_method(h, w, at, o, h[K_write])
+    let size = st_method(h, w, at, q, h[K_size])
+    let high = st_high(h, w, q, 1.0)
+    let c = ws_make(h, s, 0, high, size)
+    h[c + WC_WRITE] = write
+    h[c + WC_CLOSE] = close
+    h[c + WC_ABORT] = abort
+    h[c + WC_SINK] = o
+    let r = if start == UNDEF { UNDEF } else { jc_call1(h, w, start, o, c * 8 + 1) }
+    j_hold(h, r)
+    st_after(h, jq_from(h, w, r), ST_WSTARTED, c * 8 + 1)
+    return s * 8 + 1
+}
+//web get WritableStream.locked
+fn b_ws_locked(h: [i64], w: World, at: i64, n: i64) -> i64 { return j_bool(h[(h[at - 5] >> 3) + WS_WRITER] != 0) }
+//web WritableStream.abort
+fn b_ws_abort(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let s = h[at - 5] >> 3
+    if h[s + WS_WRITER] != 0 { return bx_type(h, at, "Cannot abort a stream that already has a writer") }
+    return ws_abort(h, w, s, h[at]) * 8 + 1
+}
+//web WritableStream.close
+fn b_ws_close(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let s = h[at - 5] >> 3
+    if h[s + WS_WRITER] != 0 { return bx_type(h, at, "Cannot close a stream that already has a writer") }
+    return ws_tryclose(h, w, at, s)
+}
+fn ws_tryclose(h: [i64], w: World, at: i64, s: i64) -> i64 {
+    if ws_closing(h, s) { return bx_type(h, at, "Cannot close an already-closing stream") }
+    if h[s + WS_STATE] == 8 or h[s + WS_STATE] == 24 { return bx_type(h, at, "Cannot close a CLOSED or ERRORED writable stream") }
+    return ws_close(h, w, s) * 8 + 1
+}
+//web WritableStream.getWriter
+fn b_ws_getWriter(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let s = h[at - 5] >> 3
+    if h[s + WS_WRITER] != 0 { return bx_type(h, at, "Cannot create writer when WritableStream is locked") }
+    return ws_writer(h, w, s) * 8 + 1
+}
+//web new WritableStreamDefaultWriter
+fn b_newWriter(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    if h[(h[at] >> 3) + WS_WRITER] != 0 { return bx_type(h, at, "Cannot create writer when WritableStream is locked") }
+    let r = bx_made(h, w, at, IF_WritableStreamDefaultWriter, 9)
+    wr_lock(h, w, r, h[at] >> 3)
+    return r * 8 + 1
+}
+//web get WritableStreamDefaultWriter.closed #7
+//web get WritableStreamDefaultWriter.ready #8
+fn b_wr_promise(h: [i64], w: World, at: i64, n: i64) -> i64 { return h[(h[at - 5] >> 3) + bx_k(h, at)] }
+//web get WritableStreamDefaultWriter.desiredSize
+fn b_wr_desired(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let s = h[(h[at - 5] >> 3) + 6] >> 3
+    if s == 0 { return bx_type(h, at, "This writable stream writer has been released and cannot be used to get the desiredSize") }
+    let st = h[s + WS_STATE] >> 3
+    return if st >= 2 { NULL } elif st == 1 { JZERO } else { j_num(wc_wants(h, h[s + WS_CTRL] >> 3)) }
+}
+//web WritableStreamDefaultWriter.abort #0
+//web WritableStreamDefaultWriter.close #1
+//web WritableStreamDefaultWriter.write #2
+fn b_wr_do(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let r = h[at - 5] >> 3
+    let s = h[r + 6] >> 3
+    if s == 0 { return bx_type(h, at, "This writable stream writer has been released and cannot be used") }
+    let k = bx_k(h, at)
+    if k == 1 { return ws_tryclose(h, w, at, s) }
+    return (if k == 0 { ws_abort(h, w, s, h[at]) } else { wr_write(h, w, r, h[at]) }) * 8 + 1
+}
+//web WritableStreamDefaultWriter.releaseLock
+fn b_wr_release(h: [i64], w: World, at: i64, n: i64) -> i64 { wr_release(h, w, h[at - 5] >> 3)  return UNDEF }
+//web field WritableStreamDefaultController signal=18
+//web WritableStreamDefaultController.error
+fn b_wc_error(h: [i64], w: World, at: i64, n: i64) -> i64 { wc_error(h, w, h[at - 5] >> 3, h[at])  return UNDEF }
+
+// --- pipes ------------------------------------------------------------------------------------------------
+
+// A pipe (block): 1 reader, 2 writer, 3 bits * 8, 4 its promise, 5 promise of the last write, 6 the signal, 7 8 how it ends: TRUE with error, error, 9 source, 10 target, 11 what to do before the end * 8, 12 with what
+let PB_NOCLOSE = 1
+let PB_NOABORT = 2
+let PB_NOCANCEL = 4
+let PB_ENDING = 8
+let PB_READING = 16
+let AB_PIPE = 3         // bp_aborted: pipe a ends
+fn pp_make(h: [i64], w: World, s: i64, t: i64, bits: i64, signal: i64) -> i64 {
+    let p = j_alloc(h, 14, T_VALS)
+    j_hold(h, j_ref(p))
+    h[p + 1] = rs_reader(h, w, s) * 8 + 1
+    h[p + 2] = ws_writer(h, w, t) * 8 + 1
+    h[s + RS_USED] = TRUE
+    h[p + 3] = bits * 8
+    h[p + 4] = jq_new(h) * 8 + 1
+    h[p + 5] = st_kept(h) * 8 + 1
+    h[p + 9] = s * 8 + 1
+    h[p + 10] = t * 8 + 1
+    if signal != 0 {
+        if h[signal + AS_REASON] != UNDEF { pp_abort(h, w, p, h[signal + AS_REASON])  return p }
+        bb_after(h, signal, AB_PIPE, j_ref(p), 0)
+    }
+    st_after(h, h[(h[p + 1] >> 3) + 7] >> 3, ST_PIPE, j_ref(p))
+    st_after(h, h[(h[p + 2] >> 3) + 7] >> 3, ST_PIPE, j_ref(p))
+    pp_go(h, w, p)
+    return p
+}
+fn pp_abort(h: [i64], w: World, p: i64, why: i64) { pp_end(h, w, p, 4, why, true, why) }
+fn pp_go(h: [i64], w: World, p: i64) {
+    if (h[p + 3] & (PB_ENDING * 8)) != 0 { return }
+    let s = h[p + 9] >> 3
+    let t = h[p + 10] >> 3
+    let bits = h[p + 3] >> 3
+    if h[s + RS_STATE] == 16 { pp_end(h, w, p, if (bits & PB_NOABORT) != 0 { 0 } else { 1 }, h[s + RS_WHY], true, h[s + RS_WHY])  return }
+    if h[t + WS_STATE] >= 16 { pp_end(h, w, p, if (bits & PB_NOCANCEL) != 0 { 0 } else { 2 }, h[t + WS_WHY], true, h[t + WS_WHY])  return }
+    if h[s + RS_STATE] == 8 { pp_end(h, w, p, if (bits & PB_NOCLOSE) != 0 { 0 } else { 3 }, UNDEF, false, UNDEF)  return }
+    if ws_closing(h, t) or h[t + WS_STATE] == 8 {
+        let x = st_error(h, "Destination stream closed")
+        pp_end(h, w, p, if (bits & PB_NOCANCEL) != 0 { 0 } else { 2 }, x, true, x)
+        return
+    }
+    if (bits & PB_READING) != 0 { return }
+    if not (wc_wants(h, h[t + WS_CTRL] >> 3) > 0.0) or h[(h[t + WS_CTRL] >> 3) + WC_STARTED] != TRUE and false { st_after(h, h[(h[p + 2] >> 3) + 8] >> 3, ST_PIPE, j_ref(p))  return }
+    h[p + 3] = h[p + 3] | (PB_READING * 8)
+    rr_read(h, w, h[p + 1] >> 3, RQ_PIPE, j_ref(p))
+}
+fn pp_got(h: [i64], w: World, p: i64, v: i64, how: i64) {
+    h[p + 3] = h[p + 3] & ~(PB_READING * 8)
+    if how != 0 { st_after(h, st_kept(h), ST_PIPE, j_ref(p))  return }
+    let r = h[p + 2] >> 3
+    if h[r + 6] == 0 { return }
+    let q = wr_write(h, w, r, v)
+    st_quiet(h, q)
+    h[p + 5] = q * 8 + 1
+    st_after(h, st_kept(h), ST_PIPE, j_ref(p))
+}
+// The pipe ends: first what was read is written, then act (1 abort the target 2 cancel the source 3 close the target 4 both), then it lets go.
+fn pp_end(h: [i64], w: World, p: i64, act: i64, with_: i64, bad: bool, why: i64) {
+    if (h[p + 3] & (PB_ENDING * 8)) != 0 { return }
+    h[p + 3] = h[p + 3] | (PB_ENDING * 8)
+    h[p + 7] = j_bool(bad)
+    h[p + 8] = why
+    h[p + 11] = act * 8
+    h[p + 12] = with_
+    let t = h[p + 10] >> 3
+    if h[t + WS_STATE] == 0 and not ws_closing(h, t) { st_after(h, h[p + 5] >> 3, ST_PIPEWAIT, j_ref(p))  return }
+    pp_act(h, w, p)
+}
+fn pp_act(h: [i64], w: World, p: i64) {
+    let s = h[p + 9] >> 3
+    let t = h[p + 10] >> 3
+    let act = h[p + 11] >> 3
+    let v = h[p + 12]
+    let bits = h[p + 3] >> 3
+    if act == 0 { pp_over(h, w, p, UNDEF, false)  return }
+    if act == 4 {
+        let a = if (bits & PB_NOABORT) == 0 and h[t + WS_STATE] == 0 { ws_abort(h, w, t, v) } else { st_kept(h) }
+        let b = if (bits & PB_NOCANCEL) == 0 and h[s + RS_STATE] == 0 { rs_cancel(h, w, s, v) } else { st_kept(h) }
+        st_quiet(h, b)
+        // the second is waited for after the first
+        h[p + 13] = b * 8 + 1
+        st_after(h, a, ST_PIPEEND, j_ref(p))
+        return
+    }
+    let q = if act == 1 { ws_abort(h, w, t, v) } elif act == 2 { rs_cancel(h, w, s, v) } else {
+        if ws_closing(h, t) or h[t + WS_STATE] == 8 { st_kept(h) } elif h[t + WS_STATE] >= 16 { st_refused(h, w, h[t + WS_WHY]) } else { ws_close(h, w, t) }
+    }
+    st_after(h, q, ST_PIPEEND, j_ref(p))
+}
+fn pp_over(h: [i64], w: World, p: i64, v: i64, bad: bool) {
+    if h[p + 13] != 0 and not bad { let q = h[p + 13] >> 3  h[p + 13] = 0  st_after(h, q, ST_PIPEEND, j_ref(p))  return }
+    wr_release(h, w, h[p + 2] >> 3)
+    rr_release(h, w, h[p + 1] >> 3)
+    let q = h[p + 4] >> 3
+    if bad { jq_reject(h, w, q, v) } elif h[p + 7] == TRUE { jq_reject(h, w, q, h[p + 8]) } else { jq_fulfill(h, q, UNDEF) }
+}
+fn pp_bits(h: [i64], w: World, at: i64, q: i64) -> [i64] {
+    let a = bd_bool(h, w, q, h[K_preventAbort], false)
+    let b = bd_bool(h, w, q, h[K_preventCancel], false)
+    let c = bd_bool(h, w, q, h[K_preventClose], false)
+    let s = bd_get(h, w, q, h[K_signal])
+    if s != UNDEF and not bx_is(h, s, IF_AbortSignal, IT_AbortSignal) { bx_type(h, at, "Failed to read the 'signal' property from 'StreamPipeOptions': Failed to convert value to 'AbortSignal'.") }
+    return [(if a { PB_NOABORT } else { 0 }) | (if b { PB_NOCANCEL } else { 0 }) | (if c { PB_NOCLOSE } else { 0 }), if s == UNDEF { 0 } else { s >> 3 }]
+}
+//web ReadableStream.pipeTo
+fn b_rs_pipeTo(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let b = pp_bits(h, w, at, h[at + 1])
+    if bs_islocked(h, h[at - 5]) { return bx_type(h, at, "Cannot pipe a locked stream") }
+    if h[(h[at] >> 3) + WS_WRITER] != 0 { return bx_type(h, at, "Cannot pipe to a locked stream") }
+    return h[pp_make(h, w, h[at - 5] >> 3, h[at] >> 3, b[0], b[1]) + 4]
+}
+//web ReadableStream.pipeThrough
+fn b_rs_pipeThrough(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let r = bd_get(h, w, h[at], h[K_readable])
+    if not bs_isstream(h, r) { return bx_type(h, at, "Failed to read the 'readable' property from 'ReadableWritablePair': Failed to convert value to 'ReadableStream'.") }
+    j_hold(h, r)
+    let t = bd_get(h, w, h[at], h[K_writable])
+    if not bx_is(h, t, IF_WritableStream, IT_WritableStream) { return bx_type(h, at, "Failed to read the 'writable' property from 'ReadableWritablePair': Failed to convert value to 'WritableStream'.") }
+    j_hold(h, t)
+    let b = pp_bits(h, w, at, h[at + 1])
+    if bs_islocked(h, h[at - 5]) { return bx_type(h, at, "Cannot pipe a locked stream") }
+    if h[(t >> 3) + WS_WRITER] != 0 { return bx_type(h, at, "parameter 1's 'writable' is locked") }
+    let p = pp_make(h, w, h[at - 5] >> 3, t >> 3, b[0], b[1])
+    st_quiet(h, h[p + 4] >> 3)
+    return r
+}
+
+// --- transform --------------------------------------------------------------------------------------------------
+
+let TF_READ = 6
+let TF_WRITE = 7
+let TF_FULL = 8         // TRUE FALSE, 0 not said yet
+let TF_CHANGE = 9       // promise of the next change of TF_FULL
+let TF_CTRL = 10
+let TF_DECODER = 11     // of TextDecoderStream and so on
+let TC_STREAM = 6
+let TC_KIND = 7         // number * 8: 0 a script's, 1 text from bytes, 2 bytes from text, 3 unpack, 4 pack
+let TC_CHANGE = 8
+let TC_FLUSH = 9
+let TC_CANCEL = 10
+let TC_OWNER = 11
+let TC_OVER = 12        // promise of the end or 0
+fn tf_make(h: [i64], w: World, t: i64, whigh: i64, wsize: i64, rhigh: i64, rsize: i64) -> i64 {
+    h[t + TF_CHANGE] = jq_new(h) * 8 + 1
+    let s = bx_new(h, IF_WritableStream, 16)
+    h[t + TF_WRITE] = s * 8 + 1
+    let c = ws_make(h, s, 1, whigh, wsize)
+    h[c + WC_WRITE] = t * 8 + 1
+    let r = rs_make(h, SK_TRANSFORM, rhigh, rsize)
+    h[t + TF_READ] = r * 8 + 1
+    h[rs_ctrl(h, r) + RC_PULL] = t * 8 + 1
+    tf_pressure(h, w, t, true)
+    let k = bx_new(h, IF_TransformStreamDefaultController, 13)
+    h[k + TC_STREAM] = t * 8 + 1
+    h[t + TF_CTRL] = k * 8 + 1
+    let mut i = TC_CHANGE
+    while i < TC_OVER { h[k + i] = UNDEF  i = i + 1 }
+    return k
+}
+fn tf_pressure(h: [i64], w: World, t: i64, full: bool) {
+    if h[t + TF_FULL] == j_bool(full) { return }
+    jq_fulfill(h, h[t + TF_CHANGE] >> 3, UNDEF)
+    h[t + TF_CHANGE] = jq_new(h) * 8 + 1
+    h[t + TF_FULL] = j_bool(full)
+}
+fn tf_error(h: [i64], w: World, t: i64, why: i64) {
+    rc_error(h, w, rs_ctrl(h, h[t + TF_READ] >> 3), why)
+    tf_errorwrite(h, w, t, why)
+}
+fn tf_errorwrite(h: [i64], w: World, t: i64, why: i64) {
+    tc_forget(h, h[t + TF_CTRL] >> 3)
+    wc_error(h, w, h[(h[t + TF_WRITE] >> 3) + WS_CTRL] >> 3, why)
+    if h[t + TF_FULL] == TRUE { tf_pressure(h, w, t, false) }
+}
+fn tc_forget(h: [i64], k: i64) { h[k + TC_CHANGE] = UNDEF  h[k + TC_FLUSH] = UNDEF  h[k + TC_CANCEL] = UNDEF }
+fn tc_enqueue(h: [i64], w: World, k: i64, v: i64) {
+    let t = h[k + TC_STREAM] >> 3
+    let r = h[t + TF_READ] >> 3
+    let c = rs_ctrl(h, r)
+    if not rc_open(h, c) { jr_type(h, "Readable side is not in a state that permits enqueue")  return }
+    try { rc_enqueue(h, w, c, v) } catch e {
+        let x = st_caught(h, e)
+        tf_errorwrite(h, w, t, x)
+        jr_throwv(h, h[r + RS_WHY])
+    }
+    let full = not (rs_waiting(h, r) or rc_wants(h, c) > 0.0)
+    if full and h[t + TF_FULL] != TRUE { tf_pressure(h, w, t, true) }
+}
+// A piece for the transformer; the promise of it.
+fn tf_write(h: [i64], w: World, t: i64, v: i64) -> i64 {
+    if h[t + TF_FULL] == TRUE {
+        let p = jq_new(h)
+        st_after(h, h[t + TF_CHANGE] >> 3, ST_TWRITE, j_ref(jl_push(h, jl_push(h, jl_push(h, jl_new(h, 3), t * 8 + 1), p * 8 + 1), v)))
+        return p
+    }
+    return tf_change(h, w, t, v)
+}
+fn tf_change(h: [i64], w: World, t: i64, v: i64) -> i64 {
+    let k = h[t + TF_CTRL] >> 3
+    let kind = h[k + TC_KIND] >> 3
+    let mut q = 0
+    if kind == 0 and h[k + TC_CHANGE] != UNDEF { q = st_call(h, w, h[k + TC_CHANGE], h[k + TC_OWNER], v, k * 8 + 1, 2) } else {
+        try { if kind == 0 { tc_enqueue(h, w, k, v) } else { tk_change(h, w, t, k, kind, v) }  q = st_kept(h) } catch e { let x = st_caught(h, e)  q = st_refused(h, w, x) }
+    }
+    let p = jq_new(h)
+    st_after(h, q, ST_TDONE, j_ref(jl_push(h, jl_push(h, jl_new(h, 2), t * 8 + 1), p * 8 + 1)))
+    return p
+}
+fn tf_closed(h: [i64], w: World, t: i64) -> i64 {
+    let k = h[t + TF_CTRL] >> 3
+    if h[k + TC_OVER] != 0 { return h[k + TC_OVER] >> 3 }
+    let p = jq_new(h)
+    h[k + TC_OVER] = p * 8 + 1
+    let kind = h[k + TC_KIND] >> 3
+    let mut q = 0
+    if kind == 0 { q = st_call(h, w, h[k + TC_FLUSH], h[k + TC_OWNER], k * 8 + 1, 0, 1) } else {
+        try { tk_change(h, w, t, k, kind, 0)  q = st_kept(h) } catch e { let x = st_caught(h, e)  q = st_refused(h, w, x) }
+    }
+    tc_forget(h, k)
+    st_after(h, q, ST_TFLUSHED, t * 8 + 1)
+    return p
+}
+fn tf_ending(h: [i64], w: World, t: i64, why: i64, step: i64) -> i64 {
+    let k = h[t + TF_CTRL] >> 3
+    if h[k + TC_OVER] != 0 { return h[k + TC_OVER] >> 3 }
+    let p = jq_new(h)
+    h[k + TC_OVER] = p * 8 + 1
+    let q = st_call(h, w, h[k + TC_CANCEL], h[k + TC_OWNER], why, 0, 1)
+    tc_forget(h, k)
+    st_after(h, q, step, j_ref(jl_push(h, jl_push(h, jl_new(h, 2), t * 8 + 1), why)))
+    return p
+}
+fn tf_canceled(h: [i64], w: World, t: i64, why: i64) -> i64 { return tf_ending(h, w, t, why, ST_TCANCELED) }
+fn tf_aborted(h: [i64], w: World, t: i64, why: i64) -> i64 { return tf_ending(h, w, t, why, ST_TABORTED) }
+//web new TransformStream
+fn b_newTransform(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let o = h[at]
+    let t = bx_made(h, w, at, IF_TransformStream, 11)
+    j_hold(h, t * 8 + 1)
+    let cancel = st_method(h, w, at, o, h[K_cancel])
+    let flush = st_method(h, w, at, o, h[K_flush])
+    if bd_get(h, w, o, h[K_readableType]) != UNDEF { return jr_range(h, "Failed to construct 'TransformStream': Invalid readableType was specified") }
+    let start = st_method(h, w, at, o, h[K_start])
+    let change = st_method(h, w, at, o, h[K_transform])
+    if bd_get(h, w, o, h[K_writableType]) != UNDEF { return jr_range(h, "Failed to construct 'TransformStream': Invalid writableType was specified") }
+    let rsize = st_method(h, w, at, h[at + 2], h[K_size])
+    let rhigh = st_high(h, w, h[at + 2], 0.0)
+    let wsize = st_method(h, w, at, h[at + 1], h[K_size])
+    let whigh = st_high(h, w, h[at + 1], 1.0)
+    let k = tf_make(h, w, t, whigh, wsize, rhigh, rsize)
+    h[k + TC_CHANGE] = change
+    h[k + TC_FLUSH] = flush
+    h[k + TC_CANCEL] = cancel
+    h[k + TC_OWNER] = o
+    let r = if start == UNDEF { UNDEF } else { jc_call1(h, w, start, o, k * 8 + 1) }
+    j_hold(h, r)
+    tf_begin(h, t, jq_from(h, w, r))
+    return t * 8 + 1
+}
+fn tf_begin(h: [i64], t: i64, p: i64) {
+    st_after(h, p, ST_WSTARTED, h[(h[t + TF_WRITE] >> 3) + WS_CTRL])
+    st_after(h, p, ST_STARTED, h[(h[t + TF_READ] >> 3) + RS_CTRL])
+}
+//web field TransformStream readable=6 writable=7
+//web get TransformStreamDefaultController.desiredSize
+fn b_tc_desired(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let r = h[(h[(h[at - 5] >> 3) + TC_STREAM] >> 3) + TF_READ] >> 3
+    return if h[r + RS_STATE] == 16 { NULL } elif h[r + RS_STATE] == 8 { JZERO } else { j_num(rc_wants(h, rs_ctrl(h, r))) }
+}
+//web TransformStreamDefaultController.enqueue
+fn b_tc_enqueue(h: [i64], w: World, at: i64, n: i64) -> i64 { tc_enqueue(h, w, h[at - 5] >> 3, h[at])  return UNDEF }
+//web TransformStreamDefaultController.error
+fn b_tc_error(h: [i64], w: World, at: i64, n: i64) -> i64 { tf_error(h, w, h[(h[at - 5] >> 3) + TC_STREAM] >> 3, h[at])  return UNDEF }
+//web TransformStreamDefaultController.terminate
+fn b_tc_terminate(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let t = h[(h[at - 5] >> 3) + TC_STREAM] >> 3
+    rc_close(h, w, rs_ctrl(h, h[t + TF_READ] >> 3))
+    tf_errorwrite(h, w, t, st_error(h, "TransformStream terminated"))
+    return UNDEF
+}
+
+// --- strategies ----------------------------------------------------------------------------------------------------
+
+//web new ByteLengthQueuingStrategy
+//web new CountQueuingStrategy
+fn b_newStrategy(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let v = bd_get(h, w, h[at], h[K_highWaterMark])
+    if v == UNDEF { return bx_type(h, at, "Failed to read the 'highWaterMark' property from 'QueuingStrategyInit': Required member is undefined.") }
+    let x = jr_num(h, w, v)
+    let bytes = bx_op(h, at) == h[bx_if(h, IF_ByteLengthQueuingStrategy) + BI_OP] >> 3
+    let o = bx_made(h, w, at, if js_str(h, h[bx_op(h, at) + OP_IFACE]) == "CountQueuingStrategy" { IF_CountQueuingStrategy } else { IF_ByteLengthQueuingStrategy }, 7)
+    h[o + 6] = x
+    return o * 8 + 1
+}
+//web field ByteLengthQueuingStrategy highWaterMark=6
+//web field CountQueuingStrategy highWaterMark=6
+//web get ByteLengthQueuingStrategy.size #58
+//web get CountQueuingStrategy.size #59
+fn b_strategy_size(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    // one function for all
+    let k = bx_k(h, at)
+    if bl_pg(h, k) == 0 { bl_put(h, k, jr_native(h, if k == 58 { NATIVE_streambytes } else { NATIVE_streamcount }, h[K_size], if k == 58 { 1 } else { 0 }, false) * 8 + 1) }
+    return bl_pg(h, k)
+}
+let PG_SIZES = 58       // and 59
+//js hidden streambytes/1
+fn n_streambytes(h: [i64], w: World, at: i64, n: i64) -> i64 { return jp_getv(h, w, h[at], h[K_byteLength]) }
+//js hidden streamcount/0
+fn n_streamcount(h: [i64], w: World, at: i64, n: i64) -> i64 { return j_int(1) }
+
+// --- text and packed bytes as streams --------------------------------------------------------------------------------
+
+fn tk_new(h: [i64], w: World, at: i64, k: i64, words: i64, kind: i64) -> i64 {
+    let t = bx_made(h, w, at, k, words)
+    j_hold(h, t * 8 + 1)
+    let c = tf_make(h, w, t, j_int(1), UNDEF, JZERO, UNDEF)
+    h[c + TC_KIND] = kind * 8
+    tf_begin(h, t, st_kept(h))
+    return t
+}
+//web new TextDecoderStream
+fn b_newDecoderStream(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let id = en_for_label(trim(js_str(h, h[at])))
+    if id == 0 or id == EN_REPLACEMENT { return jr_range(h, "Failed to construct 'TextDecoderStream': The encoding label provided ('" + js_str(h, h[at]) + "') is invalid.") }
+    let fatal = bd_bool(h, w, h[at + 1], h[K_fatal], false)
+    let keep = bd_bool(h, w, h[at + 1], h[K_ignoreBOM], false)
+    let t = tk_new(h, w, at, IF_TextDecoderStream, 16 + DC_SIZE, 1)
+    h[t + 12] = id * 8
+    h[t + 13] = j_bool(fatal)
+    h[t + 14] = j_bool(keep)
+    let d = en_decoder(id, fatal)
+    let mut i = 0
+    while i < DC_SIZE { h[t + 16 + i] = d[i] * 8  i = i + 1 }
+    return t * 8 + 1
+}
+//web field TextDecoderStream readable=6 writable=7 fatal=13 ignoreBOM=14
+//web field TextEncoderStream readable=6 writable=7
+//web field CompressionStream readable=6 writable=7
+//web field DecompressionStream readable=6 writable=7
+//web get TextDecoderStream.encoding #0
+//web get TextEncoderStream.encoding #1
+fn b_ts_encoding(h: [i64], w: World, at: i64, n: i64) -> i64 { return js_text(h, if bx_k(h, at) == 1 { "utf-8" } else { to_lower(en_name(h[(h[at - 5] >> 3) + 12] >> 3)) }) }
+//web new TextEncoderStream
+fn b_newEncoderStream(h: [i64], w: World, at: i64, n: i64) -> i64 { return tk_new(h, w, at, IF_TextEncoderStream, 13, 2) * 8 + 1 }
+//web new CompressionStream #4
+//web new DecompressionStream #3
+fn b_newPackStream(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let k = bx_k(h, at)
+    let f = js_str(h, h[at])
+    let t = tk_new(h, w, at, if k == 4 { IF_CompressionStream } else { IF_DecompressionStream }, 14, k)
+    h[t + 12] = (if f == "gzip" { 1 } elif f == "deflate" { 2 } elif f == "brotli" { 3 } else { 0 }) * 8
+    return t * 8 + 1
+}
+// One piece (or 0: that was all) for a transformer of ours.
+fn tk_change(h: [i64], w: World, t: i64, k: i64, kind: i64, v: i64) {
+    if kind == 1 {
+        let b = if v == 0 { [0, 0, 0] } else { jt_bytes(h, v) }
+        if len(b) == 0 { jr_type(h, "The provided value is not of type '(ArrayBuffer or ArrayBufferView)'.")  return }
+        let mut d = en_decoder(h[t + 12] >> 3, h[t + 13] == TRUE)
+        let mut i = 0
+        while i < DC_SIZE { d[i] = h[t + 16 + i] >> 3  i = i + 1 }
+        let u: [i64] = []
+        let list = by_list(h, b[0], b[1], b[2])
+        if not en_decode(w[WE], d, list, 0, len(list), v == 0, u) { jr_type(h, "The encoded data was not valid.")  return }
+        i = 0
+        while i < DC_SIZE { h[t + 16 + i] = d[i] * 8  i = i + 1 }
+        let mut from = 0
+        if h[t + 15] == 0 and len(u) > 0 { h[t + 15] = 8  if u[0] == 65279 and h[t + 14] != TRUE { from = 1 } }
+        if len(u) > from { tc_enqueue(h, w, k, js_from(h, u, from, len(u))) }
+        return
+    }
+    if kind == 2 {
+        // half a letter can wait for its other half
+        let mut s = if v == 0 { h[H_BASE] } else { jr_str(h, w, v) }
+        if h[t + 12] != 0 { s = js_join(h, h[t + 12], s)  h[t + 12] = 0 }
+        let n = js_len(h, s)
+        if n > 0 and v != 0 {
+            let c = js_charat(h, s, n - 1)
+            if c >= 55296 and c < 56320 { h[t + 12] = js_part(h, s, n - 1, n)  s = js_part(h, s, 0, n - 1) }
+        }
+        let m = by_size8(h, s)
+        if m == 0 { return }
+        let d = jt_block(h, m, 0)
+        let e = by_put8(h, d, 0, s)
+        tc_enqueue(h, w, k, jt_newtyped(h, JT_U8, jt_bufobj(h, h[P_ArrayBufferPrototype], d, m, -1, 0), 0, m))
+        return
+    }
+    // packed: all is kept until the end
+    if v != 0 {
+        let b = jt_bytes(h, v)
+        if len(b) == 0 { jr_type(h, "The provided value is not of type '(ArrayBuffer or ArrayBufferView)'.")  return }
+        if b[2] == 0 { return }
+        let d = jt_block(h, b[2], 0)
+        jt_copy(h, d, 0, b[0], b[1], b[2])
+        h[t + 13] = j_ref(jl_push(h, jl_push(h, if h[t + 13] == 0 { jl_new(h, 8) } else { h[t + 13] >> 3 }, j_ref(d - 2)), b[2] * 8))
+        return
+    }
+    let all: [i64] = []
+    let l = h[t + 13] >> 3
+    if l != 0 {
+        let n = jl_len(h, l)
+        let mut i = 0
+        while i < n { for x in by_list(h, (h[l + 2 + i] >> 3) + 2, 0, h[l + 3 + i] >> 3) { push(all, x) }  i = i + 2 }
+        h[t + 13] = 0
+    }
+    let form = h[t + 12] >> 3
+    let out = if kind == 4 { pk_pack(all, form) } else { pk_unpack(all, form) }
+    if kind == 3 and len(out) == 1 { if out[0] < 0 { jr_type(h, "The compressed data was not valid.")  return } }
+    if len(out) == 0 { return }
+    let d = by_block(h, out)
+    tc_enqueue(h, w, k, jt_newtyped(h, JT_U8, jt_bufobj(h, h[P_ArrayBufferPrototype], d, len(out), -1, 0), 0, len(out)))
+}
+
+// --- bodies and whole streams --------------------------------------------------------------------------------------------
+
+// The stream of the body of Request or Response o (see bfetch).
+fn bs_ofbody(h: [i64], w: World, o: i64) -> i64 {
+    let s = rs_make(h, SK_FED, JZERO, UNDEF)
+    let c = rs_ctrl(h, s)
+    rc_set(h, c, 1 | 16)
+    h[c + RC_SOURCE] = o * 8 + 1
+    h[s + RS_USED] = if h[o + BY_USED] == TRUE { TRUE } else { 0 }
+    ft_join(h, o)
+    let n = h[o + BY_SIZE] >> 3
+    if h[o + BY_DATA] != 0 and n > 0 { st_put(h, c, by_uint8(h, (h[o + BY_DATA] >> 3) + 2, h[o + BY_FROM] >> 3, n), j_int(1)) }
+    if h[o + BY_MORE] == 0 { rc_close(h, w, c) } elif h[o + BY_MORE] == 16 { rc_error(h, w, c, h[o + BY_WHY]) }
+    return s * 8 + 1
+}
+fn bs_feed(h: [i64], w: World, v: i64, d: i64, n: i64) { let c = rs_ctrl(h, v >> 3)  rc_enqueue(h, w, c, by_uint8(h, d, 0, n)) }
+fn bs_end(h: [i64], w: World, v: i64) { rc_close(h, w, rs_ctrl(h, v >> 3)) }
+fn bs_error(h: [i64], w: World, v: i64, why: i64) { rc_error(h, w, rs_ctrl(h, v >> 3), why) }
+// Nobody wants the rest of a body.
+fn bs_stopped(h: [i64], w: World, c: i64) { let o = h[c + RC_SOURCE]  if o != UNDEF { ft_unwanted(h, w, o >> 3) } }
+// Reads stream v to its end into body o, then promise p gets what kind k makes of it (ft_give).
+fn bs_drain(h: [i64], w: World, v: i64, o: i64, p: i64, k: i64) {
+    let r = rs_reader(h, w, v >> 3)
+    h[o + BY_DATA] = 0
+    h[o + BY_SIZE] = 0
+    h[o + BY_PARTS] = 0
+    h[o + BY_MORE] = 0
+    let l = jl_push(h, jl_push(h, jl_push(h, jl_push(h, jl_new(h, 4), r * 8 + 1), o * 8 + 1), p * 8 + 1), k * 8)
+    let sp = h[H_SP]
+    j_hold(h, j_ref(l))
+    rr_read(h, w, r, RQ_DRAIN, j_ref(l))
+    h[H_SP] = sp
+}
+fn dr_got(h: [i64], w: World, l: i64, v: i64, how: i64) {
+    let r = h[l + 2] >> 3
+    let o = h[l + 3] >> 3
+    let p = h[l + 4] >> 3
+    if how == 2 { jq_reject(h, w, p, v)  return }
+    if how == 1 { ft_give(h, w, o, p, h[l + 5] >> 3)  return }
+    let isbytes = if j_isobj(v) { ((h[(v >> 3) + 1] >> 3) & 255) == C_TYPED and (h[(v >> 3) + JTA_KIND] >> 3) == JT_U8 } else { false }
+    if not isbytes {
+        let x = st_error(h, "Received a chunk that is not a Uint8Array.")
+        st_quiet(h, rs_cancel(h, w, h[r + 6] >> 3, x))
+        jq_reject(h, w, p, x)
+        return
+    }
+    let b = jt_bytes(h, v)
+    if b[2] > 0 {
+        let d = jt_block(h, b[2], 0)
+        jt_copy(h, d, 0, b[0], b[1], b[2])
+        h[o + BY_PARTS] = j_ref(jl_push(h, jl_push(h, if h[o + BY_PARTS] == 0 { jl_new(h, 8) } else { h[o + BY_PARTS] >> 3 }, j_ref(d - 2)), b[2] * 8))
+    }
+    rr_read(h, w, r, RQ_DRAIN, j_ref(l))
+}
+//web Blob.stream
+fn b_blob_stream(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let o = h[at - 5] >> 3
+    let s = rs_make(h, SK_FED, JZERO, UNDEF)
+    let c = rs_ctrl(h, s)
+    rc_set(h, c, 1 | 16)
+    let size = h[o + BB_SIZE] >> 3
+    if size > 0 { st_put(h, c, by_uint8(h, by_place(h, o), h[o + BB_FROM] >> 3, size), j_int(1)) }
+    rc_close(h, w, c)
+    return s * 8 + 1
+}
+
+// --- what comes after a promise -------------------------------------------------------------------------------------------
+
+fn st_step(h: [i64], w: World, a: i64, v: i64, bad: bool, step: i64) {
+    let o = a >> 3
+    match step {
+        1 => { if bad { rc_error(h, w, o, v) } else { rc_set(h, o, 1)  rc_unset(h, o, 12)  rc_pull(h, w, o) } }
+        2 => {
+            if bad { rc_error(h, w, o, v)  return }
+            let again = rc_bit(h, o, 4)
+            rc_unset(h, o, 12)
+            if again { rc_pull(h, w, o) }
+        }
+        3 | 18 => {
+            if bad { jq_reject(h, w, o, v) } elif step == 18 and not j_isobj(v) { jq_reject(h, w, o, st_error(h, "The promise returned by the iterator.return() method must fulfill with an object")) } else { jq_fulfill(h, o, UNDEF) }
+        }
+        4 => {
+            h[o + WC_STARTED] = TRUE
+            if bad { ws_trouble(h, w, h[o + WC_STREAM] >> 3, v) } else { wc_go(h, w, o) }
+        }
+        5 => { wc_wrote(h, w, o, v, bad) }
+        6 => { wc_closed(h, w, o, v, bad) }
+        7 => {
+            if bad { jq_reject(h, w, h[o + 3] >> 3, v) } else { jq_fulfill(h, h[o + 3] >> 3, UNDEF) }
+            ws_tellclosed(h, w, h[o + 2] >> 3)
+        }
+        8 => { pp_go(h, w, o) }
+        9 => { pp_over(h, w, o, v, bad) }
+        11 => {
+            let t = h[o + 2] >> 3
+            let s = h[t + TF_WRITE] >> 3
+            let p = h[o + 3] >> 3
+            if h[s + WS_STATE] == 16 { jq_reject(h, w, p, h[s + WS_WHY])  return }
+            let q = tf_change(h, w, t, h[o + 4])
+            jq_resolve(h, w, p, q * 8 + 1)
+        }
+        12 => {
+            let p = h[o + 3] >> 3
+            if not bad { jq_fulfill(h, p, UNDEF)  return }
+            tf_error(h, w, h[o + 2] >> 3, v)
+            jq_reject(h, w, p, v)
+        }
+        13 => {
+            let k = h[o + TF_CTRL] >> 3
+            let r = h[o + TF_READ] >> 3
+            let p = h[k + TC_OVER] >> 3
+            if bad { rc_error(h, w, rs_ctrl(h, r), v)  jq_reject(h, w, p, v)  return }
+            if h[r + RS_STATE] == 16 { jq_reject(h, w, p, h[r + RS_WHY])  return }
+            rc_close(h, w, rs_ctrl(h, r))
+            jq_fulfill(h, p, UNDEF)
+        }
+        14 => {
+            // cancel() of the readable side is over
+            let t = h[o + 2] >> 3
+            let s = h[t + TF_WRITE] >> 3
+            let p = h[(h[t + TF_CTRL] >> 3) + TC_OVER] >> 3
+            if bad { wc_error(h, w, h[s + WS_CTRL] >> 3, v)  tf_free(h, w, t)  jq_reject(h, w, p, v)  return }
+            if h[s + WS_STATE] == 24 { jq_reject(h, w, p, h[s + WS_WHY])  return }
+            wc_error(h, w, h[s + WS_CTRL] >> 3, h[o + 3])
+            tf_free(h, w, t)
+            jq_fulfill(h, p, UNDEF)
+        }
+        15 => {
+            let t = h[o + 2] >> 3
+            let r = h[t + TF_READ] >> 3
+            let p = h[(h[t + TF_CTRL] >> 3) + TC_OVER] >> 3
+            if bad { rc_error(h, w, rs_ctrl(h, r), v)  jq_reject(h, w, p, v)  return }
+            if h[r + RS_STATE] == 16 { jq_reject(h, w, p, h[r + RS_WHY])  return }
+            rc_error(h, w, rs_ctrl(h, r), h[o + 3])
+            jq_fulfill(h, p, UNDEF)
+        }
+        16 => { rf_answer(h, w, o, v, bad) }
+        17 => {
+            let p = h[o + 3] >> 3
+            if bad { jq_reject(h, w, p, v)  return }
+            rc_enqueue(h, w, h[o + 2] >> 3, v)
+            jq_fulfill(h, p, UNDEF)
+        }
+        19 => {
+            if not bad { return }
+            rc_error(h, w, rs_ctrl(h, h[o + 2] >> 3), v)
+            rc_error(h, w, rs_ctrl(h, h[o + 3] >> 3), v)
+            if (h[o + 4] & 96) != 96 { jq_fulfill(h, h[o + 7] >> 3, UNDEF) }
+        }
+        20 => {
+            // with a sixth word: the cancelling of return() is over
+            if jl_len(h, o) > 4 { if bad { jq_reject(h, w, h[o + 3] >> 3, v) } else { jq_fulfill(h, h[o + 3] >> 3, ji_result(h, h[o + 5], true)) }  return }
+            ri_do(h, w, o)
+        }
+        21 => {
+            // one more write may have been started meanwhile
+            let q = h[o + 5] >> 3
+            if h[q + PX_STATE] == 0 { st_after(h, q, ST_PIPEWAIT, a)  return }
+            pp_act(h, w, o)
+        }
+        _ => { return }
+    }
+}
+fn tf_free(h: [i64], w: World, t: i64) { if h[t + TF_FULL] == TRUE { tf_pressure(h, w, t, false) } }
