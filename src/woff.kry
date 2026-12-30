@@ -1,0 +1,438 @@
+// WOFF and WOFF2 web font files back to a plain font (sfnt). No capabilities.
+//
+//   woff_open(b, dict) -> the plain font; b itself when b is not WOFF;
+//                         an empty list when it is broken or a collection.
+// dict is the brotli dictionary (res/brotli.bin), needed for WOFF2 only.
+
+use brot
+use pict
+
+fn wo_u8(b: [i64], i: i64) -> i64 {
+    if i < 0 or i >= len(b) { return 0 }
+    return b[i] & 255
+}
+fn wo_u16(b: [i64], i: i64) -> i64 { return (wo_u8(b, i) << 8) | wo_u8(b, i + 1) }
+fn wo_i16(b: [i64], i: i64) -> i64 {
+    let v = wo_u16(b, i)
+    return if v >= 32768 { v - 65536 } else { v }
+}
+fn wo_u32(b: [i64], i: i64) -> i64 { return (wo_u16(b, i) << 16) | wo_u16(b, i + 2) }
+fn wo_put16(o: [i64], v: i64) { push(o, (v >> 8) & 255)  push(o, v & 255) }
+fn wo_put32(o: [i64], v: i64) { wo_put16(o, v >> 16)  wo_put16(o, v) }
+fn wo_copy(o: [i64], b: [i64], from: i64, n: i64) {
+    let mut i = 0
+    while i < n { push(o, b[from + i])  i = i + 1 }
+}
+
+// Writes an sfnt from tables: tags, and the bytes of each in `parts`.
+fn wo_build(flavor: i64, tags: [i64], data: [i64], at: [i64], size: [i64]) -> [i64] {
+    let n = len(tags)
+    let order: [i64] = []
+    let mut i = 0
+    while i < n {
+        push(order, i)
+        let mut j = i
+        while j > 0 and tags[order[j - 1]] > tags[order[j]] {
+            let t = order[j]
+            order[j] = order[j - 1]
+            order[j - 1] = t
+            j = j - 1
+        }
+        i = i + 1
+    }
+    let o: [i64] = []
+    wo_put32(o, flavor)
+    let mut top = 1
+    let mut log = 0
+    while top * 2 <= n { top = top * 2  log = log + 1 }
+    wo_put16(o, n)
+    wo_put16(o, top * 16)
+    wo_put16(o, log)
+    wo_put16(o, n * 16 - top * 16)
+    let mut off = 12 + n * 16
+    i = 0
+    while i < n {
+        let k = order[i]
+        wo_put32(o, tags[k])
+        wo_put32(o, 0)
+        wo_put32(o, off)
+        wo_put32(o, size[k])
+        off = off + ((size[k] + 3) & -4)
+        i = i + 1
+    }
+    i = 0
+    while i < n {
+        let k = order[i]
+        wo_copy(o, data, at[k], size[k])
+        while (len(o) & 3) != 0 { push(o, 0) }
+        i = i + 1
+    }
+    return o
+}
+
+@capabilities(compute)
+fn woff_open(b: [i64], dict: [i64]) -> [i64] {
+    let sig = wo_u32(b, 0)
+    if sig == 2001684038 { return wo_one(b) }
+    if sig == 2001684018 { return wo_two(b, dict) }
+    return b
+}
+
+fn wo_one(b: [i64]) -> [i64] {
+    let nothing: [i64] = []
+    let flavor = wo_u32(b, 4)
+    let n = wo_u16(b, 12)
+    if flavor == 1953784678 or n == 0 or n > 200 or 44 + n * 20 > len(b) { return nothing }
+    let tags: [i64] = []
+    let data: [i64] = []
+    let at: [i64] = []
+    let size: [i64] = []
+    let mut total = 0
+    let mut i = 0
+    while i < n {
+        let r = 44 + i * 20
+        let off = wo_u32(b, r + 4)
+        let packed = wo_u32(b, r + 8)
+        let plain = wo_u32(b, r + 12)
+        total = total + plain
+        if packed > plain or off + packed > len(b) or total > 33554432 { return nothing }
+        push(tags, wo_u32(b, r))
+        push(at, len(data))
+        push(size, plain)
+        if packed == plain {
+            wo_copy(data, b, off, plain)
+        } else {
+            let out = pc_zeros(plain)
+            if inflate(b, off + 2, out) != plain { return nothing }
+            wo_copy(data, out, 0, plain)
+        }
+        i = i + 1
+    }
+    return wo_build(flavor, tags, data, at, size)
+}
+
+fn wo_known() -> [str] {
+    return split("cmap head hhea hmtx maxp name OS/2 post cvt. fpgm glyf loca prep CFF. VORG EBDT EBLC gasp hdmx kern LTSH PCLT VDMX vhea vmtx BASE GDEF GPOS GSUB EBSC JSTF MATH CBDT CBLC COLR CPAL SVG. sbix acnt avar bdat bloc bsln cvar fdsc feat fmtx fvar gvar hsty just lcar mort morx opbd prop trak Zapf Silf Glat Gloc Feat Sill", " ")
+}
+
+// UIntBase128; s[0] is the place. -1 when broken.
+fn wo_base128(b: [i64], s: [i64]) -> i64 {
+    let mut v = 0
+    let mut i = 0
+    while i < 5 {
+        if s[0] >= len(b) { return -1 }
+        let c = b[s[0]] & 255
+        s[0] = s[0] + 1
+        if i == 0 and c == 128 { return -1 }
+        v = (v << 7) | (c & 127)
+        if v > 4294967295 { return -1 }
+        if c < 128 { return v }
+        i = i + 1
+    }
+    return -1
+}
+
+fn wo_two(b: [i64], dict: [i64]) -> [i64] {
+    let nothing: [i64] = []
+    let flavor = wo_u32(b, 4)
+    let n = wo_u16(b, 12)
+    let packed = wo_u32(b, 20)
+    if flavor == 1953784678 or n == 0 or n > 200 or len(b) < 48 { return nothing }
+    let known = wo_known()
+    let tags: [i64] = []
+    let kind: [i64] = []
+    let at: [i64] = []
+    let size: [i64] = []
+    let orig: [i64] = []
+    let s = [48]
+    let mut total = 0
+    let mut i = 0
+    while i < n {
+        if s[0] >= len(b) { return nothing }
+        let fl = b[s[0]] & 255
+        s[0] = s[0] + 1
+        let k = fl & 63
+        let ver = fl >> 6
+        let mut tag = 0
+        if k == 63 {
+            tag = wo_u32(b, s[0])
+            s[0] = s[0] + 4
+        } else {
+            let w = known[k]
+            let mut j = 0
+            while j < 4 {
+                let mut c = if j < len(w) { char_code(substr(w, j, j + 1)) } else { 32 }
+                if c == 46 { c = 32 }
+                tag = tag * 256 + c
+                j = j + 1
+            }
+        }
+        let plain = wo_base128(b, s)
+        let shaped = tag == 1735162214 or tag == 1819239265
+        let changed = if shaped { ver != 3 } else { ver != 0 }
+        if (shaped and ver != 0 and ver != 3) or (not shaped and changed and (tag != 1752003704 or ver != 1)) { return nothing }
+        let mut got = plain
+        if changed { got = wo_base128(b, s) }
+        if plain < 0 or got < 0 { return nothing }
+        push(tags, tag)
+        push(kind, if changed { 1 } else { 0 })
+        push(orig, plain)
+        push(at, total)
+        push(size, got)
+        total = total + got
+        if total > 33554432 or plain > 33554432 { return nothing }
+        i = i + 1
+    }
+    if s[0] + packed > len(b) { return nothing }
+    let data: [i64] = []
+    if brotli(b, s[0], data, total, dict) < 0 or len(data) != total { return nothing }
+    let mut glyf = -1
+    let mut loca = -1
+    let mut hmtx = -1
+    let mut head = -1
+    let mut hhea = -1
+    i = 0
+    while i < n {
+        let t = tags[i]
+        if t == 1735162214 { glyf = i }
+        if t == 1819239265 { loca = i }
+        if t == 1752003704 { hmtx = i }
+        if t == 1751474532 { head = i }
+        if t == 1751672161 { hhea = i }
+        i = i + 1
+    }
+    let xmin: [i64] = []
+    if glyf >= 0 and kind[glyf] == 1 {
+        if loca < 0 or kind[loca] != 1 or size[loca] != 0 or head < 0 or size[head] < 54 { return nothing }
+        let g: [i64] = []
+        let l: [i64] = []
+        if not wo_glyf(data, at[glyf], size[glyf], g, l, xmin) { return nothing }
+        at[glyf] = len(data)
+        size[glyf] = len(g)
+        wo_copy(data, g, 0, len(g))
+        at[loca] = len(data)
+        size[loca] = len(l)
+        wo_copy(data, l, 0, len(l))
+        // the new offsets are 32 bit
+        data[at[head] + 50] = 0
+        data[at[head] + 51] = 1
+    } elif loca >= 0 and kind[loca] == 1 {
+        return nothing
+    }
+    if hmtx >= 0 and kind[hmtx] == 1 {
+        if hhea < 0 or size[hhea] < 36 or len(xmin) == 0 { return nothing }
+        let m = wo_u16(data, at[hhea] + 34)
+        let glyphs = len(xmin)
+        if m > glyphs or m == 0 { return nothing }
+        let mut p = at[hmtx]
+        let end = p + size[hmtx]
+        let fl = wo_u8(data, p)
+        p = p + 1
+        let adv = p
+        p = p + m * 2
+        let lsb = p
+        if (fl & 1) == 0 { p = p + m * 2 }
+        let rest = p
+        if (fl & 2) == 0 { p = p + (glyphs - m) * 2 }
+        if p > end { return nothing }
+        let o: [i64] = []
+        i = 0
+        while i < glyphs {
+            if i < m { wo_put16(o, wo_u16(data, adv + i * 2)) }
+            let v = if i < m {
+                if (fl & 1) == 0 { wo_u16(data, lsb + i * 2) } else { xmin[i] }
+            } else {
+                if (fl & 2) == 0 { wo_u16(data, rest + (i - m) * 2) } else { xmin[i] }
+            }
+            wo_put16(o, v)
+            i = i + 1
+        }
+        at[hmtx] = len(data)
+        size[hmtx] = len(o)
+        wo_copy(data, o, 0, len(o))
+    }
+    return wo_build(flavor, tags, data, at, size)
+}
+
+// s[k] is the place in stream k; end[k] where it stops; s[7] set when one ran out
+fn wo_take(d: [i64], s: [i64], end: [i64], k: i64) -> i64 {
+    let p = s[k]
+    if p >= end[k] { s[7] = 1  return 0 }
+    s[k] = p + 1
+    return d[p] & 255
+}
+fn wo_take16(d: [i64], s: [i64], end: [i64], k: i64) -> i64 {
+    let a = wo_take(d, s, end, k)
+    return (a << 8) | wo_take(d, s, end, k)
+}
+fn wo_255(d: [i64], s: [i64], end: [i64], k: i64) -> i64 {
+    let c = wo_take(d, s, end, k)
+    if c == 253 { return wo_take16(d, s, end, k) }
+    if c == 255 { return 253 + wo_take(d, s, end, k) }
+    if c == 254 { return 506 + wo_take(d, s, end, k) }
+    return c
+}
+
+// Rebuilds glyf and loca from the split streams.
+fn wo_glyf(d: [i64], at: i64, size: i64, g: [i64], l: [i64], xmin: [i64]) -> bool {
+    if size < 36 { return false }
+    let option = wo_u16(d, at + 2)
+    let glyphs = wo_u16(d, at + 4)
+    // streams: 0 contours, 1 points, 2 flags, 3 glyph, 4 composite, 5 box, 6 instructions
+    let s = [0, 0, 0, 0, 0, 0, 0, 0]
+    let end = [0, 0, 0, 0, 0, 0, 0]
+    let mut p = at + 36
+    let mut k = 0
+    while k < 7 {
+        let n = wo_u32(d, at + 8 + k * 4)
+        s[k] = p
+        p = p + n
+        if p > at + size { return false }
+        end[k] = p
+        k = k + 1
+    }
+    let overlap = p
+    if (option & 1) != 0 and p + ((glyphs + 7) >> 3) > at + size { return false }
+    let boxmap = s[5]
+    s[5] = boxmap + 4 * ((glyphs + 31) >> 5)
+    if s[5] > end[5] { return false }
+    let xs: [i64] = []
+    let ys: [i64] = []
+    let on: [i64] = []
+    let ends: [i64] = []
+    let mut i = 0
+    while i < glyphs {
+        wo_put32(l, len(g))
+        let mut nc = wo_take16(d, s, end, 0)
+        if nc >= 32768 { nc = nc - 65536 }
+        let boxed = (d[boxmap + (i >> 3)] & (128 >> (i & 7))) != 0
+        let mut left = 0
+        if nc == 0 {
+            if boxed { return false }
+        } elif nc > 0 {
+            while len(ends) > 0 { pop(ends) }
+            let mut points = 0
+            k = 0
+            while k < nc {
+                points = points + wo_255(d, s, end, 1)
+                if points > 65535 or s[7] != 0 { return false }
+                push(ends, points - 1)
+                k = k + 1
+            }
+            if points == 0 { return false }
+            while len(xs) > 0 { pop(xs)  pop(ys)  pop(on) }
+            let mut x = 0
+            let mut y = 0
+            let mut x0 = 32767
+            let mut y0 = 32767
+            let mut x1 = -32768
+            let mut y1 = -32768
+            k = 0
+            while k < points {
+                let fl = wo_take(d, s, end, 2)
+                let t = fl & 127
+                let mut dx = 0
+                let mut dy = 0
+                if t < 10 {
+                    dy = wo_sign(t, ((t & 14) << 7) + wo_take(d, s, end, 3))
+                } elif t < 20 {
+                    dx = wo_sign(t, (((t - 10) & 14) << 7) + wo_take(d, s, end, 3))
+                } elif t < 84 {
+                    let v = t - 20
+                    let c = wo_take(d, s, end, 3)
+                    dx = wo_sign(t, 1 + (v & 48) + (c >> 4))
+                    dy = wo_sign(t >> 1, 1 + ((v & 12) << 2) + (c & 15))
+                } elif t < 120 {
+                    let v = t - 84
+                    let c = wo_take(d, s, end, 3)
+                    let e = wo_take(d, s, end, 3)
+                    dx = wo_sign(t, 1 + ((v / 12) << 8) + c)
+                    dy = wo_sign(t >> 1, 1 + (((v % 12) >> 2) << 8) + e)
+                } elif t < 124 {
+                    let c = wo_take(d, s, end, 3)
+                    let e = wo_take(d, s, end, 3)
+                    let f = wo_take(d, s, end, 3)
+                    dx = wo_sign(t, (c << 4) + (e >> 4))
+                    dy = wo_sign(t >> 1, ((e & 15) << 8) + f)
+                } else {
+                    dx = wo_sign(t, wo_take16(d, s, end, 3))
+                    dy = wo_sign(t >> 1, wo_take16(d, s, end, 3))
+                }
+                x = x + dx
+                y = y + dy
+                if x < -32768 or x > 32767 or y < -32768 or y > 32767 { return false }
+                x0 = min(x0, x)
+                x1 = max(x1, x)
+                y0 = min(y0, y)
+                y1 = max(y1, y)
+                push(xs, dx)
+                push(ys, dy)
+                push(on, if fl < 128 { 1 } else { 0 })
+                k = k + 1
+            }
+            let ni = wo_255(d, s, end, 3)
+            if s[7] != 0 or s[6] + ni > end[6] { return false }
+            wo_put16(g, nc)
+            if boxed {
+                left = wo_u16(d, s[5])
+                k = 0
+                while k < 4 { wo_put16(g, wo_take16(d, s, end, 5))  k = k + 1 }
+            } else {
+                left = x0 & 65535
+                wo_put16(g, x0)
+                wo_put16(g, y0)
+                wo_put16(g, x1)
+                wo_put16(g, y1)
+            }
+            k = 0
+            while k < nc { wo_put16(g, ends[k])  k = k + 1 }
+            wo_put16(g, ni)
+            wo_copy(g, d, s[6], ni)
+            s[6] = s[6] + ni
+            let lap = (option & 1) != 0 and (d[overlap + (i >> 3)] & (128 >> (i & 7))) != 0
+            k = 0
+            while k < points {
+                push(g, if k == 0 and lap { on[k] | 64 } else { on[k] })
+                k = k + 1
+            }
+            k = 0
+            while k < points { wo_put16(g, xs[k])  k = k + 1 }
+            k = 0
+            while k < points { wo_put16(g, ys[k])  k = k + 1 }
+        } else {
+            if not boxed { return false }
+            wo_put16(g, 65535)
+            left = wo_u16(d, s[5])
+            k = 0
+            while k < 4 { wo_put16(g, wo_take16(d, s, end, 5))  k = k + 1 }
+            let mut more = true
+            let mut code = false
+            while more {
+                let fl = wo_take16(d, s, end, 4)
+                let mut n = 2 + (if (fl & 1) != 0 { 4 } else { 2 })
+                if (fl & 8) != 0 { n = n + 2 } elif (fl & 64) != 0 { n = n + 4 } elif (fl & 128) != 0 { n = n + 8 }
+                if s[7] != 0 or s[4] + n > end[4] { return false }
+                wo_put16(g, fl)
+                wo_copy(g, d, s[4], n)
+                s[4] = s[4] + n
+                if (fl & 256) != 0 { code = true }
+                more = (fl & 32) != 0
+            }
+            if code {
+                let ni = wo_255(d, s, end, 3)
+                if s[7] != 0 or s[6] + ni > end[6] { return false }
+                wo_put16(g, ni)
+                wo_copy(g, d, s[6], ni)
+                s[6] = s[6] + ni
+            }
+        }
+        if s[7] != 0 or len(g) > 33554432 { return false }
+        while (len(g) & 3) != 0 { push(g, 0) }
+        push(xmin, left)
+        i = i + 1
+    }
+    wo_put32(l, len(g))
+    return true
+}
+
+fn wo_sign(flag: i64, v: i64) -> i64 { return if (flag & 1) != 0 { v } else { 0 - v } }

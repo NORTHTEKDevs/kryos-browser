@@ -1,0 +1,1623 @@
+// Text shaping: characters to glyphs with advances and offsets. GSUB, GPOS,
+// the old kern table, Arabic joining, right-to-left runs, and basic reordering
+// for Devanagari, Bengali, Tamil, Thai and Lao. No capabilities.
+//
+//   let plan = shape_plan(font, font_tag("latn"), 0, tags, values, false)
+//   let run  = shape_run(font, plan, code_points, size_px)
+//
+// Keep the plan: making one costs more than shaping a word. (It does not hold
+// the font, because a font inside a second struct is copied, file and all.)
+//
+// The glyphs of a run are in drawing order, left to right. Draw glyph i at
+// (pen + dx[i], baseline - dy[i]) and move the pen by adv[i]. cluster[i] is the
+// place of its first character in the input.
+
+use font
+
+struct Run { glyphs: [i64], cluster: [i64], adv: [f64], dx: [f64], dy: [f64] }
+
+// kind: 0 plain, 1 Arabic, 2 Indic, 3 Thai and Lao. subs, poss: per lookup
+// [number, mask, feature value, place of its first-glyph bit set in `bits`].
+// stages: how many lookups are in subs up to the end of each stage.
+struct Plan { script: i64, rtl: bool, kind: i64, subs: [i64], stages: [i64], poss: [i64], bits: [i64], gsub: i64, gpos: i64, classes: i64, attach: i64, sets: i64, store: i64, oldkern: bool, marks: bool }
+
+// The glyph buffer is one list, 7 numbers a glyph:
+// 0 glyph, 1 cluster, 2 GDEF class + 256 * mark attach class, 3 feature mask,
+// 4 ligature id, 5 ligature part, 6 flags (1 invisible, 8 split off, 16 combining)
+// + 256 * character
+// Feature mask bits: 1 all, 2 isol, 4 fina, 8 medi, 16 init, 32 rphf, 64 half,
+// 128 blwf, 256 pstf, 512 pref
+
+fn sh_tag(s: str) -> i64 { return font_tag(s) }
+
+// --- small table readers -----------------------------------------------------
+
+// Coverage index of glyph g, -1 when not covered.
+fn sh_cover(b: [i64], o: i64, g: i64) -> i64 {
+    let kind = f_u16(b, o)
+    let n = f_u16(b, o + 2)
+    let mut lo = 0
+    let mut hi = n - 1
+    if kind == 1 {
+        while lo <= hi {
+            let m = (lo + hi) >> 1
+            let v = f_u16(b, o + 4 + m * 2)
+            if g < v { hi = m - 1 } elif g > v { lo = m + 1 } else { return m }
+        }
+    } elif kind == 2 {
+        while lo <= hi {
+            let m = (lo + hi) >> 1
+            let r = o + 4 + m * 6
+            if g < f_u16(b, r) { hi = m - 1 }
+            elif g > f_u16(b, r + 2) { lo = m + 1 }
+            else { return f_u16(b, r + 4) + g - f_u16(b, r) }
+        }
+    }
+    return -1
+}
+
+fn sh_class(b: [i64], o: i64, g: i64) -> i64 {
+    if o <= 0 { return 0 }
+    let kind = f_u16(b, o)
+    if kind == 1 {
+        let first = f_u16(b, o + 2)
+        return if g >= first and g < first + f_u16(b, o + 4) { f_u16(b, o + 6 + (g - first) * 2) } else { 0 }
+    }
+    if kind != 2 { return 0 }
+    let mut lo = 0
+    let mut hi = f_u16(b, o + 2) - 1
+    while lo <= hi {
+        let m = (lo + hi) >> 1
+        let r = o + 4 + m * 6
+        if g < f_u16(b, r) { hi = m - 1 }
+        elif g > f_u16(b, r + 2) { lo = m + 1 }
+        else { return f_u16(b, r + 4) }
+    }
+    return 0
+}
+
+fn sh_glyph_class(f: Font, p: Plan, g: i64) -> i64 {
+    let b = f.b
+    let c = sh_class(b, p.classes, g)
+    if c == 3 { return 3 + 256 * sh_class(b, p.attach, g) }
+    return c
+}
+
+// --- the plan ----------------------------------------------------------------
+
+// The offset of the language system for a script in GSUB or GPOS, 0 for none.
+fn sh_langsys(b: [i64], t: i64, script: i64, lang: i64) -> i64 {
+    if t <= 0 { return 0 }
+    let list = t + f_u16(b, t + 4)
+    let n = min(f_u16(b, list), 300)
+    let wanted = [script, 0, sh_tag("DFLT"), sh_tag("dflt"), sh_tag("latn")]
+    if script == sh_tag("dev2") { wanted[1] = sh_tag("deva") }
+    if script == sh_tag("bng2") { wanted[1] = sh_tag("beng") }
+    if script == sh_tag("tml2") { wanted[1] = sh_tag("taml") }
+    let mut w = 0
+    while w < len(wanted) {
+        let mut i = 0
+        while i < n {
+            if f_u32(b, list + 2 + i * 6) == wanted[w] {
+                let s = list + f_u16(b, list + 6 + i * 6)
+                let m = min(f_u16(b, s + 2), 300)
+                let mut k = 0
+                while k < m {
+                    if f_u32(b, s + 4 + k * 6) == lang { return s + f_u16(b, s + 8 + k * 6) }
+                    k = k + 1
+                }
+                let d = f_u16(b, s)
+                return if d == 0 { 0 } else { s + d }
+            }
+            i = i + 1
+        }
+        w = w + 1
+    }
+    return 0
+}
+
+fn sh_lookup_at(b: [i64], t: i64, index: i64) -> i64 {
+    let list = t + f_u16(b, t + 8)
+    if index >= f_u16(b, list) { return 0 }
+    return list + f_u16(b, list + 2 + index * 2)
+}
+
+// Marks in `bits` every glyph the coverage table lists.
+fn sh_bits_cover(b: [i64], o: i64, bits: [i64], base: i64, count: i64, work: [i64]) {
+    let kind = f_u16(b, o)
+    let n = f_u16(b, o + 2)
+    let mut i = 0
+    while i < n and work[0] > 0 {
+        let mut a = 0
+        let mut z = -1
+        if kind == 1 {
+            a = f_u16(b, o + 4 + i * 2)
+            z = a
+        } elif kind == 2 {
+            a = f_u16(b, o + 4 + i * 6)
+            z = f_u16(b, o + 6 + i * 6)
+        }
+        let mut g = a
+        while g <= z and g < count and work[0] > 0 {
+            bits[base + (g >> 6)] = bits[base + (g >> 6)] | (1 << (g & 63))
+            g = g + 1
+            work[0] = work[0] - 1
+        }
+        i = i + 1
+    }
+}
+
+// Appends the bit set of glyphs a lookup can start on; returns where it is.
+fn sh_digest(b: [i64], t: i64, index: i64, gsub: bool, bits: [i64], count: i64) -> i64 {
+    let base = len(bits)
+    let words = (count + 63) >> 6
+    let mut i = 0
+    while i < words { push(bits, 0)  i = i + 1 }
+    let l = sh_lookup_at(b, t, index)
+    if l == 0 { return base }
+    let kind = f_u16(b, l)
+    let n = min(f_u16(b, l + 4), 2000)
+    let work = [200000]
+    i = 0
+    while i < n {
+        let mut s = l + f_u16(b, l + 6 + i * 2)
+        let mut k = kind
+        if k == (if gsub { 7 } else { 9 }) {
+            k = f_u16(b, s + 2)
+            s = s + f_u32(b, s + 4)
+        }
+        let format = f_u16(b, s)
+        let context = if gsub { k == 5 } else { k == 7 }
+        let chain = if gsub { k == 6 } else { k == 8 }
+        let mut c = s + f_u16(b, s + 2)
+        if context and format == 3 { c = s + f_u16(b, s + 6) }
+        if chain and format == 3 {
+            let back = f_u16(b, s + 2)
+            c = s + f_u16(b, s + 6 + back * 2)
+        }
+        sh_bits_cover(b, c, bits, base, count, work)
+        i = i + 1
+    }
+    return base
+}
+
+// Adds the lookups of the features `tags` (with masks and values) to `out`,
+// in the order of their numbers.
+fn sh_collect(f: Font, t: i64, sys: i64, tags: [i64], masks: [i64], vals: [i64], required: bool, gsub: bool, out: [i64], bits: [i64]) {
+    if t <= 0 or sys <= 0 { return }
+    let b = f.b
+    let list = t + f_u16(b, t + 6)
+    let total = f_u16(b, list)
+    let n = min(f_u16(b, sys + 4), 500)
+    let found: map<i64, i64> = {}
+    let order: [i64] = []
+    let need = f_u16(b, sys + 2)
+    let mut i = -1
+    while i < n {
+        let fi = if i < 0 { need } else { f_u16(b, sys + 6 + i * 2) }
+        let always = i < 0
+        i = i + 1
+        if fi >= total or (always and not required) { continue }
+        let tag = f_u32(b, list + 2 + fi * 6)
+        let mut mask = 0
+        let mut val = 1
+        if always { mask = 1 }
+        let mut k = 0
+        while k < len(tags) {
+            if tags[k] == tag {
+                mask = mask | masks[k]
+                val = vals[k]
+            }
+            k = k + 1
+        }
+        if mask == 0 { continue }
+        let ft = list + f_u16(b, list + 6 + fi * 6)
+        let m = min(f_u16(b, ft + 2), 2000)
+        let mut j = 0
+        while j < m and len(order) < 2000 {
+            let li = f_u16(b, ft + 4 + j * 2)
+            if contains(found, li) {
+                found[li] = found[li] | mask | (val << 16)
+            } else {
+                found[li] = mask | (val << 16)
+                push(order, li)
+            }
+            j = j + 1
+        }
+    }
+    sort(order)
+    i = 0
+    while i < len(order) {
+        let v = found[order[i]]
+        push(out, order[i])
+        push(out, v & 65535)
+        push(out, v >> 16)
+        push(out, sh_digest(b, t, order[i], gsub, bits, f.count))
+        i = i + 1
+    }
+}
+
+fn sh_has_feature(b: [i64], t: i64, sys: i64, tag: i64) -> bool {
+    if t <= 0 or sys <= 0 { return false }
+    let list = t + f_u16(b, t + 6)
+    let n = min(f_u16(b, sys + 4), 500)
+    let mut i = 0
+    while i < n {
+        let fi = f_u16(b, sys + 6 + i * 2)
+        if fi < f_u16(b, list) and f_u32(b, list + 2 + fi * 6) == tag { return true }
+        i = i + 1
+    }
+    return false
+}
+
+// Whether the font has a GSUB feature (to decide on made-up small caps).
+fn shape_has(f: Font, script: i64, tag: i64) -> bool {
+    let t = f.at[15]
+    return sh_has_feature(f.b, t, sh_langsys(f.b, t, script, 0), tag)
+}
+
+fn sh_kind(script: i64) -> i64 {
+    if script == sh_tag("arab") or script == sh_tag("syrc") or script == sh_tag("nko ") { return 1 }
+    if script == sh_tag("dev2") or script == sh_tag("bng2") or script == sh_tag("tml2") or script == sh_tag("deva") or script == sh_tag("beng") or script == sh_tag("taml") { return 2 }
+    if script == sh_tag("thai") or script == sh_tag("lao ") { return 3 }
+    return 0
+}
+
+// script: an OpenType tag (latn, arab, dev2, ...). lang: 0 or a language tag.
+// tags, values: font-feature-settings (value 0 turns a feature off, above 1
+// picks an alternate).
+@capabilities(compute)
+fn shape_plan(f: Font, script: i64, lang: i64, tags: [i64], values: [i64], rtl: bool) -> Plan {
+    let b = f.b
+    let kind = sh_kind(script)
+    let mut indic = script
+    if script == sh_tag("deva") { indic = sh_tag("dev2") }
+    if script == sh_tag("beng") { indic = sh_tag("bng2") }
+    if script == sh_tag("taml") { indic = sh_tag("tml2") }
+    let gsub = f.at[15]
+    let gpos = f.at[16]
+    let gdef = f.at[14]
+    let ssys = sh_langsys(b, gsub, indic, lang)
+    let psys = sh_langsys(b, gpos, indic, lang)
+    // the features of each stage, then the ones the caller asked for
+    let mut names = ["rvrn", "ccmp locl rlig liga clig calt rclt"]
+    if kind == 0 or kind == 3 {
+        names[1] = names[1] + (if rtl { " rtla rtlm" } else { " ltra ltrm" })
+    } elif kind == 1 {
+        names = ["rvrn", "ccmp locl", "isol", "fina", "fin2", "fin3", "medi", "med2", "init", "rlig", "rclt calt", "liga clig mset rtla rtlm"]
+    } else {
+        names = ["rvrn", "locl ccmp", "nukt", "akhn", "rphf", "rkrf", "pref", "blwf", "abvf", "half", "pstf", "vatu", "cjct", "init pres abvs blws psts haln calt clig liga rlig"]
+    }
+    let masked = ["isol", "fina", "medi", "init", "rphf", "half", "blwf", "pstf", "pref"]
+    let bit = [2, 4, 8, 16, 32, 64, 128, 256, 512]
+    let subs: [i64] = []
+    let stages: [i64] = []
+    let bits: [i64] = []
+    let mut s = 0
+    while s < len(names) {
+        let w = split(names[s], " ")
+        let t: [i64] = []
+        let m: [i64] = []
+        let v: [i64] = []
+        let mut i = 0
+        while i < len(w) {
+            let mut mask = 1
+            let mut k = 0
+            while k < len(masked) { if masked[k] == w[i] { mask = bit[k] }  k = k + 1 }
+            let tag = sh_tag(w[i])
+            let mut val = 1
+            k = 0
+            while k < len(tags) { if tags[k] == tag { val = values[k] }  k = k + 1 }
+            if val > 0 { push(t, tag)  push(m, mask)  push(v, val) }
+            i = i + 1
+        }
+        if s == len(names) - 1 {
+            let mut k = 0
+            while k < len(tags) and k < len(values) {
+                if values[k] > 0 { push(t, tags[k])  push(m, 1)  push(v, min(values[k], 65535)) }
+                k = k + 1
+            }
+        }
+        sh_collect(f, gsub, ssys, t, m, v, s == len(names) - 1, true, subs, bits)
+        push(stages, len(subs) / 4)
+        s = s + 1
+    }
+    let pt: [i64] = []
+    let pm: [i64] = []
+    let pv: [i64] = []
+    let posnames = split("kern mark mkmk curs dist abvm blwm", " ")
+    let mut i = 0
+    while i < len(posnames) {
+        let tag = sh_tag(posnames[i])
+        let mut val = 1
+        let mut k = 0
+        while k < len(tags) { if tags[k] == tag { val = values[k] }  k = k + 1 }
+        if val > 0 { push(pt, tag)  push(pm, 1)  push(pv, val) }
+        i = i + 1
+    }
+    i = 0
+    while i < len(tags) and i < len(values) {
+        if values[i] > 0 { push(pt, tags[i])  push(pm, 1)  push(pv, min(values[i], 65535)) }
+        i = i + 1
+    }
+    let poss: [i64] = []
+    sh_collect(f, gpos, psys, pt, pm, pv, true, false, poss, bits)
+    let mut kern_on = true
+    i = 0
+    while i < len(tags) and i < len(values) { if tags[i] == sh_tag("kern") and values[i] == 0 { kern_on = false }  i = i + 1 }
+    let major = if gdef > 0 { f_u16(b, gdef) } else { 0 }
+    let minor = if gdef > 0 { f_u16(b, gdef + 2) } else { 0 }
+    let c = if major == 1 { f_u16(b, gdef + 4) } else { 0 }
+    let a = if major == 1 { f_u16(b, gdef + 10) } else { 0 }
+    let ms = if major == 1 and minor >= 2 { f_u16(b, gdef + 12) } else { 0 }
+    let vs = if major == 1 and minor >= 3 { f_u32(b, gdef + 14) } else { 0 }
+    return Plan {
+        script: indic, rtl: rtl, kind: kind, subs: subs, stages: stages, poss: poss, bits: bits, gsub: gsub, gpos: gpos,
+        classes: if c > 0 { gdef + c } else { 0 }, attach: if a > 0 { gdef + a } else { 0 },
+        sets: if ms > 0 { gdef + ms } else { 0 }, store: if vs > 0 { gdef + vs } else { 0 },
+        oldkern: kern_on and f.at[17] > 0 and not sh_has_feature(b, gpos, psys, sh_tag("kern")),
+        marks: sh_has_feature(b, gpos, psys, sh_tag("mark"))
+    }
+}
+
+// --- buffer ------------------------------------------------------------------
+
+// flag and mark set of a lookup: may this glyph be passed over?
+fn sh_skip(f: Font, p: Plan, q: [i64], i: i64, flag: i64, set: i64) -> bool {
+    if (flag & 65294) == 0 { return false }
+    let v = q[i * 7 + 2]
+    let c = v & 255
+    if c == 1 { return (flag & 2) != 0 }
+    if c == 2 { return (flag & 4) != 0 }
+    if c != 3 { return false }
+    if (flag & 8) != 0 { return true }
+    if (flag & 16) != 0 {
+        let b = f.b
+        if p.sets <= 0 or set >= f_u16(b, p.sets + 2) { return true }
+        return sh_cover(b, p.sets + f_u32(b, p.sets + 4 + set * 4), q[i * 7]) < 0
+    }
+    return (flag >> 8) != 0 and (v >> 8) != (flag >> 8)
+}
+
+// kind: 0 glyph number, 1 class of the class table at `data`, 2 coverage table
+// (offset from `data`)
+fn sh_is(f: Font, p: Plan, g: i64, kind: i64, data: i64, v: i64) -> bool {
+    if kind == 0 { return g == v }
+    if kind == 1 { return sh_class(f.b, data, g) == v }
+    return sh_cover(f.b, data + v, g) >= 0
+}
+
+// Matches n values from the table at `at` after position i (dir 1) or before it
+// (dir -1). The places found are added to `where`. false: no match.
+fn sh_match(f: Font, p: Plan, q: [i64], i: i64, dir: i64, at: i64, n: i64, kind: i64, data: i64, flag: i64, set: i64, where: [i64]) -> bool {
+    let b = f.b
+    let total = len(q) / 7
+    let mut j = i
+    let mut k = 0
+    while k < n {
+        let v = f_u16(b, at + k * 2)
+        let mut found = false
+        while not found {
+            j = j + dir
+            if j < 0 or j >= total { return false }
+            if sh_skip(f, p, q, j, flag, set) { continue }
+            if sh_is(f, p, q[j * 7], kind, data, v) { found = true }
+            elif (q[j * 7 + 6] & 1) == 0 { return false }
+        }
+        push(where, j)
+        k = k + 1
+    }
+    return true
+}
+
+fn sh_next(f: Font, p: Plan, q: [i64], i: i64, flag: i64, set: i64) -> i64 {
+    let total = len(q) / 7
+    let mut j = i + 1
+    while j < total and (sh_skip(f, p, q, j, flag, set) or (q[j * 7 + 6] & 1) != 0) { j = j + 1 }
+    return if j < total { j } else { -1 }
+}
+
+// Makes room for, or removes, glyph records after place i.
+fn sh_insert(q: [i64], i: i64) {
+    let mut k = 0
+    while k < 7 { push(q, 0)  k = k + 1 }
+    let mut j = len(q) - 1
+    let from = (i + 1) * 7
+    while j >= from + 7 { q[j] = q[j - 7]  j = j - 1 }
+    k = 0
+    while k < 7 { q[from + k] = q[i * 7 + k]  k = k + 1 }
+}
+
+fn sh_remove(q: [i64], i: i64) {
+    let n = len(q)
+    let mut j = i * 7
+    while j + 7 < n { q[j] = q[j + 7]  j = j + 1 }
+    let mut k = 0
+    while k < 7 { pop(q)  k = k + 1 }
+}
+
+// st: [work left, next ligature id]
+fn sh_set(f: Font, p: Plan, q: [i64], i: i64, g: i64) {
+    q[i * 7] = g
+    // a glyph that was replaced is no longer an invisible character
+    q[i * 7 + 6] = q[i * 7 + 6] & -2
+    if p.classes > 0 { q[i * 7 + 2] = sh_glyph_class(f, p, g) }
+}
+
+// One lookup tried at glyph i of GSUB. Returns where to go on, -1: nothing done.
+fn sh_sub_at(f: Font, p: Plan, q: [i64], i: i64, l: i64, value: i64, st: [i64], depth: i64) -> i64 {
+    let b = f.b
+    let kind = f_u16(b, l)
+    let flag = f_u16(b, l + 2)
+    let n = f_u16(b, l + 4)
+    let set = if (flag & 16) != 0 { f_u16(b, l + 6 + n * 2) } else { 0 }
+    let mut k = 0
+    while k < n and st[0] > 0 {
+        st[0] = st[0] - 1
+        let mut s = l + f_u16(b, l + 6 + k * 2)
+        k = k + 1
+        let mut t = kind
+        if t == 7 {
+            t = f_u16(b, s + 2)
+            s = s + f_u32(b, s + 4)
+        }
+        let g = q[i * 7]
+        let format = f_u16(b, s)
+        if t == 5 or t == 6 {
+            let unused: [f64] = []
+            let r = sh_context(f, p, q, i, s, format, t == 6, flag, set, st, depth, true, unused)
+            if r >= 0 { return r }
+            continue
+        }
+        let c = sh_cover(b, s + f_u16(b, s + 2), g)
+        if c < 0 { continue }
+        if t == 1 {
+            if format == 1 { sh_set(f, p, q, i, (g + f_u16(b, s + 4)) & 65535) }
+            elif format == 2 and c < f_u16(b, s + 4) { sh_set(f, p, q, i, f_u16(b, s + 6 + c * 2)) }
+            else { continue }
+            return i + 1
+        }
+        if t == 2 or t == 3 {
+            if c >= f_u16(b, s + 4) { continue }
+            let seq = s + f_u16(b, s + 6 + c * 2)
+            let m = f_u16(b, seq)
+            if t == 3 {
+                if value < 1 or value > m { continue }
+                sh_set(f, p, q, i, f_u16(b, seq + value * 2))
+                return i + 1
+            }
+            if m == 0 {
+                sh_remove(q, i)
+                return i
+            }
+            if m > 64 or len(q) / 7 + m > st[2] { continue }
+            q[i * 7 + 6] = q[i * 7 + 6] | 8
+            q[i * 7 + 5] = 0
+            let mut j = m - 1
+            while j > 0 {
+                sh_insert(q, i)
+                sh_set(f, p, q, i + 1, f_u16(b, seq + 2 + j * 2))
+                q[(i + 1) * 7 + 5] = j
+                j = j - 1
+            }
+            sh_set(f, p, q, i, f_u16(b, seq + 2))
+            return i + m
+        }
+        if t == 4 {
+            if c >= f_u16(b, s + 4) { continue }
+            let ls = s + f_u16(b, s + 6 + c * 2)
+            let m = f_u16(b, ls)
+            let mut j = 0
+            while j < m and st[0] > 0 {
+                st[0] = st[0] - 1
+                let lig = ls + f_u16(b, ls + 2 + j * 2)
+                j = j + 1
+                let parts = f_u16(b, lig + 2)
+                if parts < 1 or parts > 64 { continue }
+                let where: [i64] = [i]
+                if not sh_match(f, p, q, i, 1, lig + 4, parts - 1, 0, 0, flag, set, where) { continue }
+                sh_join(f, p, q, where, f_u16(b, lig), st)
+                return i + 1
+            }
+            continue
+        }
+        if t == 8 and format == 1 {
+            let back = f_u16(b, s + 4)
+            let ahead = f_u16(b, s + 6 + back * 2)
+            let subs = s + 8 + back * 2 + ahead * 2
+            if c >= f_u16(b, subs) or back > 64 or ahead > 64 { continue }
+            let where: [i64] = []
+            if not sh_match(f, p, q, i, -1, s + 6, back, 2, s, flag, set, where) { continue }
+            if not sh_match(f, p, q, i, 1, s + 8 + back * 2, ahead, 2, s, flag, set, where) { continue }
+            sh_set(f, p, q, i, f_u16(b, subs + 2 + c * 2))
+            return i + 1
+        }
+    }
+    return -1
+}
+
+// Joins the glyphs at `where` into one glyph.
+fn sh_join(f: Font, p: Plan, q: [i64], where: [i64], g: i64, st: [i64]) {
+    let first = where[0]
+    let last = where[len(where) - 1]
+    let mut cluster = q[first * 7 + 1]
+    let mut all_marks = true
+    let mut k = 0
+    while k < len(where) {
+        if (q[where[k] * 7 + 2] & 255) != 3 { all_marks = false }
+        k = k + 1
+    }
+    let mut i = first
+    while i <= last { cluster = min(cluster, q[i * 7 + 1])  i = i + 1 }
+    let mut id = 0
+    if not all_marks and len(where) > 1 {
+        st[1] = st[1] + 1
+        id = st[1]
+    }
+    // marks between the parts stay, and remember which part they sit on
+    k = 0
+    i = first
+    while i <= last {
+        q[i * 7 + 1] = cluster
+        if k + 1 < len(where) and i == where[k + 1] { k = k + 1 }
+        elif i != first and id > 0 {
+            q[i * 7 + 4] = id
+            q[i * 7 + 5] = k + 1
+        }
+        i = i + 1
+    }
+    let n = len(q) / 7
+    let mut j = last + 1
+    while j < n and (q[j * 7 + 2] & 255) == 3 {
+        if id > 0 { q[j * 7 + 4] = id  q[j * 7 + 5] = len(where) }
+        q[j * 7 + 1] = cluster
+        j = j + 1
+    }
+    sh_set(f, p, q, first, g)
+    if not all_marks and p.classes > 0 and (q[first * 7 + 2] & 255) == 0 { q[first * 7 + 2] = 2 }
+    q[first * 7 + 4] = id
+    q[first * 7 + 5] = 0
+    k = len(where) - 1
+    while k > 0 {
+        sh_remove(q, where[k])
+        k = k - 1
+    }
+}
+
+// Contextual lookups (GSUB 5, 6 and GPOS 7, 8). Returns where to go on or -1.
+// For GPOS the positions are in the shared list q as well (see sh_pos_at).
+fn sh_context(f: Font, p: Plan, q: [i64], i: i64, s: i64, format: i64, chain: bool, flag: i64, set: i64, st: [i64], depth: i64, gsub: bool, pos: [f64]) -> i64 {
+    let b = f.b
+    let g = q[i * 7]
+    if format == 3 {
+        let mut o = s + 2
+        let mut back = 0
+        let mut backs = 0
+        if chain {
+            back = f_u16(b, o)
+            backs = o + 2
+            o = o + 2 + back * 2
+        }
+        let m = f_u16(b, o)
+        let mut records = 0
+        let mut count = 0
+        let mut inputs = 0
+        if chain { inputs = o + 2 } else { count = f_u16(b, o + 2)  inputs = o + 4 }
+        if m < 1 or m > 64 or back > 64 { return -1 }
+        if sh_cover(b, s + f_u16(b, inputs), g) < 0 { return -1 }
+        let where: [i64] = [i]
+        if not sh_match(f, p, q, i, 1, inputs + 2, m - 1, 2, s, flag, set, where) { return -1 }
+        if chain {
+            let after = inputs + m * 2
+            let ahead = f_u16(b, after)
+            let skip: [i64] = []
+            if ahead > 64 or not sh_match(f, p, q, where[len(where) - 1], 1, after + 2, ahead, 2, s, flag, set, skip) { return -1 }
+            if not sh_match(f, p, q, i, -1, backs, back, 2, s, flag, set, skip) { return -1 }
+            count = f_u16(b, after + 2 + ahead * 2)
+            records = after + 4 + ahead * 2
+        } else {
+            records = inputs + m * 2
+        }
+        return sh_records(f, p, q, where, records, count, st, depth, gsub, pos)
+    }
+    if format != 1 and format != 2 { return -1 }
+    let c = sh_cover(b, s + f_u16(b, s + 2), g)
+    if c < 0 { return -1 }
+    let mut idx = c
+    let mut sets = s + 4
+    let mut bcd = 0
+    let mut icd = 0
+    let mut acd = 0
+    if format == 2 {
+        if chain {
+            bcd = s + f_u16(b, s + 4)
+            icd = s + f_u16(b, s + 6)
+            acd = s + f_u16(b, s + 8)
+            sets = s + 10
+        } else {
+            icd = s + f_u16(b, s + 4)
+            sets = s + 6
+        }
+        idx = sh_class(b, icd, g)
+    }
+    if idx >= f_u16(b, sets) { return -1 }
+    let so = f_u16(b, sets + 2 + idx * 2)
+    if so == 0 { return -1 }
+    let rs = s + so
+    let nr = f_u16(b, rs)
+    let kind = if format == 2 { 1 } else { 0 }
+    let mut r = 0
+    while r < nr and st[0] > 0 {
+        st[0] = st[0] - 1
+        let mut o = rs + f_u16(b, rs + 2 + r * 2)
+        r = r + 1
+        let mut back = 0
+        let mut backs = 0
+        if chain {
+            back = f_u16(b, o)
+            backs = o + 2
+            o = o + 2 + back * 2
+        }
+        let m = f_u16(b, o)
+        if m < 1 or m > 64 or back > 64 { continue }
+        let mut count = if chain { 0 } else { f_u16(b, o + 2) }
+        let inputs = if chain { o + 2 } else { o + 4 }
+        let where: [i64] = [i]
+        if not sh_match(f, p, q, i, 1, inputs, m - 1, kind, icd, flag, set, where) { continue }
+        let mut records = inputs + (m - 1) * 2
+        if chain {
+            let after = records
+            let ahead = f_u16(b, after)
+            let skip: [i64] = []
+            if ahead > 64 or not sh_match(f, p, q, where[len(where) - 1], 1, after + 2, ahead, kind, acd, flag, set, skip) { continue }
+            if not sh_match(f, p, q, i, -1, backs, back, kind, bcd, flag, set, skip) { continue }
+            count = f_u16(b, after + 2 + ahead * 2)
+            records = after + 4 + ahead * 2
+        }
+        return sh_records(f, p, q, where, records, count, st, depth, gsub, pos)
+    }
+    return -1
+}
+
+fn sh_records(f: Font, p: Plan, q: [i64], where: [i64], records: i64, count: i64, st: [i64], depth: i64, gsub: bool, pos: [f64]) -> i64 {
+    let b = f.b
+    let mut end = where[len(where) - 1] + 1
+    if depth >= 6 { return end }
+    let mut r = 0
+    while r < count and r < 64 and st[0] > 0 {
+        st[0] = st[0] - 1
+        let seq = f_u16(b, records + r * 4)
+        let li = f_u16(b, records + r * 4 + 2)
+        r = r + 1
+        if seq >= len(where) { continue }
+        let at = where[seq]
+        if at < 0 or at * 7 >= len(q) { continue }
+        let l = sh_lookup_at(b, if gsub { p.gsub } else { p.gpos }, li)
+        if l == 0 { continue }
+        if gsub {
+            let before = len(q) / 7
+            sh_sub_at(f, p, q, at, l, 1, st, depth + 1)
+            let d = len(q) / 7 - before
+            if d != 0 {
+                end = max(at, end + d)
+                if d > 0 {
+                    let mut k = 0
+                    while k < d { push(where, 0)  k = k + 1 }
+                    k = len(where) - 1
+                    while k > seq + d { where[k] = where[k - d] + d  k = k - 1 }
+                    k = 1
+                    while k <= d { where[seq + k] = at + k  k = k + 1 }
+                } else {
+                    let mut k = seq + 1
+                    while k < len(where) {
+                        where[k] = if where[k] <= at - d { at } else { where[k] + d }
+                        k = k + 1
+                    }
+                }
+            }
+        } else {
+            sh_pos_at(f, p, q, pos, at, l, st, depth + 1)
+        }
+    }
+    return end
+}
+
+fn sh_substitute(f: Font, p: Plan, q: [i64], st: [i64]) {
+    let b = f.b
+    let bits = p.bits
+    let mut n = 0
+    while n * 4 < len(p.subs) and st[0] > 0 {
+        let index = p.subs[n * 4]
+        let mask = p.subs[n * 4 + 1]
+        let value = p.subs[n * 4 + 2]
+        let base = p.subs[n * 4 + 3]
+        n = n + 1
+        let l = sh_lookup_at(b, p.gsub, index)
+        if l == 0 { continue }
+        let flag = f_u16(b, l + 2)
+        let count = f_u16(b, l + 4)
+        let set = if (flag & 16) != 0 { f_u16(b, l + 6 + count * 2) } else { 0 }
+        let mut kind = f_u16(b, l)
+        if kind == 7 and count > 0 { kind = f_u16(b, l + f_u16(b, l + 6) + 2) }
+        let limit = f.count
+        if kind == 8 {
+            let mut i = len(q) / 7 - 1
+            while i >= 0 {
+                let g = q[i * 7]
+                if (q[i * 7 + 3] & mask) != 0 and g < limit and (bits[base + (g >> 6)] & (1 << (g & 63))) != 0 and not sh_skip(f, p, q, i, flag, set) {
+                    sh_sub_at(f, p, q, i, l, value, st, 0)
+                }
+                i = i - 1
+            }
+            continue
+        }
+        let mut i = 0
+        while i * 7 < len(q) {
+            let g = q[i * 7]
+            if g < limit and (bits[base + (g >> 6)] & (1 << (g & 63))) != 0 and (q[i * 7 + 3] & mask) != 0 and not sh_skip(f, p, q, i, flag, set) {
+                let r = sh_sub_at(f, p, q, i, l, value, st, 0)
+                if r >= 0 {
+                    i = max(r, 0)
+                    continue
+                }
+            }
+            i = i + 1
+        }
+    }
+}
+
+// --- positions ---------------------------------------------------------------
+// pos: 4 numbers a glyph: advance, x offset, y offset, attachment
+// (0 none, else (parent - own place) * 4 + kind, kind 1 mark, 2 cursive)
+
+fn sh_device(f: Font, p: Plan, at: i64) -> f64 {
+    let b = f.b
+    if p.store <= 0 or len(f.coords) == 0 or f_u16(b, at + 4) != 32768 { return 0.0 }
+    return f_delta(f, p.store, f_u16(b, at), f_u16(b, at + 2))
+}
+
+fn sh_value_size(format: i64) -> i64 {
+    let mut n = 0
+    let mut v = format & 255
+    while v != 0 { n = n + (v & 1)  v = v >> 1 }
+    return n * 2
+}
+
+// Adds a value record at `at` to glyph i. `parent` is what device offsets count from.
+fn sh_value(f: Font, p: Plan, pos: [f64], i: i64, at: i64, format: i64, parent: i64) {
+    let b = f.b
+    let mut o = at
+    let o4 = i * 4
+    if (format & 1) != 0 { pos[o4 + 1] = pos[o4 + 1] + (f_i16(b, o) as f64)  o = o + 2 }
+    if (format & 2) != 0 { pos[o4 + 2] = pos[o4 + 2] + (f_i16(b, o) as f64)  o = o + 2 }
+    if (format & 4) != 0 { pos[o4] = pos[o4] + (f_i16(b, o) as f64)  o = o + 2 }
+    if (format & 8) != 0 { o = o + 2 }
+    if (format & 240) == 0 { return }
+    if (format & 16) != 0 { let d = f_u16(b, o)  if d != 0 { pos[o4 + 1] = pos[o4 + 1] + sh_device(f, p, parent + d) }  o = o + 2 }
+    if (format & 32) != 0 { let d = f_u16(b, o)  if d != 0 { pos[o4 + 2] = pos[o4 + 2] + sh_device(f, p, parent + d) }  o = o + 2 }
+    if (format & 64) != 0 { let d = f_u16(b, o)  if d != 0 { pos[o4] = pos[o4] + sh_device(f, p, parent + d) } }
+}
+
+// [x, y] of an anchor table
+fn sh_anchor(f: Font, p: Plan, at: i64) -> [f64] {
+    let b = f.b
+    let out: [f64] = [f_i16(b, at + 2) as f64, f_i16(b, at + 4) as f64]
+    if f_u16(b, at) == 3 {
+        let x = f_u16(b, at + 6)
+        let y = f_u16(b, at + 8)
+        if x != 0 { out[0] = out[0] + sh_device(f, p, at + x) }
+        if y != 0 { out[1] = out[1] + sh_device(f, p, at + y) }
+    }
+    return out
+}
+
+// Puts mark i on glyph j with the mark record at `rec` and the anchor at `to`.
+fn sh_attach(f: Font, p: Plan, pos: [f64], i: i64, j: i64, rec: i64, to: i64, marks: i64) {
+    let b = f.b
+    let mine = sh_anchor(f, p, marks + f_u16(b, rec + 2))
+    let theirs = sh_anchor(f, p, to)
+    pos[i * 4 + 1] = theirs[0] - mine[0]
+    pos[i * 4 + 2] = theirs[1] - mine[1]
+    pos[i * 4 + 3] = ((j - i) * 4 + 1) as f64
+}
+
+// One GPOS lookup tried at glyph i. Returns where to go on, -1: nothing done.
+fn sh_pos_at(f: Font, p: Plan, q: [i64], pos: [f64], i: i64, l: i64, st: [i64], depth: i64) -> i64 {
+    let b = f.b
+    let kind = f_u16(b, l)
+    let flag = f_u16(b, l + 2)
+    let n = f_u16(b, l + 4)
+    let set = if (flag & 16) != 0 { f_u16(b, l + 6 + n * 2) } else { 0 }
+    let mut k = 0
+    while k < n and st[0] > 0 {
+        st[0] = st[0] - 1
+        let mut s = l + f_u16(b, l + 6 + k * 2)
+        k = k + 1
+        let mut t = kind
+        if t == 9 {
+            t = f_u16(b, s + 2)
+            s = s + f_u32(b, s + 4)
+        }
+        let g = q[i * 7]
+        let format = f_u16(b, s)
+        if t == 7 or t == 8 {
+            let r = sh_context(f, p, q, i, s, format, t == 8, flag, set, st, depth, false, pos)
+            if r >= 0 { return r }
+            continue
+        }
+        let c = sh_cover(b, s + f_u16(b, s + 2), g)
+        if c < 0 { continue }
+        if t == 1 {
+            let vf = f_u16(b, s + 4)
+            if format == 1 { sh_value(f, p, pos, i, s + 6, vf, s) }
+            elif format == 2 and c < f_u16(b, s + 6) { sh_value(f, p, pos, i, s + 8 + c * sh_value_size(vf), vf, s) }
+            else { continue }
+            return i + 1
+        }
+        if t == 2 {
+            let j = sh_next(f, p, q, i, flag, set)
+            if j < 0 { continue }
+            let h = q[j * 7]
+            let v1 = f_u16(b, s + 4)
+            let v2 = f_u16(b, s + 6)
+            let s1 = sh_value_size(v1)
+            let s2 = sh_value_size(v2)
+            if format == 1 {
+                if c >= f_u16(b, s + 8) { continue }
+                let ps = s + f_u16(b, s + 10 + c * 2)
+                let size = 2 + s1 + s2
+                let mut lo = 0
+                let mut hi = f_u16(b, ps) - 1
+                while lo <= hi {
+                    let m = (lo + hi) >> 1
+                    let r = ps + 2 + m * size
+                    let v = f_u16(b, r)
+                    if h < v { hi = m - 1 }
+                    elif h > v { lo = m + 1 }
+                    else {
+                        sh_value(f, p, pos, i, r + 2, v1, ps)
+                        sh_value(f, p, pos, j, r + 2 + s1, v2, ps)
+                        return if v2 != 0 { j + 1 } else { j }
+                    }
+                }
+                continue
+            }
+            if format == 2 {
+                let a = sh_class(b, s + f_u16(b, s + 8), g)
+                let d = sh_class(b, s + f_u16(b, s + 10), h)
+                let na = f_u16(b, s + 12)
+                let nd = f_u16(b, s + 14)
+                if a >= na or d >= nd { continue }
+                let r = s + 16 + (a * nd + d) * (s1 + s2)
+                sh_value(f, p, pos, i, r, v1, s)
+                sh_value(f, p, pos, j, r + s1, v2, s)
+                return if v2 != 0 { j + 1 } else { j }
+            }
+            continue
+        }
+        if t == 3 {
+            let count = f_u16(b, s + 4)
+            let entry = if c < count { f_u16(b, s + 6 + c * 4) } else { 0 }
+            if entry == 0 { continue }
+            let mut j = i - 1
+            while j >= 0 and (sh_skip(f, p, q, j, flag, set) or (q[j * 7 + 6] & 1) != 0) { j = j - 1 }
+            if j < 0 { continue }
+            let cj = sh_cover(b, s + f_u16(b, s + 2), q[j * 7])
+            if cj < 0 or cj >= count { continue }
+            let exit = f_u16(b, s + 8 + cj * 4)
+            if exit == 0 { continue }
+            let en = sh_anchor(f, p, s + entry)
+            let ex = sh_anchor(f, p, s + exit)
+            if p.rtl {
+                let d = ex[0] + pos[j * 4 + 1]
+                pos[j * 4] = pos[j * 4] - d
+                pos[j * 4 + 1] = pos[j * 4 + 1] - d
+                pos[i * 4] = en[0] + pos[i * 4 + 1]
+            } else {
+                pos[j * 4] = ex[0] + pos[j * 4 + 1]
+                let d = en[0] + pos[i * 4 + 1]
+                pos[i * 4] = pos[i * 4] - d
+                pos[i * 4 + 1] = pos[i * 4 + 1] - d
+            }
+            // one of the two hangs from the other vertically
+            let mut child = j
+            let mut parent = i
+            let mut dy = en[1] - ex[1]
+            if (flag & 1) == 0 {
+                child = i
+                parent = j
+                dy = 0.0 - dy
+            }
+            pos[child * 4 + 2] = dy
+            pos[child * 4 + 3] = ((parent - child) * 4 + 2) as f64
+            let back = pos[parent * 4 + 3] as i64
+            if back != 0 and (back >> 2) == child - parent { pos[parent * 4 + 3] = 0.0 }
+            return i + 1
+        }
+        if t == 4 or t == 5 or t == 6 {
+            let classes = f_u16(b, s + 6)
+            let marks = s + f_u16(b, s + 8)
+            if c >= f_u16(b, marks) { continue }
+            let rec = marks + 2 + c * 4
+            let mc = f_u16(b, rec)
+            if mc >= classes { continue }
+            let mut j = i - 1
+            if t == 6 {
+                while j >= 0 and (sh_skip(f, p, q, j, flag & -15, set) or (q[j * 7 + 6] & 1) != 0) { j = j - 1 }
+                if j < 0 or (q[j * 7 + 2] & 255) != 3 { continue }
+                let a = q[i * 7 + 4]
+                let d = q[j * 7 + 4]
+                if a == d { if a != 0 and q[i * 7 + 5] != q[j * 7 + 5] { continue } }
+                elif not ((a > 0 and q[i * 7 + 5] == 0) or (d > 0 and q[j * 7 + 5] == 0)) { continue }
+            } else {
+                while j >= 0 and ((q[j * 7 + 2] & 255) == 3 or (q[j * 7 + 6] & 1) != 0) { j = j - 1 }
+                // a mark does not sit on the later glyphs of a split one
+                if t == 4 { while j > 0 and not sh_first_part(q, j) { j = j - 1 } }
+                if j < 0 { continue }
+            }
+            let bc = sh_cover(b, s + f_u16(b, s + 4), q[j * 7])
+            let arr = s + f_u16(b, s + 10)
+            if bc < 0 or bc >= f_u16(b, arr) { continue }
+            let mut to = 0
+            if t == 5 {
+                let la = arr + f_u16(b, arr + 2 + bc * 2)
+                let parts = f_u16(b, la)
+                if parts == 0 { continue }
+                let id = q[j * 7 + 4]
+                let mut part = parts - 1
+                if id != 0 and q[i * 7 + 4] == id and q[i * 7 + 5] > 0 { part = min(parts, q[i * 7 + 5]) - 1 }
+                let a = f_u16(b, la + 2 + (part * classes + mc) * 2)
+                if a == 0 { continue }
+                to = la + a
+            } else {
+                let a = f_u16(b, arr + 2 + (bc * classes + mc) * 2)
+                if a == 0 { continue }
+                to = arr + a
+            }
+            sh_attach(f, p, pos, i, j, rec, to, marks)
+            return i + 1
+        }
+    }
+    return -1
+}
+
+// Of the glyphs one glyph was split into, a mark sits on the first of a chain.
+fn sh_first_part(q: [i64], j: i64) -> bool {
+    let a = j * 7
+    let z = a - 7
+    if (q[a + 6] & 8) == 0 or q[a + 5] == 0 { return true }
+    return (q[z + 2] & 255) == 3 or (q[z + 6] & 8) == 0 or q[z + 4] != q[a + 4] or q[a + 5] != q[z + 5] + 1
+}
+
+// the old kern table, format 0 subtables
+fn sh_oldkern(f: Font, p: Plan, q: [i64], pos: [f64]) {
+    let b = f.b
+    let t = f.at[17]
+    if f_u16(b, t) != 0 { return }
+    let n = min(f_u16(b, t + 2), 32)
+    let mut o = t + 4
+    let mut k = 0
+    while k < n {
+        let size = f_u16(b, o + 2)
+        let coverage = f_u16(b, o + 4)
+        // horizontal, plain kerning, format 0
+        if (coverage & 65287) == 1 {
+            let pairs = f_u16(b, o + 6)
+            let count = len(q) / 7
+            let mut i = 0
+            while i < count {
+                let mut j = i + 1
+                while j < count and ((q[j * 7 + 2] & 255) == 3 or (q[j * 7 + 6] & 1) != 0) { j = j + 1 }
+                if j < count {
+                    let key = q[i * 7] * 65536 + q[j * 7]
+                    let mut lo = 0
+                    let mut hi = pairs - 1
+                    while lo <= hi {
+                        let m = (lo + hi) >> 1
+                        let v = f_u32(b, o + 14 + m * 6)
+                        if key < v { hi = m - 1 }
+                        elif key > v { lo = m + 1 }
+                        else {
+                            pos[i * 4] = pos[i * 4] + (f_i16(b, o + 18 + m * 6) as f64)
+                            lo = hi + 1
+                        }
+                    }
+                }
+                i = i + 1
+            }
+        }
+        o = o + size
+        k = k + 1
+        if size == 0 { return }
+    }
+}
+
+// --- characters --------------------------------------------------------------
+
+fn sh_in(c: i64, r: [i64]) -> bool {
+    let mut i = 0
+    while i < len(r) {
+        if c >= r[i] and c <= r[i + 1] { return true }
+        i = i + 2
+    }
+    return false
+}
+
+fn sh_marks() -> [i64] {
+    return [768, 879, 1155, 1161, 1425, 1469, 1471, 1471, 1473, 1474, 1476, 1477, 1479, 1479, 1552, 1562, 1611, 1631, 1648, 1648,
+        1750, 1756, 1759, 1764, 1767, 1768, 1770, 1773, 2259, 2273, 2275, 2307, 2362, 2364, 2366, 2383, 2385, 2391, 2402, 2403,
+        2433, 2435, 2492, 2492, 2494, 2509, 2519, 2519, 2530, 2531, 2946, 2946, 3006, 3021, 3031, 3031,
+        3633, 3633, 3636, 3642, 3655, 3662, 3761, 3761, 3764, 3772, 3784, 3789, 6832, 6911, 7616, 7679, 8400, 8432, 65056, 65071]
+}
+
+fn sh_hidden(c: i64) -> bool {
+    return c == 173 or c == 847 or c == 1564 or (c >= 6155 and c <= 6158) or (c >= 8203 and c <= 8207) or (c >= 8234 and c <= 8238) or (c >= 8288 and c <= 8303) or (c >= 65024 and c <= 65039) or c == 65279 or (c >= 917504 and c <= 921599)
+}
+
+// joining type: 0 none, 1 joins both sides, 2 only to the one before,
+// 3 causes joining, 4 transparent
+fn sh_joining(c: i64) -> i64 {
+    if c == 1600 or c == 8205 { return 3 }
+    if sh_in(c, [1552, 1562, 1611, 1631, 1648, 1648, 1750, 1756, 1759, 1764, 1767, 1768, 1770, 1773, 2259, 2273, 2275, 2303, 1807, 1807]) { return 4 }
+    if sh_in(c, [1570, 1573, 1575, 1575, 1577, 1577, 1583, 1586, 1608, 1608, 1649, 1651, 1653, 1655, 1672, 1689, 1728, 1728, 1731, 1739, 1741, 1741, 1743, 1743, 1746, 1747, 1749, 1749, 1774, 1775, 1881, 1883, 1899, 1900, 1905, 1905, 1907, 1908, 1912, 1913, 2218, 2220, 2222, 2222, 2225, 2226, 2233, 2233]) { return 2 }
+    if sh_in(c, [1568, 1568, 1574, 1574, 1576, 1576, 1578, 1582, 1587, 1599, 1601, 1607, 1609, 1610, 1646, 1647, 1656, 1671, 1690, 1727, 1729, 1730, 1740, 1740, 1742, 1742, 1744, 1745, 1786, 1788, 1791, 1791, 1872, 1919, 2208, 2247]) { return 1 }
+    return 0
+}
+
+// Sets the isol, fina, medi and init bits.
+fn sh_arabic(q: [i64]) {
+    let n = len(q) / 7
+    let mut before = -1
+    let mut before_type = 0
+    let mut i = 0
+    while i < n {
+        let c = q[i * 7 + 6] >> 8
+        let t = sh_joining(c)
+        if t == 4 { i = i + 1  continue }
+        let join = (before_type == 1 or before_type == 3) and (t == 1 or t == 2 or t == 3)
+        if t == 1 or t == 2 {
+            q[i * 7 + 3] = q[i * 7 + 3] | (if join { 4 } else { 2 })
+        }
+        if join and before >= 0 and before_type == 1 {
+            let m = q[before * 7 + 3]
+            // isol becomes init, fina becomes medi
+            if (m & 2) != 0 { q[before * 7 + 3] = (m & -3) | 16 }
+            elif (m & 4) != 0 { q[before * 7 + 3] = (m & -5) | 8 }
+        }
+        before = i
+        before_type = t
+        i = i + 1
+    }
+}
+
+fn sh_consonant(c: i64, block: i64) -> bool {
+    let o = c - block
+    return (o >= 21 and o <= 57) or (o >= 88 and o <= 95) or (block == 2432 and (c == 2524 or c == 2525 or c == 2527 or c == 2544 or c == 2545))
+}
+
+// Basic syllable reordering: split vowels, the vowel signs written before the
+// consonant, and reph. Also sets the masks of the Indic features.
+fn sh_indic(q: [i64], block: i64) {
+    let virama = block + 77
+    let ra = block + 48
+    let nukta = block + 60
+    let mut i = 0
+    while i * 7 < len(q) {
+        let c = q[i * 7 + 6] >> 8
+        if not sh_consonant(c, block) { i = i + 1  continue }
+        // the consonant cluster
+        let mut e = i + 1
+        let mut base = i
+        let mut more = true
+        while more and e * 7 < len(q) {
+            let d = q[e * 7 + 6] >> 8
+            if d == nukta or d == 8205 or d == 8204 { e = e + 1 }
+            elif d == virama and (e + 1) * 7 < len(q) and sh_consonant(q[(e + 1) * 7 + 6] >> 8, block) {
+                e = e + 2
+                base = e - 1
+            } else { more = false }
+        }
+        // signs that follow
+        while e * 7 < len(q) {
+            let d = q[e * 7 + 6] >> 8
+            if d >= block and d < block + 128 and not sh_consonant(d, block) and (d - block >= 58 or d - block <= 3) and d - block != 100 and d - block != 101 and not (d - block >= 102) { e = e + 1 }
+            else { break }
+        }
+        let reph = block != 2944 and base > i + 1 and c == ra and (q[(i + 1) * 7 + 6] >> 8) == virama
+        // a post-base ra takes the below form
+        if base > i + 1 and (q[base * 7 + 6] >> 8) == ra and (q[(base - 1) * 7 + 6] >> 8) == virama and not (reph and base == i + 2) {
+            q[(base - 1) * 7 + 3] = q[(base - 1) * 7 + 3] | 128
+            q[base * 7 + 3] = q[base * 7 + 3] | 128
+            base = base - 2
+        }
+        let mut k = if reph { i + 2 } else { i }
+        while k < base {
+            q[k * 7 + 3] = q[k * 7 + 3] | 64
+            k = k + 1
+        }
+        let mut cluster = q[i * 7 + 1]
+        // vowel signs drawn before the consonant go to the front
+        k = base + 1
+        while k < e {
+            let d = q[k * 7 + 6] >> 8
+            let front = d == 2367 or d == 2495 or d == 2503 or d == 2504 or (d >= 3014 and d <= 3016)
+            if front {
+                let mut j = k
+                let to = if block == 2944 { base } else { i }
+                while j > to {
+                    sh_swap(q, j, j - 1)
+                    j = j - 1
+                }
+            }
+            k = k + 1
+        }
+        if reph {
+            let mut at = i
+            // where ra stands now
+            while at < e and (q[at * 7 + 6] >> 8) != ra { at = at + 1 }
+            q[at * 7 + 3] = q[at * 7 + 3] | 32
+            q[(at + 1) * 7 + 3] = q[(at + 1) * 7 + 3] | 32
+            let mut end = e
+            while end > at + 2 and (q[(end - 1) * 7 + 6] >> 8) - block <= 3 { end = end - 1 }
+            let mut twice = 0
+            while twice < 2 {
+                let mut j = at
+                while j < end - 1 {
+                    sh_swap(q, j, j + 1)
+                    j = j + 1
+                }
+                twice = twice + 1
+            }
+        }
+        // Tamil shows its virama, so each consonant keeps its own cluster
+        k = if block == 2944 { base } else { i }
+        cluster = q[k * 7 + 1]
+        while k < e {
+            cluster = min(cluster, q[k * 7 + 1])
+            k = k + 1
+        }
+        k = if block == 2944 { base } else { i }
+        while k < e {
+            q[k * 7 + 1] = cluster
+            k = k + 1
+        }
+        // Bengali has its own shape for these signs where a word starts
+        let lead = q[i * 7 + 6] >> 8
+        if block == 2432 and (lead == 2495 or lead == 2503 or lead == 2504) {
+            let before = if i > 0 { q[(i - 1) * 7 + 6] >> 8 } else { 32 }
+            if before < block or before >= block + 128 { q[i * 7 + 3] = q[i * 7 + 3] | 16 }
+        }
+        i = e
+    }
+}
+
+fn sh_swap(q: [i64], a: i64, b: i64) {
+    let mut k = 0
+    while k < 7 {
+        let t = q[a * 7 + k]
+        q[a * 7 + k] = q[b * 7 + k]
+        q[b * 7 + k] = t
+        k = k + 1
+    }
+}
+
+fn sh_mirror(c: i64) -> i64 {
+    let pairs = [40, 41, 60, 62, 91, 93, 123, 125, 171, 187, 8249, 8250, 8261, 8262, 8804, 8805, 12296, 12297, 12298, 12299, 12300, 12301, 12302, 12303, 12304, 12305, 12308, 12309]
+    let mut i = 0
+    while i < len(pairs) {
+        if pairs[i] == c { return pairs[i + 1] }
+        if pairs[i + 1] == c { return pairs[i] }
+        i = i + 2
+    }
+    return c
+}
+
+// The OpenType script of a text: that of its first character that has one.
+fn shape_script(cps: [i64]) -> i64 {
+    let mut i = 0
+    while i < len(cps) {
+        let c = cps[i]
+        i = i + 1
+        if (c >= 65 and c <= 90) or (c >= 97 and c <= 122) or (c >= 192 and c < 768) or (c >= 7680 and c < 7936) { return sh_tag("latn") }
+        if c < 880 { continue }
+        if c < 1024 { return sh_tag("grek") }
+        if c < 1328 { return sh_tag("cyrl") }
+        if c >= 1424 and c < 1536 { return sh_tag("hebr") }
+        if (c >= 1536 and c < 1792) or (c >= 1872 and c < 1920) or (c >= 2208 and c < 2304) or (c >= 64336 and c < 65024) or (c >= 65136 and c < 65279) { return sh_tag("arab") }
+        if c >= 2304 and c < 2432 { return sh_tag("dev2") }
+        if c >= 2432 and c < 2560 { return sh_tag("bng2") }
+        if c >= 2944 and c < 3072 { return sh_tag("tml2") }
+        if c >= 3584 and c < 3712 { return sh_tag("thai") }
+        if c >= 3712 and c < 3840 { return sh_tag("lao ") }
+        if c >= 12352 and c < 12544 { return sh_tag("kana") }
+        if c >= 19968 and c < 40960 { return sh_tag("hani") }
+    }
+    return sh_tag("DFLT")
+}
+
+// The combining class that decides the order of marks, as HarfBuzz changes it.
+fn sh_order(c: i64) -> i64 {
+    if c < 768 { return 0 }
+    if c < 879 {
+        if c >= 790 and c <= 819 { return 220 }
+        if c >= 825 and c <= 828 { return 220 }
+        if c >= 839 and c <= 841 { return 220 }
+        if c >= 845 and c <= 846 { return 220 }
+        if c >= 851 and c <= 854 { return 220 }
+        if c >= 801 and c <= 802 { return 202 }
+        if c >= 807 and c <= 808 { return 202 }
+        if c >= 820 and c <= 824 { return 1 }
+        return if c == 847 { 0 } else { 230 }
+    }
+    if c >= 1456 and c <= 1479 {
+        let t = [22, 15, 16, 17, 23, 18, 19, 20, 21, 14, 14, 24, 12, 25, 0, 13, 0, 10, 11, 0, 230, 220, 0, 18]
+        return t[c - 1456]
+    }
+    if c >= 1611 and c <= 1618 {
+        let t = [28, 29, 30, 31, 32, 33, 27, 34]
+        return t[c - 1611]
+    }
+    if c >= 1619 and c <= 1620 { return 230 }
+    if c >= 1621 and c <= 1622 { return 220 }
+    if c == 1648 { return 35 }
+    if (c >= 1750 and c <= 1756) or (c >= 1759 and c <= 1762) or c == 1764 or c == 1767 or c == 1768 or c == 1771 or c == 1772 { return 230 }
+    if c == 1763 or c == 1770 or c == 1773 { return 220 }
+    if c == 3640 or c == 3641 { return 3 }
+    if c == 3642 { return 9 }
+    if c >= 3656 and c <= 3659 { return 107 }
+    if c == 3768 or c == 3769 { return 118 }
+    if c >= 3784 and c <= 3787 { return 122 }
+    return 0
+}
+
+// Hebrew letter and point as one glyph, for fonts that cannot place the point.
+fn sh_hebrew(a: i64, b: i64) -> i64 {
+    if b == 1468 and a >= 1488 and a <= 1514 { return 64304 + a - 1488 }
+    if b == 1468 and a == 64298 { return 64300 }
+    if b == 1468 and a == 64299 { return 64301 }
+    if b == 1473 and a == 1513 { return 64298 }
+    if b == 1474 and a == 1513 { return 64299 }
+    if b == 1473 and a == 64329 { return 64300 }
+    if b == 1474 and a == 64329 { return 64301 }
+    if b == 1460 and a == 1497 { return 64285 }
+    if b == 1463 and a == 1522 { return 64287 }
+    if b == 1463 and a == 1488 { return 64302 }
+    if b == 1464 and a == 1488 { return 64303 }
+    if b == 1465 and a == 1493 { return 64331 }
+    if b == 1471 and a == 1489 { return 64332 }
+    if b == 1471 and a == 1499 { return 64333 }
+    if b == 1471 and a == 1508 { return 64334 }
+    return 0
+}
+
+// Sorts each row of marks by their class, keeping equal ones in place.
+fn sh_reorder(q: [i64]) {
+    let n = len(q) / 7
+    let mut i = 1
+    while i < n {
+        let c = q[i * 7 + 6] >> 8
+        if c >= 768 {
+            let o = sh_order(c)
+            let mut j = i
+            while o != 0 and j > 0 and i - j < 32 and sh_order(q[(j - 1) * 7 + 6] >> 8) > o {
+                sh_swap(q, j, j - 1)
+                j = j - 1
+            }
+        }
+        i = i + 1
+    }
+}
+
+fn sh_compose(f: Font, p: Plan, q: [i64]) {
+    let mut i = 1
+    while i * 7 < len(q) {
+        let c = q[i * 7 + 6] >> 8
+        if c >= 1456 and c <= 1479 {
+            let mut j = i - 1
+            while j > 0 and sh_order(q[j * 7 + 6] >> 8) != 0 { j = j - 1 }
+            let both = sh_hebrew(q[j * 7 + 6] >> 8, c)
+            let g = if both > 0 { font_glyph(f, both) } else { 0 }
+            if g > 0 {
+                sh_set(f, p, q, j, g)
+                q[j * 7 + 6] = (q[j * 7 + 6] & 255) | (both << 8)
+                sh_remove(q, i)
+                continue
+            }
+        }
+        i = i + 1
+    }
+}
+
+// Fills q from cps[from..to].
+fn sh_load(f: Font, p: Plan, cps: [i64], from: i64, to: i64, q: [i64], marks: [i64]) {
+    let space = font_glyph(f, 32)
+    let mut cluster = from
+    let mut joined = false
+    let mut flags_run = 0
+    let mut i = from
+    while i < to {
+        let mut c = cps[i]
+        if c < 0 or c > 1114111 { c = 65533 }
+        let mut mark = c >= 768 and sh_in(c, marks)
+        let hidden = c >= 173 and sh_hidden(c)
+        // what belongs to the character before keeps its cluster
+        let mut same = joined or mark or c == 8205 or (c >= 65024 and c <= 65039) or (c >= 127995 and c <= 127999) or (c >= 917536 and c <= 917631)
+        if c >= 127462 and c <= 127487 {
+            flags_run = flags_run + 1
+            if (flags_run & 1) == 0 { same = true }
+        } else { flags_run = 0 }
+        if not same or i == from { cluster = i }
+        joined = c == 8205
+        if p.rtl and c >= 40 {
+            let m = sh_mirror(c)
+            if m != c and font_glyph(f, m) != 0 { c = m }
+        }
+        // a variation selector is folded into the glyph before it
+        if c >= 65024 and f.uvs > 0 and len(q) > 0 and (c <= 65039 or c >= 917760) {
+            let base = q[len(q) - 1] >> 8
+            let g = font_variant(f, base, c)
+            if g >= 0 {
+                sh_set(f, p, q, len(q) / 7 - 1, g)
+                i = i + 1
+                continue
+            }
+        }
+        if p.kind == 3 and (c == 3635 or c == 3763) {
+            // sara am is a mark above and a vowel; the mark goes under the tone
+            let above = c + 26
+            let am = c - 1
+            let mut at = len(q) / 7
+            let ag = font_glyph(f, above)
+            if len(q) > 0 { cluster = q[len(q) - 6] }
+            push(q, ag)
+            push(q, cluster)
+            push(q, if p.classes > 0 { sh_glyph_class(f, p, ag) } else { 3 })
+            push(q, 1)
+            push(q, 0)
+            push(q, 0)
+            push(q, above * 256 + 16)
+            while at > 0 {
+                let d = q[(at - 1) * 7 + 6] >> 8
+                let tone = (d >= 3655 and d <= 3662) or (d >= 3783 and d <= 3789)
+                if not tone { break }
+                sh_swap(q, at, at - 1)
+                at = at - 1
+                q[at * 7 + 1] = q[(at + 1) * 7 + 1]
+            }
+            c = am
+            cluster = q[len(q) - 6]
+            mark = false
+        }
+        let mut split = 0
+        if p.kind == 2 {
+            if c == 2507 { c = 2503  split = 2494 }
+            elif c == 2508 { c = 2503  split = 2519 }
+            elif c == 3018 { c = 3014  split = 3006 }
+            elif c == 3019 { c = 3015  split = 3006 }
+            elif c == 3020 { c = 3014  split = 3031 }
+        }
+        let mut again = true
+        while again {
+            let mut g = font_glyph(f, c)
+            if g == 0 {
+                if c == 160 or (c >= 8192 and c <= 8202) or c == 8239 or c == 8287 { g = space }
+                elif c == 8209 { g = font_glyph(f, 8208) }
+                elif hidden { g = space }
+            }
+            let mut cl = if p.classes > 0 { sh_glyph_class(f, p, g) } elif mark { 3 } else { 1 }
+            push(q, g)
+            push(q, cluster)
+            push(q, cl)
+            push(q, 1)
+            push(q, 0)
+            push(q, 0)
+            push(q, c * 256 + (if hidden { 1 } else { 0 }) + (if mark { 16 } else { 0 }))
+            again = split != 0
+            c = split
+            split = 0
+        }
+        i = i + 1
+    }
+}
+
+// Shapes cps[from..to] and appends to the run.
+fn sh_piece(f: Font, p: Plan, cps: [i64], from: i64, to: i64, scale: f64, out: Run, marks: [i64]) {
+    let q: [i64] = []
+    // the first character of the next piece is loaded too, so pairs kern across
+    sh_load(f, p, cps, from, min(len(cps), to + 1), q, marks)
+    if len(q) == 0 { return }
+    sh_reorder(q)
+    if not p.marks and p.rtl { sh_compose(f, p, q) }
+    if p.kind == 1 { sh_arabic(q) }
+    if p.kind == 2 {
+        let block = if p.script == sh_tag("bng2") { 2432 } elif p.script == sh_tag("tml2") { 2944 } else { 2304 }
+        sh_indic(q, block)
+    }
+    let count = len(q) / 7
+    // [work left, last ligature id, most glyphs]
+    let st = [count * 200 + 20000, 0, count * 8 + 64]
+    if len(p.subs) > 0 { sh_substitute(f, p, q, st) }
+    let n = len(q) / 7
+    let pos: [f64] = []
+    let mut i = 0
+    while i < n {
+        push(pos, font_units(f, q[i * 7]))
+        push(pos, 0.0)
+        push(pos, 0.0)
+        push(pos, 0.0)
+        i = i + 1
+    }
+    st[0] = st[0] + n * 100
+    let b = f.b
+    let bits = p.bits
+    let mut k = 0
+    while k * 4 < len(p.poss) and st[0] > 0 {
+        let index = p.poss[k * 4]
+        let base = p.poss[k * 4 + 3]
+        k = k + 1
+        let l = sh_lookup_at(b, p.gpos, index)
+        if l == 0 { continue }
+        let flag = f_u16(b, l + 2)
+        let subs = f_u16(b, l + 4)
+        let set = if (flag & 16) != 0 { f_u16(b, l + 6 + subs * 2) } else { 0 }
+        let limit = f.count
+        i = 0
+        while i < n {
+            let g = q[i * 7]
+            if g < limit and (bits[base + (g >> 6)] & (1 << (g & 63))) != 0 and not sh_skip(f, p, q, i, flag, set) {
+                let r = sh_pos_at(f, p, q, pos, i, l, st, 0)
+                if r > i {
+                    i = r
+                    continue
+                }
+            }
+            i = i + 1
+        }
+    }
+    if p.oldkern { sh_oldkern(f, p, q, pos) }
+    // combining marks take no room
+    if p.kind != 2 {
+        i = 0
+        while i < n {
+            if (q[i * 7 + 2] & 255) == 3 {
+                if p.gpos <= 0 and not p.rtl { pos[i * 4 + 1] = pos[i * 4 + 1] - pos[i * 4] }
+                pos[i * 4] = 0.0
+            }
+            i = i + 1
+        }
+    }
+    let space = font_glyph(f, 32)
+    i = 0
+    while i < n {
+        if (q[i * 7 + 6] & 1) != 0 and (q[i * 7] == space or q[i * 7] == font_glyph(f, q[i * 7 + 6] >> 8)) {
+            q[i * 7] = space
+            pos[i * 4] = 0.0
+            pos[i * 4 + 1] = 0.0
+            pos[i * 4 + 2] = 0.0
+        }
+        i = i + 1
+    }
+    // spaces the font lacks get the width their name says
+    i = 0
+    while i < n {
+        let c = q[i * 7 + 6] >> 8
+        if q[i * 7] == space and ((c >= 8192 and c <= 8202) or c == 8239 or c == 8287) and font_glyph(f, c) == 0 {
+            let em = f.upem as f64
+            let mut w = pos[i * 4]
+            if c == 8192 or c == 8194 { w = em / 2.0 }
+            elif c == 8193 or c == 8195 { w = em }
+            elif c == 8196 { w = em / 3.0 }
+            elif c == 8197 { w = em / 4.0 }
+            elif c == 8198 { w = em / 6.0 }
+            elif c == 8199 { w = font_units(f, font_glyph(f, 48)) }
+            elif c == 8200 { w = font_units(f, font_glyph(f, 46)) }
+            elif c == 8201 { w = em / 5.0 }
+            elif c == 8202 { w = em / 16.0 }
+            elif c == 8239 { w = w / 2.0 }
+            else { w = em * 4.0 / 18.0 }
+            pos[i * 4] = ((w + 0.5) as i64) as f64
+        }
+        i = i + 1
+    }
+    // hang attached glyphs from their parents, parents first
+    i = 0
+    while i < n {
+        if pos[i * 4 + 3] != 0.0 { sh_hang(f, p, pos, i, n, 0) }
+        i = i + 1
+    }
+    i = 0
+    while i < n {
+        let j = if p.rtl { n - 1 - i } else { i }
+        if q[j * 7 + 1] >= to {
+            i = i + 1
+            continue
+        }
+        push(out.glyphs, q[j * 7])
+        push(out.cluster, q[j * 7 + 1])
+        push(out.adv, pos[j * 4] * scale)
+        push(out.dx, pos[j * 4 + 1] * scale)
+        push(out.dy, pos[j * 4 + 2] * scale)
+        i = i + 1
+    }
+}
+
+fn sh_hang(f: Font, p: Plan, pos: [f64], i: i64, n: i64, depth: i64) {
+    let v = pos[i * 4 + 3] as i64
+    pos[i * 4 + 3] = 0.0
+    if v == 0 or depth > 64 { return }
+    let kind = v & 3
+    let j = i + (v >> 2)
+    if j < 0 or j >= n { return }
+    if pos[j * 4 + 3] != 0.0 { sh_hang(f, p, pos, j, n, depth + 1) }
+    pos[i * 4 + 2] = pos[i * 4 + 2] + pos[j * 4 + 2]
+    if kind != 1 { return }
+    pos[i * 4 + 1] = pos[i * 4 + 1] + pos[j * 4 + 1]
+    if j > i { return }
+    if not p.rtl {
+        let mut k = j
+        while k < i { pos[i * 4 + 1] = pos[i * 4 + 1] - pos[k * 4]  k = k + 1 }
+    } else {
+        let mut k = j + 1
+        while k <= i { pos[i * 4 + 1] = pos[i * 4 + 1] + pos[k * 4]  k = k + 1 }
+    }
+}
+
+// Shapes a run of code points of one font, script and direction.
+@capabilities(compute)
+fn shape_run(f: Font, p: Plan, cps: [i64], size: f64) -> Run {
+    let g: [i64] = []
+    let c: [i64] = []
+    let a: [f64] = []
+    let x: [f64] = []
+    let y: [f64] = []
+    let out = Run { glyphs: g, cluster: c, adv: a, dx: x, dy: y }
+    let n = len(cps)
+    let scale = size / (f.upem as f64)
+    let marks = sh_marks()
+    // long text is cut at spaces; right to left, the last piece is drawn first
+    let cuts: [i64] = [0]
+    let mut from = 0
+    let mut i = 0
+    while i < n {
+        let have = i + 1 - from
+        if (have >= 120 and cps[i] == 32 and i + 1 < n and not sh_in(cps[i + 1], marks)) or have >= 1000 {
+            from = i + 1
+            push(cuts, from)
+        }
+        i = i + 1
+    }
+    push(cuts, n)
+    let pieces = len(cuts) - 1
+    i = 0
+    while i < pieces {
+        let k = if p.rtl { pieces - 1 - i } else { i }
+        if cuts[k + 1] > cuts[k] { sh_piece(f, p, cps, cuts[k], cuts[k + 1], scale, out, marks) }
+        i = i + 1
+    }
+    return out
+}
+
+// The same with the plan made on the spot; script 0: taken from the text.
+@capabilities(compute)
+fn shape(f: Font, cps: [i64], size: f64, tags: [i64], values: [i64], script: i64, rtl: bool) -> Run {
+    let s = if script == 0 { shape_script(cps) } else { script }
+    let plan = shape_plan(f, s, 0, tags, values, rtl)
+    return shape_run(f, plan, cps, size)
+}
+
+// UTF-16 text to code points; `at` gets the place of each in the UTF-16 text,
+// to turn cluster numbers back.
+fn shape_utf16(t: [i64], cps: [i64], at: [i64]) {
+    let mut i = 0
+    while i < len(t) {
+        let mut c = t[i]
+        push(at, i)
+        if c >= 55296 and c < 56320 and i + 1 < len(t) and t[i + 1] >= 56320 and t[i + 1] < 57344 {
+            c = 65536 + ((c - 55296) << 10) + (t[i + 1] - 56320)
+            i = i + 1
+        }
+        if c >= 55296 and c < 57344 { c = 65533 }
+        push(cps, c)
+        i = i + 1
+    }
+}
