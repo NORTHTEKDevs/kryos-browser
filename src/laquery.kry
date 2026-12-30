@@ -541,6 +541,17 @@ fn la_layered(y: [i64], b: [i64], box: i64) -> bool {
     let s = b[box + BX_STYLE]
     return (b[box + BX_FLAGS] & BF_POSITIONED) != 0 or la_stacking(y, b, box)
 }
+// The innermost inline box around a piece of a line that is painted by itself, up to the block `stop`; 0: none.
+fn la_inlayer(y: [i64], b: [i64], piece: i64, stop: i64) -> i64 {
+    let mut a = b[piece + BX_PARENT]
+    let mut guard = 0
+    while a != 0 and a != stop and b[a + BX_KIND] == BK_INLINE and guard < 4000 {
+        if la_layered(y, b, a) { return a }
+        a = b[a + BX_PARENT]
+        guard = guard + 1
+    }
+    return 0
+}
 fn la_stacking(y: [i64], b: [i64], box: i64) -> bool {
     let s = b[box + BX_STYLE]
     if (b[box + BX_FLAGS] & BF_POSITIONED) != 0 and ((y[s + SP_z_index] & 15) == LK_NUM or y[s + SP_position] == V_fixed or y[s + SP_position] == V_sticky) { return true }
@@ -657,6 +668,7 @@ fn la_within(px: i64, py: i64, x0: i64, y0: i64, w: i64, hh: i64) -> bool { retu
 // The node at a point, 0 none. out gets the box that was hit.
 fn la_hit(h: [i64], y: [i64], b: [i64], x: [La], px: i64, py: i64, out: [i64]) -> i64 {
     if len(b) <= LB_SIZE or b[LA_ROOT] == 0 { return 0 }
+    while len(LA_UNDER) > 0 { pop(LA_UNDER) }
     let node = la_hit_context(h, y, b, x, b[LA_ROOT], 0, 0, px, py, out, 0)
     if node != 0 { return node }
     // the page itself
@@ -672,7 +684,7 @@ fn la_layers(y: [i64], b: [i64], x: [La], box: i64, px: i64, py: i64, out: [i64]
     while c != 0 {
         if b[c + BX_KIND] != BK_TEXT {
             let layered = la_layered(y, b, c)
-            if layered and b[c + BX_KIND] != BK_INLINE { push(out, c) }
+            if layered { push(out, c) }
             if not la_stacking(y, b, c) { la_layers(y, b, x, c, px, py, out, depth + 1, clipped) }
         }
         c = b[c + BX_NEXT]
@@ -697,10 +709,12 @@ fn la_clippedaway(y: [i64], b: [i64], x: [La], box: i64, px: i64, py: i64) -> bo
 fn la_hit_context(h: [i64], y: [i64], b: [i64], x: [La], box: i64, unused: i64, unused2: i64, px: i64, py: i64, out: [i64], depth: i64) -> i64 {
     if depth > LA_DEPTH { return 0 }
     let s = b[box + BX_STYLE]
-    let r: [i64] = []
-    la_rect_of(y, b, x, box, r)
     let pt: [i64] = [px, py]
-    la_untransform(y, s, r[0], r[1], r[2], r[3], pt)
+    if b[box + BX_KIND] != BK_INLINE {
+        let r: [i64] = []
+        la_rect_of(y, b, x, box, r)
+        la_untransform(y, s, r[0], r[1], r[2], r[3], pt)
+    }
     let layers: [i64] = []
     la_layers(y, b, x, box, pt[0], pt[1], layers, 0, false)
     let n = len(layers)
@@ -737,7 +751,28 @@ fn la_hit_layer(h: [i64], y: [i64], b: [i64], x: [La], box: i64, px: i64, py: i6
     if flow != 0 { return flow }
     return la_hit_own(y, b, x, box, px, py, out)
 }
+// Which pieces of the lines of a block are under a point: block, x, y, pieces ... (many stacked inline boxes ask for the same)
+let LA_UNDER: [i64] = []
+fn la_under(y: [i64], b: [i64], x: [La], block: i64, px: i64, py: i64) {
+    if len(LA_UNDER) > 0 { if LA_UNDER[0] == block and LA_UNDER[1] == px and LA_UNDER[2] == py { return } }
+    while len(LA_UNDER) > 0 { pop(LA_UNDER) }
+    push(LA_UNDER, block)
+    push(LA_UNDER, px)
+    push(LA_UNDER, py)
+    let mut l = b[block + BX_LINES]
+    while l != 0 {
+        let mut p = b[l + BX_FIRST]
+        while p != 0 {
+            let r: [i64] = []
+            la_rect_of(y, b, x, p, r)
+            if la_within(px, py, r[0], r[1], r[2], r[3]) { push(LA_UNDER, p) }
+            p = b[p + BX_NEXT]
+        }
+        l = b[l + BX_NEXT]
+    }
+}
 fn la_hit_own(y: [i64], b: [i64], x: [La], box: i64, px: i64, py: i64, out: [i64]) -> i64 {
+    if b[box + BX_KIND] == BK_INLINE { return 0 }
     let s = b[box + BX_STYLE]
     if y[s + SP_pointer_events] == V_none or y[s + SP_visibility] != V_visible { return 0 }
     let r: [i64] = []
@@ -761,6 +796,16 @@ fn la_hit_flow(h: [i64], y: [i64], b: [i64], x: [La], box: i64, px: i64, py: i64
         let mut p = b[l + BX_FIRST]
         while p != 0 { push(pieces, p)  p = b[p + BX_NEXT] }
         l = b[l + BX_NEXT]
+    }
+    if b[box + BX_KIND] == BK_INLINE and la_layered(y, b, box) {
+        let mut a = b[box + BX_PARENT]
+        let mut guard = 0
+        while a != 0 and b[a + BX_KIND] == BK_INLINE and guard < 4000 { a = b[a + BX_PARENT]  guard = guard + 1 }
+        if a != 0 {
+            la_under(y, b, x, a, px, py)
+            let mut k = 3
+            while k < len(LA_UNDER) { if la_inlayer(y, b, LA_UNDER[k], a) == box { push(pieces, LA_UNDER[k]) }  k = k + 1 }
+        }
     }
     let mut i = len(pieces) - 1
     while i >= 0 {
