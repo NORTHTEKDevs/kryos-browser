@@ -1,11 +1,13 @@
 // The painter: finished styles and boxes become pixels. No capabilities.
 //
 //   let p = pt_new()                                   one per window
-//   pt_build(h, w, y, b, x, fs, p, doc)                after every layout
+//   pt_build(h, w, y, b, x, fs, p, doc)                after every layout, and after
+//     scrolling a page that has sticky boxes; fs: the faces (VF in bview.kry)
 //   pt_draw(h, w, y, b, x, fs, p, px, pw, ph, scale, sx, sy, rx, ry, rw, rh)
 //     paints the device rectangle rx ry rw rh of the window into px (pw * ph
 //     numbers 0xRRGGBB); the page is scrolled by sx, sy (1/64 CSS px); scale =
 //     device pixels per CSS pixel
+//   pt_into(..., sx, sy, ox, oy, cx0, cy0, cx1, cy1)   a window inside a frame
 //   pt_selection(p, a, a_at, b, b_at)   highlight between two text places (0: none)
 //   pt_marks(p, list)                   find-in-page: list of node, from, to
 //   pt_caret(p, node, at, on)           the text caret
@@ -20,10 +22,10 @@
 //                                           node shows (0 not yet, -1 broken)
 //   bv_background(h, w, node, url) -> i64   the same for a picture named in CSS
 //   bv_canvas(h, w, node) -> i64            world list of a canvas's pixels
-//   bv_framed(h, w, node) -> i64            view inside an iframe, 0 none
+//   bv_framed(h, w, node) -> i64            block of the window inside an iframe
 //   bv_paintframe(h, w, view, px, pw, ph, scale, at)  paints it; at: x, y, w, h of
 //                                           the frame and x0 y0 x1 y1 of the clip
-// and src/svg.kry: sv_draw(h, w, y, fs, node, px, pw, ph, m, clip), sv_pict(bytes, w, h)
+// Inline SVG is drawn by sv_draw of src/svg.kry.
 use ptbox
 use pttext
 use ptform
@@ -59,7 +61,7 @@ let PF_FIXED = 1     // does not move with the page
 
 struct Pt {
     it: [i64], old: [i64], gfx: [Gfx], pics: [Pict], keys: map<i64, i64>,
-    sel: [i64], marks: [i64], caret: [i64], v: [i64]
+    sel: [i64], marks: [i64], caret: [i64], v: [i64], gc: Fonts
 }
 // v: 0 canvas colour, 1 pixels held, 2 ms to the next frame, 3 root box, 4 box
 // whose background went to the canvas, 5 dark scheme
@@ -73,7 +75,8 @@ fn pt_new() -> [Pt] {
     let marks: [i64] = []
     let caret: [i64] = [0, 0, 0]
     let v: [i64] = [4294967295, 0, -1, 0, 0, 0]
-    return [Pt { it: it, old: old, gfx: pa_new(1, 1, false), pics: pics, keys: keys, sel: sel, marks: marks, caret: caret, v: v }]
+    let no_fonts: [Font] = []
+    return [Pt { gc: fonts_new(no_fonts), it: it, old: old, gfx: pa_new(1, 1, false), pics: pics, keys: keys, sel: sel, marks: marks, caret: caret, v: v }]
 }
 
 fn pt_selection(p: [Pt], a: i64, a_at: i64, z: i64, z_at: i64) {
@@ -102,12 +105,16 @@ fn pt_item(it: [i64], kind: i64, box: i64, ox: i64, oy: i64, x0: i64, y0: i64, x
     push(it, flags)  push(it, extra)
 }
 
-// Where the border box of a box is in the page. o: x, y.
-fn pt_place(y: [i64], b: [i64], x: [La], box: i64, o: [i64]) {
+// Where the border box of a box is in the page; a fixed one: in the window.
+fn pt_place(y: [i64], b: [i64], x: [La], box: i64, o: [i64], flags: i64) {
     la_origin(y, b, x, b[box + BX_REL], o)
     o[0] = o[0] + b[box + BX_X]
     o[1] = o[1] + b[box + BX_Y]
     if y[b[box + BX_STYLE] + SP_position] == V_sticky { o[1] = o[1] + la_sticky(y, b, x, box) }
+    if (flags & PF_FIXED) != 0 {
+        o[0] = o[0] - x[0].v[LV_PSX]
+        o[1] = o[1] - x[0].v[LV_PSY]
+    }
 }
 
 // Is there anything to paint for the box itself?
@@ -215,7 +222,7 @@ fn pt_unit(h: [i64], y: [i64], b: [i64], x: [La], p: [Pt], box: i64, flags0: i64
     if y[s + SP_opacity] == 0 and y[s + SP_animation] == 0 { return }
     let flags = pt_fixedness(y, b, box, flags0)
     let o: [i64] = [0, 0]
-    pt_place(y, b, x, box, o)
+    pt_place(y, b, x, box, o, flags)
     if b[box + BX_KIND] == BK_INLINE {
         // a positioned inline box: what is in it, in tree order
         pt_atoms(h, y, b, x, p, box, flags, depth + 1)
@@ -243,9 +250,11 @@ fn pt_unit(h: [i64], y: [i64], b: [i64], x: [La], p: [Pt], box: i64, flags0: i64
     }
     i = 0
     while i < len(order) and zs[i] < 0 { pt_layer(h, y, b, x, p, order[i], box, flags, depth)  i = i + 1 }
-    pt_blocks(h, y, b, x, p, box, flags, depth + 1)
-    pt_floats(h, y, b, x, p, box, flags, depth + 1)
-    pt_inline(h, y, b, x, p, box, flags, depth + 1)
+    if pf_control(h, b[box + BX_NODE]) != PW_LIST {
+        pt_blocks(h, y, b, x, p, box, flags, depth + 1)
+        pt_floats(h, y, b, x, p, box, flags, depth + 1)
+        pt_inline(h, y, b, x, p, box, flags, depth + 1)
+    }
     while i < len(order) { pt_layer(h, y, b, x, p, order[i], box, flags, depth)  i = i + 1 }
     if clip >= 0 { pt_close(p, clip) }
     if (b[box + BX_FLAGS] & BF_SCROLL) != 0 and box != b[LA_ROOT] and b[box + BX_SBW] + b[box + BX_SBH] > 0 {
@@ -291,7 +300,7 @@ fn pt_layer(h: [i64], y: [i64], b: [i64], x: [La], p: [Pt], box: i64, context: i
     let o: [i64] = [0, 0]
     let mut i = len(chain) - 1
     while i >= 0 {
-        pt_place(y, b, x, chain[i], o)
+        pt_place(y, b, x, chain[i], o, flags)
         push(opened, pt_open(y, b, p, chain[i], o, flags, PI_CLIP))
         i = i - 1
     }
@@ -315,8 +324,8 @@ fn pt_blocks(h: [i64], y: [i64], b: [i64], x: [La], p: [Pt], box: i64, flags: i6
         let k = b[c + BX_KIND]
         if k != BK_TEXT and k != BK_INLINE and (b[c + BX_FLAGS] & (BF_FLOAT | BF_OOF)) == 0 and not pt_above(y, b, box, c) and not pt_atomic(y, b, box, c) {
             let o: [i64] = [0, 0]
-            pt_place(y, b, x, c, o)
             let f = pt_fixedness(y, b, c, flags)
+            pt_place(y, b, x, c, o, f)
             pt_self(h, y, b, x, p, c, o, f)
             let clip = if pt_clips(y, b, c) { pt_open(y, b, p, c, o, f, PI_CLIP) } else { -1 }
             pt_blocks(h, y, b, x, p, c, f, depth + 1)
@@ -335,7 +344,7 @@ fn pt_floats(h: [i64], y: [i64], b: [i64], x: [La], p: [Pt], box: i64, flags: i6
             elif not pt_atomic(y, b, box, c) {
                 let o: [i64] = [0, 0]
                 let mut clip = -1
-                if pt_clips(y, b, c) { pt_place(y, b, x, c, o)  clip = pt_open(y, b, p, c, o, flags, PI_CLIP) }
+                if pt_clips(y, b, c) { pt_place(y, b, x, c, o, flags)  clip = pt_open(y, b, p, c, o, flags, PI_CLIP) }
                 pt_floats(h, y, b, x, p, c, flags, depth + 1)
                 if clip >= 0 {
                     // nothing was in it
@@ -359,7 +368,7 @@ fn pt_inline(h: [i64], y: [i64], b: [i64], x: [La], p: [Pt], box: i64, flags: i6
 
 fn pt_lines(h: [i64], y: [i64], b: [i64], x: [La], p: [Pt], box: i64, flags: i64) {
     let o: [i64] = [0, 0]
-    pt_place(y, b, x, box, o)
+    pt_place(y, b, x, box, o, flags)
     let ox = o[0] - la_scrollx(b, x, box)
     let oy = o[1] - la_scrolly(b, x, box)
     let inl: [i64] = []
@@ -444,7 +453,7 @@ fn pt_atoms(h: [i64], y: [i64], b: [i64], x: [La], p: [Pt], box: i64, flags: i64
             else {
                 let o: [i64] = [0, 0]
                 let mut clip = -1
-                if pt_clips(y, b, c) { pt_place(y, b, x, c, o)  clip = pt_open(y, b, p, c, o, flags, PI_CLIP) }
+                if pt_clips(y, b, c) { pt_place(y, b, x, c, o, flags)  clip = pt_open(y, b, p, c, o, flags, PI_CLIP) }
                 pt_inline(h, y, b, x, p, c, flags, depth + 1)
                 if clip >= 0 { if len(p[0].it) == clip + PT_ITEM { pt_drop(p, clip) } else { pt_close(p, clip) } }
                 pt_outline_of(y, b, x, p, c, flags)
@@ -457,7 +466,7 @@ fn pt_outline_of(y: [i64], b: [i64], x: [La], p: [Pt], box: i64, flags: i64) {
     let st = y[b[box + BX_STYLE] + SP_outline_style]
     if st == V_none or st == 0 { return }
     let o: [i64] = [0, 0]
-    pt_place(y, b, x, box, o)
+    pt_place(y, b, x, box, o, flags)
     pt_outline(y, b, p, box, o, flags)
 }
 
@@ -484,7 +493,7 @@ fn pt_canvas(h: [i64], y: [i64], b: [i64], p: [Pt]) {
 }
 
 // Makes the display list again from the boxes.
-fn pt_build(h: [i64], w: [[i64]], y: [i64], b: [i64], x: [La], fs: Fonts, p: [Pt], doc: i64) {
+fn pt_build(h: [i64], w: [[i64]], y: [i64], b: [i64], x: [La], fs: [Font], p: [Pt], doc: i64) {
     let before = p[0].it
     p[0].old = before
     let fresh: [i64] = []

@@ -12,20 +12,39 @@ use laquery
 use dom
 use js
 
-// What the face registered for font n lacks: 1 slant, 2 bold.
+// Where glyph g of face n lies in the painter's store of letters (like fonts_get,
+// but the faces stay in the list they are in).
+fn pt_glyph(gc: Fonts, fs: [Font], n: i64, g: i64, size: f64, sub: i64, flags: i64) -> i64 {
+    let size16 = max(0, min(16000, (size * 16.0) as i64))
+    let key = (((n * 65536 + g) * 16384 + size16) * 4 + (sub & 3)) * 8 + (flags & 7)
+    if contains(gc.seen, key) { return gc.seen[key] }
+    let made = f_make(fs[n], g, size, sub, flags)
+    if gc.used[0] > gc.used[1] { f_forget(gc) }
+    gc.used[0] = gc.used[0] + len(made.cov) + len(made.px) + 40
+    let i = len(gc.glyphs)
+    push(gc.glyphs, made)
+    gc.seen[key] = i
+    return i
+}
+
 fn px_faceflags(y: [i64], x: [La], s: i64, n: i64) -> i64 {
-    let weight = y[s + SP_font_weight] / 1000
-    let italic = y[s + SP_font_style] != V_normal and y[s + SP_font_style] != 0
-    let count = len(x[0].faces) / 4
-    let mut i = 0
-    while i < count {
-        if x[0].faces[i * 4 + 3] == n {
-            let mut r = 0
-            if italic and x[0].faces[i * 4 + 2] == 0 { r = 1 }
-            if weight >= 600 and x[0].faces[i * 4 + 1] <= 500 { r = r | 2 }
-            return r
+    return la_facelacks(x, n, y[s + SP_font_weight] / 1000, y[s + SP_font_style] != V_normal and y[s + SP_font_style] != 0)
+}
+
+// The text field a piece without a node of its own stands in, else its node.
+fn px_owner(h: [i64], b: [i64], q: i64) -> i64 {
+    if b[q + BX_NODE] != 0 { return b[q + BX_NODE] }
+    let mut a = b[q + BX_PARENT]
+    let mut guard = 0
+    while a != 0 and guard < 8 {
+        let n = b[a + BX_NODE]
+        if n != 0 {
+            if not dm_iselement(h, n) { return 0 }
+            let name = la_tagname(h, n)
+            return if name == "input" or name == "textarea" { n } else { 0 }
         }
-        i = i + 1
+        a = b[a + BX_PARENT]
+        guard = guard + 1
     }
     return 0
 }
@@ -93,7 +112,7 @@ fn px_blit(g: [Gfx], px: [i64], gl: Glyph, x0: i64, y0: i64, color: i64) {
 
 // The letters of piece q. v: scale, scroll in device px x y, offset of the
 // layer x y. ox, oy: the piece in the page (1/64 px).
-fn px_letters(y: [i64], b: [i64], x: [La], fs: Fonts, g: [Gfx], px: [i64], q: i64, ox: i64, oy: i64, v: [f64], color: i64) {
+fn px_letters(y: [i64], b: [i64], x: [La], fs: [Font], gc: Fonts, g: [Gfx], px: [i64], q: i64, ox: i64, oy: i64, v: [f64], color: i64) {
     let at = b[q + BX_GLYPHS]
     if at == 0 { return }
     let n = b[at]
@@ -116,8 +135,8 @@ fn px_letters(y: [i64], b: [i64], x: [La], fs: Fonts, g: [Gfx], px: [i64], q: i6
         let ix = qx >> 2
         if ix > lo and ix < hi {
             let dy = if b[e + 2] == 0 { 0 } else { pa_floor((b[e + 2] as f64) * k + 0.5) }
-            let t = fonts_get(fs, face, gid, size, qx & 3, flags)
-            px_blit(g, px, fs.glyphs[t], ix, base + dy, color)
+            let t = pt_glyph(gc, fs, face, gid, size, qx & 3, flags)
+            px_blit(g, px, gc.glyphs[t], ix, base + dy, color)
         }
         i = i + 1
     }
@@ -196,7 +215,7 @@ fn px_lines(y: [i64], b: [i64], g: [Gfx], px: [i64], q: i64, ox: i64, oy: i64, v
     }
 }
 
-fn px_shadows(y: [i64], b: [i64], x: [La], fs: Fonts, g: [Gfx], px: [i64], q: i64, ox: i64, oy: i64, v: [f64]) {
+fn px_shadows(y: [i64], b: [i64], x: [La], fs: [Font], gc: Fonts, g: [Gfx], px: [i64], q: i64, ox: i64, oy: i64, v: [f64]) {
     let s = b[q + BX_STYLE]
     let list = y[s + SP_text_shadow]
     let k = v[0] / 64.0
@@ -207,7 +226,7 @@ fn px_shadows(y: [i64], b: [i64], x: [La], fs: Fonts, g: [Gfx], px: [i64], q: i6
         let dy = y[at + 1] >> 4
         let blur = ((y[at + 2] >> 4) as f64) * k
         let color = y[at + 4]
-        if blur < 0.5 { px_letters(y, b, x, fs, g, px, q, ox + dx, oy + dy, v, color) }
+        if blur < 0.5 { px_letters(y, b, x, fs, gc, g, px, q, ox + dx, oy + dy, v, color) }
         else {
             // draw apart, blur, put down
             let pad = pa_ceil(blur) * 2 + 2
@@ -220,7 +239,7 @@ fn px_shadows(y: [i64], b: [i64], x: [La], fs: Fonts, g: [Gfx], px: [i64], q: i6
                 let layer = pa_new(w, hh, true)
                 let lp = pa_layer(layer)
                 let lv: [f64] = [v[0], v[1], v[2], v[3] + (x0 as f64), v[4] + (y0 as f64)]
-                px_letters(y, b, x, fs, layer, lp, q, ox + dx, oy + dy, lv, color)
+                px_letters(y, b, x, fs, gc, layer, lp, q, ox + dx, oy + dy, lv, color)
                 pa_blur(lp, w, hh, blur / 2.0)
                 pa_composite(g, px, lp, w, hh, x0, y0)
             }
@@ -229,7 +248,7 @@ fn px_shadows(y: [i64], b: [i64], x: [La], fs: Fonts, g: [Gfx], px: [i64], q: i6
     }
 }
 
-fn px_emphasis(h: [i64], y: [i64], b: [i64], x: [La], fs: Fonts, g: [Gfx], px: [i64], q: i64, ox: i64, oy: i64, v: [f64]) {
+fn px_emphasis(h: [i64], y: [i64], b: [i64], x: [La], fs: [Font], gc: Fonts, g: [Gfx], px: [i64], q: i64, ox: i64, oy: i64, v: [f64]) {
     let s = b[q + BX_STYLE]
     let at = b[q + BX_GLYPHS]
     if at == 0 { return }
@@ -238,7 +257,7 @@ fn px_emphasis(h: [i64], y: [i64], b: [i64], x: [La], fs: Fonts, g: [Gfx], px: [
     let color = y[s + SP_text_emphasis_color]
     let size = (b[q + BX_SIZE] as f64) * v[0] / 128.0
     let font = b[q + BX_FONT]
-    let t = fonts_glyph(fs, font * 4, char_code(mark), size)
+    let t = pt_glyph(gc, fs, font, font_glyph(fs[font], char_code(mark)), size, 0, 0)
     let under = y[s + SP_text_emphasis_position] == V_under
     let base = px_devy(v, oy + b[q + BX_BASE]) + (if under { pa_floor(size) } else { 0 - pa_floor(size * 1.8) })
     let n = b[at]
@@ -247,7 +266,7 @@ fn px_emphasis(h: [i64], y: [i64], b: [i64], x: [La], fs: Fonts, g: [Gfx], px: [
         let left = b[at + 2 + i * 4]
         let right = if i + 1 < n { b[at + 6 + i * 4] } else { b[q + BX_W] }
         let mid = px_devx(v, ox + (left + right) / 2)
-        px_blit(g, px, fs.glyphs[t], mid - fs.glyphs[t].w / 2 - fs.glyphs[t].left, base, color)
+        px_blit(g, px, gc.glyphs[t], mid - gc.glyphs[t].w / 2 - gc.glyphs[t].left, base, color)
         i = i + 1
     }
 }
@@ -263,9 +282,9 @@ fn px_band(b: [i64], g: [Gfx], px: [i64], q: i64, ox: i64, oy: i64, v: [f64], a:
 }
 
 // A text piece with everything that goes with it. chosen: nodes of the selection.
-fn px_piece(h: [i64], y: [i64], b: [i64], x: [La], fs: Fonts, p: [Pt], g: [Gfx], px: [i64], q: i64, ox: i64, oy: i64, v: [f64], chosen: map<i64, i64>) {
+fn px_piece(h: [i64], y: [i64], b: [i64], x: [La], fs: [Font], gc: Fonts, p: [Pt], g: [Gfx], px: [i64], q: i64, ox: i64, oy: i64, v: [f64], chosen: map<i64, i64>) {
     let s = b[q + BX_STYLE]
-    let node = b[q + BX_NODE]
+    let node = px_owner(h, b, q)
     let mut color = y[s + SP_text_fill_color]
     if color == 0 { color = y[s + SP_color] }
     let mut a = 0
@@ -280,19 +299,19 @@ fn px_piece(h: [i64], y: [i64], b: [i64], x: [La], fs: Fonts, p: [Pt], g: [Gfx],
         if p[0].marks[i] == node { px_band(b, g, px, q, ox, oy, v, p[0].marks[i + 1], p[0].marks[i + 2], 4294962027) }
         i = i + 3
     }
-    if y[s + SP_text_shadow] != 0 { px_shadows(y, b, x, fs, g, px, q, ox, oy, v) }
+    if y[s + SP_text_shadow] != 0 { px_shadows(y, b, x, fs, gc, g, px, q, ox, oy, v) }
     px_decorate(y, b, g, px, q, ox, oy, v, 0)
-    if (color >> 24) != 0 { px_letters(y, b, x, fs, g, px, q, ox, oy, v, color) }
+    if (color >> 24) != 0 { px_letters(y, b, x, fs, gc, g, px, q, ox, oy, v, color) }
     let stroke = y[s + SP_text_stroke_width]
     if stroke != 0 and (stroke >> 4) > 0 {
         let c = y[s + SP_text_stroke_color]
         let w = max(1, (stroke >> 4) / 2)
         if (c >> 24) != 0 {
-            px_letters(y, b, x, fs, g, px, q, ox + w, oy, v, c)
-            px_letters(y, b, x, fs, g, px, q, ox - w, oy, v, c)
-            px_letters(y, b, x, fs, g, px, q, ox, oy + w, v, c)
-            px_letters(y, b, x, fs, g, px, q, ox, oy - w, v, c)
-            px_letters(y, b, x, fs, g, px, q, ox, oy, v, color)
+            px_letters(y, b, x, fs, gc, g, px, q, ox + w, oy, v, c)
+            px_letters(y, b, x, fs, gc, g, px, q, ox - w, oy, v, c)
+            px_letters(y, b, x, fs, gc, g, px, q, ox, oy + w, v, c)
+            px_letters(y, b, x, fs, gc, g, px, q, ox, oy - w, v, c)
+            px_letters(y, b, x, fs, gc, g, px, q, ox, oy, v, color)
         }
     }
     if z > a {
@@ -304,12 +323,12 @@ fn px_piece(h: [i64], y: [i64], b: [i64], x: [La], fs: Fonts, p: [Pt], g: [Gfx],
             let l = la_letter_x(b, q, from)
             let r = la_letter_x(b, q, to)
             pa_clip_rect(g, px_devx(v, ox + min(l, r)), px_devy(v, oy), px_devx(v, ox + max(l, r)) - px_devx(v, ox + min(l, r)), px_devy(v, oy + b[q + BX_H]) - px_devy(v, oy))
-            px_letters(y, b, x, fs, g, px, q, ox, oy, v, 4294967295)
+            px_letters(y, b, x, fs, gc, g, px, q, ox, oy, v, 4294967295)
         }
         pa_clip_back(g, saved)
     }
     px_decorate(y, b, g, px, q, ox, oy, v, 1)
-    if y[s + SP_text_emphasis_style] != 0 { px_emphasis(h, y, b, x, fs, g, px, q, ox, oy, v) }
+    if y[s + SP_text_emphasis_style] != 0 { px_emphasis(h, y, b, x, fs, gc, g, px, q, ox, oy, v) }
     if p[0].caret[2] == 1 and node != 0 and p[0].caret[0] == node and p[0].caret[1] >= b[q + BX_FROM] and p[0].caret[1] <= b[q + BX_TO] {
         let cx = px_devx(v, ox + la_letter_x(b, q, p[0].caret[1]))
         let mut cc = y[s + SP_caret_color]
@@ -319,7 +338,7 @@ fn px_piece(h: [i64], y: [i64], b: [i64], x: [La], fs: Fonts, p: [Pt], g: [Gfx],
 }
 
 // The marker of a list item, left of its first line. ox, oy: the item's border box.
-fn px_marker(h: [i64], y: [i64], b: [i64], x: [La], fs: Fonts, g: [Gfx], px: [i64], box: i64, ox: i64, oy: i64, v: [f64]) {
+fn px_marker(h: [i64], y: [i64], b: [i64], x: [La], fs: [Font], gc: Fonts, g: [Gfx], px: [i64], box: i64, ox: i64, oy: i64, v: [f64]) {
     let own = b[box + BX_COLSPAN]
     let kind = b[box + BX_KIND]
     let s = if kind == BK_BLOCK and own > 1 { own } else { b[box + BX_STYLE] }
@@ -329,11 +348,11 @@ fn px_marker(h: [i64], y: [i64], b: [i64], x: [La], fs: Fonts, g: [Gfx], px: [i6
     let cps: [i64] = []
     let mut i = 0
     while i < n { push(cps, x[0].tpool[from + i])  i = i + 1 }
-    let font = la_font(h, y, x, fs.list, s)
+    let font = la_font(h, y, x, fs, s)
     let size = la_fontsize(y, s)
     let color = y[s + SP_color]
-    let ascent = fs.list[font].asc
-    let descent = fs.list[font].desc
+    let ascent = fs[font].asc
+    let descent = fs[font].desc
     let em = (size as f64) / 64.0
     let k = v[0]
     let mut base = b[box + BX_BASE]
@@ -359,21 +378,29 @@ fn px_marker(h: [i64], y: [i64], b: [i64], x: [La], fs: Fonts, g: [Gfx], px: [i6
         else { pa_fill(g, px, path, pa_identity(), pa_solid(color), false) }
         return
     }
-    let sh = la_shape(x, fs.list, font, size, 0, cps, 0, len(cps))
-    let count = x[0].wpool[sh]
+    let sh = la_shape(x, fs, font, size, 0, cps, 0, len(cps))
     let width = (x[0].wpool[sh + 1] + 1023) / 1024
-    let start = if rtl { right } else { left - width }
+    px_word(y, b, x, fs, gc, g, px, font, size, s, cps, if rtl { right } else { left - width }, oy + base, v, color)
+}
+
+// Some letters at a place of the page (1/64 px, on the baseline).
+fn px_word(y: [i64], b: [i64], x: [La], fs: [Font], gc: Fonts, g: [Gfx], px: [i64], font: i64, size: i64, s: i64, cps: [i64], at: i64, base: i64, v: [f64], color: i64) {
+    if len(cps) == 0 { return }
+    let sh = la_shape(x, fs, font, size, 0, cps, 0, len(cps))
+    let count = x[0].wpool[sh]
+    let k = v[0]
+    let em = (size as f64) / 64.0 * k
     let flags = px_faceflags(y, x, s, font)
-    let line = px_devy(v, oy + base)
+    let line = px_devy(v, base)
     let mut pen = 0
-    i = 0
+    let mut i = 0
     while i < count {
         let gid = x[0].wpool[sh + 2 + i * 5]
-        let gx = ((start + pen / 1024) as f64) * k / 64.0 - v[1] - v[3]
+        let gx = ((at + pen / 1024) as f64) * k / 64.0 - v[1] - v[3]
         let qx = pa_floor(gx * 4.0 + 0.5)
         pen = pen + x[0].wpool[sh + 3 + i * 5]
-        let t = fonts_get(fs, font, gid % 65536, em * k, qx & 3, flags)
-        px_blit(g, px, fs.glyphs[t], qx >> 2, line, color)
+        let t = pt_glyph(gc, fs, font, gid % 65536, em, qx & 3, flags)
+        px_blit(g, px, gc.glyphs[t], qx >> 2, line, color)
         i = i + 1
     }
 }

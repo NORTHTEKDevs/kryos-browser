@@ -7,7 +7,6 @@ here = pathlib.Path(__file__).resolve().parent; root = here.parent.parent
 sys.path.insert(0, str(root / "test" / "css"))
 import edge
 out = root / "out" / "paint"; exe = out / "paint.exe"
-AHEM = str(pathlib.Path.home() / "kryos-tools/suites/wpt/fonts/Ahem.ttf")
 W, H = 800, 600
 
 def build():
@@ -15,11 +14,15 @@ def build():
     if not exe.exists(): print((r.stdout + r.stderr)[-3000:]); print("1 FAILED: build"); sys.exit(1)
 
 def ours(jobs, extra=""):
-    f = out / "jobs.txt"
-    f.write_text("".join(f"{str(p).replace(chr(92), '/')}|{str(o).replace(chr(92), '/')}|{w}|{h}|{s}|0|0{extra}\n" for p, o, w, h, s in jobs), newline="\n")
-    r = subprocess.run([str(exe), str(f), AHEM], capture_output=True, text=True, errors="replace", timeout=240, creationflags=0x4000)
-    if r.returncode: print(r.stdout[-1500:], r.stderr[-1500:])
-    return r.stdout
+    log = ""
+    for page, o, w, h, sc in jobs:
+        address = "http://paint.test/" + page.name
+        try:
+            r = subprocess.run([str(exe), address, f"{str(o).replace(chr(92), chr(47))}|{w}|{h}|{sc}|0{extra}", str(page.parent)], cwd=str(root), capture_output=True, text=True, errors="replace", timeout=60, creationflags=0x4000)
+            log += f"{page.stem}: {r.stdout.strip()}\n" + (r.stderr[-600:] if r.returncode else "")
+        except subprocess.TimeoutExpired:
+            log += f"{page.stem}: timeout\n"
+    return log
 
 def theirs(e, page, w, h, scale):
     e.call("Emulation.setDeviceMetricsOverride", width=w, height=h, deviceScaleFactor=scale, mobile=False)
@@ -53,7 +56,7 @@ def main():
     jobs = [(p, out / f"{p.stem}.bmp", W, H, 100) for p in pages]
     for p, o, *_ in jobs:
         if o.exists(): o.unlink()
-    log = ours(jobs)
+    log = ours(jobs, "|speed" if os.environ.get("SPEED") else "")
     if "-v" in sys.argv: print(log)
     fails = 0
     e = edge.Edge(W, H)
