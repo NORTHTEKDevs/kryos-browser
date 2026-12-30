@@ -292,6 +292,7 @@ def style(values):
         put(p.replace("-", "_"), num(v[p]))
     lc = v["-webkit-line-clamp"]
     put("line_clamp", num(0 if lc == "none" else lc))
+    if v.get("box-decoration-break"): put("box_decoration_break", [kw(v["box-decoration-break"])])
     put("font_family", font_family(v["font-family"]))
     for p in ("align-items", "align-self", "align-content", "justify-content", "justify-items", "justify-self"):
         put(p.replace("-", "_"), align(v[p]))

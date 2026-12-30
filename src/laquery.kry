@@ -76,15 +76,20 @@ fn la_origin(y: [i64], b: [i64], x: [La], rel: i64, out: [i64]) {
 // How far a sticky box is pushed down by the scrolling around it.
 fn la_sticky(y: [i64], b: [i64], x: [La], box: i64) -> i64 {
     let s = b[box + BX_STYLE]
-    let top = la_len(y, y[s + SP_top], 0, LA_NONE)
-    if top == LA_NONE { return 0 }
+    if (y[s + SP_top] & 15) == LK_AUTO { return 0 }
     // its place inside the nearest scroll container
     let mut at = b[box + BX_Y]
     let mut p = b[box + BX_REL]
     let mut guard = 0
     while p != 0 and (b[p + BX_FLAGS] & BF_SCROLL) == 0 and guard < 4000 { at = at + b[p + BX_Y]  p = b[p + BX_REL]  guard = guard + 1 }
-    if p == 0 { return 0 }
-    let want = la_scrolly(b, x, p) + b[p + BX_BT] + top
+    // none of its own: the window, and the page's scroll position
+    let page = p == 0
+    if page { p = b[LA_ROOT] }
+    // percentages are of what the scroll container shows
+    let view = if page { x[0].v[LV_VH] } else { max(0, b[p + BX_H] - b[p + BX_BT] - b[p + BX_BB] - b[p + BX_PT] - b[p + BX_PB] - b[p + BX_SBH]) }
+    let top = la_len(y, y[s + SP_top], view, LA_NONE)
+    if top == LA_NONE { return 0 }
+    let want = la_scrolly(b, x, p) + (if page { 0 } else { b[p + BX_BT] }) + top
     if at >= want { return 0 }
     let parent = b[box + BX_REL]
     let room = if parent == 0 { 0 } else { b[parent + BX_H] - b[box + BX_Y] - b[box + BX_H] - b[parent + BX_PB] - b[parent + BX_BB] }
@@ -103,12 +108,14 @@ fn la_rect_of(y: [i64], b: [i64], x: [La], box: i64, out: [i64]) {
 }
 
 // The pieces that show a node (or what was split off it), in document order.
-fn la_pieces_of(b: [i64], from: i64, node: i64, out: [i64], blocks: [i64]) {
+fn la_pieces_of(b: [i64], from: i64, node: i64, out: [i64]) {
     let stack: [i64] = [from]
     let mut guard = 0
     while len(stack) > 0 and guard < 200000 {
         guard = guard + 1
         let box = pop(stack)
+        // a block that was split off the node keeps its place among the pieces
+        if box != from and b[box + BX_PART] == node and b[box + BX_KIND] != BK_INLINE and (b[box + BX_FLAGS] & BF_ANON) == 0 { push(out, box) }
         let mut l = b[box + BX_LINES]
         while l != 0 {
             let mut p = b[l + BX_FIRST]
@@ -121,7 +128,6 @@ fn la_pieces_of(b: [i64], from: i64, node: i64, out: [i64], blocks: [i64]) {
         let kids: [i64] = []
         let mut c = b[box + BX_FIRST]
         while c != 0 {
-            if b[c + BX_PART] == node and b[c + BX_KIND] != BK_INLINE and (b[c + BX_FLAGS] & BF_ANON) == 0 { push(blocks, c) }
             if b[c + BX_KIND] != BK_TEXT { push(kids, c) }
             c = b[c + BX_NEXT]
         }
@@ -142,25 +148,47 @@ fn la_plainrects(h: [i64], y: [i64], b: [i64], x: [La], node: i64, out: [i64], f
     let kind = b[box + BX_KIND]
     if kind == BK_TEXT or kind == BK_INLINE or kind == BK_BR {
         let found: [i64] = []
-        let blocks: [i64] = []
         let block = la_block_above(b, box)
         // a floated first letter is a block of its own, before the rest
         if kind == BK_TEXT {
             let mut c = b[block + BX_FIRST]
             while c != 0 {
-                if (b[c + BX_FLAGS] & (BF_ANON | BF_FLOAT)) == (BF_ANON | BF_FLOAT) { la_pieces_of(b, c, node, found, blocks) }
+                if (b[c + BX_FLAGS] & (BF_ANON | BF_FLOAT)) == (BF_ANON | BF_FLOAT) { la_pieces_of(b, c, node, found) }
                 c = b[c + BX_NEXT]
             }
         }
-        la_pieces_of(b, block, node, found, blocks)
+        la_pieces_of(b, block, node, found)
         let mut i = 0
-        while i < len(found) { la_rect_of(y, b, x, found[i], out)  push(froms, found[i])  i = i + 1 }
-        i = 0
-        while i < len(blocks) { la_rect_of(y, b, x, blocks[i], out)  push(froms, blocks[i])  i = i + 1 }
+        while i < len(found) {
+            // the floated letter was also met on the way down
+            let mut j = 0
+            while j < i and found[j] != found[i] { j = j + 1 }
+            if j == i { la_rect_of(y, b, x, found[i], out)  push(froms, found[i]) }
+            i = i + 1
+        }
         return
     }
     la_rect_of(y, b, x, box, out)
     push(froms, box)
+    // a box cut over columns has a rectangle in each
+    if contains(x[0].fragat, box) {
+        let at = x[0].fragat[box]
+        let rh = pop(out)
+        let rw = pop(out)
+        let by = pop(out)
+        let bx = pop(out)
+        pop(froms)
+        let mut i = 0
+        while i < x[0].fpool[at] {
+            let q = at + 1 + i * 4
+            push(out, bx + x[0].fpool[q])
+            push(out, by + x[0].fpool[q + 1])
+            push(out, x[0].fpool[q + 2])
+            push(out, x[0].fpool[q + 3])
+            push(froms, box)
+            i = i + 1
+        }
+    }
 }
 // Client rectangles of a node, transforms included.
 fn la_rects(h: [i64], y: [i64], b: [i64], x: [La], node: i64, out: [i64]) {
@@ -279,6 +307,14 @@ fn la_visible(h: [i64], y: [i64], b: [i64], x: [La], node: i64) -> bool {
     let r: [i64] = []
     if not la_bounds(h, y, b, x, node, r) { return false }
     let box = la_boxof(h, b, node)
+    // not inside a closed details
+    let mut p = box
+    let mut guard = 0
+    while p != 0 and guard < 4000 {
+        if (b[p + BX_FLAGS] & (BF_HIDDEN | BF_ANON)) == (BF_HIDDEN | BF_ANON) { return false }
+        p = b[p + BX_PARENT]
+        guard = guard + 1
+    }
     return y[b[box + BX_STYLE] + SP_visibility] == V_visible and (r[2] > 0 or r[3] > 0)
 }
 // The first baseline of an element, from the page's top; LA_NONE when it has none.
@@ -333,7 +369,7 @@ fn la_text_pieces(h: [i64], b: [i64], node: i64, out: [i64]) {
     let box = la_boxof(h, b, node)
     if box == 0 { return }
     let blocks: [i64] = []
-    la_pieces_of(b, la_block_above(b, box), node, out, blocks)
+    la_pieces_of(b, la_block_above(b, box), node, out)
 }
 
 // The caret before letter `at` of a text node. out: x, y, 0 width, height.
@@ -491,6 +527,34 @@ fn la_matrix(y: [i64], s: i64, w: i64, hh: i64, m: [f64]) {
 }
 fn la_hastransform(y: [i64], s: i64) -> bool { return y[s + SP_transform] != 0 or y[s + SP_translate] != 0 or y[s + SP_rotate] != 0 or y[s + SP_scale] != 0 }
 
+// r as `own` (the box with these styles) moves it, again as a rectangle.
+fn la_apply(y: [i64], s: i64, own: [i64], r: [i64]) {
+    let ox = own[0] + la_len(y, y[s + SP_transform_origin_x], own[2], own[2] / 2)
+    let oy = own[1] + la_len(y, y[s + SP_transform_origin_y], own[3], own[3] / 2)
+    let m: [f64] = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]
+    la_matrix(y, s, own[2], own[3], m)
+    let mut x0 = 1.0e18
+    let mut y0 = 1.0e18
+    let mut x1 = -1.0e18
+    let mut y1 = -1.0e18
+    let mut i = 0
+    while i < 4 {
+        let dx = (r[0] + (if (i & 1) != 0 { r[2] } else { 0 }) - ox) as f64
+        let dy = (r[1] + (if (i & 2) != 0 { r[3] } else { 0 }) - oy) as f64
+        let nx = m[0] * dx + m[2] * dy + m[4]
+        let ny = m[1] * dx + m[3] * dy + m[5]
+        if nx < x0 { x0 = nx }
+        if ny < y0 { y0 = ny }
+        if nx > x1 { x1 = nx }
+        if ny > y1 { y1 = ny }
+        i = i + 1
+    }
+    r[0] = ox + (x0 as i64)
+    r[1] = oy + (y0 as i64)
+    r[2] = (x1 - x0) as i64
+    r[3] = (y1 - y0) as i64
+}
+
 // The rectangle r (x, y, w, h) as seen after the transforms of `box` and of
 // everything around it.
 fn la_visualbox(y: [i64], b: [i64], x: [La], box: i64, r: [i64]) {
@@ -501,30 +565,7 @@ fn la_visualbox(y: [i64], b: [i64], x: [La], box: i64, r: [i64]) {
         if la_hastransform(y, s) and b[p + BX_KIND] != BK_INLINE {
             let own: [i64] = []
             la_rect_of(y, b, x, p, own)
-            let ox = own[0] + la_len(y, y[s + SP_transform_origin_x], own[2], own[2] / 2)
-            let oy = own[1] + la_len(y, y[s + SP_transform_origin_y], own[3], own[3] / 2)
-            let m: [f64] = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]
-            la_matrix(y, s, own[2], own[3], m)
-            let mut x0 = 1.0e18
-            let mut y0 = 1.0e18
-            let mut x1 = -1.0e18
-            let mut y1 = -1.0e18
-            let mut i = 0
-            while i < 4 {
-                let dx = (r[0] + (if (i & 1) != 0 { r[2] } else { 0 }) - ox) as f64
-                let dy = (r[1] + (if (i & 2) != 0 { r[3] } else { 0 }) - oy) as f64
-                let nx = m[0] * dx + m[2] * dy + m[4]
-                let ny = m[1] * dx + m[3] * dy + m[5]
-                if nx < x0 { x0 = nx }
-                if ny < y0 { y0 = ny }
-                if nx > x1 { x1 = nx }
-                if ny > y1 { y1 = ny }
-                i = i + 1
-            }
-            r[0] = ox + (x0 as i64)
-            r[1] = oy + (y0 as i64)
-            r[2] = (x1 - x0) as i64
-            r[3] = (y1 - y0) as i64
+            la_apply(y, s, own, r)
         }
         p = b[p + BX_REL]
         guard = guard + 1
@@ -659,7 +700,7 @@ fn la_hit_own(y: [i64], b: [i64], x: [La], box: i64, px: i64, py: i64, out: [i64
 }
 // What is below a box and not layered: inline content, then floats, then blocks.
 fn la_hit_flow(h: [i64], y: [i64], b: [i64], x: [La], box: i64, px: i64, py: i64, out: [i64], depth: i64) -> i64 {
-    if depth > LA_DEPTH { return 0 }
+    if depth > LA_DEPTH or (b[box + BX_FLAGS] & (BF_HIDDEN | BF_ANON)) == (BF_HIDDEN | BF_ANON) { return 0 }
     if (b[box + BX_FLAGS] & BF_CLIP) != 0 and box != b[LA_ROOT] {
         let r: [i64] = []
         la_rect_of(y, b, x, box, r)
