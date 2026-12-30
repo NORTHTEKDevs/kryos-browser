@@ -82,7 +82,7 @@ class Web:
         if t == "EventHandlerNonNull" or t.endswith("EventHandlerNonNull"): return 22, 0
         if t in PRIM: return PRIM[t] | fl, 0
         if t == "(Node or DOMString)": return 21, 0
-        if t.startswith(("sequence<", "FrozenArray<")):
+        if t.startswith(("sequence<", "FrozenArray<", "ObservableArray<")):
             a, b = self.typ(t[t.index("<") + 1:-1]); return 20 | fl, a * 65536 + b
         d = self.D.get(t)
         if d is None or t.startswith("("): return 24 | fl, 0
