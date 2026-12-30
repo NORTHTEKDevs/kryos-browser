@@ -9,9 +9,6 @@ if not (ROOT / "test" / "kb.py").exists():
     sys.path.insert(0, str(pathlib.Path.home() / "kryos-browser" / "test"))
 import kb
 
-MODULES = "style js dom raw jsk".split()
-
-
 def srcdir(name):
     f = ROOT / "src" / (name + ".kry")
     if not f.exists():
@@ -26,12 +23,9 @@ def build(work, release=True):
     if not toml.exists():
         toml = pathlib.Path.home() / "kryos-browser" / "kryos.toml"
     shutil.copy(toml, work)
-    for m in MODULES:
+    for m in kb.reach(ROOT / "src", [HERE / "main.kry"]):
         if m != "jsk":
             shutil.copy(srcdir(m), src)
-    for f in (ROOT / "src").glob("cs*.kry"):
-        if f.name != "css.kry":
-            shutil.copy(f, src)
     shutil.copy(HERE / "main.kry", src / "main.kry")
     names = ROOT / "tools" / "names.py"
     if not names.exists():

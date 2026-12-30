@@ -13,7 +13,7 @@ from fontTools.pens.ttGlyphPen import TTGlyphPen
 from fontTools.pens.t2CharStringPen import T2CharStringPen
 import logging; logging.disable(logging.WARNING)
 
-exe = build("fmain.kry", ["brot.kry", "woff.kry", "font.kry", "shape.kry", "pict.kry", "raw.kry"])
+exe = build("fmain.kry")
 rnd = random.Random(11)
 W = pathlib.Path("C:/Windows/Fonts")
 AD = pathlib.Path("C:/Program Files/Adobe/Adobe Illustrator 2022/Support Files/Required/Fonts")

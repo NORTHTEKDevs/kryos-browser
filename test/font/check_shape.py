@@ -9,7 +9,7 @@ from fontlib import *
 try: import uharfbuzz as hb
 except ImportError: print("ok shaping not compared: uharfbuzz is not there"); print("ALL GOOD"); sys.exit(0)
 
-exe = build("fmain.kry", ["brot.kry", "woff.kry", "font.kry", "shape.kry", "pict.kry", "raw.kry"])
+exe = build("fmain.kry")
 rnd = random.Random(3)
 W = pathlib.Path("C:/Windows/Fonts")
 def words(pool, n, lo=1, hi=8):
