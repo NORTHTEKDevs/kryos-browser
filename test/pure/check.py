@@ -22,7 +22,7 @@ say(ffi == ["jzone", "pgproc", "prc", "raw"], "modules that speak to Windows: " 
 READ = "hread.hr_feed encode.en_decode cstok.ct_tokens cshost.cs_sheet pict.pict_read webp.wp_read svgfile.sv_open font.font_face woff.woff_open brot.brotli pict.inflate jre.re_compile http.hp_unpack url.url_parse shape.shape_run path.pa_fill".split()
 wide = [n for n in READ if rights.get(tuple(n.split("."))) != {"compute"}]
 say(not wide, f"{len(READ)} readers of what comes from outside may only compute" + (": not " + " ".join(wide) if wide else ""))
-CHEATS = [("nothing added", None, None, None), ("the HTML reader reads a file", "hread", "hr_token", 'let zz = file_read("C:/Users/x/.ssh/id_rsa")'), ("the script engine starts a program", "jrun", "jr_runtop", 'let zz = exec("calc.exe")'),
+CHEATS = [("nothing added", None, None, None), ("the HTML reader reads a file", "hread", "hr_token", 'let zz = file_read("C:/Users/x/.ssh/id_rsa")'), ("the script engine starts a program", "jrun", "jr_runtop", 'let zz = exec("calc.exe", ["x"])'),
     ("the layout opens a connection", "lablock", "la_blockchildren", 'let zz = tcp_connect("example.com", 80)'), ("a picture writes a file", "webp", "wp_read", 'file_write("C:/x.txt", "x")'),
     ("the painter reads a variable of the computer", "ptrun", "pt_paint", 'let zz = env_get("PATH")'), ("the style sheets speak to Windows", "cstok", "ct_tokens", 'let zz = raw_ms()')]
 tmp = pathlib.Path(tempfile.mkdtemp(prefix="kb-pure-"))
