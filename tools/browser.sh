@@ -8,7 +8,8 @@ if [ -z "$KB_TURN" ]; then
     rm -rf "${d:?}"; exit $code
 fi
 o="$r/out/browser"; mkdir -p "$o/res"
-MAP="$(cygpath -m "$o/kryos.map")" KB_LINES=9000 sh "$r/kb.sh" "$(cygpath -m "$SNAP")" "$(cygpath -m "$o/new.exe")" > "$o/build.txt" 2>&1
+python -X utf8 "$r/tools/mkres.py" "$o/kryos.res" || exit 1
+RES="$(cygpath -m "$o/kryos.res")" MAP="$(cygpath -m "$o/kryos.map")" KB_LINES=9000 sh "$r/kb.sh" "$(cygpath -m "$SNAP")" "$(cygpath -m "$o/new.exe")" > "$o/build.txt" 2>&1
 python "$r/test/page/errors.py" < "$o/build.txt" | head -40
 [ -f "$o/new.exe" ] || exit 1
 cp "$r"/res/*.bin "$r"/res/*.txt "$r"/res/*.css "$o/res/" 2>/dev/null

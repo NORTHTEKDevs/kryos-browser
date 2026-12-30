@@ -1771,10 +1771,10 @@ fn b_cg_addColorStop(h: [i64], w: World, at: i64, n: i64) -> i64 {
 // ---------------------------------------------------------------- picture sources
 
 // A source for drawImage and createPattern.
-struct CgSource { state: i64, x: i64, y: i64, w: i64, h: i64, tainted: bool, slot: i64, list: i64, natw: f64, nath: f64 }
+struct CgSource { state: i64, x: i64, y: i64, w: i64, h: i64, tainted: bool, slot: i64, list: i64, natw: f64, nath: f64, vector: i64 }
 // state: 0 good, 1 broken, 2 nothing to draw yet, -1 not a source. The pixels are
 // in w[slot] (slot >= 0), or in the byte block list, or come from a picture file.
-fn cg_nosource(state: i64) -> CgSource { return CgSource { state: state, x: 0, y: 0, w: 0, h: 0, tainted: false, slot: -1, list: 0, natw: 0.0, nath: 0.0 } }
+fn cg_nosource(state: i64) -> CgSource { return CgSource { state: state, x: 0, y: 0, w: 0, h: 0, tainted: false, slot: -1, list: 0, natw: 0.0, nath: 0.0, vector: 0 } }
 fn cg_foreign(h: [i64], url: i64) -> bool {
     let u = js_str(h, url)
     if starts_with(u, "data:") or starts_with(u, "blob:") { return false }
@@ -1790,29 +1790,19 @@ fn cg_keep(w: World, key: i64, pic: Pict) -> i64 {
     push(w[slot + 1], pic.h)
     return slot
 }
-// the decoded pixels of the picture record p, decoded once
-fn cg_decoded(h: [i64], w: World, p: i64) -> CgSource {
-    let key = h[p + PI_SLOT] >> 3
-    while len(w) < 63 { push(w, []) }
-    if len(w) < 64 { push(w, []) }
-    let count = len(w[62])
+// Pixels of the picture file in list key, decoded once: a list of the world, [pixels, [key, w, h]], -1 broken.
+// wide, high: how large a drawing (SVG) is to become, 0 for pictures made of pixels.
+fn cg_pixels_of(w: World, key: i64, wide: i64, high: i64) -> i64 {
+    while len(w) < 64 { push(w, []) }
+    let name = key + wide * 1048576 + high * 1099511627776
     let mut j = 0
-    while j + 1 < count {
-        if w[62][j] == key {
-            let slot = w[62][j + 1]
-            return CgSource { state: 0, x: 0, y: 0, w: w[slot + 1][1], h: w[slot + 1][2], tainted: false, slot: slot, list: 0, natw: w[slot + 1][1] as f64, nath: w[slot + 1][2] as f64 }
-        }
+    while j + 1 < len(w[62]) {
+        if w[62][j] == name { return w[62][j + 1] }
         j = j + 2
     }
-    if key < 0 or key >= len(w) { return cg_nosource(1) }
-    let mut pic = pict_read(w[key])
-    if pic.w == 0 {
-        let size = sv_size(w[key])
-        if not sv_issvg(w[key]) { return cg_nosource(1) }
-        if size[0] < 0 or size[1] < 0 { return cg_nosource(0) }
-        pic = sv_pict(w[key], if size[0] > 0 { size[0] } else { 300 }, if size[1] > 0 { size[1] } else { 150 })
-        if pic.w == 0 { return cg_nosource(1) }
-    }
+    if key < 0 or key >= len(w) { return -1 }
+    let pic = if wide > 0 { sv_pict(w[key], wide, high) } else { pict_read(w[key]) }
+    if pic.w == 0 { return -1 }
     if len(w[62]) >= 32 {
         cg_freeslot(w, w[62][1])
         let rest: [i64] = []
@@ -1820,10 +1810,23 @@ fn cg_decoded(h: [i64], w: World, p: i64) -> CgSource {
         while k < len(w[62]) { push(rest, w[62][k])  k = k + 1 }
         w[62] = rest
     }
-    let slot = cg_keep(w, key, pic)
-    push(w[62], key)
+    let slot = cg_keep(w, name, pic)
+    push(w[62], name)
     push(w[62], slot)
-    return CgSource { state: 0, x: 0, y: 0, w: pic.w, h: pic.h, tainted: false, slot: slot, list: 0, natw: pic.w as f64, nath: pic.h as f64 }
+    return slot
+}
+// The picture record p as a source, a drawing at the size it says itself.
+fn cg_decoded(h: [i64], w: World, p: i64) -> CgSource {
+    let key = h[p + PI_SLOT] >> 3
+    let vector = sv_issvg(w[key])
+    let nw = h[p + PI_W] >> 3
+    let nh = h[p + PI_H] >> 3
+    if vector and (nw <= 0 or nh <= 0) { return cg_nosource(if nw == 0 or nh == 0 { 0 } else { 1 }) }
+    let slot = if vector { cg_pixels_of(w, key, min(4096, nw), min(4096, nh)) } else { cg_pixels_of(w, key, 0, 0) }
+    if slot < 0 { return cg_nosource(1) }
+    let rw = w[slot + 1][1]
+    let rh = w[slot + 1][2]
+    return CgSource { state: 0, x: 0, y: 0, w: rw, h: rh, tainted: false, slot: slot, list: 0, natw: if vector { nw as f64 } else { rw as f64 }, nath: if vector { nh as f64 } else { rh as f64 }, vector: if vector { key } else { 0 } }
 }
 fn cg_source(h: [i64], w: World, v: i64) -> CgSource {
     if not j_isobj(v) { return cg_nosource(-1) }
@@ -1835,7 +1838,7 @@ fn cg_source(h: [i64], w: World, v: i64) -> CgSource {
         if h[p + PI_STATE] != 8 { return cg_nosource(1) }
         let got = cg_decoded(h, w, p)
         if got.state != 0 { return got }
-        return CgSource { state: 0, x: 0, y: 0, w: got.w, h: got.h, tainted: cg_foreign(h, h[p + PI_URL]), slot: got.slot, list: 0, natw: got.natw, nath: got.nath }
+        return CgSource { state: 0, x: 0, y: 0, w: got.w, h: got.h, tainted: cg_foreign(h, h[p + PI_URL]), slot: got.slot, list: 0, natw: got.natw, nath: got.nath, vector: got.vector }
     }
     if cg_iscanvas(h, v) {
         let c = cg_of(h, o)
@@ -1845,7 +1848,7 @@ fn cg_source(h: [i64], w: World, v: i64) -> CgSource {
         // a canvas nobody drew on is a clear picture of its size
         if c == 0 and cg_room(wide, high) {
             let blank = cg_pack(h, pc_zeros(wide * high)) - 2
-            return CgSource { state: 0, x: 0, y: 0, w: wide, h: high, tainted: false, slot: -1, list: blank, natw: wide as f64, nath: high as f64 }
+            return CgSource { state: 0, x: 0, y: 0, w: wide, h: high, tainted: false, slot: -1, list: blank, natw: wide as f64, nath: high as f64, vector: 0 }
         }
         if c == 0 or ((h[c + 1] >> 19) & 65535) != IF_CanvasRenderingContext2D { return cg_nosource(2) }
         return cg_fromcontext(h, c)
@@ -1861,7 +1864,7 @@ fn cg_source(h: [i64], w: World, v: i64) -> CgSource {
         if h[o + 8] == 0 { return cg_nosource(-2) }
         let bw = cg_int(h[o + 6])
         let bh = cg_int(h[o + 7])
-        return CgSource { state: 0, x: 0, y: 0, w: bw, h: bh, tainted: h[o + 9] == TRUE, slot: -1, list: h[o + 8] >> 3, natw: bw as f64, nath: bh as f64 }
+        return CgSource { state: 0, x: 0, y: 0, w: bw, h: bh, tainted: h[o + 9] == TRUE, slot: -1, list: h[o + 8] >> 3, natw: bw as f64, nath: bh as f64, vector: 0 }
     }
     if bx_is(h, v, IF_HTMLVideoElement, IT_HTMLVideoElement) { return cg_nosource(2) }
     return cg_nosource(-1)
@@ -1870,7 +1873,7 @@ fn cg_fromcontext(h: [i64], c: i64) -> CgSource {
     let wide = cg_int(h[c + CG_W])
     let high = cg_int(h[c + CG_H])
     if not cg_room(wide, high) { return cg_nosource(2) }
-    return CgSource { state: 0, x: 0, y: 0, w: wide, h: high, tainted: (cg_int(h[c + CG_FLAGS]) & 1) != 0, slot: cg_int(h[c + CG_SLOT]), list: 0, natw: wide as f64, nath: high as f64 }
+    return CgSource { state: 0, x: 0, y: 0, w: wide, h: high, tainted: (cg_int(h[c + CG_FLAGS]) & 1) != 0, slot: cg_int(h[c + CG_SLOT]), list: 0, natw: wide as f64, nath: high as f64, vector: 0 }
 }
 // the pixels of a part of a source
 fn cg_part(h: [i64], w: World, s: CgSource, x: i64, y: i64, bw: i64, bh: i64) -> [i64] {
@@ -1945,7 +1948,7 @@ fn b_cg_drawImage(h: [i64], w: World, at: i64, n: i64) -> i64 {
         push(v, x)
         i = i + 1
     }
-    let s = cg_source(h, w, h[at])
+    let mut s = cg_source(h, w, h[at])
     if cg_thrown(h, at, s) { return UNDEF }
     if s.state != 0 or not good { return UNDEF }
     let mut sx = 0.0
@@ -1974,15 +1977,30 @@ fn b_cg_drawImage(h: [i64], w: World, at: i64, n: i64) -> i64 {
     if sy + sh > s.nath { let cut = sy + sh - s.nath  dh = dh - cut * dh / sh  sh = sh - cut }
     if s.tainted { h[c + CG_FLAGS] = j_int(cg_int(h[c + CG_FLAGS]) | 1) }
     if not (sw > 0.0 and sh > 0.0 and dw > 0.0 and dh > 0.0) { return UNDEF }
+    if s.vector > 0 {
+        // a drawing is made as large as it will be seen
+        let m = cg_matrix(h, c)
+        let k = max(dw / sw * sqrt(m[0] * m[0] + m[1] * m[1]), dh / sh * sqrt(m[2] * m[2] + m[3] * m[3]))
+        let rw = max(1, min(4096, pa_floor(pa_safe(s.natw * k) + 0.999)))
+        let rh = max(1, min(4096, pa_floor(pa_safe(s.nath * k) + 0.999)))
+        let at_ = cg_pixels_of(w, s.vector, rw, rh)
+        if at_ >= 0 {
+            s = CgSource { state: 0, x: 0, y: 0, w: rw, h: rh, tainted: s.tainted, slot: at_, list: 0, natw: s.natw, nath: s.nath, vector: s.vector }
+            sx = sx * (rw as f64) / s.natw
+            sw = sw * (rw as f64) / s.natw
+            sy = sy * (rh as f64) / s.nath
+            sh = sh * (rh as f64) / s.nath
+        }
+    }
     let px0 = pa_floor(pa_safe(sx))
     let py0 = pa_floor(pa_safe(sy))
     let px1 = min(s.w, pa_floor(pa_safe(sx + sw) + 0.999))
     let py1 = min(s.h, pa_floor(pa_safe(sy + sh) + 0.999))
     if px1 <= px0 or py1 <= py0 { return UNDEF }
-    let part = Pict { w: px1 - px0, h: py1 - py0, px: cg_part(h, w, s, px0, py0, px1 - px0, py1 - py0), clear: true }
     let slot = cg_int(h[c + CG_SLOT])
     if len(w[slot]) == 0 { return UNDEF }
     let m = cg_matrix(h, c)
+    let part = Pict { w: px1 - px0, h: py1 - py0, px: cg_part(h, w, s, px0, py0, px1 - px0, py1 - py0), clear: true }
     let det = m[0] * m[3] - m[1] * m[2]
     if not (det != 0.0 and cg_fin(det)) { return UNDEF }
     // a picture at its own size on whole pixels is copied straight over

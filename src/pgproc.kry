@@ -46,6 +46,7 @@ use jdate
 use jprop
 use bown
 use path
+use encode
 
 // To the page. Words, then the texts (each: length, UTF-16 units), then the bytes.
 let PM_START = 1       // see pg_start
@@ -129,7 +130,11 @@ let PS_PAGE = 26           // 1: the network part of the page is complete
 let PS_CARETX = 27         // what the browser was told about the caret
 let PS_CARETY = 28
 let PS_MODE = 29           // 1 a page of the browser itself, 2 the bar around the pages
-let PS_SIZE = 32
+let PS_COST = 30           // ms the last frame took, styles and places included
+let PS_HAND = 31           // when the person did something last
+let PS_WIDE = 32           // how large the page was, 1/64 px: its scrollbar shows it
+let PS_TALL = 33
+let PS_SIZE = 34
 
 @capabilities(all)
 fn pg_main(a: [str]) {
@@ -139,13 +144,14 @@ fn pg_main(a: [str]) {
     while len(PS) < PS_SIZE { push(PS, 0) }
     PS[PS_WANTX] = -1
     PS[PS_WANTY] = -1
-    let dict = raw_load(a[5] + "/res/brotli.bin")
+    let dict = raw_data(a[5], "brotli.bin")
     for x in dict { push(VDICT, x) }
     let zone = jz_local()
     fo_system()
     bv_likely("times new roman")
     let h = j_new_heap(100000000)
     let w = world_new()
+    w[WE] = en_load(raw_data(a[5], "encodings.bin"))
     push(w[WN], 1000000000)
     let open_ = len(a) > 6 and a[6] == "open"
     if len(a) > 7 { push(VLOG, parse_int(a[7])) }
@@ -348,9 +354,10 @@ fn pg_do(h: [i64], w: World, m: i64) {
             w[WN][WN_HEIGHT] = max(1, ms_at(m, 1) * 1000 / s)
             bl_put(h, PG_SHOWN, 8)
         }
-        6 => { mo_mouse(h, w, ms_at(m, 0), ms_at(m, 1), ms_at(m, 2), ms_at(m, 3), ms_at(m, 4), ms_at(m, 5), ms_at(m, 6))  if ms_at(m, 0) == 1 { pg_blink() } }
-        7 => { PS[PS_WANTY] = -1  mo_wheel(h, w, ms_at(m, 0), ms_at(m, 1), ms_at(m, 2), ms_at(m, 3), ms_at(m, 4), ms_at(m, 5) == 1) }
+        6 => { PS[PS_HAND] = raw_ms()  mo_mouse(h, w, ms_at(m, 0), ms_at(m, 1), ms_at(m, 2), ms_at(m, 3), ms_at(m, 4), ms_at(m, 5), ms_at(m, 6))  if ms_at(m, 0) == 1 { pg_blink() } }
+        7 => { PS[PS_HAND] = raw_ms()  PS[PS_WANTY] = -1  mo_wheel(h, w, ms_at(m, 0), ms_at(m, 1), ms_at(m, 2), ms_at(m, 3), ms_at(m, 4), ms_at(m, 5) == 1) }
         8 => {
+            PS[PS_HAND] = raw_ms()
             pg_blink()
             if PS[PS_MODE] != 0 and ms_at(m, 0) == 0 { if iu_key(h, w, ms_at(m, 1), ms_at(m, 3)) { return } }
             let r = ky_key(h, w, ms_at(m, 0), ms_at(m, 1), ms_at(m, 2), ms_at(m, 3), ms_text(m, [5]))
@@ -535,13 +542,16 @@ fn pg_loop(h: [i64], w: World) {
         let restless = not hidden and pg_restless(h, w)
         if (active or restless or PS[PS_FULL] == 1) and not hidden and (PS[PS_MODE] == 0 or h[(h[H_DOC] >> 3) + DN_STATE] != 0) {
             let gone = now - PS[PS_LAST]
+            // while the page still comes in, no more than a quarter of the time goes into pictures of it
+            let rest = if PS[PS_MODE] == 0 and h[(h[H_DOC] >> 3) + DN_STATE] != 16 and now - PS[PS_HAND] > 300 { max(15, min(1000, PS[PS_COST] * 4)) } else { 15 }
             // a picture nobody took within a second is lost
             if PS[PS_BUSY] == 1 and gone < 1000 { wait = pg_least(wait, 1000 - gone) }
-            elif gone < 15 { wait = pg_least(wait, 15 - gone) }
+            elif gone < rest { wait = pg_least(wait, rest - gone) }
             else {
                 PS[PS_LAST] = now
                 active = false
                 pg_frame(h, w)
+                PS[PS_COST] = raw_ms() - now
                 pg_say(w)
                 if len(VWANT) > 0 { pg_fonts(false) }
                 wait = if pg_restless(h, w) { pg_least(wait, 15) } else { wait }
@@ -603,6 +613,14 @@ fn pg_paint(h: [i64], w: World, must: bool) {
     let dy = sy - PS[PS_SY]
     let rects: [i64] = []
     let hurt: [i64] = []
+    let size: [i64] = []
+    la_page(w[b], VX[i], size)
+    if len(size) == 4 {
+        // the thumb of the page's scrollbar
+        if size[2] != PS[PS_WIDE] or size[3] != PS[PS_TALL] { pg_add(rects, pw - pg_floor(16.0 * k) - 1, 0, pw, ph) }
+        PS[PS_WIDE] = size[2]
+        PS[PS_TALL] = size[3]
+    }
     if must and not full { pt_dirty(VP[i], hurt) }
     if chosen and not full { pt_seldirty(h, w[b], VP[i], was, hurt) }
     let mut q = 0
@@ -683,8 +701,6 @@ fn pg_paint(h: [i64], w: World, must: bool) {
     PS[PS_BUSY] = 1
     PS[PS_TIME] = raw_ms() - from
     if jw_logs() { jw_slow("picture, must {must}, all {full}, {x0} {y0} {x1} {y1}", from) }
-    let size: [i64] = []
-    la_page(w[b], VX[i], size)
     wr_say(PW, HM_PICTURE, [PS[PS_SEQ], x0, y0, x1 - x0, y1 - y0, if len(size) == 4 { size[2] } else { 0 }, if len(size) == 4 { size[3] } else { 0 }, w[WN][WN_SCROLLX], w[WN][WN_SCROLLY], VP[i][0].v[0], PS[PS_TIME]])
     let nx = pt_next(VP[i])
     if nx >= 0 { bl_put(h, PG_SHOWN, 8) }
