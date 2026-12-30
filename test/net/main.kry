@@ -1,5 +1,7 @@
 // Test driver: runs the commands of a script file and prints what happens.
 use raw
+use sock
+use stash
 use net
 
 @capabilities(all)
@@ -30,9 +32,42 @@ fn drain(n: [Net], want: [i64]) {
         net_wait(n, 100)
         let done = net_done(n)
         let mut i = 0
-        while i < len(done) { show(done[i], raw_ms() - start)  want[0] = want[0] - 1  i = i + 1 }
+        while i < len(done) {
+            let r = done[i]
+            // parts of an answer: each is told; all but its last keep the request open
+            if r.part != 0 { println("S\t{r.id}\t{r.part}\t{r.status}\t{r.size}\t{raw_ms() - start}") }
+            if r.part == 2 { if want[1] == 1 { net_ack(n, r.worker, r.id, r.size) }  net_free(r) }
+            elif r.part == 1 { if want[1] == 2 { net_ack(n, r.worker, r.id, -1) } }
+            else { show(r, raw_ms() - start)  want[0] = want[0] - 1 }
+            i = i + 1
+        }
     }
     if want[0] > 0 { println("HANG {want[0]}")  want[0] = 0 }
+}
+
+@capabilities(all)
+fn wsrun(ws: [i64], ms: i64, most: i64, ack: bool) {
+    let start = raw_ms()
+    let mut got = 0
+    while raw_ms() - start < ms {
+        for e in sk_news() {
+            let mut text = e.one
+            let mut sum = 0
+            if e.kind == 2 {
+                let b = st_bytes(e.ptr, e.size)
+                for x in b { sum = (sum * 31 + x) % 1000003 }
+                if e.size <= 60 { let mut h: [str] = []  let d = "0123456789abcdef"  for x in b { push(h, substr(d, x >> 4, (x >> 4) + 1) + substr(d, x & 15, (x & 15) + 1)) }  text = join(h, "") }
+                st_free(e.ptr, e.size)
+                if ack { sk_ack(e.slot, e.size) }
+                got = got + 1
+            }
+            println("W\t{e.kind}\t{e.a}\t{e.b}\t{e.c}\t{e.size}\t{sum}\t{text}\t{raw_ms() - start}")
+            if e.kind == 4 { return }
+        }
+        if most > 0 and got >= most { return }
+        sleep(1)
+    }
+    println("WT\t{got}")
 }
 
 @capabilities(all)
@@ -40,7 +75,8 @@ fn main() {
     let a = args()
     let lines = split(raw_text(raw_load(a[1])), "\n")
     let mut n: [Net] = []
-    let want = [0]
+    let ws = [-1, 0]
+    let want = [0, 1]       // replies waited for; how pieces are answered: 0 not, 1 as used, 2 no limit
     let mut i = 0
     while i < len(lines) {
         let f = split(lines[i], "\t")
@@ -52,10 +88,32 @@ fn main() {
             // method url kind top from redirect cache creds file headers body
             let mut headers: [str] = []
             if len(f[10]) > 0 { headers = split(f[10], "|") }
-            net_ask(n, Ask { method: f[1], url: f[2], headers: headers, body: raw_codes(f[11]), kind: parse_int(f[3]), top: f[4], from: f[5], creds: f[8] == "1", redirect: parse_int(f[6]), cache: parse_int(f[7]), file: f[9], cors: 0 })
+            net_ask(n, Ask { method: f[1], url: f[2], headers: headers, body: raw_codes(f[11]), kind: parse_int(f[3]), top: f[4], from: f[5], creds: f[8] == "1", redirect: parse_int(f[6]), cache: parse_int(f[7]), file: f[9], cors: 0, pieces: len(f) > 12 and f[12] == "1" })
             want[0] = want[0] + 1
         }
         elif c == "run" { drain(n, want) }
+        elif c == "wsopen" {
+            // url protocols
+            ws[1] = ws[1] + 1
+            ws[0] = sk_open(ws[1], f[1], "http://t.localhost", if len(f) > 2 { f[2] } else { "" }, "", "", true)
+        }
+        elif c == "wsend" { let q = st_alloc(len(f[2]))  st_copy(q, str_to_ptr(f[2]), len(f[2]))  sk_send(ws[0], ws[1], parse_int(f[1]), q, len(f[2])) }
+        elif c == "wbig" {
+            // size, how many times
+            let size = parse_int(f[1])
+            let mut t = 0
+            while t < parse_int(f[2]) {
+                let q = st_alloc(size)
+                let mut k = 0
+                while k < size { ptr_set_byte(q, k, (k + t) % 251)  k = k + 1 }
+                sk_send(ws[0], ws[1], 2, q, size)
+                t = t + 1
+            }
+        }
+        elif c == "wclose" { sk_close(ws[0], ws[1], parse_int(f[1]), if len(f) > 2 { f[2] } else { "" }, false) }
+        // ms, messages to wait for (0: until closed), whether they are acked
+        elif c == "wrun" { wsrun(ws, parse_int(f[1]), parse_int(f[2]), parse_int(f[3]) == 1) }
+        elif c == "ack" { want[1] = parse_int(f[1]) }
         elif c == "stop" { net_stop(n, parse_int(f[1])) }
         elif c == "sleep" { sleep(parse_int(f[1])) }
         elif c == "progress" { let p = net_progress(n, parse_int(f[1]))  println("P\t{p[0]}\t{p[1]}") }

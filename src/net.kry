@@ -42,17 +42,19 @@ let NET_DOWNLOAD = 7
 // headers: name, value, name, value... top: address of the page in the tab.
 // from: the referrer. redirect: 0 follow, 1 error, 2 manual.
 // cache: 0 normal, 1 reload, 2 only-if-cached, 3 no-store, 4 what is stored even if it is old. file: downloads.
+// pieces: the answer may come in parts: first its head (part 1), then pieces of the body (2), then the
+// end (3) or a break (4). A whole answer that is there at once still comes as one reply (part 0).
 // cors: 1 the site is told who asks, 2 the question before a request, 3 who asks stays unknown ("null"), -1 never told for a plain GET, 0 as the kind has it.
-struct Ask { method: str, url: str, headers: [str], body: [i64], kind: i64, top: str, from: str, creds: bool, redirect: i64, cache: i64, file: str, cors: i64 }
+struct Ask { method: str, url: str, headers: [str], body: [i64], kind: i64, top: str, from: str, creds: bool, redirect: i64, cache: i64, file: str, cors: i64, pieces: bool }
 
 // body is raw memory of `size` bytes owned by the caller (net_free).
 // status 0 means it failed; error then says why.
-struct Reply { id: i64, status: i64, url: str, headers: [str], body: i64, size: i64, error: str, cached: bool, secure: bool, version: str, cipher: str, cert: str, file: str, redirected: bool }
+struct Reply { id: i64, status: i64, url: str, headers: [str], body: i64, size: i64, error: str, cached: bool, secure: bool, version: str, cipher: str, cert: str, file: str, redirected: bool, part: i64, worker: i64 }
 
 struct Net { s: i64, open: bool }
 
 fn net_req(url: str, kind: i64, top: str) -> Ask {
-    return Ask { method: "GET", url: url, headers: [], body: [], kind: kind, top: top, from: "", creds: true, redirect: 0, cache: 0, file: "", cors: 0 }
+    return Ask { method: "GET", url: url, headers: [], body: [], kind: kind, top: top, from: "", creds: true, redirect: 0, cache: 0, file: "", cors: 0, pieces: false }
 }
 
 // --- the shared block --------------------------------------------------------
@@ -67,8 +69,15 @@ let NX_NEXT = 48          // number of the next request; here, because a list th
 let NX_CANCEL = 64
 let NX_JOBS = 576
 let NX_PROGRESS = 1088
-let NX_SHARED = 9280
+let NX_ACK = 9280         // per worker: bytes of its answer the caller has used, -1 no limit
+let NX_ACKID = 9792       // per worker: the request the word above belongs to
+let NX_SHARED = 10304
 let NX_MOST_WORKERS = 32
+let NX_ALL_WORKERS = 64   // with those that are busy with an answer that goes on and on
+let NX_MOST_LONG = 40
+let NX_LONG_PER_HOST = 32
+let NX_WINDOW = 1048576   // bytes on their way before a worker stops reading
+let NX_IDLE = 3600000     // the longest silence inside an answer that comes in pieces
 let NX_PER_HOST = 6
 
 let NX_PAGE_LIMIT = 104857600
@@ -193,6 +202,7 @@ fn net_ask(n: [Net], q: Ask) -> i64 {
     pk_int(b, q.cache)
     pk_str(b, q.file)
     pk_int(b, q.cors)
+    pk_int(b, if q.pieces { 1 } else { 0 })
     pk_post(read_i64(n[0].s + NX_CMD), b)
     return id
 }
@@ -219,8 +229,10 @@ fn net_done(n: [Net]) -> [Reply] {
         let cert = rd_str(r)
         let file = rd_str(r)
         let redirected = rd_int(r) == 1
+        let part = rd_int(r)
+        let worker = rd_int(r)
         rd_end(r)
-        push(out, Reply { id: id, status: status, url: url, headers: headers, body: body, size: size, error: error, cached: cached, secure: secure, version: version, cipher: cipher, cert: cert, file: file, redirected: redirected })
+        push(out, Reply { id: id, status: status, url: url, headers: headers, body: body, size: size, error: error, cached: cached, secure: secure, version: version, cipher: cipher, cert: cert, file: file, redirected: redirected, part: part, worker: worker })
     }
     return out
 }
@@ -240,6 +252,17 @@ fn net_progress(n: [Net], id: i64) -> [i64] {
     let at = n[0].s + NX_PROGRESS + (id % 256) * 32
     if read_i64(at) != id { return [0, -1] }
     return [read_i64(at + 8), read_i64(at + 16)]
+}
+
+// The caller has used `bytes` more of the pieces of reply `r` (-1: take all there is, as fast as it comes).
+@capabilities(all)
+fn net_ack(n: [Net], worker: i64, id: i64, bytes: i64) {
+    if not n[0].open or worker < 0 or worker >= NX_ALL_WORKERS { return }
+    let s = n[0].s
+    if read_i64(s + NX_ACKID + worker * 8) != id { return }
+    let v = read_i64(s + NX_ACK + worker * 8)
+    if bytes < 0 { write_i64(s + NX_ACK + worker * 8, -1) }
+    elif v >= 0 { write_i64(s + NX_ACK + worker * 8, v + bytes) }
 }
 
 @capabilities(all)
@@ -298,6 +321,11 @@ fn net_cookie_write(n: [Net], url: str, top: str, text: str) { nx_question(n, 5,
 fn net_cookie_list(n: [Net], site: str) -> [str] { return nx_question(n, 6, site, "", "") }
 fn net_cookie_delete(n: [Net], site: str, name: str) { nx_question(n, 7, site, name, "") }
 fn net_clear(n: [Net], cookies: bool, cache: bool) { nx_question(n, 8, if cookies { "1" } else { "" }, if cache { "1" } else { "" }, "") }
+// For a connection opened elsewhere (WebSocket), with the address in its http form: the Cookie header
+// ("" none), "1" when the host must only be spoken to in secret, and the address to use instead ("" none).
+fn net_socket_ask(n: [Net], url: str, top: str, from: str) -> [str] { return nx_question(n, 12, url, top, from) }
+// One Set-Cookie line of the answer to such a connection.
+fn net_socket_cookie(n: [Net], url: str, top: str, line: str) { nx_question(n, 13, url, top, line) }
 // Use `address` for `host` instead of asking the system (tests, hosts files).
 fn net_map(n: [Net], host: str, address: str) { nx_question(n, 9, host, address, "") }
 
@@ -316,9 +344,9 @@ struct Work { s: i64, me: i64, fd: i64, key: str, tls: bool, since: i64, private
 struct Job { slot: i64, id: i64, tls: bool, host: str, port: i64, key: str, method: str, head: str, body: i64, bodyn: i64, flags: i64, file: str, most: i64, map: str }
 
 // code: 0 fine, 1 could not connect, 2 other failure, 3 stopped
-struct Got { code: i64, error: str, status: i64, minor: i64, headers: [str], body: i64, size: i64, filed: bool }
+struct Got { code: i64, error: str, status: i64, minor: i64, headers: [str], body: i64, size: i64, filed: bool, live: bool }
 
-fn nx_fail(code: i64, why: str) -> Got { return Got { code: code, error: why, status: 0, minor: 1, headers: [], body: 0, size: 0, filed: false } }
+fn nx_fail(code: i64, why: str) -> Got { return Got { code: code, error: why, status: 0, minor: 1, headers: [], body: 0, size: 0, filed: false, live: false } }
 
 @capabilities(all)
 fn nx_stopped(w: [Work]) -> bool { return read_i64(w[0].s + NX_CANCEL + w[0].me * 8) == w[0].id }
@@ -474,7 +502,7 @@ fn nx_recv(w: [Work], line: [Line], buf: i64, limit: i64, end: [i64]) -> [i64] {
         let start = kryos_time_steady_millis()
         let d = tls_read(line)
         if len(d) == 0 {
-            end[0] = if line[0].ended { 0 } elif kryos_time_steady_millis() - start >= 19000 { -2 } else { -1 }
+            end[0] = if line[0].ended { 0 } elif line[0].slow or kryos_time_steady_millis() - start >= 19000 { -2 } else { -1 }
             if nx_stopped(w) { end[0] = -3 }
         }
         return d
@@ -533,6 +561,60 @@ fn nx_report(w: [Work], sofar: i64, total: i64) {
         w[0].told = now
         call1(read_i64(w[0].s + NX_SET_EVENT), read_i64(w[0].s + NX_EVENT))
     }
+}
+
+// What there is within `ms`; empty with end[0] == -2 when nothing came in that time.
+@capabilities(all)
+fn nx_recv_soon(w: [Work], line: [Line], buf: i64, ms: i64, end: [i64]) -> [i64] {
+    if w[0].tls {
+        let usual = line[0].limit
+        tls_limit(line, ms)
+        let d = nx_recv(w, line, buf, ms, end)
+        tls_limit(line, usual)
+        return d
+    }
+    if nx_stopped(w) { end[0] = -3  return [] }
+    let n = kryos_tcp_recv_within(w[0].fd, buf, 65536, ms)
+    if n > 0 { return st_bytes(buf, n) }
+    end[0] = if n == 0 { 0 } elif n == -2 { -2 } else { -1 }
+    return []
+}
+
+// Hands on what has arrived: the head first (once), then the bytes in `sink`, which is emptied.
+// Then waits while the caller is more than the window behind.
+@capabilities(all)
+fn nx_flush(w: [Work], slot: i64, status: i64, names: [str], values: [str], sink: [i64], sent: [i64]) {
+    let boss = read_i64(w[0].s + NX_CMD)
+    if sent[1] == 0 {
+        sent[1] = 1
+        let m: [i64] = []
+        pk_int(m, 104)
+        pk_int(m, slot)
+        pk_int(m, w[0].me)
+        pk_int(m, status)
+        let mut pairs: [str] = []
+        let mut i = 0
+        while i < len(names) { push(pairs, names[i])  push(pairs, values[i])  i = i + 1 }
+        pk_list(m, pairs)
+        pk_int(m, if w[0].private { 1 } else { 0 })
+        pk_post(boss, m)
+    }
+    if sink[2] > 0 {
+        let size = sink[2]
+        let p = nx_fit(sink)
+        sink[0] = 0
+        sink[1] = 0
+        sink[2] = 0
+        let m: [i64] = []
+        pk_int(m, 105)
+        pk_int(m, slot)
+        pk_int(m, p)
+        pk_int(m, size)
+        pk_post(boss, m)
+        sent[0] = sent[0] + size
+    }
+    let ack = w[0].s + NX_ACK + w[0].me * 8
+    while read_i64(ack) >= 0 and sent[0] - read_i64(ack) > NX_WINDOW and not nx_stopped(w) { sleep(5) }
 }
 
 // One request on the open connection. `dead` is set when nothing at all came,
@@ -635,8 +717,12 @@ fn nx_answer_read(w: [Work], line: [Line], j: Job, buf: i64, dead: [i64]) -> Got
     let mut piece = acc
     let mut from = head_end
     let mut done = nobody or stated == 0
-    let mut fail = Got { code: 0, error: "", status: 0, minor: 1, headers: [], body: 0, size: 0, filed: false }
+    let mut fail = Got { code: 0, error: "", status: 0, minor: 1, headers: [], body: 0, size: 0, filed: false, live: false }
     let want_report = j.flags >= 0
+    // may this one come in pieces? Not when it is packed (it can only be unpacked whole), nor a way on elsewhere
+    let coding = hp_lower(hp_get(names, values, "content-encoding"))
+    let pieces = (j.flags & 8) != 0 and file < 0 and not nobody and (len(coding) == 0 or coding == "identity") and not (status >= 301 and status <= 308 and hp_has(names, "location"))
+    let sent = [0, 0]       // bytes handed on, whether the head was
     loop {
         // what part of this piece belongs to the body
         let mut data: [i64] = []
@@ -668,7 +754,8 @@ fn nx_answer_read(w: [Work], line: [Line], j: Job, buf: i64, dead: [i64]) -> Got
         let more = len(data) - at
         if more > 0 {
             size = size + more
-            if size + had > j.most { fail = nx_fail(2, "The page is too large.")  break }
+            // an answer taken in pieces, at the taker's pace, may go on for ever
+            if size + had > j.most and not (sent[1] == 1 and read_i64(w[0].s + NX_ACK + w[0].me * 8) >= 0) { fail = nx_fail(2, "The page is too large.")  break }
             if file >= 0 {
                 let mut off = at
                 while off < len(data) {
@@ -683,7 +770,21 @@ fn nx_answer_read(w: [Work], line: [Line], j: Job, buf: i64, dead: [i64]) -> Got
             if want_report { nx_report(w, had + size, if stated >= 0 { had + stated } else { -1 }) }
         }
         if done { break }
-        let d = nx_recv(w, line, buf, NX_STALL, end)
+        let mut d: [i64] = []
+        if pieces {
+            // what is on its way already goes with the rest; only a wait makes a piece of its own
+            let soon = if sent[1] == 0 and stated >= 0 and stated <= 65536 { 30 } else { 2 }
+            if sink[2] < 65536 { d = nx_recv_soon(w, line, buf, soon, end) }
+            else { d = [] end[0] = -2 }
+            if len(d) == 0 and end[0] == -2 {
+                nx_flush(w, j.slot, status, names, values, sink, sent)
+                let from_ = kryos_time_steady_millis()
+                loop {
+                    d = nx_recv(w, line, buf, NX_IDLE, end)
+                    if len(d) > 0 or end[0] != -2 or kryos_time_steady_millis() - from_ >= NX_IDLE { break }
+                }
+            }
+        } else { d = nx_recv(w, line, buf, NX_STALL, end) }
         if len(d) == 0 {
             // only a length, a last piece or a proper goodbye prove nothing is missing
             if end[0] == 0 and stated < 0 and not chunked { done = true  keep = false  break }
@@ -695,11 +796,16 @@ fn nx_answer_read(w: [Work], line: [Line], j: Job, buf: i64, dead: [i64]) -> Got
     }
     if file >= 0 { kryos_file_close(file) }
     if fail.code != 0 {
+        if sent[1] == 1 and fail.code != 3 { nx_flush(w, j.slot, status, names, values, sink, sent) }
         st_free(sink[0], sink[1])
         nx_drop(w, line)
-        return fail
+        return Got { code: fail.code, error: fail.error, status: 0, minor: 1, headers: [], body: 0, size: 0, filed: false, live: sent[1] == 1 }
     }
     if not keep or extra { nx_drop(w, line) }
+    if sent[1] == 1 {
+        nx_flush(w, j.slot, status, names, values, sink, sent)
+        return Got { code: 0, error: "", status: status, minor: h.minor, headers: [], body: 0, size: 0, filed: false, live: true }
+    }
     let mut headers: [str] = []
     let mut i = 0
     while i < len(names) { push(headers, names[i])  push(headers, values[i])  i = i + 1 }
@@ -707,9 +813,9 @@ fn nx_answer_read(w: [Work], line: [Line], j: Job, buf: i64, dead: [i64]) -> Got
         let part = j.file + ".part"
         st_remove(part + ".tag")
         if not st_rename(part, j.file) { return nx_fail(2, "The file cannot be written.") }
-        return Got { code: 0, error: "", status: status, minor: h.minor, headers: headers, body: 0, size: had + size, filed: true }
+        return Got { code: 0, error: "", status: status, minor: h.minor, headers: headers, body: 0, size: had + size, filed: true, live: false }
     }
-    return Got { code: 0, error: "", status: status, minor: h.minor, headers: headers, body: nx_fit(sink), size: sink[2], filed: false }
+    return Got { code: 0, error: "", status: status, minor: h.minor, headers: headers, body: nx_fit(sink), size: sink[2], filed: false, live: false }
 }
 
 // Connect (or reuse), send, receive; one more try when a kept connection was dead.
@@ -774,7 +880,7 @@ fn nx_unpack(g: Got, most: i64, dict: [i64]) -> Got {
     st_free(g.body, g.size)
     let u = hp_unpack(packed, coding, most, dict)
     if not u.ok { return nx_fail(2, if u.big { "The page is too large." } else { "The site packed the page in a way we cannot read." }) }
-    return Got { code: 0, error: "", status: g.status, minor: g.minor, headers: g.headers, body: st_of_bytes(u.data), size: len(u.data), filed: false }
+    return Got { code: 0, error: "", status: g.status, minor: g.minor, headers: g.headers, body: st_of_bytes(u.data), size: len(u.data), filed: false, live: false }
 }
 
 fn hp_get_pairs(pairs: [str], name: str) -> str {
@@ -834,6 +940,7 @@ fn nx_worker(s: i64, me: i64) {
         pk_int(m, if w[0].private { 1 } else { 0 })
         pk_str(m, w[0].key)
         pk_int(m, if g.filed { 1 } else { 0 })
+        pk_int(m, if g.live { 1 } else { 0 })
         pk_post(boss, m)
     }
     nx_drop(w, line)
@@ -842,11 +949,11 @@ fn nx_worker(s: i64, me: i64) {
 // --- boss --------------------------------------------------------------------
 
 // state: 0 free, 1 waiting, 2 with a worker, 3 stopped but still with a worker
-struct Req { state: i64, id: i64, seq: i64, prio: i64, method: str, url: str, frag: str, headers: [str], body: i64, bodyn: i64, kind: i64, top: str, from: str, creds: bool, redirect: i64, cache: i64, file: str, hops: i64, upgraded: bool, crossed: bool, worker: i64, sent: i64, reval: bool, origin: str, cors: i64 }
+struct Req { state: i64, id: i64, seq: i64, prio: i64, method: str, url: str, frag: str, headers: [str], body: i64, bodyn: i64, kind: i64, top: str, from: str, creds: bool, redirect: i64, cache: i64, file: str, hops: i64, upgraded: bool, crossed: bool, worker: i64, sent: i64, reval: bool, origin: str, cors: i64, pieces: bool, live: bool }
 
 struct Boss {
     s: i64, folder: str, jobs: [Req], seq: i64,
-    busy: [i64], held: [str],
+    busy: [i64], held: [str], long: [i64], usual: i64,
     jar: [Jar], rules: map<str, i64>, cache: [Stash],
     plain: map<str, i64>, private: map<str, i64>, hosts: map<str, str>,
     strict: map<str, i64>, under: map<str, i64>,
@@ -888,8 +995,9 @@ fn nx_boss_new(s: i64, folder: str) -> [Boss] {
     let jobs: [Req] = []
     let mut busy: [i64] = []
     let mut held: [str] = []
+    let mut long: [i64] = []
     let mut i = 0
-    while i < read_i64(s + NX_WORKERS) { push(busy, -1)  push(held, "")  i = i + 1 }
+    while i < read_i64(s + NX_WORKERS) { push(busy, -1)  push(held, "")  push(long, 0)  i = i + 1 }
     let rules = ck_rules(raw_text(raw_data("", "suffix.txt")))
     let jar = ck_new()
     let plain: map<str, i64> = {}
@@ -899,7 +1007,7 @@ fn nx_boss_new(s: i64, folder: str) -> [Boss] {
     let under: map<str, i64> = {}
     if len(folder) > 0 { st_mkdir(folder) }
     let cache = st_open(if len(folder) > 0 { folder + "/cache" } else { "" })
-    let b = [Boss { s: s, folder: folder, jobs: jobs, seq: 1, busy: busy, held: held, jar: jar, rules: rules, cache: cache, plain: plain, private: private, hosts: hosts, strict: strict, under: under, waiting: 0, open: true }]
+    let b = [Boss { s: s, folder: folder, jobs: jobs, seq: 1, busy: busy, held: held, long: long, usual: len(busy), jar: jar, rules: rules, cache: cache, plain: plain, private: private, hosts: hosts, strict: strict, under: under, waiting: 0, open: true }]
     if len(folder) > 0 {
         let text = nx_unseal_file(folder + "/cookies.bin")
         ck_load_text(b[0].jar, text, time_now())
@@ -1037,6 +1145,8 @@ fn nx_handle(b: [Boss], m: i64) {
     let kind = rd_int(r)
     if kind == 1 { nx_asked(b, r)  return }
     if kind == 3 { nx_returned(b, r)  return }
+    if kind == 104 { nx_head(b, r)  return }
+    if kind == 105 { nx_piece(b, r)  return }
     let num = rd_int(r)
     let a = rd_str(r)
     let c = rd_str(r)
@@ -1067,6 +1177,20 @@ fn nx_handle(b: [Boss], m: i64) {
     } elif kind == 9 {
         b[0].hosts[a] = c
         nx_answer(b, [])
+    } elif kind == 12 or kind == 13 {
+        let u = url_parse(a, "")
+        let mut cookie = ""
+        let mut strict = ""
+        let mut mapped = ""
+        if u.ok {
+            let q = nx_beside(a, c)
+            let who = nx_who(b, q, u)
+            if kind == 13 { if len(who.host) > 0 { ck_set(b[0].jar, b[0].rules, who, third, time_now()) } }
+            elif len(who.host) > 0 { cookie = ck_header(b[0].jar, who, time_now()) }
+            if u.scheme == "http" and nx_strict(b, u.host) { strict = "1" }
+            if contains(b[0].hosts, u.host) { mapped = b[0].hosts[u.host] }
+        }
+        nx_answer(b, [cookie, strict, mapped])
     } elif kind == 10 {
         b[0].open = false
         let mut i = 0
@@ -1080,6 +1204,11 @@ fn nx_handle(b: [Boss], m: i64) {
         nx_save(b)
         nx_answer(b, [])
     }
+}
+
+// A request of a page's script that is made elsewhere, as far as cookies go.
+fn nx_beside(url: str, top: str) -> Req {
+    return Req { state: 0, id: 0, seq: 0, prio: 0, method: "GET", url: url, frag: "", headers: [], body: 0, bodyn: 0, kind: NET_FETCH, top: top, from: "", creds: true, redirect: 0, cache: 0, file: "", hops: 0, upgraded: false, crossed: false, worker: -1, sent: 0, reval: false, origin: "", cors: 0, pieces: false, live: false }
 }
 
 // The asker for document.cookie; host is "" when the page gets no cookies.
@@ -1117,13 +1246,14 @@ fn nx_asked(b: [Boss], r: [i64]) {
     let cache = rd_int(r)
     let file = rd_str(r)
     let cors = rd_int(r)
+    let pieces = rd_int(r) == 1
     rd_end(r)
     let up = to_upper(method)
     if up == "GET" or up == "HEAD" or up == "POST" or up == "PUT" or up == "DELETE" or up == "OPTIONS" or up == "PATCH" { method = up }
     let mut frag = ""
     if contains(url, "#") { frag = substr(url, len(split(url, "#")[0]), len(url)) }
     b[0].seq = b[0].seq + 1
-    let q = Req { state: 1, id: id, seq: b[0].seq, prio: nx_prio(kind), method: method, url: url, frag: frag, headers: headers, body: body, bodyn: bodyn, kind: kind, top: top, from: from, creds: creds, redirect: redirect, cache: cache, file: file, hops: 0, upgraded: false, crossed: false, worker: -1, sent: 0, reval: false, origin: "", cors: cors }
+    let q = Req { state: 1, id: id, seq: b[0].seq, prio: nx_prio(kind), method: method, url: url, frag: frag, headers: headers, body: body, bodyn: bodyn, kind: kind, top: top, from: from, creds: creds, redirect: redirect, cache: cache, file: file, hops: 0, upgraded: false, crossed: false, worker: -1, sent: 0, reval: false, origin: "", cors: cors, pieces: pieces, live: false }
     let mut slot = 0
     while slot < len(b[0].jobs) { if b[0].jobs[slot].state == 0 { break }  slot = slot + 1 }
     if slot < len(b[0].jobs) { b[0].jobs[slot] = q } else { push(b[0].jobs, q) }
@@ -1158,8 +1288,89 @@ fn nx_deliver(b: [Boss], id: i64, status: i64, url: str, headers: [str], body: i
     pk_str(m, if secure { url_parse(url, "").host } else { "" })
     pk_str(m, file)
     pk_int(m, if redirected { 1 } else { 0 })
+    pk_int(m, 0)
+    pk_int(m, -1)
     pk_post(read_i64(b[0].s + NX_BACK), m)
     call1(read_i64(b[0].s + NX_SET_EVENT), read_i64(b[0].s + NX_EVENT))
+}
+
+// A part of an answer: 1 the head, 2 a piece of the body, 3 the end, 4 it broke off.
+@capabilities(all)
+fn nx_part(b: [Boss], slot: i64, part: i64, status: i64, headers: [str], body: i64, size: i64, error: str) {
+    let q = b[0].jobs[slot]
+    let secure = starts_with(q.url, "https:")
+    let m: [i64] = []
+    pk_int(m, q.id)
+    pk_int(m, status)
+    pk_str(m, q.url)
+    pk_list(m, headers)
+    pk_int(m, body)
+    pk_int(m, size)
+    pk_str(m, error)
+    pk_int(m, 0)
+    pk_int(m, if secure { 1 } else { 0 })
+    pk_str(m, if secure { "TLS 1.3" } else { "" })
+    pk_str(m, if secure { "ChaCha20-Poly1305" } else { "" })
+    pk_str(m, if secure { url_parse(q.url, "").host } else { "" })
+    pk_str(m, "")
+    pk_int(m, if q.hops > 0 { 1 } else { 0 })
+    pk_int(m, part)
+    pk_int(m, q.worker)
+    pk_post(read_i64(b[0].s + NX_BACK), m)
+    call1(read_i64(b[0].s + NX_SET_EVENT), read_i64(b[0].s + NX_EVENT))
+}
+
+// A worker has the head of an answer that will take its time. From now on it counts as busy for long,
+// and another is started so that loading goes on.
+@capabilities(all)
+fn nx_head(b: [Boss], r: [i64]) {
+    let slot = rd_int(r)
+    let w = rd_int(r)
+    let status = rd_int(r)
+    let headers = rd_list(r)
+    let private = rd_int(r) == 1
+    rd_end(r)
+    let q = b[0].jobs[slot]
+    if q.state != 2 { return }
+    let u = url_parse(q.url, "")
+    if private and not hp_local_host(u.host) { b[0].private[u.host] = 1 }
+    let mut all = 0
+    let mut there = 0
+    let mut i = 0
+    while i < len(b[0].busy) {
+        if b[0].busy[i] >= 0 and b[0].long[i] == 1 { all = all + 1  if b[0].jobs[b[0].busy[i]].origin == q.origin { there = there + 1 } }
+        i = i + 1
+    }
+    if all >= NX_MOST_LONG or there >= NX_LONG_PER_HOST {
+        write_i64(b[0].s + NX_CANCEL + w * 8, q.id)
+        b[0].jobs[slot].state = 3
+        nx_deliver(b, q.id, 0, q.url, [], 0, 0, "Too many connections are open.", false, false, "", q.hops > 0)
+        return
+    }
+    b[0].long[w] = 1
+    b[0].jobs[slot].live = true
+    if len(b[0].busy) - (all + 1) < b[0].usual and len(b[0].busy) < NX_ALL_WORKERS {
+        let n = len(b[0].busy)
+        write_i64(b[0].s + NX_JOBS + n * 8, chan())
+        push(b[0].busy, -1)
+        push(b[0].held, "")
+        push(b[0].long, 0)
+        spawn nx_worker(b[0].s, n)
+    }
+    if u.scheme == "https" { nx_keep_strict(b, u.host, hp_get_pairs(headers, "strict-transport-security")) }
+    nx_cookies(b, slot, u, headers)
+    if q.method != "GET" and q.method != "HEAD" and q.method != "OPTIONS" and status < 400 { st_drop(b[0].cache, url_href_no_frag(u)) }
+    nx_part(b, slot, 1, status, nx_shown(headers), 0, 0, "")
+}
+
+@capabilities(all)
+fn nx_piece(b: [Boss], r: [i64]) {
+    let slot = rd_int(r)
+    let body = rd_int(r)
+    let size = rd_int(r)
+    rd_end(r)
+    if b[0].jobs[slot].state != 2 or not b[0].jobs[slot].live { st_free(body, size)  return }
+    nx_part(b, slot, 2, 200, [], body, size, "")
 }
 
 @capabilities(all)
@@ -1348,7 +1559,8 @@ fn nx_headers(b: [Boss], slot: i64, u: Url) -> [str] {
     nx_default(h, own, "Accept", nx_kind_accept(q.kind))
     nx_default(h, own, "Accept-Language", "en-US,en;q=0.9")
     push(h, "Accept-Encoding")
-    push(h, if q.kind == NET_DOWNLOAD { "identity" } else { "gzip, deflate, br" })
+    // events must be seen as they come: a packed stream could only be unpacked at its end
+    push(h, if q.kind == NET_DOWNLOAD or q.pieces and contains(nx_author(q.headers, "accept"), "text/event-stream") { "identity" } else { "gzip, deflate, br" })
     let mut site = "none"
     let t = url_parse(q.top, "")
     let mut starter = q.from
@@ -1414,7 +1626,7 @@ fn nx_dispatch(b: [Boss]) {
         let load: map<str, i64> = {}
         w = 0
         while w < len(b[0].busy) {
-            if b[0].busy[w] >= 0 {
+            if b[0].busy[w] >= 0 and b[0].long[w] == 0 {
                 let k = b[0].held[w]
                 load[k] = if contains(load, k) { load[k] + 1 } else { 1 }
             }
@@ -1476,6 +1688,7 @@ fn nx_start(b: [Boss], slot: i64) {
     if not pageish and topu.ok and not nx_is_local(b, topu.host) { flags = flags | 1 }
     if q.upgraded { flags = flags | 2 }
     if q.kind == NET_DOWNLOAD { flags = flags | 4 }
+    if q.pieces { flags = flags | 8 }
     let host = if starts_with(u.host, "[") { substr(u.host, 1, len(u.host) - 1) } else { u.host }
     let mapped = if contains(b[0].hosts, u.host) { b[0].hosts[u.host] } else { "" }
     b[0].jobs[slot].state = 2
@@ -1485,6 +1698,9 @@ fn nx_start(b: [Boss], slot: i64) {
     b[0].busy[pick] = slot
     b[0].held[pick] = key
     write_i64(b[0].s + NX_CANCEL + pick * 8, 0)
+    write_i64(b[0].s + NX_ACKID + pick * 8, 0)
+    write_i64(b[0].s + NX_ACK + pick * 8, 0)
+    write_i64(b[0].s + NX_ACKID + pick * 8, q.id)
     let m: [i64] = []
     pk_int(m, 1)
     pk_int(m, slot)
@@ -1517,12 +1733,21 @@ fn nx_returned(b: [Boss], r: [i64]) {
     let private = rd_int(r) == 1
     let held = rd_str(r)
     let filed = rd_int(r) == 1
+    let live = rd_int(r) == 1
     rd_end(r)
     b[0].busy[w] = -1
     b[0].held[w] = held
+    b[0].long[w] = 0
     let q = b[0].jobs[slot]
     if q.state == 3 {
         st_free(body, size)
+        nx_release(b, slot)
+        return
+    }
+    if live {
+        // its head and its pieces are with the caller already
+        st_free(body, size)
+        nx_part(b, slot, if code == 0 { 3 } else { 4 }, 200, [], 0, 0, error)
         nx_release(b, slot)
         return
     }
