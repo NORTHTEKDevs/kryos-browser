@@ -1,0 +1,657 @@
+// SVG: <image>, SVG files as pictures (their own heap and style list), and the
+// geometry that scripts and hit testing ask for.
+use js
+use jsk
+use dom
+use style
+use jworld
+use bnode
+use cssel
+use cshost
+use xread
+use url
+use bload
+use bpage
+use bhtml
+use la
+use font
+use path
+use pict
+use svg
+use svgfx
+
+// --- data: addresses and <image> ----------------------------------------------------
+
+fn sv_hex(c: i64) -> i64 {
+    if c >= 48 and c <= 57 { return c - 48 }
+    let l = c | 32
+    if l >= 97 and l <= 102 { return l - 87 }
+    return -1
+}
+// the bytes of a data: address, empty when it is not one
+fn sv_dataurl(u: [i64]) -> [i64] {
+    let out: [i64] = []
+    let n = len(u)
+    if n < 5 or (u[0] | 32) != 100 or (u[1] | 32) != 97 or (u[2] | 32) != 116 or (u[3] | 32) != 97 or u[4] != 58 { return out }
+    let mut i = 5
+    while i < n and u[i] != 44 { i = i + 1 }
+    if i >= n { return out }
+    let base = i >= 7 and u[i - 1] == 52 and u[i - 2] == 54 and (u[i - 3] | 32) == 101
+    i = i + 1
+    let mut bits = 0
+    let mut have = 0
+    while i < n {
+        let mut c = u[i]
+        i = i + 1
+        if c == 37 and i + 1 < n and sv_hex(u[i]) >= 0 and sv_hex(u[i + 1]) >= 0 {
+            c = sv_hex(u[i]) * 16 + sv_hex(u[i + 1])
+            i = i + 2
+        } elif c > 127 and not base {
+            // text written as it is: its UTF-8 bytes
+            if c < 2048 { push(out, 192 | (c >> 6))  push(out, 128 | (c & 63)) }
+            elif c < 65536 { push(out, 224 | (c >> 12))  push(out, 128 | ((c >> 6) & 63))  push(out, 128 | (c & 63)) }
+            else { push(out, 240 | (c >> 18))  push(out, 128 | ((c >> 12) & 63))  push(out, 128 | ((c >> 6) & 63))  push(out, 128 | (c & 63)) }
+            continue
+        }
+        if not base { push(out, c)  continue }
+        let v = if c >= 65 and c <= 90 { c - 65 } elif c >= 97 and c <= 122 { c - 71 } elif c >= 48 and c <= 57 { c + 4 } elif c == 43 or c == 45 { 62 } elif c == 47 or c == 95 { 63 } else { -1 }
+        if v < 0 { continue }
+        bits = ((bits << 6) | v) & 16777215
+        have = have + 6
+        if have >= 8 { have = have - 8  push(out, (bits >> have) & 255) }
+    }
+    return out
+}
+// The bytes of a picture the page has already loaded, empty otherwise. Nothing
+// is asked for here: the page does that when the element is made.
+fn sv_loaded(h: [i64], w: World, e: i64, u: [i64]) -> [i64] {
+    let none_: [i64] = []
+    if h[H_PAGE] == 0 or bl_pg(h, PG_PICS) == 0 or len(u) > 4000 { return none_ }
+    let t = bl_pg(h, PG_PICS) >> 3
+    let at = url_parse(js_str(h, js_from(h, u, 0, len(u))), js_str(h, bh_base(h, dm_doc(h, e))))
+    if not at.ok { return none_ }
+    let q = sh_find(h, h[t + 2] >> 3, js_atom(h, js_text(h, url_href(at))))
+    if q < 0 { return none_ }
+    let p = jo_slot(h, t, q >> 4) >> 3
+    if p == 0 or h[p + PI_STATE] != 8 { return none_ }
+    let slot = h[p + PI_SLOT] >> 3
+    if slot < 0 or slot >= len(w) { return none_ }
+    return w[slot]
+}
+fn sv_issvg(b: [i64]) -> bool { return len(sv_roottag(b)) > 0 }
+
+fn sv_image(h: [i64], w: World, y: [i64], x: [La], fs: Fonts, ctx: [i64], g: [Gfx], px: [i64], e: i64, m: [f64], rec: [i64], vp: [f64]) {
+    if rec[SR_VIS] != V_visible and rec[SR_VIS] != 0 { return }
+    if ctx[SX_CLIP] != 0 { return }
+    let s = h[e + DN_STYLE] >> 3
+    let em = sv_em(y, s)
+    let ix = sv_al(h, e, h[K_x], vp[0], em, 0.0)
+    let iy = sv_al(h, e, h[K_y], vp[1], em, 0.0)
+    let autow = (y[s + SP_width] & 15) == 2
+    let autoh = (y[s + SP_height] & 15) == 2
+    let mut iw = if autow { 0.0 } else { sv_sl(y, y[s + SP_width], vp[0]) }
+    let mut ih = if autoh { 0.0 } else { sv_sl(y, y[s + SP_height], vp[1]) }
+    if (not autow and not (iw > 0.0)) or (not autoh and not (ih > 0.0)) { return }
+    let href = sv_href(h, e)
+    if len(href) == 0 or len(href) > 20000000 { return }
+    let mut bytes = sv_dataurl(href)
+    if len(bytes) == 0 { bytes = sv_loaded(h, w, e, href) }
+    if len(bytes) == 0 { return }
+    let par = sv_av(h, e, h[K_preserveAspectRatio])
+    if sv_issvg(bytes) {
+        if ctx[SX_DEPTH] > 3 { return }
+        let size = sv_size(bytes)
+        let mut nw = size[0] as f64
+        let mut nh = size[1] as f64
+        if nw <= 0.0 or nh <= 0.0 { nw = 300.0  nh = 150.0 }
+        if autow and autoh { iw = nw  ih = nh }
+        elif autow { iw = ih * nw / nh }
+        elif autoh { ih = iw * nh / nw }
+        // drawn at the size it has on the canvas
+        let k = sqrt(pa_absf(m[0] * m[3] - m[1] * m[2]))
+        let tw = max(1, min(2048, (pa_safe(iw * k) + 0.999) as i64))
+        let th = max(1, min(2048, (pa_safe(ih * k) + 0.999) as i64))
+        if tw * th > ctx[SX_PIXELS] { return }
+        ctx[SX_PIXELS] = ctx[SX_PIXELS] - tw * th
+        let p = sv_pict(bytes, tw, th)
+        if p.w == 0 { return }
+        pa_image(g, px, p, 0.0, 0.0, p.w as f64, p.h as f64, ix, iy, iw, ih, m, true)
+        return
+    }
+    let p = pict_read(bytes)
+    if p.w == 0 { return }
+    let nw = p.w as f64
+    let nh = p.h as f64
+    if autow and autoh { iw = nw  ih = nh }
+    elif autow { iw = ih * nw / nh }
+    elif autoh { ih = iw * nh / nw }
+    let fit = sv_fit([0.0, 0.0, nw, nh], par, iw, ih)
+    let cs = pa_clip_save(g)
+    let place = pa_translate(m, ix, iy)
+    sv_cliprect(g, place, iw, ih)
+    pa_image(g, px, p, 0.0, 0.0, nw, nh, fit[4], fit[5], nw * fit[0], nh * fit[3], place, y[s + SP_image_rendering] != V_pixelated and y[s + SP_image_rendering] != V_crisp_edges)
+    pa_clip_back(g, cs)
+}
+
+// --- SVG files as pictures --------------------------------------------------------
+
+// UTF-8 or UTF-16 bytes to code points
+fn sv_decode(b: [i64], most: i64) -> [i64] {
+    let out: [i64] = []
+    let n = len(b)
+    if n >= 2 and ((b[0] == 255 and b[1] == 254) or (b[0] == 254 and b[1] == 255)) {
+        let little = b[0] == 255
+        let mut i = 2
+        while i + 1 < n and len(out) < most {
+            push(out, if little { b[i] | (b[i + 1] << 8) } else { (b[i] << 8) | b[i + 1] })
+            i = i + 2
+        }
+        return out
+    }
+    let mut i = 0
+    if n >= 3 and b[0] == 239 and b[1] == 187 and b[2] == 191 { i = 3 }
+    while i < n and len(out) < most {
+        let c = b[i]
+        if c < 128 { push(out, c)  i = i + 1  continue }
+        let more = if c >= 240 and c < 248 { 3 } elif c >= 224 and c < 240 { 2 } elif c >= 192 and c < 224 { 1 } else { 0 }
+        let mut v = c & (63 >> more)
+        let mut j = 1
+        while j <= more and i + j < n and (b[i + j] & 192) == 128 { v = (v << 6) | (b[i + j] & 63)  j = j + 1 }
+        if more == 0 or j <= more or v > 1114111 { push(out, 65533)  i = i + 1 }
+        else { push(out, v)  i = i + 1 + more }
+    }
+    return out
+}
+// The attributes of the root element when it is <svg>: the letters of its start
+// tag, empty otherwise. Only the beginning of the file is looked at.
+fn sv_roottag(b: [i64]) -> [i64] {
+    let head: [i64] = []
+    let mut i = 0
+    while i < len(b) and i < 65536 { push(head, b[i])  i = i + 1 }
+    let u = sv_decode(head, 65536)
+    let n = len(u)
+    let none_: [i64] = []
+    i = 0
+    while i < n {
+        if sv_space(u[i]) { i = i + 1  continue }
+        if u[i] != 60 { return none_ }
+        if i + 3 < n and u[i + 1] == 33 and u[i + 2] == 45 and u[i + 3] == 45 {
+            i = i + 4
+            while i + 2 < n and not (u[i] == 45 and u[i + 1] == 45 and u[i + 2] == 62) { i = i + 1 }
+            i = i + 3
+        } elif i + 1 < n and u[i + 1] == 63 {
+            while i < n and u[i] != 62 { i = i + 1 }
+            i = i + 1
+        } elif i + 1 < n and u[i + 1] == 33 {
+            // a doctype, maybe with a list in brackets
+            let mut deep = 0
+            while i < n and not (u[i] == 62 and deep <= 0) {
+                if u[i] == 91 { deep = deep + 1 }
+                if u[i] == 93 { deep = deep - 1 }
+                i = i + 1
+            }
+            i = i + 1
+        } else {
+            // the name, perhaps with a prefix
+            let mut j = i + 1
+            let mut from = j
+            while j < n and not sv_space(u[j]) and u[j] != 62 and u[j] != 47 {
+                if u[j] == 58 { from = j + 1 }
+                j = j + 1
+            }
+            if j - from != 3 or u[from] != 115 or u[from + 1] != 118 or u[from + 2] != 103 { return none_ }
+            let out: [i64] = [32]
+            let mut quote = 0
+            while j < n and (quote != 0 or u[j] != 62) {
+                if quote == 0 and (u[j] == 34 or u[j] == 39) { quote = u[j] } elif u[j] == quote { quote = 0 }
+                push(out, u[j])
+                j = j + 1
+            }
+            return out
+        }
+    }
+    return none_
+}
+// the value of an attribute in a start tag
+fn sv_tagvalue(t: [i64], name: str) -> [i64] {
+    let out: [i64] = []
+    let n = len(t)
+    let k = len(name)
+    let mut i = 0
+    while i < n {
+        if t[i] == 34 or t[i] == 39 {
+            let q = t[i]
+            i = i + 1
+            while i < n and t[i] != q { i = i + 1 }
+            i = i + 1
+            continue
+        }
+        if i > 0 and sv_space(t[i - 1]) and i + k < n {
+            let mut j = 0
+            while j < k and t[i + j] == byte_at(name, j) { j = j + 1 }
+            if j == k {
+                let mut p = i + k
+                while p < n and sv_space(t[p]) { p = p + 1 }
+                if p < n and t[p] == 61 {
+                    p = p + 1
+                    while p < n and sv_space(t[p]) { p = p + 1 }
+                    if p < n and (t[p] == 34 or t[p] == 39) {
+                        let q = t[p]
+                        p = p + 1
+                        while p < n and t[p] != q { push(out, t[p])  p = p + 1 }
+                    }
+                    return out
+                }
+            }
+        }
+        i = i + 1
+    }
+    return out
+}
+
+// [width, height, ratio across, ratio down] in CSS px; 0 where the file says
+// nothing (percentages say nothing). The ratio comes from width and height,
+// else from the viewBox (times 1000).
+@capabilities(compute)
+fn sv_size(b: [i64]) -> [i64] {
+    let t = sv_roottag(b)
+    if len(t) == 0 { return [0, 0, 0, 0] }
+    let wu = sv_tagvalue(t, "width")
+    let hu = sv_tagvalue(t, "height")
+    let mut w = 0.0
+    let mut hh = 0.0
+    if len(wu) > 0 and wu[len(wu) - 1] != 37 { w = sv_length(wu, 0.0, 16.0, 0.0) }
+    if len(hu) > 0 and hu[len(hu) - 1] != 37 { hh = sv_length(hu, 0.0, 16.0, 0.0) }
+    w = max(0.0, min(1000000.0, w))
+    hh = max(0.0, min(1000000.0, hh))
+    let mut rw = 0
+    let mut rh = 0
+    if w > 0.0 and hh > 0.0 { rw = (w * 1000.0 + 0.5) as i64  rh = (hh * 1000.0 + 0.5) as i64 }
+    else {
+        let vb = sv_numbers(sv_tagvalue(t, "viewBox"), 4)
+        if len(vb) == 4 and vb[2] > 0.0 and vb[3] > 0.0 {
+            rw = (min(vb[2], 1000000.0) * 1000.0 + 0.5) as i64
+            rh = (min(vb[3], 1000000.0) * 1000.0 + 0.5) as i64
+        }
+    }
+    let wi = if w > 0.0 { max(1, (w + 0.5) as i64) } else { 0 }
+    let hi = if hh > 0.0 { max(1, (hh + 0.5) as i64) } else { 0 }
+    return [wi, hi, rw, rh]
+}
+
+// A heap for documents that no script will ever touch: the same as j_new_heap
+// with a small stack, which makes it quick to set up.
+@capabilities(compute)
+fn sv_heap() -> [i64] {
+    let h: [i64] = []
+    let mut i = 0
+    let stack = 4096
+    while i < H_FIXED + stack + 65536 { push(h, 0)  i = i + 1 }
+    h[H_STACK] = H_FIXED
+    h[H_SP] = H_FIXED
+    h[H_STACKEND] = H_FIXED + stack
+    h[H_HEAP] = H_FIXED + stack
+    h[H_CUR] = H_FIXED + stack
+    h[H_END] = len(h)
+    h[H_LIMIT] = 4194304
+    h[H_MOST] = 30000000
+    h[H_SEED] = 88172645463325252
+    js_words(h)
+    dm_words(h)
+    jk_init(h)
+    return h
+}
+@capabilities(compute)
+fn sv_styles(h: [i64]) -> [i64] { return cs_new(h) }
+
+// Reads a file into a new document of h and works out its styles. Gives the
+// <svg> element (0: not a good file). The sheets added are listed in ids.
+@capabilities(compute)
+fn sv_open(h: [i64], y: [i64], bytes: [i64], vw: i64, vh: i64, ids: [i64]) -> i64 {
+    if len(bytes) == 0 or len(bytes) > 20000000 or len(sv_roottag(bytes)) == 0 { return 0 }
+    let u = sv_decode(bytes, 20000000)
+    let doc = dm_document(h, js_keep(h, js_text(h, "about:blank")))
+    if xr_parse(h, doc, u) != 1 { return 0 }
+    let root = dm_firstel(h, doc)
+    if root == 0 or h[root + DN_SPACE] != DS_SVG * 8 or h[root + DN_NAME] != h[K_svg] { return 0 }
+    cs_env(y, vw, vh, 1000, 0, 0, 2, 1)
+    let mut n = root
+    let mut count = 0
+    while n != 0 and count < 1000000 {
+        if dm_iselement(h, n) and h[n + DN_NAME] == h[K_style] and len(ids) < 200 {
+            push(ids, cs_sheet(h, y, dm_alltext(h, n), 2, "", 0, n))
+        }
+        n = dm_walk(h, n, root)
+        count = count + 1
+    }
+    let changed: [i64] = []
+    cs_update(h, y, doc, changed)
+    return root
+}
+
+// The file drawn wpx by hpx pixels, clear around what it paints.
+@capabilities(compute)
+fn sv_pict_in(h: [i64], w: World, y: [i64], x: [La], fs: Fonts, bytes: [i64], wpx: i64, hpx: i64) -> Pict {
+    if not pc_fits(wpx, hpx) { return pc_none() }
+    let size = sv_size(bytes)
+    let ids: [i64] = []
+    let root = sv_open(h, y, bytes, if size[0] > 0 { size[0] } else { wpx }, if size[1] > 0 { size[1] } else { hpx }, ids)
+    let mut out = pc_none()
+    if root != 0 {
+        let g = pa_new(wpx, hpx, true)
+        let px = pa_layer(g)
+        let ctx = sv_ctx()
+        // without a viewBox the file is laid out at its own size and then stretched
+        let mut vw = wpx as f64
+        let mut vh = hpx as f64
+        if len(sv_viewbox(h, root)) == 0 and size[0] > 0 and size[1] > 0 {
+            vw = size[0] as f64
+            vh = size[1] as f64
+        }
+        sv_root(h, w, y, x, fs, ctx, root, g, px, [(wpx as f64) / vw, 0.0, 0.0, (hpx as f64) / vh, 0.0, 0.0], vw, vh)
+        let s = h[root + DN_STYLE] >> 3
+        if s != 0 and y[s + SP_opacity] < 1000 {
+            let k = (sv_frac(y[s + SP_opacity]) * 256.0) as i64
+            let mut i = 0
+            while i < len(px) { px[i] = sv_scalepx(px[i], k)  i = i + 1 }
+        }
+        out = Pict { w: wpx, h: hpx, px: px, clear: true }
+    }
+    let mut i = 0
+    while i < len(ids) { cs_remove(y, ids[i])  i = i + 1 }
+    return out
+}
+
+// The same with a heap of its own and no fonts, so without text.
+@capabilities(compute)
+fn sv_pict(bytes: [i64], wpx: i64, hpx: i64) -> Pict {
+    if not sv_issvg(bytes) or not pc_fits(wpx, hpx) { return pc_none() }
+    let h = sv_heap()
+    let y = cs_new(h)
+    let x = la_new()
+    let none_: [Font] = []
+    let fs = fonts_new(none_)
+    let w: World = []
+    return sv_pict_in(h, w, y, x, fs, bytes, wpx, hpx)
+}
+
+// --- geometry for scripts and the pointer -----------------------------------------
+
+// the flattened length of a path in its own units
+fn sv_total(path: [f64]) -> f64 {
+    let pts: [f64] = []
+    let subs: [i64] = []
+    pa_flat(path, pa_identity(), 0.01, pts, subs)
+    let mut total = 0.0
+    let mut s = 0
+    while s + 3 < len(subs) {
+        let first = subs[s] * 2
+        let count = subs[s + 1]
+        let mut i = 1
+        while i < count {
+            let dx = pts[first + i * 2] - pts[first + i * 2 - 2]
+            let dy = pts[first + i * 2 + 1] - pts[first + i * 2 - 1]
+            total = total + sqrt(dx * dx + dy * dy)
+            i = i + 1
+        }
+        s = s + 4
+    }
+    return total
+}
+// [x, y] at distance d along the path (held to its ends); empty for an empty path
+fn sv_pointat(path: [f64], d: f64) -> [f64] {
+    let pts: [f64] = []
+    let subs: [i64] = []
+    pa_flat(path, pa_identity(), 0.01, pts, subs)
+    let mut left = if d > 0.0 { d } else { 0.0 }
+    let mut last: [f64] = []
+    let mut s = 0
+    while s + 3 < len(subs) {
+        let first = subs[s] * 2
+        let count = subs[s + 1]
+        let mut i = 0
+        while i < count {
+            let bx = pts[first + i * 2]
+            let by = pts[first + i * 2 + 1]
+            if i > 0 {
+                let ax = pts[first + i * 2 - 2]
+                let ay = pts[first + i * 2 - 1]
+                let l = sqrt((bx - ax) * (bx - ax) + (by - ay) * (by - ay))
+                if left <= l and l > 0.0 { return [ax + (bx - ax) * left / l, ay + (by - ay) * left / l] }
+                left = left - l
+            }
+            last = [bx, by]
+            i = i + 1
+        }
+        s = s + 4
+    }
+    return last
+}
+
+// The outermost <svg> around e and, in chain, the elements from below it down to e.
+fn sv_chain(h: [i64], e: i64, chain: [i64]) -> i64 {
+    let mut n = e
+    let mut root = e
+    while n != 0 and dm_iselement(h, n) and h[n + DN_SPACE] == DS_SVG * 8 and len(chain) < 1000 {
+        push(chain, n)
+        root = n
+        n = dm_parent(h, n)
+    }
+    if len(chain) > 0 { pop(chain) }
+    return root
+}
+// The viewport of the outermost <svg>: its content box. box_ is the size layout
+// gave it, [] when unknown.
+fn sv_rootvp(h: [i64], y: [i64], root: i64, box_: [f64]) -> [f64] {
+    if len(box_) == 2 { return [box_[0], box_[1]] }
+    let s = h[root + DN_STYLE] >> 3
+    let vb = sv_viewbox(h, root)
+    let mut vw = 300.0
+    let mut vh = 150.0
+    if len(vb) == 4 { vh = 300.0 * vb[3] / vb[2] }
+    if s != 0 {
+        if (y[s + SP_width] & 15) == 0 { vw = sv_sl(y, y[s + SP_width], 0.0) }
+        if (y[s + SP_height] & 15) == 0 { vh = sv_sl(y, y[s + SP_height], 0.0) }
+    }
+    return [vw, vh]
+}
+// The matrix from the units of e to CSS px of the outermost <svg>'s content
+// box (getCTM), and in vp the viewport percentages of e refer to.
+fn sv_ctm(h: [i64], y: [i64], e: i64, box_: [f64], vp: [f64]) -> [f64] {
+    let chain: [i64] = []
+    let root = sv_chain(h, e, chain)
+    let size = sv_rootvp(h, y, root, box_)
+    let mut vw = size[0]
+    let mut vh = size[1]
+    let mut m = pa_identity()
+    let vb = sv_viewbox(h, root)
+    if len(vb) == 4 {
+        m = sv_fit(vb, sv_av(h, root, h[K_preserveAspectRatio]), vw, vh)
+        vw = vb[2]
+        vh = vb[3]
+    }
+    let mut i = len(chain) - 1
+    while i >= 0 {
+        let c = chain[i]
+        if (h[c + DN_STYLE] >> 3) == 0 { break }
+        m = sv_local(h, y, c, m, vw, vh)
+        if h[c + DN_NAME] == h[K_svg] and i > 0 {
+            let s = h[c + DN_STYLE] >> 3
+            let em = sv_em(y, s)
+            let ww = sv_al(h, c, h[K_width], vw, em, vw)
+            let hh = sv_al(h, c, h[K_height], vh, em, vh)
+            m = pa_translate(m, sv_al(h, c, h[K_x], vw, em, 0.0), sv_al(h, c, h[K_y], vh, em, 0.0))
+            let inner = sv_viewbox(h, c)
+            vw = ww
+            vh = hh
+            if len(inner) == 4 {
+                m = pa_mul(m, sv_fit(inner, sv_av(h, c, h[K_preserveAspectRatio]), ww, hh))
+                vw = inner[2]
+                vh = inner[3]
+            }
+        }
+        i = i - 1
+    }
+    if len(vp) == 2 { vp[0] = vw  vp[1] = vh }
+    return m
+}
+
+// getBBox: [x, y, width, height] of the geometry in the units of e
+@capabilities(compute)
+fn sv_bbox(h: [i64], y: [i64], x: [La], fs: Fonts, e: i64) -> [f64] {
+    let vp: [f64] = [300.0, 150.0]
+    let none_: [f64] = []
+    sv_ctm(h, y, e, none_, vp)
+    let box = sv_nobox()
+    sv_geom(h, y, x, fs, sv_ctx(), e, pa_identity(), box, vp, 0)
+    if not (box[2] >= box[0] and box[3] >= box[1]) { return [0.0, 0.0, 0.0, 0.0] }
+    return [box[0], box[1], box[2] - box[0], box[3] - box[1]]
+}
+
+// is (px, py) inside the path under the fill rule
+fn sv_inside(pts: [f64], subs: [i64], px: f64, py: f64, odd: bool) -> bool {
+    let mut wind = 0
+    let mut s = 0
+    while s + 3 < len(subs) {
+        let first = subs[s] * 2
+        let count = subs[s + 1]
+        let mut i = 0
+        while i < count {
+            let ax = pts[first + i * 2]
+            let ay = pts[first + i * 2 + 1]
+            let k = (i + 1) % count
+            let bx = pts[first + k * 2]
+            let by = pts[first + k * 2 + 1]
+            if (ay <= py) != (by <= py) {
+                let cross = ax + (py - ay) / (by - ay) * (bx - ax)
+                if cross > px { wind = wind + (if by > ay { 1 } else { -1 }) }
+            }
+            i = i + 1
+        }
+        s = s + 4
+    }
+    if odd { return (wind & 1) != 0 }
+    return wind != 0
+}
+// is (px, py) within r of the path's lines
+fn sv_near(pts: [f64], subs: [i64], px: f64, py: f64, r: f64) -> bool {
+    let mut s = 0
+    while s + 3 < len(subs) {
+        let first = subs[s] * 2
+        let count = subs[s + 1]
+        let closed = subs[s + 2] == 1
+        let mut i = 1
+        while i < count or (closed and i == count and count > 1) {
+            let ax = pts[first + (i - 1) * 2]
+            let ay = pts[first + (i - 1) * 2 + 1]
+            let bx = pts[first + (i % count) * 2]
+            let by = pts[first + (i % count) * 2 + 1]
+            let dx = bx - ax
+            let dy = by - ay
+            let l = dx * dx + dy * dy
+            let mut t = if l > 0.0 { ((px - ax) * dx + (py - ay) * dy) / l } else { 0.0 }
+            t = max(0.0, min(1.0, t))
+            let ex = px - ax - t * dx
+            let ey = py - ay - t * dy
+            if ex * ex + ey * ey <= r * r { return true }
+            i = i + 1
+        }
+        s = s + 4
+    }
+    return false
+}
+// The topmost element of the subtree of e under (px, py), 0 for none. m: e's
+// parent units to the space of the point.
+fn sv_hitin(h: [i64], y: [i64], x: [La], fs: Fonts, ctx: [i64], e: i64, m: [f64], px: f64, py: f64, vp: [f64]) -> i64 {
+    if ctx[SX_BUDGET] <= 0 or ctx[SX_DEPTH] > 64 { return 0 }
+    ctx[SX_BUDGET] = ctx[SX_BUDGET] - 1
+    if h[e + DN_SPACE] != DS_SVG * 8 or sv_hidden(h, h[e + DN_NAME]) { return 0 }
+    let s = h[e + DN_STYLE] >> 3
+    if s == 0 or y[s + SP_display] == V_none { return 0 }
+    let name = h[e + DN_NAME]
+    let cm = sv_local(h, y, e, m, vp[0], vp[1])
+    if sv_group(h, name) {
+        let mut inner = cm
+        let inside: [f64] = [vp[0], vp[1]]
+        if name == h[K_svg] {
+            let em = sv_em(y, s)
+            let ww = sv_al(h, e, h[K_width], vp[0], em, vp[0])
+            let hh = sv_al(h, e, h[K_height], vp[1], em, vp[1])
+            inner = pa_translate(cm, sv_al(h, e, h[K_x], vp[0], em, 0.0), sv_al(h, e, h[K_y], vp[1], em, 0.0))
+            inside[0] = ww
+            inside[1] = hh
+            let vb = sv_viewbox(h, e)
+            if len(vb) == 4 {
+                inner = pa_mul(inner, sv_fit(vb, sv_av(h, e, h[K_preserveAspectRatio]), ww, hh))
+                inside[0] = vb[2]
+                inside[1] = vb[3]
+            }
+        }
+        // later children lie on top
+        let mut c = dm_last(h, e)
+        ctx[SX_DEPTH] = ctx[SX_DEPTH] + 1
+        let mut found = 0
+        while c != 0 and found == 0 {
+            if dm_iselement(h, c) and (name != h[K_switch] or c == sv_chosen(h, e)) { found = sv_hitin(h, y, x, fs, ctx, c, inner, px, py, inside) }
+            c = dm_prev(h, c)
+        }
+        ctx[SX_DEPTH] = ctx[SX_DEPTH] - 1
+        return found
+    }
+    if y[s + SP_pointer_events] == V_none or y[s + SP_visibility] != V_visible { return 0 }
+    let inv = pa_invert(cm)
+    let ux = inv[0] * px + inv[2] * py + inv[4]
+    let uy = inv[1] * px + inv[3] * py + inv[5]
+    if y[s + SP_clip_path] != 0 {
+        // a point cut away is not hit
+        let g = pa_new(1, 1, true)
+        let dot = pa_layer(g)
+        let w: World = []
+        let shifted: [f64] = [cm[0], cm[1], cm[2], cm[3], cm[4] - px + 0.5, cm[5] - py + 0.5]
+        sv_clip(h, w, y, x, fs, ctx, g, e, shifted, vp)
+        pa_box(g, dot, 0, 0, 1, 1, 4294967295)
+        if (dot[0] >> 24) < 128 { return 0 }
+    }
+    if sv_isshape(h, name) {
+        let path = sv_outline(h, y, e, vp[0], vp[1])
+        if len(path) == 0 { return 0 }
+        let pts: [f64] = []
+        let subs: [i64] = []
+        pa_flat(path, pa_identity(), 0.05 / max(0.000001, pa_grow(cm)), pts, subs)
+        let fill = y[s + SP_fill]
+        if fill != 0 and sv_inside(pts, subs, ux, uy, y[s + SP_fill_rule] == V_evenodd) { return e }
+        if y[s + SP_stroke] != 0 and sv_near(pts, subs, ux, uy, sv_sl(y, y[s + SP_stroke_width], sv_diag(vp[0], vp[1])) / 2.0) { return e }
+        return 0
+    }
+    // text, image and use are hit by their box
+    let box = sv_nobox()
+    sv_geom(h, y, x, fs, ctx, e, pa_identity(), box, vp, 0)
+    if ux >= box[0] and ux <= box[2] and uy >= box[1] and uy <= box[3] { return e }
+    return 0
+}
+
+// The element of an inline <svg> under a point given in CSS px of its content
+// box of size vw x vh; 0 for none.
+@capabilities(compute)
+fn sv_hit(h: [i64], y: [i64], x: [La], fs: Fonts, root: i64, px: f64, py: f64, vw: f64, vh: f64) -> i64 {
+    let s = h[root + DN_STYLE] >> 3
+    if s == 0 or (y[s + SP_overflow_x] != V_visible and not (px >= 0.0 and py >= 0.0 and px < vw and py < vh)) { return 0 }
+    let vp: [f64] = [vw, vh]
+    let mut m = pa_identity()
+    let vb = sv_viewbox(h, root)
+    if len(vb) == 4 {
+        m = sv_fit(vb, sv_av(h, root, h[K_preserveAspectRatio]), vw, vh)
+        vp[0] = vb[2]
+        vp[1] = vb[3]
+    }
+    let ctx = sv_ctx()
+    let mut c = dm_last(h, root)
+    while c != 0 {
+        if dm_iselement(h, c) {
+            let found = sv_hitin(h, y, x, fs, ctx, c, m, px, py, vp)
+            if found != 0 { return found }
+        }
+        c = dm_prev(h, c)
+    }
+    return 0
+}

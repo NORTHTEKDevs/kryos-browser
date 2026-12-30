@@ -26,6 +26,14 @@ class Web:
         self.D = {}
         for l in open(root / "res/webidl.json", encoding="utf8"):
             if l[0] == "{": d = json.loads(l); self.D[d["n"]] = d
+        # what a set of things has, as the interface standard lists it
+        for d in self.D.values():
+            for m in [m for m in d.get("m", []) if m["k"] == "setlike"]:
+                op = lambda n, t, *a: {"k": "op", "t": t, "n": n, "a": list(a)}
+                have = {q.get("n") for q in d["m"]}; value = {"t": m["t"][0], "n": "value"}
+                add = [{"ro": 1, "k": "attr", "t": "unsigned long", "n": "size"}, op("has", "boolean", value), op("values", "object"), op("keys", "object"), op("entries", "object"),
+                       op("forEach", "undefined", {"t": "Function", "n": "callback"}, {"t": "any", "n": "thisArg", "o": 1}), {"k": "same", "n": "values"}]
+                d["m"] = [q for q in d["m"] if q is not m] + [q for q in add if q["n"] not in have or q["k"] == "same"]
         # and the HTML standard that this one is never 0 and usually 20
         for m in self.D["HTMLInputElement"]["m"]:
             if m.get("n") == "size": m["x"] = {"CEReactions": True, "ReflectPositive": True, "ReflectDefault": "20"}
@@ -232,6 +240,8 @@ class Web:
                 f = find("op", o, "values")
                 if f: mem.append((9, self.name("values"), self.op("native", f[0] + 65536 * f[1], n, 0, 0, "values", args(m.get("a", [])), here) * 8, 0, 7))
                 else: self.missing.append(f"{n}[async_iterable]")
+            elif k == "same":
+                if any(q[1] == self.name("values") for q in mem): mem.append((10, self.name("values"), 0, 0, 7))
             elif k == "iterable" and len(m["t"]) == 1: mem.append((4, self.name("values"), 1 * 8, 0, 7))
             elif k == "iterable":
                 f = find("pairs", o, "") or (self.used.add(("pairs", n)) or (self.impl["pairs", n], 0) if ("pairs", n) in self.impl else None)

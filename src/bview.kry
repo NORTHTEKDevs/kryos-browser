@@ -1,0 +1,984 @@
+// The page as it is seen, for scripts and for the host: layout when somebody asks, places and
+// sizes, scrolling, what is at a point. The pictures and frames the painter asks for.
+// Places inside are in 1/64 px from the page's corner; scripts get them from the window's.
+use js
+use jsk
+use jval
+use jprop
+use jgen
+use jnum
+use jworld
+use jbase
+use dom
+use style
+use font
+use la
+use laquery
+use lablock
+use cshost
+use bweb
+use btab
+use bnode
+use bevent
+use bload
+use bpage
+use bstyle
+use bwatch
+use bhtml
+use bframe
+use burl
+use jrealm
+use jgc
+use csanim
+use bfont
+
+//web show CaretPosition
+
+let VX: [[La]] = []    // what layout remembers, one of each window here; empty: free
+let VF: [Font] = []    // the fonts of all windows
+let VFACE: [str] = []  // the faces of the system: family
+let VFACEN: [i64] = [] // of each: lightest and heaviest weight, slanted, number in VF or -1 - its name in wants
+let VFREE: [i64] = []  // numbers in VF that are free
+let VDICT: [i64] = []  // the words of brotli, for WOFF2; filled by the program
+let PG_VIEWNO = 65     // number * 8: place in VX + 1
+let PG_BOXES = 66      // number * 8: list of the world with the boxes
+let PG_LAID = 67       // number * 8: counts layouts and scrolling
+let PG_SCROLLED = 68   // list block: what was scrolled since the last picture (elements, or the document)
+let PG_SCROLLEND = 69  // list block: what was scrolled in the last one
+let PG_SMOOTH = 70     // list block: what is moving: target, from x, from y, to x, to y, since (numbers * 8)
+let PG_SHOWN = 71      // number * 8: 1 when something must be painted
+
+// --- layout ------------------------------------------------------------------
+
+fn bv_b(h: [i64]) -> i64 { return bl_pg(h, PG_BOXES) >> 3 }
+fn bv_vw(x: [La]) -> i64 { return x[0].v[LV_VW] }
+fn bv_vh(x: [La]) -> i64 { return x[0].v[LV_VH] }
+fn bv_fresh(x: [La]) -> bool { return x[0].v[LV_NOREUSE] != 0 }
+fn bv_again(x: [La]) { x[0].v[LV_NOREUSE] = 1 }
+// Number of the running window's view; made when it has none.
+fn bv_no(h: [i64], w: World) -> i64 {
+    let v = bl_pg(h, PG_VIEWNO) >> 3
+    if v != 0 { return v - 1 }
+    let mut i = 0
+    while i < len(VX) { if len(VX[i]) == 0 { break }  i = i + 1 }
+    let fresh = la_new()
+    if i == len(VX) { push(VX, fresh) } else { VX[i] = fresh }
+    bl_put(h, PG_VIEWNO, (i + 1) * 8)
+    let mut free = true
+    let mut k = 0
+    while k < len(VX) { if k != i and len(VX[k]) > 0 { free = false }  k = k + 1 }
+    let l = if free { WB } else { jw_list(w) }
+    w[l] = []
+    bl_put(h, PG_BOXES, l * 8)
+    k = 0
+    while k < len(VFACE) { la_facerow(VX[i], VFACE[k], VFACEN[k * 4], VFACEN[k * 4 + 1], VFACEN[k * 4 + 2], VFACEN[k * 4 + 3], 0)  k = k + 1 }
+    return i
+}
+// A font for all windows. Its number.
+fn bv_font(f: Font) -> i64 {
+    if len(VFREE) > 0 { let k = pop(VFREE)  VF[k] = f  return k }
+    push(VF, f)
+    return len(VF) - 1
+}
+fn bv_fontdead(k: i64) {
+    let nothing: [i64] = []
+    VF[k] = font_read(nothing)
+    push(VFREE, k)
+}
+// A face of the system: before the first window is made.
+fn bv_face(family: str, light: i64, heavy: i64, italic: bool, number: i64) {
+    push(VFACE, family)
+    push(VFACEN, light)
+    push(VFACEN, heavy)
+    push(VFACEN, if italic { 1 } else { 0 })
+    push(VFACEN, number)
+}
+fn bv_facecame(id: i64, number: i64) {
+    let mut i = 0
+    while i < len(VFACE) { if VFACEN[i * 4 + 3] == -1 - id { VFACEN[i * 4 + 3] = number }  i = i + 1 }
+    i = 0
+    while i < len(VX) { if len(VX[i]) > 0 { la_facecame(VX[i], id, number) }  i = i + 1 }
+}
+// Faces of the system by family, as local() names them: a font that is there, else -1.
+fn bv_local(name: str) -> i64 {
+    let mut i = 0
+    while i < len(VFACE) { if VFACE[i] == name and VFACEN[i * 4 + 3] >= 0 { return VFACEN[i * 4 + 3] }  i = i + 1 }
+    return -1
+}
+// A page names this family: its normal and bold faces will be needed.
+fn bv_likely(name: str) {
+    let mut i = 0
+    while i < len(VFACE) {
+        if VFACE[i] == name and VFACEN[i * 4 + 2] == 0 and VFACEN[i * 4 + 3] < -100000 {
+            let a = VFACEN[i * 4]
+            let z = VFACEN[i * 4 + 1]
+            if (a <= 400 and z >= 400) or (a <= 700 and z >= 700) { fo_want(-1 - VFACEN[i * 4 + 3] - 100000) }
+        }
+        i = i + 1
+    }
+}
+fn bv_ownclear(i: i64) { la_ownclear(VX[i]) }
+fn bv_ownface(i: i64, family: str, light: i64, heavy: i64, italic: bool, number: i64, ranges: [i64]) { la_ownface(VX[i], family, light, heavy, italic, number, ranges) }
+fn bv_ownready(i: i64, id: i64, number: i64) { la_facecame(VX[i], id, number) }
+// What layout i asked for since the last time.
+fn bv_wants(i: i64) -> [i64] {
+    let out: [i64] = []
+    while len(VX[i][0].wants) > 0 { push(out, pop(VX[i][0].wants)) }
+    return out
+}
+// Which faces of the page a text in this font needs: their numbers.
+fn bv_matching(i: i64, family: str, weight: i64, italic: bool, text: str) -> [i64] { return la_ownmatch(VX[i], family, weight, italic, text) }
+// Windows and elements nobody can reach any more. Called by the cleaner, before it gives their memory back.
+fn bv_dead(h: [i64], w: World) {
+    let l = h[H_REALMS] >> 3
+    if l != 0 {
+        let n = jl_len(h, l)
+        let mut i = 1
+        while i < n {
+            let b = h[l + 2 + i] >> 3
+            if b != 0 {
+                let p = h[b + RB_PAGE] >> 3
+                if (h[b] & 16) == 0 and p != 0 {
+                    let v = h[p + PG_VIEWNO] >> 3
+                    if v != 0 {
+                        let blank: [La] = []
+                        VX[v - 1] = blank
+                        let x = h[p + PG_BOXES] >> 3
+                        w[x] = []
+                        if x >= 64 { push(w[17], x) }
+                        h[p + PG_VIEWNO] = 0
+                    }
+                }
+            }
+            i = i + 1
+        }
+    }
+    let mut i = 0
+    while i < len(VX) { if len(VX[i]) > 0 { bv_deadkeys(h, VX[i]) }  i = i + 1 }
+    fo_dead(h)
+    bv_deadstyles(h, w, h[373] >> 3, h[375] >> 3)
+    i = 1
+    while l != 0 and i < jl_len(h, l) {
+        let b = h[l + 2 + i] >> 3
+        i = i + 1
+        if b != 0 and j_ref(b) != h[H_HERE] { if (h[b] & 16) != 0 and h[b + 39] != 0 { bv_deadstyles(h, w, h[b + 39] >> 3, h[b + 41] >> 3) } }
+    }
+    if l != 0 { let b = h[l + 2] >> 3  if b != 0 and j_ref(b) != h[H_HERE] and h[b + 39] != 0 { bv_deadstyles(h, w, h[b + 39] >> 3, h[b + 41] >> 3) } }
+}
+fn bv_deadstyles(h: [i64], w: World, y: i64, c: i64) {
+    if len(w[y]) == 0 { return }
+    cs_dead(h, w[y])
+    let n = len(w[c])
+    let mut i = 0
+    while i < n { if w[c][i] != 0 { if (h[w[c][i]] & 16) == 0 { w[c][i] = 0 } }  i = i + 2 }
+}
+fn bv_deadkeys(h: [i64], x: [La]) {
+    let a = keys(x[0].natural)
+    let mut i = 0
+    while i < len(a) { if not gc_alive(h, a[i] * 8 + 1) { map_delete(x[0].natural, a[i]) }  i = i + 1 }
+    let b = keys(x[0].scrolls)
+    i = 0
+    while i < len(b) { if not gc_alive(h, b[i] * 8 + 1) { map_delete(x[0].scrolls, b[i]) }  i = i + 1 }
+    let c = keys(x[0].top)
+    i = 0
+    while i < len(c) { if not gc_alive(h, c[i] * 8 + 1) { map_delete(x[0].top, c[i]) }  i = i + 1 }
+}
+// The size of what a picture-like element shows, 1/64 px; -1: nothing there.
+fn bv_natural(h: [i64], w: World, e: i64, wide: i64, high: i64) {
+    let i = bv_no(h, w)
+    if wide < 0 { bv_unnatural(h, VX[i], e) } else { la_natural(h, VX[i], e, wide, high) }
+}
+fn bv_naturalat(h: [i64], w: World, e: i64, wide: i64, high: i64) {
+    if h[e + DN_DOC] != h[H_DOC] and wide < 0 { return }
+    bv_natural(h, w, e, wide, high)
+}
+fn bv_unnatural(h: [i64], x: [La], e: i64) { if contains(x[0].natural, e) { map_delete(x[0].natural, e)  dm_touch(h, e) } }
+
+// Every place and size is right after this, in this window and in those around it.
+fn bv_flush(h: [i64], w: World) {
+    if h[H_REALM] != 0 {
+        let b = h[H_HERE] >> 3
+        let up = h[b + RB_UP] >> 3
+        if up != 0 and h[b + RB_LIVE] != 0 { jw_go(h, w, up)  bv_flush(h, w)  jw_go(h, w, b) }
+    }
+    bv_own(h, w)
+}
+fn bv_own(h: [i64], w: World) {
+    let d = h[H_DOC] >> 3
+    if d == 0 { return }
+    let i = bv_no(h, w)
+    let mut turn = 0
+    while turn < 4 {
+        bs_flush(h, w)
+        let vw = w[WN][WN_WIDTH] * 64
+        let vh = w[WN][WN_HEIGHT] * 64
+        if bv_vw(VX[i]) != vw or bv_vh(VX[i]) != vh { la_viewport(VX[i], vw, vh) }
+        fo_sync(h, w, i)
+        if (h[d + DN_BITS] & ((DB_LAYOUT | DB_LAYBELOW) * 8)) == 0 and not bv_fresh(VX[i]) { break }
+        la_layout_of(h, w[h[373] >> 3], w[bl_pg(h, PG_BOXES) >> 3], VX[i], VF, d)
+        bv_changed(h)
+        fo_wanted(h, w, i)
+        if h[H_HERE] != 0 { bv_frames(h, w, i) }
+        if not bv_containers(h, w, i) { break }
+        turn = turn + 1
+    }
+    bv_clamp(h, w, i)
+}
+fn bv_changed(h: [i64]) { bl_put(h, PG_LAID, bl_pg(h, PG_LAID) + 8)  bl_put(h, PG_SHOWN, 8) }
+// Tells the styles how large the query containers are. True when something may look different now.
+fn bv_containers(h: [i64], w: World, i: i64) -> bool {
+    let y = h[373] >> 3
+    if not cs_usescontainers(w[y]) { return false }
+    let d = h[H_DOC] >> 3
+    let mut n = dm_walk(h, d, d)
+    while n != 0 {
+        if dm_iselement(h, n) {
+            let s = h[n + DN_STYLE] >> 3
+            if s != 0 {
+                if w[y][s + SP_container_type] != V_normal and w[y][s + SP_container_type] != 0 {
+                    let r = la_inside(h, w[y], w[bv_b(h)], VX[i], n)
+                    if len(r) == 4 { cs_container(h, w[y], n, r[2], r[3]) }
+                }
+            }
+        }
+        n = dm_walk(h, n, d)
+    }
+    return dm_bit(h, d, DB_BELOW)
+}
+// The windows inside get the size of their elements.
+fn bv_frames(h: [i64], w: World, i: i64) {
+    let l = h[H_REALMS] >> 3
+    if l == 0 { return }
+    let me = h[H_HERE]
+    let n = jl_len(h, l)
+    let mut k = 1
+    while k < n {
+        let b = h[l + 2 + k] >> 3
+        k = k + 1
+        if b == 0 { continue }
+        if h[b + RB_UP] != me or h[b + RB_LIVE] == 0 or h[b + RB_FRAME] == 0 { continue }
+        let r = la_inside(h, w[h[373] >> 3], w[bv_b(h)], VX[i], h[b + RB_FRAME] >> 3)
+        if len(r) != 4 { continue }
+        h[b + 10] = ((r[2] + 32) >> 6) * 8
+        h[b + 11] = ((r[3] + 32) >> 6) * 8
+    }
+}
+// Nobody can be scrolled further than there is something.
+fn bv_clamp(h: [i64], w: World, i: i64) {
+    let p: [i64] = []
+    la_page(w[bv_b(h)], VX[i], p)
+    let x = max(0, min(w[WN][WN_SCROLLX], p[2] - p[0]))
+    let y = max(0, min(w[WN][WN_SCROLLY], p[3] - p[1]))
+    if x != w[WN][WN_SCROLLX] or y != w[WN][WN_SCROLLY] { bv_putpage(h, w, i, x, y) } else { la_pagescroll(VX[i], x, y) }
+}
+
+// --- places ------------------------------------------------------------------
+
+fn bv_round(v: i64) -> i64 { return (v + 32) >> 6 }
+// Around everything e shows, from the window's corner.
+fn bv_bounds(h: [i64], w: World, e: i64, out: [i64]) -> bool {
+    let i = bv_no(h, w)
+    if not la_bounds(h, w[h[373] >> 3], w[bv_b(h)], VX[i], e, out) { return false }
+    out[0] = out[0] - w[WN][WN_SCROLLX]
+    out[1] = out[1] - w[WN][WN_SCROLLY]
+    return true
+}
+// Is e an element of this window's document? Then everything is laid out after this.
+fn bv_ready(h: [i64], w: World, e: i64) -> bool {
+    if h[e + DN_DOC] != h[H_DOC] or not dm_bit(h, e, DB_IN) { return false }
+    bv_flush(h, w)
+    return true
+}
+//web Element.getBoundingClientRect
+fn b_el_bounds(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let e = h[at - 5] >> 3
+    let r: [i64] = []
+    if bv_ready(h, w, e) { if bv_bounds(h, w, e, r) { return bu_rect(h, r[0], r[1], r[2], r[3]) } }
+    return bu_rect(h, 0, 0, 0, 0)
+}
+// A DOMRectList of rectangles from the page's corner.
+fn bv_rectlist(h: [i64], w: World, r: [i64]) -> i64 {
+    let mut l = jl_new(h, len(r) / 4 + 1)
+    let mut i = 0
+    while i + 3 < len(r) {
+        let v = bu_rect(h, r[i] - w[WN][WN_SCROLLX], r[i + 1] - w[WN][WN_SCROLLY], r[i + 2], r[i + 3])
+        l = jl_push(h, l, v)
+        i = i + 4
+    }
+    let o = bx_newas(h, IF_DOMRectList, C_LIST | F_ODD, LI_WORDS)
+    h[o + LI_LIST] = j_ref(l)
+    return o * 8 + 1
+}
+//web get DOMRectList.length
+fn b_rl_length(h: [i64], w: World, at: i64, n: i64) -> i64 { return j_int(jl_len(h, h[(h[at - 5] >> 3) + LI_LIST] >> 3)) }
+//web DOMRectList.item
+fn b_rl_item(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let l = h[(h[at - 5] >> 3) + LI_LIST] >> 3
+    let i = j_toint(h[at])
+    return if i < 0 or i >= jl_len(h, l) { NULL } else { h[l + 2 + i] }
+}
+//web Element.getClientRects
+fn b_el_rects(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let e = h[at - 5] >> 3
+    let r: [i64] = []
+    if bv_ready(h, w, e) { let i = bv_no(h, w)  la_rects(h, w[h[373] >> 3], w[bv_b(h)], VX[i], e, r) }
+    return bv_rectlist(h, w, r)
+}
+//web Range.getClientRects
+fn b_ra_rects(h: [i64], w: World, at: i64, n: i64) -> i64 { return bv_rectlist(h, w, bv_rangerects(h, w, h[at - 5] >> 3)) }
+//web Range.getBoundingClientRect
+fn b_ra_bounds(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let r = bv_rangerects(h, w, h[at - 5] >> 3)
+    if len(r) == 0 { return bu_rect(h, 0, 0, 0, 0) }
+    let o: [i64] = []
+    la_union(r, o)
+    return bu_rect(h, o[0] - w[WN][WN_SCROLLX], o[1] - w[WN][WN_SCROLLY], o[2], o[3])
+}
+// Whole elements give their boxes, the rest the letters. From the page's corner.
+fn bv_rangerects(h: [i64], w: World, r: i64) -> [i64] {
+    let out: [i64] = []
+    let a = h[r + RA_SN] >> 3
+    let z = h[r + RA_EN] >> 3
+    if h[a + DN_DOC] != h[H_DOC] and a != h[H_DOC] >> 3 { return out }
+    if bn_root(h, a, true) != h[H_DOC] >> 3 { return out }
+    bv_flush(h, w)
+    let i = bv_no(h, w)
+    let y = h[373] >> 3
+    let b = bv_b(h)
+    let ao = j_toint(h[r + RA_SO])
+    let zo = j_toint(h[r + RA_EO])
+    if a == z and dm_istext(h, a) { la_text_rects(h, w[y], w[b], VX[i], a, ao, zo, out)  return out }
+    if dm_istext(h, a) { la_text_rects(h, w[y], w[b], VX[i], a, ao, js_len(h, h[a + DN_DATA]), out) }
+    let top = br_common(h, r)
+    // the first node after the start
+    let mut c = if dm_istext(h, a) { dm_walk(h, a, top) } else {
+        let mut k = dm_first(h, a)
+        let mut left = ao
+        while k != 0 and left > 0 { k = dm_next(h, k)  left = left - 1 }
+        if k != 0 { k } else { bv_over(h, a, top) }
+    }
+    while c != 0 and c != z {
+        if br_cmp(h, c, 0, z, zo) >= 0 { break }
+        if dm_istext(h, c) { la_text_rects(h, w[y], w[b], VX[i], c, 0, js_len(h, h[c + DN_DATA]), out) }
+        elif dm_iselement(h, c) { if br_has(h, r, c) { la_rects(h, w[y], w[b], VX[i], c, out)  c = bv_over(h, c, top)  continue } }
+        c = dm_walk(h, c, top)
+    }
+    if c == z and c != a and dm_istext(h, z) and zo > 0 { la_text_rects(h, w[y], w[b], VX[i], z, 0, zo, out) }
+    return out
+}
+// The next node that is not inside c.
+fn bv_over(h: [i64], c: i64, top: i64) -> i64 {
+    let mut p = c
+    while p != 0 and p != top { let q = dm_next(h, p)  if q != 0 { return q }  p = dm_parent(h, p) }
+    return 0
+}
+
+// What scrollTop and the like of e mean: 0 e itself, 1 the page, 2 nothing.
+fn bv_which(h: [i64], w: World, e: i64) -> i64 {
+    let d = h[H_DOC] >> 3
+    let quirks = h[d + DN_MODE] >> 3 == 1
+    if e == h[d + DN_ROOT] >> 3 { return if quirks { 2 } else { 1 } }
+    if quirks and e == h[d + DN_BODY] >> 3 {
+        let r = h[d + DN_ROOT] >> 3
+        let y = h[373] >> 3
+        let a = h[e + DN_STYLE] >> 3
+        let c = h[r + DN_STYLE] >> 3
+        if a != 0 and c != 0 { if bv_scrolls(w[y], a) and bv_scrolls(w[y], c) { return 0 } }
+        return 1
+    }
+    return 0
+}
+fn bv_scrolls(y: [i64], s: i64) -> bool { let a = y[s + SP_overflow_x]  let b = y[s + SP_overflow_y]  return (a != V_visible and a != V_clip) or (b != V_visible and b != V_clip) }
+//web get Element.clientWidth #0
+//web get Element.clientHeight #1
+//web get Element.scrollWidth #2
+//web get Element.scrollHeight #3
+//web get Element.scrollLeft #4
+//web get Element.scrollTop #5
+fn b_el_size(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let e = h[at - 5] >> 3
+    let k = bx_k(h, at)
+    if not bv_ready(h, w, e) { return JZERO }
+    let i = bv_no(h, w)
+    let which = bv_which(h, w, e)
+    if which == 1 {
+        if k == 4 { return bu_px(w[WN][WN_SCROLLX]) }
+        if k == 5 { return bu_px(w[WN][WN_SCROLLY]) }
+        let p: [i64] = []
+        la_page(w[bv_b(h)], VX[i], p)
+        return j_int(bv_round(p[k]))
+    }
+    if which == 2 and k > 3 { return JZERO }
+    let p: [i64] = []
+    if not la_scroll_info(h, w[bv_b(h)], VX[i], e, p) { return JZERO }
+    if k > 3 { return bu_px(p[k]) }
+    return j_int(bv_round(if k > 1 { max(p[k], p[k - 2]) } else { p[k] }))
+}
+//web get Element.clientLeft #0
+//web get Element.clientTop #1
+fn b_el_corner(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let e = h[at - 5] >> 3
+    if not bv_ready(h, w, e) { return JZERO }
+    let b = bv_b(h)
+    let x = la_boxof(h, w[b], e)
+    if x == 0 { return JZERO }
+    if w[b][x + BX_KIND] == BK_INLINE { return JZERO }
+    return j_int(bv_round(w[b][x + (if bx_k(h, at) == 0 { BX_BL } else { BX_BT })]))
+}
+//web get HTMLElement.offsetParent #0
+//web get HTMLElement.offsetLeft #1
+//web get HTMLElement.offsetTop #2
+//web get HTMLElement.offsetWidth #3
+//web get HTMLElement.offsetHeight #4
+fn b_el_offset(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let e = h[at - 5] >> 3
+    let k = bx_k(h, at)
+    let nothing = if k == 0 { NULL } else { JZERO }
+    if not bv_ready(h, w, e) { return nothing }
+    let i = bv_no(h, w)
+    let r: [i64] = []
+    if not la_offset(h, w[h[373] >> 3], w[bv_b(h)], VX[i], e, r) { return nothing }
+    if k == 0 { return if r[0] == 0 { NULL } else { r[0] * 8 + 1 } }
+    return j_int(bv_round(r[k]))
+}
+//web Element.checkVisibility
+fn b_el_visible(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let e = h[at - 5] >> 3
+    let d = h[at]
+    let opacity = bd_bool(h, w, d, h[K_checkOpacity], false) or bd_bool(h, w, d, h[K_opacityProperty], false)
+    let hidden = bd_bool(h, w, d, h[K_checkVisibilityCSS], false) or bd_bool(h, w, d, h[K_visibilityProperty], false)
+    let auto_ = bd_bool(h, w, d, h[K_contentVisibilityAuto], false)
+    if not bv_ready(h, w, e) { return FALSE }
+    let y = h[373] >> 3
+    if la_boxof(h, w[bv_b(h)], e) == 0 { return FALSE }
+    if hidden { if w[y][(h[e + DN_STYLE] >> 3) + SP_visibility] != V_visible { return FALSE } }
+    let mut p = dm_parent(h, e)
+    while p != 0 {
+        let s = h[p + DN_STYLE] >> 3
+        if dm_iselement(h, p) and s != 0 { if w[y][s + SP_content_visibility] == V_hidden or (auto_ and w[y][s + SP_content_visibility] == V_auto and false) { return FALSE } }
+        p = dm_parent(h, p)
+    }
+    if opacity {
+        p = e
+        while p != 0 { let s = h[p + DN_STYLE] >> 3  if dm_iselement(h, p) and s != 0 { if w[y][s + SP_opacity] == 0 { return FALSE } }  p = dm_parent(h, p) }
+    }
+    return TRUE
+}
+//web get HTMLImageElement.width #0
+//web get HTMLImageElement.height #1
+//web get HTMLImageElement.x #2
+//web get HTMLImageElement.y #3
+fn b_img_box(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let e = h[at - 5] >> 3
+    let k = bx_k(h, at)
+    if bv_ready(h, w, e) {
+        let i = bv_no(h, w)
+        if k < 2 {
+            let r = la_inside(h, w[h[373] >> 3], w[bv_b(h)], VX[i], e)
+            if len(r) == 4 { return j_int(bv_round(r[2 + k])) }
+        } else {
+            let r: [i64] = []
+            if la_bounds(h, w[h[373] >> 3], w[bv_b(h)], VX[i], e, r) { return j_int(bv_round(r[k - 2])) }
+        }
+    }
+    if k > 1 { return JZERO }
+    // not shown: what the page says, else what the picture has
+    let own = bn_extra(h, e, EX_IMAGE) >> 3
+    let a = dm_attr(h, e, if k == 0 { h[K_width] } else { h[K_height] })
+    if a != 0 { let v = bv_number(js_str(h, a))  if v >= 0 { return j_int(v) } }
+    return if own == 0 { JZERO } else { j_int(h[own + PI_W + k] >> 3) }
+}
+// The whole number at the start of a text, -1 when there is none.
+fn bv_number(s0: str) -> i64 {
+    let s = trim(s0)
+    let mut v = -1
+    let mut i = 0
+    while i < len(s) and i < 9 {
+        let c = char_code(substr(s, i, i + 1))
+        if c < 48 or c > 57 { break }
+        v = max(v, 0) * 10 + c - 48
+        i = i + 1
+    }
+    return v
+}
+// The used sizes getComputedStyle wants: width, height, margins, paddings, top, right, bottom, left.
+fn bv_used(h: [i64], w: World, e: i64, name: i64) -> [i64] {
+    let out: [i64] = []
+    let s = js_str(h, name)
+    let first = if len(s) == 0 { "" } else { substr(s, 0, 1) }
+    if not (first == "w" or first == "h" or first == "m" or first == "p" or first == "t" or first == "r" or first == "b" or first == "l" or first == "i" or first == "g") { return out }
+    if not (s == "width" or s == "height" or s == "top" or s == "right" or s == "bottom" or s == "left" or s == "transform" or s == "transform-origin" or s == "perspective-origin" or starts_with(s, "margin") or starts_with(s, "padding") or starts_with(s, "inset") or s == "block-size" or s == "inline-size" or starts_with(s, "grid-template")) { return out }
+    if not bv_ready(h, w, e) { return out }
+    let b = bv_b(h)
+    let x = la_boxof(h, w[b], e)
+    if x == 0 { return out }
+    let st = h[e + DN_STYLE] >> 3
+    let y = h[373] >> 3
+    let whole = w[y][st + SP_box_sizing] == V_border_box
+    push(out, max(0, w[b][x + BX_W] - (if whole { 0 } else { la_bpw(w[b], x) })))
+    push(out, max(0, w[b][x + BX_H] - (if whole { 0 } else { la_bph(w[b], x) })))
+    let mut i = 0
+    while i < 4 { push(out, w[b][x + BX_MT + i])  i = i + 1 }
+    i = 0
+    while i < 4 { push(out, w[b][x + BX_PT + i])  i = i + 1 }
+    // how far it is from the sides of what it is placed in
+    let pos = w[y][st + SP_position]
+    if pos == V_absolute or pos == V_fixed {
+        let p = w[b][x + BX_REL]
+        let pw = if p == 0 { w[WN][WN_WIDTH] * 64 } else { w[b][p + BX_W] - w[b][p + BX_BL] - w[b][p + BX_BR] }
+        let ph = if p == 0 { w[WN][WN_HEIGHT] * 64 } else { w[b][p + BX_H] - w[b][p + BX_BT] - w[b][p + BX_BB] }
+        let px = w[b][x + BX_X] - (if p == 0 { 0 } else { w[b][p + BX_BL] })
+        let py = w[b][x + BX_Y] - (if p == 0 { 0 } else { w[b][p + BX_BT] })
+        push(out, py - w[b][x + BX_MT])
+        push(out, pw - px - w[b][x + BX_W] - w[b][x + BX_MR])
+        push(out, ph - py - w[b][x + BX_H] - w[b][x + BX_MB])
+        push(out, px - w[b][x + BX_ML])
+    } else {
+        push(out, w[b][x + BX_DY])
+        push(out, 0 - w[b][x + BX_DX])
+        push(out, 0 - w[b][x + BX_DY])
+        push(out, w[b][x + BX_DX])
+    }
+    return out
+}
+
+// --- scrolling ---------------------------------------------------------------
+
+// Whole pixels of the screen only.
+fn bv_snap(w: World, v: i64) -> i64 {
+    let s = w[WN][WN_SCALE]
+    if s == 1000 { return ((v + 32) >> 6) << 6 }
+    return ((v * s + 32000) / 64000) * 64000 / s
+}
+fn bv_putpage(h: [i64], w: World, i: i64, x: i64, y: i64) {
+    if x == w[WN][WN_SCROLLX] and y == w[WN][WN_SCROLLY] { return }
+    w[WN][WN_SCROLLX] = x
+    w[WN][WN_SCROLLY] = y
+    la_pagescroll(VX[i], x, y)
+    bv_moved(h, h[H_DOC])
+    bq_say(h, w, QM_SCROLL, [x, y], 0)
+}
+fn bv_moved(h: [i64], t: i64) {
+    let l = bl_list(h, PG_SCROLLED)
+    bl_put(h, PG_SCROLLED, j_ref(bn_addkey(h, l, t)))
+    bv_changed(h)
+}
+// Where e is (0: the page) and how far it can go: x, y, most x, most y. Empty when it cannot be scrolled.
+fn bv_range(h: [i64], w: World, e: i64) -> [i64] {
+    let i = bv_no(h, w)
+    let p: [i64] = []
+    if e == 0 {
+        la_page(w[bv_b(h)], VX[i], p)
+        return [w[WN][WN_SCROLLX], w[WN][WN_SCROLLY], max(0, p[2] - p[0]), max(0, p[3] - p[1])]
+    }
+    if not la_scroll_info(h, w[bv_b(h)], VX[i], e, p) { return p }
+    let b = bv_b(h)
+    let x = la_boxof(h, w[b], e)
+    if (w[b][x + BX_FLAGS] & BF_SCROLL) == 0 { return [] }
+    return [p[4], p[5], max(0, p[2] - p[0]), max(0, p[3] - p[1])]
+}
+// Puts e there at once. False when nothing moved.
+fn bv_put(h: [i64], w: World, e: i64, x: i64, y: i64) -> bool {
+    let r = bv_range(h, w, e)
+    if len(r) == 0 { return false }
+    let nx = max(0, min(bv_snap(w, x), r[2]))
+    let ny = max(0, min(bv_snap(w, y), r[3]))
+    if nx == r[0] and ny == r[1] { return false }
+    let i = bv_no(h, w)
+    if e == 0 { bv_putpage(h, w, i, nx, ny) } else { la_scroll_set(VX[i], e, nx, ny)  bv_moved(h, e * 8 + 1) }
+    return true
+}
+// how: 0 as the page likes, 1 smoothly, 2 at once
+fn bv_to(h: [i64], w: World, e: i64, x: i64, y: i64, how: i64) {
+    let r = bv_range(h, w, e)
+    if len(r) == 0 { return }
+    bv_stop(h, e)
+    let mut smooth = how == 1
+    if how == 0 {
+        let from = if e == 0 { h[(h[H_DOC] >> 3) + DN_ROOT] >> 3 } else { e }
+        let s = if from == 0 { 0 } else { h[from + DN_STYLE] >> 3 }
+        if s != 0 { smooth = w[h[373] >> 3][s + SP_scroll_behavior] == V_smooth }
+    }
+    if (w[WN][WN_FLAGS] & 8) != 0 { smooth = false }
+    let nx = max(0, min(bv_snap(w, x), r[2]))
+    let ny = max(0, min(bv_snap(w, y), r[3]))
+    if not smooth or (nx == r[0] and ny == r[1]) { bv_put(h, w, e, nx, ny)  return }
+    let mut l = bl_list(h, PG_SMOOTH)
+    l = jl_push(h, l, if e == 0 { h[H_DOC] } else { e * 8 + 1 })
+    l = jl_push(h, l, r[0] * 8)
+    l = jl_push(h, l, r[1] * 8)
+    l = jl_push(h, l, nx * 8)
+    l = jl_push(h, l, ny * 8)
+    l = jl_push(h, l, (be_now(w) as i64) * 8)
+    bl_put(h, PG_SMOOTH, j_ref(l))
+}
+// Where e is on its way to, or where it is.
+fn bv_goal(h: [i64], w: World, e: i64) -> [i64] {
+    let r = bv_range(h, w, e)
+    let l = bl_pg(h, PG_SMOOTH) >> 3
+    if l == 0 or len(r) == 0 { return r }
+    let t = if e == 0 { h[H_DOC] } else { e * 8 + 1 }
+    let n = jl_len(h, l)
+    let mut i = 0
+    while i < n { if h[l + 2 + i] == t { return [h[l + 5 + i] >> 3, h[l + 6 + i] >> 3, r[2], r[3]] }  i = i + 6 }
+    return r
+}
+fn bv_stop(h: [i64], e: i64) {
+    let l = bl_pg(h, PG_SMOOTH) >> 3
+    if l == 0 { return }
+    let t = if e == 0 { h[H_DOC] } else { e * 8 + 1 }
+    let n = jl_len(h, l)
+    let mut i = 0
+    while i < n { if h[l + 2 + i] == t { bl_cut(h, l, i, 6)  return }  i = i + 6 }
+}
+// One step of everything that moves smoothly.
+fn bv_glide(h: [i64], w: World) {
+    let l = bl_pg(h, PG_SMOOTH) >> 3
+    if l == 0 { return }
+    let now = be_now(w) as i64
+    let mut i = 0
+    while i < jl_len(h, l) {
+        let e = if h[l + 2 + i] == h[H_DOC] { 0 } else { h[l + 2 + i] >> 3 }
+        let fx = h[l + 3 + i] >> 3
+        let fy = h[l + 4 + i] >> 3
+        let tx = h[l + 5 + i] >> 3
+        let ty = h[l + 6 + i] >> 3
+        let far = max(la_abs(tx - fx), la_abs(ty - fy)) / 64
+        let lasts = min(450, 120 + far / 4)
+        let t = min(1000, max(0, now - (h[l + 7 + i] >> 3)) * 1000 / lasts)
+        // slow at the end
+        let u = 1000 - t
+        let p = 1000 - u * u / 1000 * u / 1000
+        bv_put(h, w, e, fx + (tx - fx) * p / 1000, fy + (ty - fy) * p / 1000)
+        if t >= 1000 { bl_cut(h, l, i, 6) } else { i = i + 6 }
+    }
+    if jl_len(h, l) == 0 { bl_put(h, PG_SMOOTH, 0) }
+}
+// The events of what was scrolled since the last picture.
+fn bv_scrollevents(h: [i64], w: World) {
+    let a = bl_pg(h, PG_SCROLLED)
+    let z = bl_pg(h, PG_SCROLLEND)
+    if a == 0 and z == 0 { return }
+    let sp = h[H_SP]
+    j_hold(h, a)
+    j_hold(h, z)
+    bl_put(h, PG_SCROLLED, 0)
+    bl_put(h, PG_SCROLLEND, 0)
+    let n = if a == 0 { 0 } else { jl_len(h, a >> 3) }
+    let mut i = 0
+    let mut more = 0
+    while i < n {
+        let t = h[(a >> 3) + 2 + i]
+        i = i + 1
+        be_fire(h, w, t >> 3, h[K_scroll], t == h[H_DOC], false)
+        if more == 0 { more = jl_new(h, 2) }
+        more = bn_addkey(h, more, t)
+        bl_put(h, PG_SCROLLEND, j_ref(more))
+    }
+    let m = if z == 0 { 0 } else { jl_len(h, z >> 3) }
+    i = 0
+    while i < m {
+        let t = h[(z >> 3) + 2 + i]
+        i = i + 1
+        // still moving: not yet
+        let mut on = false
+        let s = bl_pg(h, PG_SMOOTH) >> 3
+        let mut k = 0
+        let c = if s == 0 { 0 } else { jl_len(h, s) }
+        while k < c { if h[s + 2 + k] == t { on = true }  k = k + 6 }
+        k = 0
+        while k < n { if h[(a >> 3) + 2 + k] == t { on = true }  k = k + 1 }
+        if on { continue }
+        be_fire(h, w, t >> 3, h[K_scrollend], t == h[H_DOC], false)
+    }
+    h[H_SP] = sp
+}
+// scroll(x, y) or scroll({left, top, behavior}); by: from where it is now. Gives x, y, how.
+fn bv_args(h: [i64], w: World, at: i64, n: i64, now: [i64], by: bool) -> [i64] {
+    let out: [i64] = [now[0], now[1], 0]
+    if n >= 2 {
+        let x = j_f64(jr_num(h, w, h[at]))
+        let y = j_f64(jr_num(h, w, h[at + 1]))
+        out[0] = bv_px(x) + (if by { now[0] } else { 0 })
+        out[1] = bv_px(y) + (if by { now[1] } else { 0 })
+        return out
+    }
+    if n == 0 or h[at] == UNDEF or h[at] == NULL { return out }
+    if not j_isobj(h[at]) { bx_type(h, at, "The provided value is not of type 'ScrollToOptions'.") }
+    out[2] = bv_behavior(h, w, at)
+    let l = bd_get(h, w, h[at], h[K_left])
+    if l != UNDEF { out[0] = bv_px(j_f64(jr_num(h, w, l))) + (if by { now[0] } else { 0 }) }
+    let t = bd_get(h, w, h[at], h[K_top])
+    if t != UNDEF { out[1] = bv_px(j_f64(jr_num(h, w, t))) + (if by { now[1] } else { 0 }) }
+    return out
+}
+fn bv_px(v: f64) -> i64 { return if v - v != 0.0 { 0 } elif v > 16000000.0 { 1024000000 } elif v < -16000000.0 { -1024000000 } else { (v * 64.0) as i64 } }
+fn bv_behavior(h: [i64], w: World, at: i64) -> i64 {
+    let v = bd_get(h, w, h[at], h[K_behavior])
+    if v == UNDEF { return 0 }
+    let s = js_str(h, jr_str(h, w, v))
+    if s == "auto" { return 0 }
+    if s == "smooth" { return 1 }
+    if s == "instant" { return 2 }
+    bx_type(h, at, "Failed to read the 'behavior' property from 'ScrollOptions': The provided value '" + s + "' is not a valid enum value of type ScrollBehavior.")
+    return 0
+}
+fn bv_done(h: [i64]) -> i64 { let p = jq_new(h)  jq_fulfill(h, p, UNDEF)  return p * 8 + 1 }
+//web Element.scroll #0
+//web Element.scrollTo #0
+//web Element.scrollBy #1
+fn b_el_scroll(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let e = h[at - 5] >> 3
+    let ready = bv_ready(h, w, e)
+    let which = if ready { bv_which(h, w, e) } else { 2 }
+    let e1 = if which == 1 { 0 } else { e }
+    let now = if ready { bv_goal(h, w, e1) } else { [0, 0] }
+    let r = bv_args(h, w, at, n, if len(now) == 0 { [0, 0] } else { now }, bx_k(h, at) == 1)
+    if which != 2 and len(now) > 0 { bv_to(h, w, e1, r[0], r[1], r[2]) }
+    return bv_done(h)
+}
+//web Window.scroll #0
+//web Window.scrollTo #0
+//web Window.scrollBy #1
+fn b_w_scroll(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    bv_flush(h, w)
+    let r = bv_args(h, w, at, n, bv_goal(h, w, 0), bx_k(h, at) == 1)
+    bv_to(h, w, 0, r[0], r[1], r[2])
+    return bv_done(h)
+}
+//web set Element.scrollLeft #0
+//web set Element.scrollTop #1
+fn b_el_setscroll(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let e = h[at - 5] >> 3
+    let v = bv_px(j_f64(h[at]))
+    if not bv_ready(h, w, e) { return UNDEF }
+    let which = bv_which(h, w, e)
+    if which == 2 { return UNDEF }
+    let e1 = if which == 1 { 0 } else { e }
+    let now = bv_goal(h, w, e1)
+    if len(now) == 0 { return UNDEF }
+    if bx_k(h, at) == 0 { bv_to(h, w, e1, v, now[1], 0) } else { bv_to(h, w, e1, now[0], v, 0) }
+    return UNDEF
+}
+//web get Document.scrollingElement
+fn b_scrollingElement(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let d = h[at - 5] >> 3
+    if h[d + DN_MODE] >> 3 != 1 or d != h[H_DOC] >> 3 { return if h[d + DN_ROOT] == 0 { NULL } else { h[d + DN_ROOT] } }
+    let b = h[d + DN_BODY] >> 3
+    if b == 0 { return NULL }
+    bs_flush(h, w)
+    return if bv_which(h, w, b) == 1 { b * 8 + 1 } else { NULL }
+}
+// Where the edge of the view goes so that a..a+size shows. how: 0 start 1 center 2 end 3 nearest
+fn bv_align(a: i64, size: i64, view: i64, room: i64, how: i64) -> i64 {
+    if how == 0 { return a }
+    if how == 1 { return a - (room - size) / 2 }
+    if how == 2 { return a + size - room }
+    if a >= view and a + size <= view + room { return view }
+    if a < view and a + size > view + room { return view }
+    if (a < view and size <= room) or (a + size > view + room and size > room) { return a }
+    return a + size - room
+}
+fn bv_edge(y: [i64], v: i64, base: i64) -> i64 { return la_len(y, v, base, 0) }
+// Scrolls everything around e until e shows. r: a rectangle from the page's corner, or empty for e's own.
+fn bv_reveal(h: [i64], w: World, e: i64, block: i64, inline: i64, how: i64) {
+    let i = bv_no(h, w)
+    let y = h[373] >> 3
+    let b = bv_b(h)
+    let r: [i64] = []
+    if not la_bounds(h, w[y], w[b], VX[i], e, r) { return }
+    let s = h[e + DN_STYLE] >> 3
+    if s != 0 {
+        let t = bv_edge(w[y], w[y][s + SP_scroll_margin_top], 0)
+        let l = bv_edge(w[y], w[y][s + SP_scroll_margin_left], 0)
+        r[2] = r[2] + l + bv_edge(w[y], w[y][s + SP_scroll_margin_right], 0)
+        r[3] = r[3] + t + bv_edge(w[y], w[y][s + SP_scroll_margin_bottom], 0)
+        r[0] = r[0] - l
+        r[1] = r[1] - t
+    }
+    let start = la_boxof(h, w[b], e)
+    let mut p = if start == 0 { 0 } else { w[b][start + BX_REL] }
+    let mut fixed = (w[b][start + BX_FLAGS] & BF_FIXED) != 0 and p == 0
+    let mut guard = 0
+    while p != 0 and guard < 4000 {
+        guard = guard + 1
+        let node = w[b][p + BX_NODE]
+        if (w[b][p + BX_FLAGS] & BF_SCROLL) != 0 and node != 0 and p != w[b][LA_ROOT] {
+            let q: [i64] = []
+            la_rect_of(w[y], w[b], VX[i], p, q)
+            let now = bv_range(h, w, node)
+            if len(now) == 4 {
+                let ps = w[b][p + BX_STYLE]
+                let vw = max(0, q[2] - w[b][p + BX_BL] - w[b][p + BX_BR] - w[b][p + BX_SBW])
+                let vh = max(0, q[3] - w[b][p + BX_BT] - w[b][p + BX_BB] - w[b][p + BX_SBH])
+                let pt = bv_edge(w[y], w[y][ps + SP_scroll_padding_top], vh)
+                let pl = bv_edge(w[y], w[y][ps + SP_scroll_padding_left], vw)
+                let rw = vw - pl - bv_edge(w[y], w[y][ps + SP_scroll_padding_right], vw)
+                let rh = vh - pt - bv_edge(w[y], w[y][ps + SP_scroll_padding_bottom], vh)
+                let x0 = q[0] + w[b][p + BX_BL] + pl
+                let y0 = q[1] + w[b][p + BX_BT] + pt
+                let nx = max(0, min(now[2], now[0] + bv_align(r[0], r[2], x0, rw, inline) - x0))
+                let ny = max(0, min(now[3], now[1] + bv_align(r[1], r[3], y0, rh, block) - y0))
+                bv_to(h, w, node, nx, ny, how)
+                r[0] = r[0] - (nx - now[0])
+                r[1] = r[1] - (ny - now[1])
+            }
+        }
+        if w[b][p + BX_REL] == 0 and (w[b][p + BX_FLAGS] & BF_FIXED) != 0 { fixed = true }
+        p = w[b][p + BX_REL]
+    }
+    if fixed { return }
+    let g: [i64] = []
+    la_page(w[b], VX[i], g)
+    let rs = h[(h[H_DOC] >> 3) + DN_ROOT] >> 3
+    let ps = if rs == 0 { 0 } else { h[rs + DN_STYLE] >> 3 }
+    let pt = if ps == 0 { 0 } else { bv_edge(w[y], w[y][ps + SP_scroll_padding_top], g[1]) }
+    let pl = if ps == 0 { 0 } else { bv_edge(w[y], w[y][ps + SP_scroll_padding_left], g[0]) }
+    let pr = if ps == 0 { 0 } else { bv_edge(w[y], w[y][ps + SP_scroll_padding_right], g[0]) }
+    let pb = if ps == 0 { 0 } else { bv_edge(w[y], w[y][ps + SP_scroll_padding_bottom], g[1]) }
+    let nx = bv_align(r[0], r[2], w[WN][WN_SCROLLX] + pl, g[0] - pl - pr, inline) - pl
+    let ny = bv_align(r[1], r[3], w[WN][WN_SCROLLY] + pt, g[1] - pt - pb, block) - pt
+    bv_to(h, w, 0, nx, ny, how)
+    // a frame shows itself in the page around it
+    if h[H_REALM] != 0 {
+        let me = h[H_HERE] >> 3
+        let up = h[me + RB_UP] >> 3
+        let f = h[me + RB_FRAME] >> 3
+        if up != 0 and f != 0 and h[me + RB_LIVE] != 0 { jw_go(h, w, up)  bv_reveal(h, w, f, 3, 3, how)  jw_go(h, w, me) }
+    }
+}
+fn bv_wish(h: [i64], w: World, at: i64, key: i64, other: i64) -> i64 {
+    let v = bd_get(h, w, h[at], key)
+    if v == UNDEF { return other }
+    let s = js_str(h, jr_str(h, w, v))
+    let k = if s == "start" { 0 } elif s == "center" { 1 } elif s == "end" { 2 } elif s == "nearest" { 3 } else { 4 }
+    if k == 4 { bx_type(h, at, "Failed to read the '" + js_str(h, key) + "' property from 'ScrollIntoViewOptions': The provided value '" + s + "' is not a valid enum value of type ScrollLogicalPosition.") }
+    return k
+}
+//web Element.scrollIntoView
+fn b_scrollIntoView(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let e = h[at - 5] >> 3
+    let mut block = 0
+    let mut inline = 3
+    let mut how = 0
+    if n > 0 and j_isobj(h[at]) {
+        how = bv_behavior(h, w, at)
+        block = bv_wish(h, w, at, h[K_block], 0)
+        inline = bv_wish(h, w, at, h[K_inline], 3)
+    } elif n > 0 and h[at] != UNDEF and h[at] != NULL and not jr_bool(h, h[at]) { block = 2 }
+    if bv_ready(h, w, e) { bv_reveal(h, w, e, block, inline, how) }
+    return bv_done(h)
+}
+
+// --- what is at a point ------------------------------------------------------
+
+// The node at a place of the window (1/64 px), 0 none.
+fn bv_hit(h: [i64], w: World, x: i64, y: i64) -> i64 {
+    bv_flush(h, w)
+    let i = bv_no(h, w)
+    let out: [i64] = []
+    return la_hit(h, w[h[373] >> 3], w[bv_b(h)], VX[i], x + w[WN][WN_SCROLLX], y + w[WN][WN_SCROLLY], out)
+}
+// The element for it.
+fn bv_at(h: [i64], w: World, x: i64, y: i64) -> i64 {
+    if x < 0 or y < 0 or x >= w[WN][WN_WIDTH] * 64 or y >= w[WN][WN_HEIGHT] * 64 { return 0 }
+    let mut e = bv_hit(h, w, x, y)
+    while e != 0 and not dm_iselement(h, e) { e = dm_parent(h, e) }
+    return e
+}
+//web Document.elementFromPoint
+fn b_elementFromPoint(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let d = h[at - 5] >> 3
+    if d != h[H_DOC] >> 3 { return NULL }
+    let e = be_retarget(h, bv_at(h, w, bv_px(j_f64(h[at])), bv_px(j_f64(h[at + 1]))), d)
+    return if e == 0 { NULL } else { e * 8 + 1 }
+}
+//web Document.elementsFromPoint
+fn b_elementsFromPoint(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let d = h[at - 5] >> 3
+    let a = ja_new(h, 4)
+    if d != h[H_DOC] >> 3 { return a * 8 + 1 }
+    let x = bv_px(j_f64(h[at]))
+    let y = bv_px(j_f64(h[at + 1]))
+    let mut e = bv_at(h, w, x, y)
+    let root = h[d + DN_ROOT] >> 3
+    while e != 0 {
+        let r: [i64] = []
+        if dm_iselement(h, e) and be_retarget(h, e, d) == e {
+            if e == root { ja_push(h, a, e * 8 + 1) }
+            elif bv_bounds(h, w, e, r) { if x >= r[0] and y >= r[1] and x < r[0] + r[2] and y < r[1] + r[3] { ja_push(h, a, e * 8 + 1) } }
+        }
+        e = dm_parent(h, e)
+    }
+    return a * 8 + 1
+}
+//web Document.caretPositionFromPoint
+fn b_caretFromPoint(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let d = h[at - 5] >> 3
+    let x = bv_px(j_f64(h[at]))
+    let y = bv_px(j_f64(h[at + 1]))
+    if d != h[H_DOC] >> 3 { return NULL }
+    let e = bv_at(h, w, x, y)
+    if e == 0 { return NULL }
+    let i = bv_no(h, w)
+    let p: [i64] = []
+    let o = bx_new(h, IF_CaretPosition, 8)
+    if la_position(h, w[h[373] >> 3], w[bv_b(h)], VX[i], x + w[WN][WN_SCROLLX], y + w[WN][WN_SCROLLY], p) { h[o + 6] = p[0] * 8 + 1  h[o + 7] = j_int(p[1]) }
+    else { h[o + 6] = e * 8 + 1  h[o + 7] = JZERO }
+    return o * 8 + 1
+}
+//web field CaretPosition offsetNode=6 offset=7
+//web CaretPosition.getClientRect
+fn b_caretRect(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let o = h[at - 5] >> 3
+    let e = h[o + 6] >> 3
+    if h[e + DN_DOC] != h[H_DOC] or not dm_bit(h, e, DB_IN) { return NULL }
+    bv_flush(h, w)
+    let i = bv_no(h, w)
+    let r: [i64] = []
+    if not la_caret(h, w[h[373] >> 3], w[bv_b(h)], VX[i], e, j_toint(h[o + 7]), r) { return NULL }
+    return bu_rect(h, r[0] - w[WN][WN_SCROLLX], r[1] - w[WN][WN_SCROLLY], r[2], r[3])
+}
+//web get MouseEvent.x #0
+//web get MouseEvent.y #1
+//web get MouseEvent.pageX #2
+//web get MouseEvent.pageY #3
+//web get MouseEvent.offsetX #4
+//web get MouseEvent.offsetY #5
+//web get MouseEvent.layerX #6
+//web get MouseEvent.layerY #7
+fn b_mouse_at(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let ev = h[at - 5] >> 3
+    let k = bx_k(h, at)
+    let v = h[ev + (if (k & 1) == 0 { EF_MouseEvent_clientX } else { EF_MouseEvent_clientY })]
+    if k < 2 { return v }
+    let page = j_num(j_f64(v) + w[WN][WN_SCROLLX + (k & 1)] as f64 / 64.0)
+    if k < 4 { return page }
+    let e = h[ev + EV_TARGET] >> 3
+    if e == 0 { return page }
+    if not be_isnode(h, e) { return page }
+    if not dm_iselement(h, e) { return page }
+    if not bv_ready(h, w, e) { return page }
+    let i = bv_no(h, w)
+    let r: [i64] = []
+    if not la_model(h, w[h[373] >> 3], w[bv_b(h)], VX[i], e, r) { return page }
+    return bv_whole(j_f64(page) - r[4 + (k & 1)] as f64 / 64.0)
+}
+fn bv_whole(v: f64) -> i64 { return j_int(if v < 0.0 { 0 - ((0.5 - v) as i64) } else { (v + 0.5) as i64 }) }
+
+// --- what the painter asks ---------------------------------------------------
+
+// The list of the world with the bytes of the picture e shows. 0: not there yet, -1: broken.
+fn bv_picture(h: [i64], w: World, e: i64) -> i64 { let p = bn_extra(h, e, EX_IMAGE) >> 3  return if p == 0 { 0 } elif h[p + PI_STATE] == 8 { h[p + PI_SLOT] >> 3 } elif h[p + PI_STATE] == 0 { 0 } else { -1 } }
+fn bv_background(h: [i64], w: World, e: i64, url: str) -> i64 {
+    let t = js_text(h, url)
+    let p = bm_picture(h, w, t, 0)
+    return if h[p + PI_STATE] == 8 { h[p + PI_SLOT] >> 3 } elif h[p + PI_STATE] == 0 { 0 } else { -1 }
+}
+// The block of the window inside frame e, 0: nothing here.
+fn bv_framed(h: [i64], w: World, e: i64) -> i64 {
+    let r = bn_extra(h, e, EX_FRAME) >> 3
+    if r == 0 { return 0 }
+    if h[r + FZ_STATE] != 8 { return 0 }
+    return h[(h[r + FZ_WIN] >> 3) + 7] >> 3
+}

@@ -1,0 +1,979 @@
+// SVG and CSS filters on the layer of a group. All pictures here are lists of
+// bw * bh multiplied 0xAARRGGBB pixels; lengths come in the units of the
+// filtered element and are taken through its matrix m.
+use js
+use jsk
+use dom
+use style
+use jworld
+use bnode
+use cssel
+use la
+use font
+use path
+use pict
+use svg
+use svgfx
+
+
+fn sv_frange(h: [i64], e: i64, name: i64, boxed: bool, at: f64, len_: f64, base: f64, missing: f64, place: bool) -> f64 {
+    if not sv_has(h, e, name) {
+        return if place { at + len_ * missing } else { len_ * missing }
+    }
+    if boxed {
+        let v = sv_al(h, e, name, 1.0, 16.0, 0.0)
+        return if place { at + v * len_ } else { v * len_ }
+    }
+    return sv_al(h, e, name, base, 16.0, 0.0)
+}
+
+// The area a filter works in, in the element's units: [x, y, w, h], or empty
+// when nothing limits it (CSS filter functions).
+fn sv_region(h: [i64], y: [i64], e: i64, filter: i64, ub: [f64], vp: [f64]) -> [f64] {
+    let none_: [f64] = []
+    let n = min(y[filter], 32)
+    let mut i = 0
+    while i < n {
+        let at = filter + 1 + i * 5
+        if y[at] == 11 {
+            let t = sv_target(h, e, sv_cps(h, y[at + 1], 4000))
+            if t == 0 or h[t + DN_NAME] != h[K_filter] { return none_ }
+            let boxed = not sv_is(h, t, h[K_filterUnits], "userSpaceOnUse")
+            let ow = max(0.0, ub[2] - ub[0])
+            let oh = max(0.0, ub[3] - ub[1])
+            return [sv_frange(h, t, h[K_x], boxed, ub[0], ow, vp[0], -0.1, true), sv_frange(h, t, h[K_y], boxed, ub[1], oh, vp[1], -0.1, true), sv_frange(h, t, h[K_width], boxed, 0.0, ow, vp[0], 1.2, false), sv_frange(h, t, h[K_height], boxed, 0.0, oh, vp[1], 1.2, false)]
+        }
+        i = i + 1
+    }
+    return none_
+}
+
+fn sv_copy(a: [i64]) -> [i64] {
+    let out: [i64] = []
+    let n = len(a)
+    let mut i = 0
+    while i < n { push(out, a[i])  i = i + 1 }
+    return out
+}
+// picture moved by (dx, dy) whole pixels; what comes from outside is nothing
+fn sv_moved(a: [i64], bw: i64, bh: i64, dx: i64, dy: i64) -> [i64] {
+    let out = pc_zeros(bw * bh)
+    let x0 = max(0, dx)
+    let x1 = min(bw, bw + dx)
+    let y0 = max(0, dy)
+    let y1 = min(bh, bh + dy)
+    let mut y = y0
+    while y < y1 {
+        let mut x = x0
+        while x < x1 { out[y * bw + x] = a[(y - dy) * bw + x - dx]  x = x + 1 }
+        y = y + 1
+    }
+    return out
+}
+// one box pass of radius left and right along lines of `count` values `step` apart
+fn sv_box1d(a: [i64], out: [i64], start: i64, step: i64, count: i64, left: i64, right: i64) {
+    let size = left + right + 1
+    let mut sa = 0
+    let mut sr = 0
+    let mut sg = 0
+    let mut sb = 0
+    let mut i = 0 - left
+    while i <= right {
+        if i >= 0 and i < count { let c = a[start + i * step]  sa = sa + (c >> 24)  sr = sr + ((c >> 16) & 255)  sg = sg + ((c >> 8) & 255)  sb = sb + (c & 255) }
+        i = i + 1
+    }
+    let half = size / 2
+    let mut x = 0
+    while x < count {
+        out[start + x * step] = (((sa + half) / size) << 24) | (((sr + half) / size) << 16) | (((sg + half) / size) << 8) | ((sb + half) / size)
+        let drop = x - left
+        let add = x + right + 1
+        if drop >= 0 { let c = a[start + drop * step]  sa = sa - (c >> 24)  sr = sr - ((c >> 16) & 255)  sg = sg - ((c >> 8) & 255)  sb = sb - (c & 255) }
+        if add < count { let c = a[start + add * step]  sa = sa + (c >> 24)  sr = sr + ((c >> 16) & 255)  sg = sg + ((c >> 8) & 255)  sb = sb + (c & 255) }
+        x = x + 1
+    }
+}
+// blur by sx across and sy down
+fn sv_gauss(a: [i64], bw: i64, bh: i64, sx: f64, sy: f64) {
+    let x = max(0.0, min(500.0, sx))
+    let y = max(0.0, min(500.0, sy))
+    if x == y { if x > 0.0 { pa_blur(a, bw, bh, x) }  return }
+    let tmp = pc_zeros(bw * bh)
+    let mut dir = 0
+    while dir < 2 {
+        let s = if dir == 0 { x } else { y }
+        if s > 0.0 {
+            // three boxes, as the filter specification writes it
+            let d = (s * 3.0 * 2.5066282746310002 / 4.0 + 0.5) as i64
+            if d > 1 {
+                let count = if dir == 0 { bw } else { bh }
+                let lines = if dir == 0 { bh } else { bw }
+                let step = if dir == 0 { 1 } else { bw }
+                let next = if dir == 0 { bw } else { 1 }
+                let r = d / 2
+                let l1 = r
+                let r1 = if d % 2 == 0 { r - 1 } else { r }
+                let l2 = if d % 2 == 0 { r - 1 } else { r }
+                let r2 = r
+                let mut k = 0
+                while k < lines {
+                    sv_box1d(a, tmp, k * next, step, count, l1, r1)
+                    sv_box1d(tmp, a, k * next, step, count, l2, r2)
+                    sv_box1d(a, tmp, k * next, step, count, r, r)
+                    let mut i = 0
+                    while i < count { a[k * next + i * step] = tmp[k * next + i * step]  i = i + 1 }
+                    k = k + 1
+                }
+            }
+        }
+        dir = dir + 1
+    }
+}
+
+// --- colour spaces ----------------------------------------------------------------
+
+// table 0: sRGB to linear, then linear to sRGB (256 entries each)
+fn sv_gammas() -> [i64] {
+    let out: [i64] = []
+    let mut i = 0
+    while i < 256 {
+        let c = (i as f64) / 255.0
+        let v = if c <= 0.04045 { c / 12.92 } else { pow((c + 0.055) / 1.055, 2.4) }
+        push(out, (v * 255.0 + 0.5) as i64)
+        i = i + 1
+    }
+    i = 0
+    while i < 256 {
+        let c = (i as f64) / 255.0
+        let v = if c <= 0.0031308 { c * 12.92 } else { 1.055 * pow(c, 1.0 / 2.4) - 0.055 }
+        push(out, (v * 255.0 + 0.5) as i64)
+        i = i + 1
+    }
+    return out
+}
+fn sv_convert(a: [i64], table: [i64], at: i64) {
+    let n = len(a)
+    let mut i = 0
+    while i < n {
+        let c = a[i]
+        let al = c >> 24
+        if al != 0 {
+            let mut r = (c >> 16) & 255
+            let mut g = (c >> 8) & 255
+            let mut b = c & 255
+            if al < 255 {
+                r = min(255, (r * 255 + al / 2) / al)
+                g = min(255, (g * 255 + al / 2) / al)
+                b = min(255, (b * 255 + al / 2) / al)
+            }
+            r = table[at + r]
+            g = table[at + g]
+            b = table[at + b]
+            a[i] = pc_ink(al, r, g, b)
+        }
+        i = i + 1
+    }
+}
+
+// --- the primitives that work pixel by pixel ---------------------------------------
+
+fn sv_matrix(a: [i64], mx: [f64]) {
+    let n = len(a)
+    let mut i = 0
+    let mut was = -1
+    let mut out = 0
+    while i < n {
+        let c = a[i]
+        if c == was { a[i] = out  i = i + 1  continue }
+        was = c
+        let al = c >> 24
+        let k = if al == 0 { 0.0 } else { 1.0 / (al as f64) }
+        let r = (((c >> 16) & 255) as f64) * k
+        let g = (((c >> 8) & 255) as f64) * k
+        let b = ((c & 255) as f64) * k
+        let av = (al as f64) / 255.0
+        let nr = max(0.0, min(1.0, mx[0] * r + mx[1] * g + mx[2] * b + mx[3] * av + mx[4]))
+        let ng = max(0.0, min(1.0, mx[5] * r + mx[6] * g + mx[7] * b + mx[8] * av + mx[9]))
+        let nb = max(0.0, min(1.0, mx[10] * r + mx[11] * g + mx[12] * b + mx[13] * av + mx[14]))
+        let na = max(0.0, min(1.0, mx[15] * r + mx[16] * g + mx[17] * b + mx[18] * av + mx[19]))
+        out = pc_ink((na * 255.0 + 0.5) as i64, (nr * 255.0 + 0.5) as i64, (ng * 255.0 + 0.5) as i64, (nb * 255.0 + 0.5) as i64)
+        a[i] = out
+        i = i + 1
+    }
+}
+fn sv_colormatrix(h: [i64], e: i64) -> [f64] {
+    let one: [f64] = [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0]
+    let type_ = sv_av(h, e, h[K_type])
+    let v = sv_numbers(sv_av(h, e, h[K_values]), 20)
+    if sv_wordeq(type_, "saturate") {
+        let s = if len(v) > 0 { v[0] } else { 1.0 }
+        return [0.213 + 0.787 * s, 0.715 - 0.715 * s, 0.072 - 0.072 * s, 0.0, 0.0, 0.213 - 0.213 * s, 0.715 + 0.285 * s, 0.072 - 0.072 * s, 0.0, 0.0, 0.213 - 0.213 * s, 0.715 - 0.715 * s, 0.072 + 0.928 * s, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0]
+    }
+    if sv_wordeq(type_, "hueRotate") {
+        let d = (if len(v) > 0 { v[0] } else { 0.0 }) * SV_PI / 180.0
+        let c = cos(d)
+        let s = sin(d)
+        return [0.213 + c * 0.787 - s * 0.213, 0.715 - c * 0.715 - s * 0.715, 0.072 - c * 0.072 + s * 0.928, 0.0, 0.0, 0.213 - c * 0.213 + s * 0.143, 0.715 + c * 0.285 + s * 0.140, 0.072 - c * 0.072 - s * 0.283, 0.0, 0.0, 0.213 - c * 0.213 - s * 0.787, 0.715 - c * 0.715 + s * 0.715, 0.072 + c * 0.928 + s * 0.072, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0]
+    }
+    if sv_wordeq(type_, "luminanceToAlpha") {
+        return [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.2126, 0.7152, 0.0722, 0.0, 0.0]
+    }
+    if len(v) == 20 { return v }
+    return one
+}
+// the table of one channel of feComponentTransfer
+fn sv_func(h: [i64], e: i64, out: [i64]) {
+    let mut i = 0
+    while i < 256 { push(out, i)  i = i + 1 }
+    if e == 0 { return }
+    let base = len(out) - 256
+    let type_ = sv_av(h, e, h[K_type])
+    let t = sv_numbers(sv_av(h, e, h[K_tableValues]), 1024)
+    let n = len(t)
+    let slope = sv_al(h, e, h[K_slope], 0.0, 0.0, 1.0)
+    let inter = sv_al(h, e, h[K_intercept], 0.0, 0.0, 0.0)
+    let amp = sv_al(h, e, h[K_amplitude], 0.0, 0.0, 1.0)
+    let exp_ = sv_al(h, e, h[K_exponent], 0.0, 0.0, 1.0)
+    let off = sv_al(h, e, h[K_offset], 0.0, 0.0, 0.0)
+    i = 0
+    while i < 256 {
+        let c = (i as f64) / 255.0
+        let mut v = c
+        if sv_wordeq(type_, "table") and n > 0 {
+            if n == 1 { v = t[0] }
+            else {
+                let k = min(n - 2, (c * ((n - 1) as f64)) as i64)
+                v = t[k] + (c * ((n - 1) as f64) - (k as f64)) * (t[k + 1] - t[k])
+            }
+        } elif sv_wordeq(type_, "discrete") and n > 0 { v = t[min(n - 1, (c * (n as f64)) as i64)] }
+        elif sv_wordeq(type_, "linear") { v = slope * c + inter }
+        elif sv_wordeq(type_, "gamma") { v = amp * pow(c, exp_) + off }
+        if not (v > 0.0) { v = 0.0 }
+        if v > 1.0 { v = 1.0 }
+        out[base + i] = (v * 255.0 + 0.5) as i64
+        i = i + 1
+    }
+}
+fn sv_transfer(a: [i64], t: [i64]) {
+    let n = len(a)
+    let mut i = 0
+    while i < n {
+        let c = a[i]
+        let al = c >> 24
+        let mut r = (c >> 16) & 255
+        let mut g = (c >> 8) & 255
+        let mut b = c & 255
+        if al > 0 and al < 255 {
+            r = min(255, (r * 255 + al / 2) / al)
+            g = min(255, (g * 255 + al / 2) / al)
+            b = min(255, (b * 255 + al / 2) / al)
+        }
+        a[i] = pc_ink(t[768 + al], t[r], t[256 + g], t[512 + b])
+        i = i + 1
+    }
+}
+// largest (dilate) or smallest value of each channel along lines
+fn sv_morph1d(a: [i64], out: [i64], start: i64, step: i64, count: i64, r: i64, big_: bool) {
+    let mut x = 0
+    while x < count {
+        let lo = max(0, x - r)
+        let hi = min(count - 1, x + r)
+        // outside the picture there is nothing, which an erosion takes
+        let edge = not big_ and (x - r < 0 or x + r >= count)
+        let mut c = a[start + lo * step]
+        let mut al = c >> 24
+        let mut cr = (c >> 16) & 255
+        let mut cg = (c >> 8) & 255
+        let mut cb = c & 255
+        let mut i = lo + 1
+        while i <= hi {
+            c = a[start + i * step]
+            if big_ {
+                al = max(al, c >> 24)
+                cr = max(cr, (c >> 16) & 255)
+                cg = max(cg, (c >> 8) & 255)
+                cb = max(cb, c & 255)
+            } else {
+                al = min(al, c >> 24)
+                cr = min(cr, (c >> 16) & 255)
+                cg = min(cg, (c >> 8) & 255)
+                cb = min(cb, c & 255)
+            }
+            i = i + 1
+        }
+        out[start + x * step] = if edge { 0 } else { (al << 24) | (cr << 16) | (cg << 8) | cb }
+        x = x + 1
+    }
+}
+fn sv_morph(a: [i64], bw: i64, bh: i64, rx: i64, ry: i64, big_: bool) -> [i64] {
+    let tmp = pc_zeros(bw * bh)
+    let out = pc_zeros(bw * bh)
+    let mut y = 0
+    while y < bh { sv_morph1d(a, tmp, y * bw, 1, bw, rx, big_)  y = y + 1 }
+    let mut x = 0
+    while x < bw { sv_morph1d(tmp, out, x, bw, bh, ry, big_)  x = x + 1 }
+    return out
+}
+
+// --- turbulence, as the specification writes it ------------------------------------
+
+fn sv_random(seed: [i64]) -> i64 {
+    let mut r = 16807 * (seed[0] % 127773) - 2836 * (seed[0] / 127773)
+    if r <= 0 { r = r + 2147483647 }
+    seed[0] = r
+    return r
+}
+// lattice selector (514 entries) and gradients (4 channels x 514 x 2)
+fn sv_noiseinit(start: i64, lattice: [i64], grad: [f64]) {
+    let seed = [start]
+    if seed[0] <= 0 { seed[0] = 0 - (seed[0] % 2147483646) + 1 }
+    if seed[0] > 2147483646 { seed[0] = 2147483646 }
+    let mut i = 0
+    while i < 514 { push(lattice, 0)  i = i + 1 }
+    i = 0
+    while i < 4 * 514 * 2 { push(grad, 0.0)  i = i + 1 }
+    let mut k = 0
+    while k < 4 {
+        i = 0
+        while i < 256 {
+            lattice[i] = i
+            let at = (k * 514 + i) * 2
+            let gx = (((sv_random(seed) % 512) - 256) as f64) / 256.0
+            let gy = (((sv_random(seed) % 512) - 256) as f64) / 256.0
+            let s = sqrt(gx * gx + gy * gy)
+            grad[at] = if s > 0.0 { gx / s } else { 0.0 }
+            grad[at + 1] = if s > 0.0 { gy / s } else { 0.0 }
+            i = i + 1
+        }
+        k = k + 1
+    }
+    i = 255
+    while i > 0 {
+        let j = sv_random(seed) % 256
+        let t = lattice[i]
+        lattice[i] = lattice[j]
+        lattice[j] = t
+        i = i - 1
+    }
+    i = 0
+    while i < 258 {
+        lattice[256 + i] = lattice[i]
+        k = 0
+        while k < 4 {
+            grad[(k * 514 + 256 + i) * 2] = grad[(k * 514 + i) * 2]
+            grad[(k * 514 + 256 + i) * 2 + 1] = grad[(k * 514 + i) * 2 + 1]
+            k = k + 1
+        }
+        i = i + 1
+    }
+}
+fn sv_noise(lattice: [i64], grad: [f64], k: i64, vx: f64, vy: f64, wx: i64, wy: i64, stitch: bool, xw: i64, yw: i64) -> f64 {
+    let tx = vx + 4096.0
+    let ty = vy + 4096.0
+    let mut bx0 = tx as i64
+    let mut bx1 = bx0 + 1
+    let rx0 = tx - (bx0 as f64)
+    let rx1 = rx0 - 1.0
+    let mut by0 = ty as i64
+    let mut by1 = by0 + 1
+    let ry0 = ty - (by0 as f64)
+    let ry1 = ry0 - 1.0
+    if stitch {
+        if bx0 >= xw { bx0 = bx0 - wx }
+        if bx1 >= xw { bx1 = bx1 - wx }
+        if by0 >= yw { by0 = by0 - wy }
+        if by1 >= yw { by1 = by1 - wy }
+    }
+    bx0 = bx0 & 255
+    bx1 = bx1 & 255
+    by0 = by0 & 255
+    by1 = by1 & 255
+    let i = lattice[bx0]
+    let j = lattice[bx1]
+    let b00 = (k * 514 + lattice[i + by0]) * 2
+    let b10 = (k * 514 + lattice[j + by0]) * 2
+    let b01 = (k * 514 + lattice[i + by1]) * 2
+    let b11 = (k * 514 + lattice[j + by1]) * 2
+    let sx = rx0 * rx0 * (3.0 - 2.0 * rx0)
+    let sy = ry0 * ry0 * (3.0 - 2.0 * ry0)
+    let u = rx0 * grad[b00] + ry0 * grad[b00 + 1]
+    let v = rx1 * grad[b10] + ry0 * grad[b10 + 1]
+    let a = u + sx * (v - u)
+    let u2 = rx0 * grad[b01] + ry1 * grad[b01 + 1]
+    let v2 = rx1 * grad[b11] + ry1 * grad[b11 + 1]
+    let b = u2 + sx * (v2 - u2)
+    return a + sy * (b - a)
+}
+// inv: canvas pixels to the units of the filter. tile: x, y, w, h in those units.
+fn sv_turbulence(h: [i64], e: i64, out: [i64], bw: i64, bh: i64, inv: [f64], tile: [f64]) {
+    let f = sv_numbers(sv_av(h, e, h[K_baseFrequency]), 2)
+    let mut fx = if len(f) > 0 { max(0.0, f[0]) } else { 0.0 }
+    let mut fy = if len(f) > 1 { max(0.0, f[1]) } else { fx }
+    let octaves = max(0, min(9, sv_al(h, e, h[K_numOctaves], 0.0, 0.0, 1.0) as i64))
+    let seed = sv_al(h, e, h[K_seed], 0.0, 0.0, 0.0) as i64
+    let fractal = sv_is(h, e, h[K_type], "fractalNoise")
+    let stitch = sv_is(h, e, h[K_stitchTiles], "stitch")
+    let lattice: [i64] = []
+    let grad: [f64] = []
+    sv_noiseinit(seed, lattice, grad)
+    let mut wx = 0
+    let mut wy = 0
+    let mut xw = 0
+    let mut yw = 0
+    if stitch and tile[2] > 0.0 and tile[3] > 0.0 {
+        // make the frequencies fit a whole number of cells into the tile
+        if fx != 0.0 {
+            let lo = floor(tile[2] * fx) / tile[2]
+            let hi = (floor(tile[2] * fx) + 1.0) / tile[2]
+            fx = if lo > 0.0 and fx / lo < hi / fx { lo } else { hi }
+        }
+        if fy != 0.0 {
+            let lo = floor(tile[3] * fy) / tile[3]
+            let hi = (floor(tile[3] * fy) + 1.0) / tile[3]
+            fy = if lo > 0.0 and fy / lo < hi / fy { lo } else { hi }
+        }
+        wx = (tile[2] * fx + 0.5) as i64
+        xw = (tile[0] * fx + 4096.0) as i64 + wx
+        wy = (tile[3] * fy + 0.5) as i64
+        yw = (tile[1] * fy + 4096.0) as i64 + wy
+    }
+    let mut yy = 0
+    while yy < bh {
+        let mut xx = 0
+        while xx < bw {
+            let px = (xx as f64) + 0.5
+            let py = (yy as f64) + 0.5
+            let ux = inv[0] * px + inv[2] * py + inv[4]
+            let uy = inv[1] * px + inv[3] * py + inv[5]
+            let mut c0 = 0
+            let mut c1 = 0
+            let mut c2 = 0
+            let mut c3 = 0
+            let mut k = 0
+            while k < 4 {
+                let mut sum = 0.0
+                let mut vx = ux * fx
+                let mut vy = uy * fy
+                let mut ratio = 1.0
+                let mut sw = wx
+                let mut sh = wy
+                let mut ex = xw
+                let mut ey = yw
+                let mut o = 0
+                while o < octaves {
+                    let n = sv_noise(lattice, grad, k, vx, vy, sw, sh, stitch, ex, ey)
+                    sum = sum + (if fractal { n } else { pa_absf(n) }) / ratio
+                    vx = vx * 2.0
+                    vy = vy * 2.0
+                    ratio = ratio * 2.0
+                    if stitch {
+                        sw = sw * 2
+                        ex = 2 * ex - 4096
+                        sh = sh * 2
+                        ey = 2 * ey - 4096
+                    }
+                    o = o + 1
+                }
+                let v = if fractal { (sum * 255.0 + 255.0) / 2.0 } else { sum * 255.0 }
+                let q = if not (v > 0.0) { 0 } elif v > 255.0 { 255 } else { (v + 0.5) as i64 }
+                if k == 0 { c0 = q } elif k == 1 { c1 = q } elif k == 2 { c2 = q } else { c3 = q }
+                k = k + 1
+            }
+            out[yy * bw + xx] = pc_ink(c3, c0, c1, c2)
+            xx = xx + 1
+        }
+        yy = yy + 1
+    }
+}
+
+// --- lighting ----------------------------------------------------------------------
+
+fn sv_alphaat(a: [i64], bw: i64, bh: i64, x: i64, y: i64) -> f64 {
+    let cx = max(0, min(bw - 1, x))
+    let cy = max(0, min(bh - 1, y))
+    return ((a[cy * bw + cx] >> 24) as f64) / 255.0
+}
+// light: [kind, x, y, z, ax, ay, az, exponent, limit cosine] in canvas pixels
+fn sv_lighting(a: [i64], bw: i64, bh: i64, light: [f64], surface: f64, constant: f64, shine: f64, specular: bool, cr: f64, cg: f64, cb: f64) -> [i64] {
+    let out = pc_zeros(bw * bh)
+    let mut y = 0
+    while y < bh {
+        let mut x = 0
+        while x < bw {
+            let gx = sv_alphaat(a, bw, bh, x + 1, y - 1) + 2.0 * sv_alphaat(a, bw, bh, x + 1, y) + sv_alphaat(a, bw, bh, x + 1, y + 1) - sv_alphaat(a, bw, bh, x - 1, y - 1) - 2.0 * sv_alphaat(a, bw, bh, x - 1, y) - sv_alphaat(a, bw, bh, x - 1, y + 1)
+            let gy = sv_alphaat(a, bw, bh, x - 1, y + 1) + 2.0 * sv_alphaat(a, bw, bh, x, y + 1) + sv_alphaat(a, bw, bh, x + 1, y + 1) - sv_alphaat(a, bw, bh, x - 1, y - 1) - 2.0 * sv_alphaat(a, bw, bh, x, y - 1) - sv_alphaat(a, bw, bh, x + 1, y - 1)
+            let mut nx = 0.0 - surface * gx / 4.0
+            let mut ny = 0.0 - surface * gy / 4.0
+            let mut nz = 1.0
+            let nl = sqrt(nx * nx + ny * ny + 1.0)
+            nx = nx / nl
+            ny = ny / nl
+            nz = nz / nl
+            let mut lx = light[1]
+            let mut ly = light[2]
+            let mut lz = light[3]
+            let mut strength = 1.0
+            if light[0] > 0.5 {
+                lx = light[1] - (x as f64)
+                ly = light[2] - (y as f64)
+                lz = light[3] - surface * sv_alphaat(a, bw, bh, x, y)
+            }
+            let ll = sqrt(lx * lx + ly * ly + lz * lz)
+            if ll > 0.0 { lx = lx / ll  ly = ly / ll  lz = lz / ll }
+            if light[0] > 1.5 {
+                let mut sx = light[4] - light[1]
+                let mut sy = light[5] - light[2]
+                let mut sz = light[6] - light[3]
+                let sl = sqrt(sx * sx + sy * sy + sz * sz)
+                if sl > 0.0 { sx = sx / sl  sy = sy / sl  sz = sz / sl }
+                let d = 0.0 - (lx * sx + ly * sy + lz * sz)
+                strength = if d <= 0.0 or d < light[8] { 0.0 } else { pow(d, light[7]) }
+            }
+            let mut v = 0.0
+            if specular {
+                let mut hx = lx
+                let mut hy = ly
+                let mut hz = lz + 1.0
+                let hl = sqrt(hx * hx + hy * hy + hz * hz)
+                if hl > 0.0 { hx = hx / hl  hy = hy / hl  hz = hz / hl }
+                let d = nx * hx + ny * hy + nz * hz
+                v = if d <= 0.0 { 0.0 } else { constant * pow(d, shine) }
+            } else { v = constant * max(0.0, nx * lx + ny * ly + nz * lz) }
+            v = v * strength
+            let r = (max(0.0, min(1.0, v * cr)) * 255.0 + 0.5) as i64
+            let g = (max(0.0, min(1.0, v * cg)) * 255.0 + 0.5) as i64
+            let b = (max(0.0, min(1.0, v * cb)) * 255.0 + 0.5) as i64
+            out[y * bw + x] = if specular { (max(r, max(g, b)) << 24) | (r << 16) | (g << 8) | b } else { 4278190080 | (r << 16) | (g << 8) | b }
+            x = x + 1
+        }
+        y = y + 1
+    }
+    return out
+}
+
+// --- the chain ---------------------------------------------------------------------
+
+// The number in results of what `in` names; -1: a new picture is pushed for it.
+fn sv_input(h: [i64], e: i64, name: i64, results: [[i64]], linear: [i64], names: map<str, i64>, last: i64) -> i64 {
+    if not sv_has(h, e, name) { return last }
+    let v = js_str(h, dm_attr(h, e, name))
+    if v == "SourceGraphic" { return 0 }
+    if v == "SourceAlpha" { return 1 }
+    if v == "BackgroundImage" or v == "BackgroundAlpha" or v == "FillPaint" or v == "StrokePaint" { return 2 }
+    if contains(names, v) { return names[v] }
+    return last
+}
+
+fn sv_primitive(name: i64, h: [i64]) -> bool {
+    return name == h[K_feGaussianBlur] or name == h[K_feOffset] or name == h[K_feFlood] or name == h[K_feComposite] or name == h[K_feMerge] or name == h[K_feColorMatrix] or name == h[K_feBlend] or name == h[K_feDropShadow] or name == h[K_feMorphology] or name == h[K_feTurbulence] or name == h[K_feComponentTransfer] or name == h[K_feDisplacementMap] or name == h[K_feConvolveMatrix] or name == h[K_feTile] or name == h[K_feImage] or name == h[K_feDiffuseLighting] or name == h[K_feSpecularLighting]
+}
+
+// picture i of results in the wanted colour space
+fn sv_in(results: [[i64]], linear: [i64], i: i64, want: i64, table: [i64]) -> [i64] {
+    let a = sv_copy(results[i])
+    if linear[i] != want { sv_convert(a, table, if want == 1 { 0 } else { 256 }) }
+    return a
+}
+
+fn sv_flood(y: [i64], s: i64, lin: bool, table: [i64]) -> i64 {
+    let c = sv_alpha(y[s + SP_flood_color], sv_frac(y[s + SP_flood_opacity]))
+    let a = c >> 24
+    let mut r = (c >> 16) & 255
+    let mut g = (c >> 8) & 255
+    let mut b = c & 255
+    if lin { r = table[r]  g = table[g]  b = table[b] }
+    return pc_ink(a, r, g, b)
+}
+
+fn sv_svgfilter(h: [i64], y: [i64], f: i64, src: [i64], bw: i64, bh: i64, m: [f64], ub: [f64], vp: [f64], region: [f64], ctx: [i64]) -> [i64] {
+    // a filter may take its primitives from another
+    let mut owner = f
+    let mut k = 0
+    while owner != 0 and k < 16 and dm_firstel(h, owner) == 0 { owner = sv_target(h, owner, sv_href(h, owner))  k = k + 1 }
+    if owner == 0 { return pc_zeros(bw * bh) }
+    let table = sv_gammas()
+    let boxed = sv_is(h, f, h[K_primitiveUnits], "objectBoundingBox")
+    let kx = if boxed { max(0.0, ub[2] - ub[0]) } else { 1.0 }
+    let ky = if boxed { max(0.0, ub[3] - ub[1]) } else { 1.0 }
+    // canvas pixels per unit of the filter
+    let sx = sqrt(m[0] * m[0] + m[1] * m[1]) * kx
+    let sy = sqrt(m[2] * m[2] + m[3] * m[3]) * ky
+    let inv = pa_invert(m)
+    let results: [[i64]] = []
+    let linear: [i64] = []
+    let names: map<str, i64> = {}
+    push(results, sv_copy(src))
+    push(linear, 0)
+    let alpha = sv_copy(src)
+    let mut i = 0
+    while i < len(alpha) { alpha[i] = alpha[i] & 4278190080  i = i + 1 }
+    push(results, alpha)
+    push(linear, 0)
+    push(results, pc_zeros(bw * bh))
+    push(linear, 0)
+    let mut last = 0
+    let mut e = dm_firstel(h, owner)
+    let mut count = 0
+    while e != 0 and count < 64 {
+        let name = h[e + DN_NAME]
+        let s = h[e + DN_STYLE] >> 3
+        if s == 0 or not sv_primitive(name, h) { e = dm_nextel(h, e)  continue }
+        count = count + 1
+        if bw * bh > ctx[SX_PIXELS] { break }
+        ctx[SX_PIXELS] = ctx[SX_PIXELS] - bw * bh
+        let lin = if y[s + SP_color_interpolation_filters] == V_linearrgb { 1 } else { 0 }
+        let a = sv_input(h, e, h[K_in], results, linear, names, last)
+        let b = sv_input(h, e, h[K_in2], results, linear, names, last)
+        let mut out: [i64] = []
+        let mut space = lin
+        if name == h[K_feGaussianBlur] {
+            let d = sv_numbers(sv_av(h, e, h[K_stdDeviation]), 2)
+            let dx = if len(d) > 0 { d[0] } else { 0.0 }
+            let dy = if len(d) > 1 { d[1] } else { dx }
+            out = sv_in(results, linear, a, lin, table)
+            sv_gauss(out, bw, bh, dx * sx, dy * sy)
+        } elif name == h[K_feOffset] {
+            let dx = sv_al(h, e, h[K_dx], 0.0, 0.0, 0.0) * kx
+            let dy = sv_al(h, e, h[K_dy], 0.0, 0.0, 0.0) * ky
+            let px = m[0] * dx + m[2] * dy
+            let py = m[1] * dx + m[3] * dy
+            out = sv_moved(results[a], bw, bh, floor(pa_safe(px) + 0.5) as i64, floor(pa_safe(py) + 0.5) as i64)
+            space = linear[a]
+        } elif name == h[K_feFlood] {
+            let c = sv_flood(y, s, lin == 1, table)
+            out = pc_zeros(bw * bh)
+            i = 0
+            while i < len(out) { out[i] = c  i = i + 1 }
+        } elif name == h[K_feDropShadow] {
+            let d = sv_numbers(sv_av(h, e, h[K_stdDeviation]), 2)
+            let bx_ = if len(d) > 0 { d[0] } else { 2.0 }
+            let by_ = if len(d) > 1 { d[1] } else { bx_ }
+            let dx = sv_al(h, e, h[K_dx], 0.0, 0.0, 2.0) * kx
+            let dy = sv_al(h, e, h[K_dy], 0.0, 0.0, 2.0) * ky
+            let in_ = sv_in(results, linear, a, lin, table)
+            let shadow = sv_moved(in_, bw, bh, floor(pa_safe(m[0] * dx + m[2] * dy) + 0.5) as i64, floor(pa_safe(m[1] * dx + m[3] * dy) + 0.5) as i64)
+            sv_gauss(shadow, bw, bh, bx_ * sx, by_ * sy)
+            let c = sv_flood(y, s, lin == 1, table)
+            i = 0
+            while i < len(shadow) { shadow[i] = pa_compose(PA_OVER, in_[i], pa_compose(PA_SOURCE_IN, c, shadow[i]))  i = i + 1 }
+            out = shadow
+        } elif name == h[K_feMerge] {
+            out = pc_zeros(bw * bh)
+            let mut c = dm_firstel(h, e)
+            let mut parts = 0
+            while c != 0 and parts < 32 {
+                if h[c + DN_NAME] == h[K_feMergeNode] {
+                    let q = sv_input(h, c, h[K_in], results, linear, names, last)
+                    let in_ = sv_in(results, linear, q, lin, table)
+                    i = 0
+                    while i < len(out) { out[i] = pa_compose(PA_OVER, in_[i], out[i])  i = i + 1 }
+                    parts = parts + 1
+                }
+                c = dm_nextel(h, c)
+            }
+        } elif name == h[K_feComposite] {
+            let p = sv_in(results, linear, a, lin, table)
+            let q = sv_in(results, linear, b, lin, table)
+            let op = sv_av(h, e, h[K_operator])
+            out = pc_zeros(bw * bh)
+            if sv_wordeq(op, "arithmetic") {
+                let k1 = sv_al(h, e, h[K_k1], 0.0, 0.0, 0.0) / 255.0
+                let k2 = sv_al(h, e, h[K_k2], 0.0, 0.0, 0.0)
+                let k3 = sv_al(h, e, h[K_k3], 0.0, 0.0, 0.0)
+                let k4 = sv_al(h, e, h[K_k4], 0.0, 0.0, 0.0) * 255.0
+                i = 0
+                while i < len(out) {
+                    let c = p[i]
+                    let d = q[i]
+                    let mut v: [i64] = []
+                    let va = sv_arith(c >> 24, d >> 24, k1, k2, k3, k4, 255)
+                    let vr = sv_arith((c >> 16) & 255, (d >> 16) & 255, k1, k2, k3, k4, va)
+                    let vg = sv_arith((c >> 8) & 255, (d >> 8) & 255, k1, k2, k3, k4, va)
+                    let vb = sv_arith(c & 255, d & 255, k1, k2, k3, k4, va)
+                    out[i] = (va << 24) | (vr << 16) | (vg << 8) | vb
+                    i = i + 1
+                }
+            } else {
+                let code = if sv_wordeq(op, "in") { PA_SOURCE_IN } elif sv_wordeq(op, "out") { PA_SOURCE_OUT } elif sv_wordeq(op, "atop") { PA_SOURCE_ATOP } elif sv_wordeq(op, "xor") { PA_XOR } elif sv_wordeq(op, "lighter") { PA_LIGHTER } else { PA_OVER }
+                i = 0
+                while i < len(out) { out[i] = pa_compose(code, p[i], q[i])  i = i + 1 }
+            }
+        } elif name == h[K_feBlend] {
+            let p = sv_in(results, linear, a, lin, table)
+            let q = sv_in(results, linear, b, lin, table)
+            let mode = if sv_has(h, e, h[K_mode]) { js_str(h, dm_attr(h, e, h[K_mode])) } else { "normal" }
+            let modes = split("multiply screen overlay darken lighten color-dodge color-burn hard-light soft-light difference exclusion hue saturation color luminosity", " ")
+            let mut code = 0
+            i = 0
+            while i < len(modes) { if modes[i] == mode { code = 11 + i }  i = i + 1 }
+            out = pc_zeros(bw * bh)
+            i = 0
+            while i < len(out) { out[i] = pa_compose(code, p[i], q[i])  i = i + 1 }
+        } elif name == h[K_feColorMatrix] {
+            out = sv_in(results, linear, a, lin, table)
+            sv_matrix(out, sv_colormatrix(h, e))
+        } elif name == h[K_feComponentTransfer] {
+            out = sv_in(results, linear, a, lin, table)
+            let t: [i64] = []
+            let wanted = [h[K_feFuncR], h[K_feFuncG], h[K_feFuncB], h[K_feFuncA]]
+            i = 0
+            while i < 4 {
+                let mut found = 0
+                let mut c = dm_firstel(h, e)
+                while c != 0 { if h[c + DN_NAME] == wanted[i] { found = c }  c = dm_nextel(h, c) }
+                sv_func(h, found, t)
+                i = i + 1
+            }
+            sv_transfer(out, t)
+        } elif name == h[K_feMorphology] {
+            let r = sv_numbers(sv_av(h, e, h[K_radius]), 2)
+            let rx = if len(r) > 0 { r[0] } else { 0.0 }
+            let ry = if len(r) > 1 { r[1] } else { rx }
+            let px = max(0, min(100, (rx * sx + 0.5) as i64))
+            let py = max(0, min(100, (ry * sy + 0.5) as i64))
+            if rx < 0.0 or ry < 0.0 or (px == 0 and py == 0) { out = pc_zeros(bw * bh) }
+            else { out = sv_morph(sv_in(results, linear, a, lin, table), bw, bh, px, py, sv_is(h, e, h[K_operator], "dilate")) }
+        } elif name == h[K_feTurbulence] {
+            out = pc_zeros(bw * bh)
+            let ui = [inv[0] / max(0.000001, kx), inv[1] / max(0.000001, ky), inv[2] / max(0.000001, kx), inv[3] / max(0.000001, ky), inv[4] / max(0.000001, kx), inv[5] / max(0.000001, ky)]
+            let tile: [f64] = if len(region) == 4 { region } else { [0.0, 0.0, 0.0, 0.0] }
+            sv_turbulence(h, e, out, bw, bh, ui, tile)
+        } elif name == h[K_feDisplacementMap] {
+            let p = sv_in(results, linear, a, lin, table)
+            let q = sv_in(results, linear, b, lin, table)
+            let scale = sv_al(h, e, h[K_scale], 0.0, 0.0, 0.0)
+            let xc = sv_channel(h, e, h[K_xChannelSelector])
+            let yc = sv_channel(h, e, h[K_yChannelSelector])
+            out = pc_zeros(bw * bh)
+            let mut yy = 0
+            while yy < bh {
+                let mut xx = 0
+                while xx < bw {
+                    let c = q[yy * bw + xx]
+                    let al = c >> 24
+                    let mut vx = (c >> xc) & 255
+                    let mut vy = (c >> yc) & 255
+                    if al > 0 and al < 255 {
+                        if xc != 24 { vx = min(255, vx * 255 / al) }
+                        if yc != 24 { vy = min(255, vy * 255 / al) }
+                    }
+                    let tx = (xx as f64) + scale * sx * (((vx as f64) / 255.0) - 0.5) + 0.5
+                    let ty = (yy as f64) + scale * sy * (((vy as f64) / 255.0) - 0.5) + 0.5
+                    if tx >= 0.0 and ty >= 0.0 and tx < (bw as f64) and ty < (bh as f64) { out[yy * bw + xx] = p[(ty as i64) * bw + (tx as i64)] }
+                    xx = xx + 1
+                }
+                yy = yy + 1
+            }
+        } elif name == h[K_feConvolveMatrix] {
+            out = sv_convolve(h, e, sv_in(results, linear, a, lin, table), bw, bh)
+        } elif name == h[K_feTile] {
+            let p = sv_in(results, linear, a, lin, table)
+            // the tile is what the input covers
+            let mut x0 = bw
+            let mut y0 = bh
+            let mut x1 = 0
+            let mut y1 = 0
+            i = 0
+            while i < len(p) {
+                if p[i] != 0 { x0 = min(x0, i % bw)  x1 = max(x1, i % bw + 1)  y0 = min(y0, i / bw)  y1 = max(y1, i / bw + 1) }
+                i = i + 1
+            }
+            out = pc_zeros(bw * bh)
+            if x1 > x0 and y1 > y0 {
+                i = 0
+                while i < len(out) {
+                    let tx = x0 + (((i % bw) - x0) % (x1 - x0) + (x1 - x0)) % (x1 - x0)
+                    let ty = y0 + (((i / bw) - y0) % (y1 - y0) + (y1 - y0)) % (y1 - y0)
+                    out[i] = p[ty * bw + tx]
+                    i = i + 1
+                }
+            }
+        } elif name == h[K_feDiffuseLighting] or name == h[K_feSpecularLighting] {
+            let p = sv_in(results, linear, a, lin, table)
+            let spec = name == h[K_feSpecularLighting]
+            let z = sqrt((sx * sx + sy * sy) / 2.0)
+            let light: [f64] = [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, -2.0]
+            let mut c = dm_firstel(h, e)
+            while c != 0 {
+                let ln = h[c + DN_NAME]
+                if ln == h[K_feDistantLight] {
+                    let az = sv_al(h, c, h[K_azimuth], 0.0, 0.0, 0.0) * SV_PI / 180.0
+                    let el = sv_al(h, c, h[K_elevation], 0.0, 0.0, 0.0) * SV_PI / 180.0
+                    light[1] = cos(az) * cos(el)
+                    light[2] = sin(az) * cos(el)
+                    light[3] = sin(el)
+                } elif ln == h[K_fePointLight] or ln == h[K_feSpotLight] {
+                    let lx = sv_al(h, c, h[K_x], 0.0, 0.0, 0.0) * kx
+                    let ly = sv_al(h, c, h[K_y], 0.0, 0.0, 0.0) * ky
+                    light[0] = if ln == h[K_fePointLight] { 1.0 } else { 2.0 }
+                    light[1] = m[0] * lx + m[2] * ly + m[4]
+                    light[2] = m[1] * lx + m[3] * ly + m[5]
+                    light[3] = sv_al(h, c, h[K_z], 0.0, 0.0, 0.0) * z
+                    let ax = sv_al(h, c, h[K_pointsAtX], 0.0, 0.0, 0.0) * kx
+                    let ay = sv_al(h, c, h[K_pointsAtY], 0.0, 0.0, 0.0) * ky
+                    light[4] = m[0] * ax + m[2] * ay + m[4]
+                    light[5] = m[1] * ax + m[3] * ay + m[5]
+                    light[6] = sv_al(h, c, h[K_pointsAtZ], 0.0, 0.0, 0.0) * z
+                    light[7] = sv_al(h, c, h[K_specularExponent], 0.0, 0.0, 1.0)
+                    if sv_has(h, c, h[K_limitingConeAngle]) { light[8] = cos(sv_al(h, c, h[K_limitingConeAngle], 0.0, 0.0, 0.0) * SV_PI / 180.0) }
+                }
+                c = dm_nextel(h, c)
+            }
+            let lc = y[s + SP_lighting_color]
+            let mut cr = (lc >> 16) & 255
+            let mut cg = (lc >> 8) & 255
+            let mut cb = lc & 255
+            if lin == 1 { cr = table[cr]  cg = table[cg]  cb = table[cb] }
+            let surface = sv_al(h, e, h[K_surfaceScale], 0.0, 0.0, 1.0) * z
+            let constant = sv_al(h, e, if spec { h[K_specularConstant] } else { h[K_diffuseConstant] }, 0.0, 0.0, 1.0)
+            let shine = max(1.0, min(128.0, sv_al(h, e, h[K_specularExponent], 0.0, 0.0, 1.0)))
+            out = sv_lighting(p, bw, bh, light, surface, constant, shine, spec, (cr as f64) / 255.0, (cg as f64) / 255.0, (cb as f64) / 255.0)
+        } else { out = pc_zeros(bw * bh) }
+        // the part of the area this primitive may write to
+        if sv_has(h, e, h[K_x]) or sv_has(h, e, h[K_y]) or sv_has(h, e, h[K_width]) or sv_has(h, e, h[K_height]) {
+            let ox = if boxed { ub[0] } else { 0.0 }
+            let oy = if boxed { ub[1] } else { 0.0 }
+            let rx = if sv_has(h, e, h[K_x]) { ox + sv_al(h, e, h[K_x], if boxed { 1.0 } else { vp[0] }, 16.0, 0.0) * kx } else { if len(region) == 4 { region[0] } else { 0.0 } }
+            let ry = if sv_has(h, e, h[K_y]) { oy + sv_al(h, e, h[K_y], if boxed { 1.0 } else { vp[1] }, 16.0, 0.0) * ky } else { if len(region) == 4 { region[1] } else { 0.0 } }
+            let rw = if sv_has(h, e, h[K_width]) { sv_al(h, e, h[K_width], if boxed { 1.0 } else { vp[0] }, 16.0, 0.0) * kx } else { if len(region) == 4 { region[2] } else { 0.0 } }
+            let rh = if sv_has(h, e, h[K_height]) { sv_al(h, e, h[K_height], if boxed { 1.0 } else { vp[1] }, 16.0, 0.0) * ky } else { if len(region) == 4 { region[3] } else { 0.0 } }
+            sv_outside(out, bw, bh, m, rx, ry, rw, rh)
+        }
+        last = len(results)
+        push(results, out)
+        push(linear, space)
+        if sv_has(h, e, h[K_result]) { names[js_str(h, dm_attr(h, e, h[K_result]))] = last }
+        e = dm_nextel(h, e)
+    }
+    let done = sv_in(results, linear, if last == 0 { 2 } else { last }, 0, table)
+    if len(region) == 4 { sv_outside(done, bw, bh, m, region[0], region[1], region[2], region[3]) }
+    return done
+}
+fn sv_arith(a: i64, b: i64, k1: f64, k2: f64, k3: f64, k4: f64, most: i64) -> i64 {
+    let v = k1 * ((a * b) as f64) + k2 * (a as f64) + k3 * (b as f64) + k4
+    if not (v > 0.0) { return 0 }
+    if v >= (most as f64) { return most }
+    return (v + 0.5) as i64
+}
+fn sv_channel(h: [i64], e: i64, name: i64) -> i64 {
+    if sv_is(h, e, name, "R") { return 16 }
+    if sv_is(h, e, name, "G") { return 8 }
+    if sv_is(h, e, name, "B") { return 0 }
+    return 24
+}
+fn sv_convolve(h: [i64], e: i64, a: [i64], bw: i64, bh: i64) -> [i64] {
+    let o = sv_numbers(sv_av(h, e, h[K_order]), 2)
+    let ox = if len(o) > 0 { o[0] as i64 } else { 3 }
+    let oy = if len(o) > 1 { o[1] as i64 } else { ox }
+    if ox < 1 or oy < 1 or ox > 11 or oy > 11 { return pc_zeros(bw * bh) }
+    let k = sv_numbers(sv_av(h, e, h[K_kernelMatrix]), 200)
+    if len(k) != ox * oy { return pc_zeros(bw * bh) }
+    let mut sum = 0.0
+    let mut i = 0
+    while i < len(k) { sum = sum + k[i]  i = i + 1 }
+    let mut div = sv_al(h, e, h[K_divisor], 0.0, 0.0, 0.0)
+    if div == 0.0 { div = if sum != 0.0 { sum } else { 1.0 } }
+    let bias = sv_al(h, e, h[K_bias], 0.0, 0.0, 0.0) * 255.0
+    let tx = max(0, min(ox - 1, sv_al(h, e, h[K_targetX], 0.0, 0.0, (ox / 2) as f64) as i64))
+    let ty = max(0, min(oy - 1, sv_al(h, e, h[K_targetY], 0.0, 0.0, (oy / 2) as f64) as i64))
+    let keep = sv_is(h, e, h[K_preserveAlpha], "true")
+    let wrap = sv_is(h, e, h[K_edgeMode], "wrap")
+    let zero = sv_is(h, e, h[K_edgeMode], "none")
+    let out = pc_zeros(bw * bh)
+    if (bw * bh) * (ox * oy) > 40000000 { return out }
+    let mut y = 0
+    while y < bh {
+        let mut x = 0
+        while x < bw {
+            let mut r = 0.0
+            let mut g = 0.0
+            let mut b = 0.0
+            let mut al = 0.0
+            let mut j = 0
+            while j < oy {
+                i = 0
+                while i < ox {
+                    let mut qx = x - tx + i
+                    let mut qy = y - ty + j
+                    let mut c = 0
+                    if wrap { qx = ((qx % bw) + bw) % bw  qy = ((qy % bh) + bh) % bh  c = a[qy * bw + qx] }
+                    elif zero { if qx >= 0 and qy >= 0 and qx < bw and qy < bh { c = a[qy * bw + qx] } }
+                    else { c = a[max(0, min(bh - 1, qy)) * bw + max(0, min(bw - 1, qx))] }
+                    let w = k[(oy - 1 - j) * ox + (ox - 1 - i)]
+                    let ca = c >> 24
+                    if keep and ca > 0 {
+                        r = r + w * ((((c >> 16) & 255) * 255 / ca) as f64)
+                        g = g + w * ((((c >> 8) & 255) * 255 / ca) as f64)
+                        b = b + w * (((c & 255) * 255 / ca) as f64)
+                    } else {
+                        r = r + w * (((c >> 16) & 255) as f64)
+                        g = g + w * (((c >> 8) & 255) as f64)
+                        b = b + w * ((c & 255) as f64)
+                    }
+                    al = al + w * (ca as f64)
+                    i = i + 1
+                }
+                j = j + 1
+            }
+            let va = if keep { a[y * bw + x] >> 24 } else { max(0, min(255, (al / div + bias + 0.5) as i64)) }
+            let most = if keep { 255 } else { va }
+            let vr = max(0, min(most, (r / div + bias + 0.5) as i64))
+            let vg = max(0, min(most, (g / div + bias + 0.5) as i64))
+            let vb = max(0, min(most, (b / div + bias + 0.5) as i64))
+            out[y * bw + x] = if keep { pc_ink(va, vr, vg, vb) } else { (va << 24) | (vr << 16) | (vg << 8) | vb }
+            x = x + 1
+        }
+        y = y + 1
+    }
+    return out
+}
+// rubs out what is outside the box (x, y, w, h) of the element's units
+fn sv_outside(a: [i64], bw: i64, bh: i64, m: [f64], x: f64, y: f64, w: f64, hh: f64) {
+    let g = pa_new(bw, bh, true)
+    let keep = pa_layer(g)
+    let r: [f64] = []
+    pa_rect(r, x, y, max(0.0, w), max(0.0, hh))
+    if w > 0.0 and hh > 0.0 { pa_fill(g, keep, r, m, pa_solid(4294967295), false) }
+    sv_keep(a, keep, false)
+}
+
+// The layer after the element's filter list (CSS functions and url()).
+fn sv_filtered(h: [i64], y: [i64], x: [La], fs: Fonts, ctx: [i64], e: i64, filter: i64, pix: [i64], bw: i64, bh: i64, m: [f64], ub: [f64], vp: [f64]) -> [i64] {
+    let mut cur = pix
+    let n = min(y[filter], 32)
+    let scale = sqrt(pa_absf(m[0] * m[3] - m[1] * m[2]))
+    let mut i = 0
+    while i < n {
+        let at = filter + 1 + i * 5
+        let f = y[at]
+        let v = (y[at + 1] as f64) / 1000.0
+        if f == 1 { let s = sv_sl(y, y[at + 1], 0.0) * scale  sv_gauss(cur, bw, bh, s, s) }
+        elif f == 2 { pa_filter(cur, 5, v) }
+        elif f == 3 { pa_filter(cur, 6, v) }
+        elif f == 4 { pa_filter(cur, 0, v) }
+        elif f == 5 { pa_filter(cur, 4, v) }
+        elif f == 6 { pa_filter(cur, 7, v) }
+        elif f == 7 { pa_filter(cur, 2, v) }
+        elif f == 8 { pa_filter(cur, 1, v) }
+        elif f == 9 { pa_filter(cur, 3, v * SV_PI / 180.0) }
+        elif f == 10 {
+            let dx = sv_sl(y, y[at + 1], 0.0) * scale
+            let dy = sv_sl(y, y[at + 2], 0.0) * scale
+            let sig = sv_sl(y, y[at + 3], 0.0) * scale
+            let col = pa_premul(y[at + 4])
+            let shadow = sv_moved(cur, bw, bh, floor(pa_safe(dx) + 0.5) as i64, floor(pa_safe(dy) + 0.5) as i64)
+            sv_gauss(shadow, bw, bh, sig, sig)
+            let mut k = 0
+            while k < len(shadow) { shadow[k] = pa_compose(PA_OVER, cur[k], pa_compose(PA_SOURCE_IN, col, shadow[k]))  k = k + 1 }
+            cur = shadow
+        } elif f == 11 {
+            let t = sv_target(h, e, sv_cps(h, y[at + 1], 4000))
+            // a filter that is not there shows nothing
+            if t == 0 or h[t + DN_NAME] != h[K_filter] { return pc_zeros(bw * bh) }
+            let region = sv_region(h, y, e, filter, ub, vp)
+            cur = sv_svgfilter(h, y, t, cur, bw, bh, m, ub, vp, region, ctx)
+        }
+        i = i + 1
+    }
+    return cur
+}

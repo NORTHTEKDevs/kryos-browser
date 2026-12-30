@@ -1,0 +1,481 @@
+// SVG text: text, tspan and textPath with per letter positions, anchors and
+// baselines. Letters are drawn as outlines of the fonts, so they transform,
+// clip and take paint like any shape.
+use js
+use jsk
+use dom
+use style
+use jworld
+use bnode
+use la
+use latext
+use font
+use shape
+use path
+use svg
+use svgfx
+
+let TC_CHAR = 0      // code point
+let TC_OWN = 1       // place in the owner list
+let TC_X = 2
+let TC_Y = 3
+let TC_DX = 4
+let TC_DY = 5
+let TC_ROT = 6
+let TC_PATH = 7      // place in the path list of a textPath, -1 none
+let TC_SIZE = 8
+let TC_UNSET = 1000000000000.0
+
+// Collects letters: cs TC_SIZE numbers each, owns the elements they belong to.
+fn sv_collect(h: [i64], y: [i64], e: i64, cs: [f64], owns: [i64], paths: [i64], path_: i64, keep: bool, depth: i64, state: [i64]) {
+    if depth > 24 or len(cs) > 8000 * TC_SIZE { return }
+    let s = h[e + DN_STYLE] >> 3
+    if s == 0 or y[s + SP_display] == V_none { return }
+    let mut pre = keep
+    if y[s + SP_white_space_collapse] == V_preserve or y[s + SP_white_space_collapse] == V_break_spaces { pre = true }
+    let own = len(owns)
+    push(owns, e)
+    let start = len(cs) / TC_SIZE
+    let mut c = dm_first(h, e)
+    let mut seen = 0
+    while c != 0 and seen < 20000 {
+        seen = seen + 1
+        if dm_istext(h, c) {
+            let u = sv_cps(h, h[c + DN_DATA], 8000)
+            let mut i = 0
+            while i < len(u) and len(cs) < 8000 * TC_SIZE {
+                let mut ch = u[i]
+                i = i + 1
+                if ch == 10 or ch == 13 or ch == 9 { ch = 32 }
+                if ch == 32 and not pre and state[0] != 0 { continue }
+                state[0] = if ch == 32 and not pre { 1 } else { 0 }
+                push(cs, ch as f64)
+                push(cs, own as f64)
+                push(cs, TC_UNSET)
+                push(cs, TC_UNSET)
+                push(cs, TC_UNSET)
+                push(cs, TC_UNSET)
+                push(cs, TC_UNSET)
+                push(cs, path_ as f64)
+            }
+        } elif dm_iselement(h, c) and h[c + DN_SPACE] == DS_SVG * 8 {
+            let n = h[c + DN_NAME]
+            if n == h[K_tspan] or n == h[K_a] { sv_collect(h, y, c, cs, owns, paths, path_, pre, depth + 1, state) }
+            elif n == h[K_textPath] and path_ < 0 {
+                push(paths, c)
+                sv_collect(h, y, c, cs, owns, paths, len(paths) - 1, pre, depth + 1, state)
+            }
+        }
+        c = dm_next(h, c)
+    }
+    // the lists of this element, for the letters that have none from inside
+    let names = [h[K_x], h[K_y], h[K_dx], h[K_dy], h[K_rotate]]
+    let em = sv_em(y, s)
+    let count = len(cs) / TC_SIZE - start
+    let mut k = 0
+    while k < 5 {
+        if sv_has(h, e, names[k]) {
+            let u = sv_av(h, e, names[k])
+            let p = [0, 1]
+            let mut i = 0
+            let mut last = TC_UNSET
+            while i < count {
+                sv_skip(u, p)
+                let from = p[0]
+                let mut to = from
+                while to < len(u) and not sv_space(u[to]) and u[to] != 44 { to = to + 1 }
+                let mut v = TC_UNSET
+                if to > from {
+                    let one: [i64] = []
+                    let mut j = from
+                    while j < to { push(one, u[j])  j = j + 1 }
+                    v = sv_length(one, 0.0, em, TC_UNSET)
+                    p[0] = to
+                    last = v
+                } elif k == 4 { v = last }
+                if v == TC_UNSET { break }
+                let at = (start + i) * TC_SIZE + TC_X + k
+                if cs[at] == TC_UNSET { cs[at] = v }
+                i = i + 1
+            }
+        }
+        k = k + 1
+    }
+}
+
+fn sv_baseline(y: [i64], s: i64, asc: f64, desc: f64, size: f64) -> f64 {
+    let mut v = y[s + SP_dominant_baseline]
+    let a = y[s + SP_alignment_baseline]
+    if a != V_auto and a != V_baseline and a != 0 { v = a }
+    let mut d = 0.0
+    if v == V_middle { d = size * 0.26 }
+    elif v == V_central { d = size * (asc - desc) / 2.0 }
+    elif v == V_hanging { d = size * asc * 0.8 }
+    elif v == V_mathematical { d = size * asc * 0.5 }
+    elif v == V_text_before_edge or v == V_text_top or v == V_before_edge { d = size * asc }
+    elif v == V_text_after_edge or v == V_ideographic or v == V_text_bottom or v == V_after_edge { d = 0.0 - size * desc }
+    let shift = y[s + SP_baseline_shift]
+    if (shift & 15) == 14 {
+        if (shift >> 4) == V_sub { d = d + size * 0.2 }
+        if (shift >> 4) == V_super { d = d - size * 0.4 }
+    } elif shift != 0 { d = d - sv_sl(y, shift, size) }
+    return d
+}
+
+// Lays the letters out. out: 7 numbers a glyph: font, glyph, x, y, angle (rad),
+// stretch, owner. Returns the owners (elements).
+fn sv_layout(h: [i64], y: [i64], x: [La], fs: Fonts, e: i64, vp: [f64], out: [f64]) -> [i64] {
+    let cs: [f64] = []
+    let owns: [i64] = []
+    let paths: [i64] = []
+    // a space at the start is dropped
+    let state = [1]
+    sv_collect(h, y, e, cs, owns, paths, -1, false, 0, state)
+    let mut n = len(cs) / TC_SIZE
+    // and one at the end
+    while n > 0 and cs[(n - 1) * TC_SIZE] == 32.0 and state[0] != 0 { n = n - 1  state[0] = 0 }
+    if n == 0 or len(fs.list) == 0 { return owns }
+    let mut penx = 0.0
+    let mut peny = 0.0
+    let mut chunk = 0          // first glyph of the chunk, as a place in out
+    let mut chunkx = 0.0
+    let mut anchor = y[(h[e + DN_STYLE] >> 3) + SP_text_anchor]
+    let plans: [Plan] = []
+    let planmap: map<i64, i64> = {}
+    let mut onpath = -1
+    let pts: [f64] = []
+    let lens: [f64] = []
+    let mut offset = 0.0
+    let mut i = 0
+    let mut after = 0.0
+    while i < n {
+        let at = i * TC_SIZE
+        let own = cs[at + TC_OWN] as i64
+        let el = owns[own]
+        let s = h[el + DN_STYLE] >> 3
+        let size = sv_em(y, s)
+        let c0 = cs[at] as i64
+        let mut font = la_font_find(h, y, x, s, 0)
+        if font < 0 { font = 0 }
+        font = la_fallback(h, y, x, fs, s, font, c0)
+        // the letters that go into one shaped run
+        let word: [i64] = [c0]
+        let mut j = i + 1
+        while j < n {
+            let q = j * TC_SIZE
+            if cs[q + TC_OWN] as i64 != own or cs[q + TC_X] != TC_UNSET or cs[q + TC_Y] != TC_UNSET or cs[q + TC_DX] != TC_UNSET or cs[q + TC_DY] != TC_UNSET or cs[q + TC_ROT] != cs[at + TC_ROT] or cs[q + TC_PATH] != cs[at + TC_PATH] { break }
+            if la_fallback(h, y, x, fs, s, font, cs[q] as i64) != font { break }
+            push(word, cs[q] as i64)
+            j = j + 1
+        }
+        // entering or leaving a textPath
+        let p = cs[at + TC_PATH] as i64
+        let newchunk = i == 0 or cs[at + TC_X] != TC_UNSET or cs[at + TC_Y] != TC_UNSET or p != onpath
+        if newchunk {
+            sv_anchor(out, chunk, anchor, penx - chunkx)
+            chunk = len(out)
+        }
+        if p != onpath {
+            if p >= 0 {
+                sv_pathpoints(h, y, paths[p], pts, lens, vp)
+                let total = if len(lens) > 0 { lens[len(lens) - 1] } else { 0.0 }
+                offset = sv_al(h, paths[p], h[K_startOffset], total, size, 0.0)
+                penx = 0.0
+                peny = 0.0
+            } else {
+                // text goes on where the path ended
+                penx = after
+                peny = 0.0
+            }
+            onpath = p
+        }
+        if cs[at + TC_X] != TC_UNSET { penx = cs[at + TC_X] }
+        if cs[at + TC_Y] != TC_UNSET and p < 0 { peny = cs[at + TC_Y] }
+        if cs[at + TC_DX] != TC_UNSET { penx = penx + cs[at + TC_DX] }
+        if cs[at + TC_DY] != TC_UNSET { peny = peny + cs[at + TC_DY] }
+        if newchunk {
+            chunkx = penx
+            anchor = y[s + SP_text_anchor]
+        }
+        let rot = if cs[at + TC_ROT] == TC_UNSET { 0.0 } else { cs[at + TC_ROT] * SV_PI / 180.0 }
+        let rtl = y[s + SP_direction] == V_rtl
+        let script = shape_script(word)
+        let pkey = (script * 2 + (if rtl { 1 } else { 0 })) * 4096 + font
+        if not contains(planmap, pkey) {
+            let tags: [i64] = []
+            let values: [i64] = []
+            planmap[pkey] = len(plans)
+            push(plans, shape_plan(fs.list[font], script, 0, tags, values, rtl))
+        }
+        let run = shape_run(fs.list[font], plans[planmap[pkey]], word, max(0.01, size))
+        let letter = sv_sl(y, y[s + SP_letter_spacing], size)
+        let wordsp = sv_sl(y, y[s + SP_word_spacing], size)
+        let base = sv_baseline(y, s, fs.list[font].asc, fs.list[font].desc, size)
+        let mut g = 0
+        while g < len(run.glyphs) and len(out) < 7 * 20000 {
+            let mut adv = run.adv[g]
+            let cl = run.cluster[g]
+            if g + 1 >= len(run.glyphs) or run.cluster[g + 1] != cl {
+                adv = adv + letter
+                if cl >= 0 and cl < len(word) and word[cl] == 32 { adv = adv + wordsp }
+            }
+            push(out, font as f64)
+            push(out, run.glyphs[g] as f64)
+            if p >= 0 {
+                push(out, penx + offset + run.dx[g])
+                push(out, peny + run.dy[g] + base)
+                push(out, rot)
+                // the advance, needed to find the middle on the path
+                push(out, 0.0 - 1.0 - pa_absf(run.adv[g]))
+                push(out, (own + p * 65536) as f64)
+            } else {
+                push(out, penx + run.dx[g])
+                push(out, peny + run.dy[g] + base)
+                push(out, rot)
+                push(out, size)
+                push(out, own as f64)
+            }
+            penx = penx + adv
+            g = g + 1
+        }
+        if p >= 0 {
+            after = 0.0
+            if len(pts) >= 2 { after = pts[len(pts) - 2] }
+        }
+        i = j
+    }
+    sv_anchor(out, chunk, anchor, penx - chunkx)
+    sv_onpaths(h, y, fs, paths, owns, out, vp)
+    return owns
+}
+// shifts the glyphs from `from` on by the anchor
+fn sv_anchor(out: [f64], from: i64, anchor: i64, width: f64) {
+    let k = if anchor == V_middle { 0.5 } elif anchor == V_end { 1.0 } else { 0.0 }
+    if k == 0.0 { return }
+    let mut i = from
+    while i + 6 < len(out) {
+        out[i + 2] = out[i + 2] - width * k
+        i = i + 7
+    }
+}
+
+// the flattened path of a textPath and the length up to each point
+fn sv_pathpoints(h: [i64], y: [i64], tp: i64, pts: [f64], lens: [f64], vp: [f64]) {
+    while len(pts) > 0 { pop(pts) }
+    while len(lens) > 0 { pop(lens) }
+    let mut path: [f64] = []
+    let mut m = pa_identity()
+    if sv_has(h, tp, h[K_path]) { sv_d(sv_av(h, tp, h[K_path]), path) }
+    else {
+        let t = sv_target(h, tp, sv_href(h, tp))
+        if t == 0 or (h[t + DN_STYLE] >> 3) == 0 { return }
+        path = sv_outline(h, y, t, vp[0], vp[1])
+        m = sv_local(h, y, t, m, vp[0], vp[1])
+    }
+    let flat: [f64] = []
+    let subs: [i64] = []
+    pa_flat(path, m, 0.1, flat, subs)
+    let mut total = 0.0
+    let mut s = 0
+    while s + 3 < len(subs) {
+        let first = subs[s] * 2
+        let count = subs[s + 1]
+        let mut i = 0
+        while i < count {
+            let ax = flat[first + i * 2]
+            let ay = flat[first + i * 2 + 1]
+            if i > 0 {
+                let dx = ax - pts[len(pts) - 2]
+                let dy = ay - pts[len(pts) - 1]
+                total = total + sqrt(dx * dx + dy * dy)
+            }
+            push(pts, ax)
+            push(pts, ay)
+            push(lens, total)
+            i = i + 1
+        }
+        s = s + 4
+    }
+}
+// the point and direction at distance d: [x, y, angle], empty outside
+fn sv_at(pts: [f64], lens: [f64], d: f64, out: [f64]) -> bool {
+    let n = len(lens)
+    if n < 2 or not (d >= 0.0 and d <= lens[n - 1]) { return false }
+    let mut lo = 0
+    let mut hi = n - 1
+    while lo + 1 < hi {
+        let mid = (lo + hi) / 2
+        if lens[mid] < d { lo = mid } else { hi = mid }
+    }
+    let span = lens[hi] - lens[lo]
+    let f = if span > 0.0 { (d - lens[lo]) / span } else { 0.0 }
+    let ax = pts[lo * 2]
+    let ay = pts[lo * 2 + 1]
+    let bx = pts[hi * 2]
+    let by = pts[hi * 2 + 1]
+    out[0] = ax + (bx - ax) * f
+    out[1] = ay + (by - ay) * f
+    out[2] = pa_atan2(by - ay, bx - ax)
+    return true
+}
+// glyphs of a textPath get their place on the path
+fn sv_onpaths(h: [i64], y: [i64], fs: Fonts, paths: [i64], owns: [i64], out: [f64], vp: [f64]) {
+    let pts: [f64] = []
+    let lens: [f64] = []
+    let spot: [f64] = [0.0, 0.0, 0.0]
+    let mut have = -1
+    let mut i = 0
+    while i + 6 < len(out) {
+        if out[i + 5] < 0.0 {
+            let code = out[i + 6] as i64
+            let p = code / 65536
+            let own = code & 65535
+            if p != have { sv_pathpoints(h, y, paths[p], pts, lens, vp)  have = p }
+            let adv = 0.0 - 1.0 - out[i + 5]
+            let size = sv_em(y, h[owns[own] + DN_STYLE] >> 3)
+            out[i + 5] = size
+            out[i + 6] = own as f64
+            if sv_at(pts, lens, out[i + 2] + adv / 2.0, spot) {
+                let c = cos(spot[2])
+                let s = sin(spot[2])
+                let off = out[i + 3]
+                out[i + 2] = spot[0] - c * adv / 2.0 - s * off
+                out[i + 3] = spot[1] - s * adv / 2.0 + c * off
+                out[i + 4] = out[i + 4] + spot[2]
+            } else { out[i + 5] = 0.0 }
+        }
+        i = i + 7
+    }
+}
+
+// adds the outline of one glyph, taken through m, to the path
+fn sv_glyph(rec: [f64], m: [f64], out: [f64]) {
+    let n = len(rec)
+    let mut i = 0
+    let mut open = false
+    while i + 2 < n and len(out) < 2000000 {
+        let k = rec[i]
+        if k == 1.0 {
+            if open { pa_close(out) }
+            pa_move(out, m[0] * rec[i + 1] + m[2] * rec[i + 2] + m[4], m[1] * rec[i + 1] + m[3] * rec[i + 2] + m[5])
+            open = true
+            i = i + 3
+        } elif k == 2.0 {
+            pa_line(out, m[0] * rec[i + 1] + m[2] * rec[i + 2] + m[4], m[1] * rec[i + 1] + m[3] * rec[i + 2] + m[5])
+            i = i + 3
+        } elif k == 3.0 and i + 4 < n {
+            pa_quad(out, m[0] * rec[i + 1] + m[2] * rec[i + 2] + m[4], m[1] * rec[i + 1] + m[3] * rec[i + 2] + m[5], m[0] * rec[i + 3] + m[2] * rec[i + 4] + m[4], m[1] * rec[i + 3] + m[3] * rec[i + 4] + m[5])
+            i = i + 5
+        } elif k == 4.0 and i + 6 < n {
+            pa_cubic(out, m[0] * rec[i + 1] + m[2] * rec[i + 2] + m[4], m[1] * rec[i + 1] + m[3] * rec[i + 2] + m[5], m[0] * rec[i + 3] + m[2] * rec[i + 4] + m[4], m[1] * rec[i + 3] + m[3] * rec[i + 4] + m[5], m[0] * rec[i + 5] + m[2] * rec[i + 6] + m[4], m[1] * rec[i + 5] + m[3] * rec[i + 6] + m[5])
+            i = i + 7
+        } else { break }
+    }
+    if open { pa_close(out) }
+}
+// the outlines of the glyphs of owner `own` (-1: all)
+fn sv_glyphs(fs: Fonts, glyphs: [f64], own: i64, out: [f64]) {
+    let mut i = 0
+    while i + 6 < len(glyphs) {
+        if (own < 0 or glyphs[i + 6] as i64 == own) and glyphs[i + 5] > 0.0 {
+            let font = glyphs[i] as i64
+            let k = glyphs[i + 5] / (fs.list[font].upem as f64)
+            let c = cos(glyphs[i + 4])
+            let s = sin(glyphs[i + 4])
+            // font units go up, the canvas goes down
+            let m: [f64] = [c * k, s * k, s * k, 0.0 - c * k, glyphs[i + 2], glyphs[i + 3]]
+            sv_glyph(font_outline(fs.list[font], glyphs[i + 1] as i64), m, out)
+        }
+        i = i + 7
+    }
+}
+
+fn sv_textreach(h: [i64], y: [i64], x: [La], fs: Fonts, ctx: [i64], e: i64, m: [f64], box: [f64], vp: [f64]) {
+    if ctx[SX_TEXTS] > 2000 { return }
+    ctx[SX_TEXTS] = ctx[SX_TEXTS] + 1
+    let glyphs: [f64] = []
+    sv_layout(h, y, x, fs, e, vp, glyphs)
+    let out: [f64] = []
+    sv_glyphs(fs, glyphs, -1, out)
+    sv_extend(box, out, m)
+}
+
+fn sv_text(h: [i64], w: World, y: [i64], x: [La], fs: Fonts, ctx: [i64], g: [Gfx], px: [i64], e: i64, m: [f64], rec: [i64], vp: [f64]) {
+    if ctx[SX_TEXTS] > 2000 { return }
+    ctx[SX_TEXTS] = ctx[SX_TEXTS] + 1
+    let glyphs: [f64] = []
+    let owns = sv_layout(h, y, x, fs, e, vp, glyphs)
+    if len(glyphs) == 0 { return }
+    if ctx[SX_CLIP] != 0 {
+        let all: [f64] = []
+        sv_glyphs(fs, glyphs, -1, all)
+        pa_fill(g, px, all, m, pa_solid(4294967295), false)
+        return
+    }
+    let box = sv_nobox()
+    let mut boxed = false
+    let mut own = 0
+    while own < len(owns) and own < 500 {
+        let el = owns[own]
+        let path: [f64] = []
+        sv_glyphs(fs, glyphs, own, path)
+        if len(path) > 0 {
+            let s = h[el + DN_STYLE] >> 3
+            // the records from the text element down to this one
+            let chain: [i64] = []
+            let mut u = el
+            while u != 0 and u != e and len(chain) < 32 { push(chain, u)  u = dm_parent(h, u) }
+            let mut r = rec
+            let mut k = len(chain) - 1
+            while k >= 0 { r = sv_rec(h, y, chain[k], r, ctx)  k = k - 1 }
+            if r[SR_VIS] == V_visible or r[SR_VIS] == 0 {
+                let sp = r[SR_STROKE]
+                let fp = r[SR_FILL]
+                // gradients take the box of the whole text
+                if not boxed and ((sp != 0 and y[sp] != 1) or (fp != 0 and y[fp] != 1)) {
+                    let all: [f64] = []
+                    sv_glyphs(fs, glyphs, -1, all)
+                    sv_extend(box, all, pa_identity())
+                    boxed = true
+                }
+                let mut order = r[SR_ORDER]
+                if order == 0 { order = 1 | (2 << 2) | (3 << 4) }
+                let mut i = 0
+                while i < 3 {
+                    let what = (order >> (i * 2)) & 3
+                    if what == 1 {
+                        let p = sv_paint(h, w, y, x, fs, ctx, el, r, SR_FILL, box, m, vp)
+                        if len(p) > 0 { pa_fill(g, px, path, m, p[0], false) }
+                    } elif what == 2 and r[SR_STROKE] != 0 {
+                        let p = sv_paint(h, w, y, x, fs, ctx, el, r, SR_STROKE, box, m, vp)
+                        if len(p) > 0 { pa_stroke(g, px, path, m, sv_pen(y, h, el, r, vp, 1.0), p[0]) }
+                    }
+                    i = i + 1
+                }
+                sv_decorate(h, w, y, x, fs, ctx, g, px, el, r, m, vp, glyphs, own, box, s)
+            }
+        }
+        own = own + 1
+    }
+}
+// underline, overline, line-through
+fn sv_decorate(h: [i64], w: World, y: [i64], x: [La], fs: Fonts, ctx: [i64], g: [Gfx], px: [i64], el: i64, rec: [i64], m: [f64], vp: [f64], glyphs: [f64], own: i64, box: [f64], s: i64) {
+    let lines = y[s + SP_text_decoration_line]
+    if (lines & 7) == 0 { return }
+    let path: [f64] = []
+    let mut i = 0
+    while i + 6 < len(glyphs) {
+        if glyphs[i + 6] as i64 == own and glyphs[i + 4] == 0.0 and glyphs[i + 5] > 0.0 {
+            let font = glyphs[i] as i64
+            let size = glyphs[i + 5]
+            let adv = font_advance(fs.list[font], glyphs[i + 1] as i64) * size
+            let t = max(1.0, size / 16.0)
+            if (lines & 1) != 0 { pa_rect(path, glyphs[i + 2], glyphs[i + 3] + size * 0.1, adv, t) }
+            if (lines & 2) != 0 { pa_rect(path, glyphs[i + 2], glyphs[i + 3] - size * fs.list[font].asc, adv, t) }
+            if (lines & 4) != 0 { pa_rect(path, glyphs[i + 2], glyphs[i + 3] - size * 0.3, adv, t) }
+        }
+        i = i + 7
+    }
+    let p = sv_paint(h, w, y, x, fs, ctx, el, rec, SR_FILL, box, m, vp)
+    if len(p) > 0 { pa_fill(g, px, path, m, p[0], false) }
+}
