@@ -1,0 +1,1519 @@
+// The script language: Array. Every method has a short way for plain lists at the top
+// and follows the standard step by step below it. Sorting is in jsort.kry.
+use js
+use jsk
+use jval
+use jprop
+use jrun
+use jgen
+use jbase
+use jworld
+use jtab
+
+let AR_MOST = 9007199254740991
+let AR_TEXT = 268435456      // longest text the engine makes
+let AR_DENSE = 4000000       // longest result that gets its room at once
+let AR_DEEP = 1200           // lists inside lists
+
+// --- what kind of list -------------------------------------------------------
+
+// A list whose elements may be written straight into its block.
+fn ar_plain(h: [i64], o: i64) -> bool {
+    // class C_ARRAY and none of F_FIXED F_ODD F_PROTO F_SPARSE F_LENFIXED F_HIDDEN
+    return (h[(o >> 3) + 1] & (2040 | ((256 | 2048 | 4096 | 8192 | 16384 | 32768) * 8))) == C_ARRAY * 8
+}
+// Plain, with the usual prototype and no list positions on any prototype: a gap is nothing.
+fn ar_clean(h: [i64], o: i64) -> bool {
+    return ar_plain(h, o) and h[H_ODDINDEX] == 0 and h[(h[(o >> 3) + 2] >> 3) + S_PROTO] == h[P_ArrayPrototype]
+}
+// Clean, n long, and all n places are in the block.
+fn ar_dense(h: [i64], o: i64, n: i64) -> bool {
+    return ar_clean(h, o) and (h[(o >> 3) + 5] >> 3) == n and n <= je_room(h, o >> 3)
+}
+
+fn ar_this(h: [i64], at: i64, name: str) -> i64 {
+    let v = h[at - 5]
+    if j_isobj(v) { return v }
+    if v == UNDEF or v == NULL { jr_type(h, "Array.prototype." + name + " called on null or undefined") }
+    return jb_obj(h, v)
+}
+fn ar_len(h: [i64], w: World, o: i64) -> i64 { return jp_lengthof(h, w, o) }
+fn ar_desc(h: [i64], v: i64) -> str {
+    if v == UNDEF { return "undefined" }
+    if v == NULL { return "object null" }
+    if v == TRUE or v == FALSE { return "boolean " + jr_show(h, v) }
+    if j_isnum(v) { return "number " + jr_show(h, v) }
+    if j_isstr(v) { return "string " + jr_show(h, v) }
+    if j_issym(v) { return "symbol" }
+    if j_isbig(v) { return "bigint" }
+    return "object"
+}
+fn ar_fn(h: [i64], f: i64) { if not jr_callable(h, f) { jr_type(h, ar_desc(h, f) + " is not a function") } }
+// Long loops that run no script must let the outside stop them.
+fn ar_tick(h: [i64], w: World) {
+    h[H_TICKS] = h[H_TICKS] - 1
+    if h[H_TICKS] <= 0 { jr_pause(h, w) }
+}
+fn ar_toomuch(h: [i64], n: i64) { if n > AR_MOST { jr_type(h, "Invalid array length: the total surpasses 2**53-1") } }
+
+// --- calling -----------------------------------------------------------------
+// One place above everything held, used again for every call. Its first four words
+// stay below h[H_SP], so what is put there is safe.
+
+fn ar_area(h: [i64]) -> i64 {
+    let at = h[H_SP] + 8
+    if at + 128 >= h[H_STACKEND] { throw "stack" }
+    let mut i = at - 8
+    while i < at + 6 { h[i] = 0  i = i + 1 }
+    h[H_SP] = at + 4
+    return at
+}
+fn ar_call(h: [i64], w: World, f: i64, this: i64, at: i64, n: i64) -> i64 {
+    h[at - 6] = f
+    h[at - 5] = this
+    h[H_SP] = at + n
+    let r = jr_invoke(h, w, at, n, UNDEF)
+    h[H_SP] = at + 4
+    return r
+}
+
+// --- one element -------------------------------------------------------------
+
+// The element at i, or 0 when there is none (HasProperty, then Get).
+fn ar_probe(h: [i64], w: World, o: i64, i: i64) -> i64 {
+    let p = o >> 3
+    if (h[p + 1] & 16384) == 0 {
+        let e = h[p + 4] >> 3
+        if e != 0 and i + 1 < (h[e] >> 8) { let v = h[e + 1 + i]  if v != 0 { return v } }
+    }
+    let sp = h[H_SP]
+    let k = jk_of(h, i)
+    j_hold(h, k)
+    let mut v = 0
+    if jp_has(h, w, o, k) { v = jp_get(h, w, o, k, o) }
+    h[H_SP] = sp
+    return v
+}
+fn ar_get(h: [i64], w: World, o: i64, i: i64) -> i64 {
+    if i < 2147483647 { return jp_geti(h, w, o, i) }
+    let sp = h[H_SP]
+    let k = jk_of(h, i)
+    j_hold(h, k)
+    let v = jp_get(h, w, o, k, o)
+    h[H_SP] = sp
+    return v
+}
+// Set(o, i, v), refusal is an error.
+fn ar_set(h: [i64], w: World, o: i64, i: i64, v: i64) {
+    if ar_plain(h, o) {
+        let e = h[(o >> 3) + 4] >> 3
+        if e != 0 and i + 1 < (h[e] >> 8) and h[e + 1 + i] != 0 { h[e + 1 + i] = v  return }
+    }
+    let sp = h[H_SP]
+    j_hold(h, v)
+    let k = jk_of(h, i)
+    j_hold(h, k)
+    jp_setv(h, w, o, k, v)
+    h[H_SP] = sp
+}
+// CreateDataPropertyOrThrow
+fn ar_put(h: [i64], w: World, a: i64, i: i64, v: i64) {
+    if ar_plain(h, a) {
+        let o = a >> 3
+        let e = h[o + 4] >> 3
+        let n = h[o + 5] >> 3
+        if e != 0 and i + 1 < (h[e] >> 8) {
+            h[e + 1 + i] = v
+            if i >= n { h[o + 5] = (i + 1) * 8 }
+            return
+        }
+        if i == n and je_grow(h, o, i + 1) {
+            h[(h[o + 4] >> 3) + 1 + i] = v
+            h[o + 5] = (i + 1) * 8
+            return
+        }
+    }
+    let sp = h[H_SP]
+    j_hold(h, v)
+    let k = jk_of(h, i)
+    j_hold(h, k)
+    jp_putorfail(h, w, a, k, v)
+    h[H_SP] = sp
+}
+fn ar_del(h: [i64], w: World, o: i64, i: i64) {
+    let sp = h[H_SP]
+    let k = jk_of(h, i)
+    j_hold(h, k)
+    if not jp_delete(h, w, o >> 3, k) { jr_type(h, "Cannot delete property '" + jr_showkey(h, k) + "' of " + jr_show(h, o)) }
+    h[H_SP] = sp
+}
+// From one place to another: a gap stays a gap.
+fn ar_move(h: [i64], w: World, o: i64, from: i64, to: i64) {
+    let v = ar_probe(h, w, o, from)
+    if v == 0 { ar_del(h, w, o, to) } else { ar_set(h, w, o, to, v) }
+}
+fn ar_setlen(h: [i64], w: World, o: i64, n: i64) {
+    if ar_plain(h, o) and n == (h[(o >> 3) + 5] >> 3) { return }
+    jp_setv(h, w, o, h[K_length], j_numi(n))
+}
+
+// --- making lists ------------------------------------------------------------
+
+// ArrayCreate(n): all gaps.
+fn ar_new(h: [i64], n: i64) -> i64 {
+    if n > 4294967295 { jr_range(h, "Invalid array length") }
+    let o = ja_new(h, if n <= AR_DENSE { n } else { 0 })
+    h[o + 5] = n * 8
+    return o * 8 + 1
+}
+// Would ArraySpeciesCreate give an ordinary list without running anything?
+fn ar_ordinary(h: [i64], o: i64) -> bool {
+    if not ar_plain(h, o) { return false }
+    if h[(o >> 3) + 2] != h[H_ARRSHAPE] { return false }
+    let p = h[P_ArrayPrototype] >> 3
+    let q = sh_find(h, h[p + 2] >> 3, h[K_constructor])
+    if q < 0 or (q & A_ACC) != 0 { return false }
+    if jo_slot(h, p, q >> 4) != h[P_Array] { return false }
+    let c = h[P_Array] >> 3
+    let s = sh_find(h, h[c + 2] >> 3, h[Y_species])
+    return s >= 0 and jo_slot(h, c, s >> 4) == h[P_ArraySpeciesPair]
+}
+// ArraySpeciesCreate(o, n). The caller holds the result.
+fn ar_species(h: [i64], w: World, o: i64, n: i64) -> i64 {
+    if not jr_isarray(h, o) { return ar_new(h, n) }
+    let mut c = jp_get(h, w, o, h[K_constructor], o)
+    if j_isobj(c) {
+        j_hold(h, c)
+        c = jp_get(h, w, c, h[Y_species], c)
+        if c == NULL { c = UNDEF }
+    }
+    if c == UNDEF or c == h[P_Array] { return ar_new(h, n) }
+    if not jr_isctor(h, c) { jr_type(h, "object.constructor[Symbol.species] is not a constructor") }
+    j_hold(h, c)
+    return jc_new1(h, w, c, j_numi(n))
+}
+
+// --- moving the front ----------------------------------------------------------
+// A block of elements can give up its first words and take them back: blocks do not
+// move, only the head does. The words in front are a raw block whose size is in its
+// first and in its last word; bit 5 of the elements head says that it is there, and
+// the cleaner keeps it (jgc.kry).
+
+fn ar_spare(h: [i64], e: i64) -> i64 { if (h[e] & 32) != 0 { return h[e - 1] >> 8 }  return 0 }
+// Drops the first k places of object p, which has more than k in its block.
+fn ar_trim(h: [i64], p: i64, k: i64) {
+    let e = h[p + 4] >> 3
+    let size = h[e] >> 8
+    let spare = ar_spare(h, e)
+    let front = e - spare
+    let ne = e + k
+    h[ne] = (size - k) * 256 + T_VALS + 32
+    h[front] = (spare + k) * 256 + T_RAW
+    h[ne - 1] = (spare + k) * 256 + T_RAW
+    h[p + 4] = j_ref(ne)
+}
+// Moves the n elements of p up by k. All n are in the block. The k first places are
+// then to be written by the caller.
+fn ar_front(h: [i64], p: i64, n: i64, k: i64) {
+    let e = h[p + 4] >> 3
+    let size = if e == 0 { 1 } else { h[e] >> 8 }
+    let spare = if e == 0 { 0 } else { ar_spare(h, e) }
+    if spare >= k {
+        let ne = e - k
+        let rest = spare - k
+        if rest > 0 {
+            h[e - spare] = rest * 256 + T_RAW
+            h[ne - 1] = rest * 256 + T_RAW
+        }
+        h[ne] = (size + k) * 256 + T_VALS + (if rest > 0 { 32 } else { 0 })
+        h[p + 4] = j_ref(ne)
+    } elif n >= 64 {
+        let gap = n / 2 + k + 8
+        let body = n + k + n / 4 + 8
+        let m = j_alloc(h, gap + body + 1, T_VALS)
+        h[m] = gap * 256 + T_RAW
+        h[m + gap - 1] = gap * 256 + T_RAW
+        let ne = m + gap
+        h[ne] = (body + 1) * 256 + T_VALS + 32
+        let mut i = 0
+        while i < n { h[ne + 1 + k + i] = h[e + 1 + i]  i = i + 1 }
+        h[p + 4] = j_ref(ne)
+    } else {
+        je_grow(h, p, n + k)
+        let d = h[p + 4] >> 3
+        let mut i = n - 1
+        while i >= 0 { h[d + 1 + k + i] = h[d + 1 + i]  i = i - 1 }
+    }
+}
+
+// --- Array.of, Array.from ----------------------------------------------------
+
+//js Array.of/0
+fn n_ar_of(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let c = h[at - 5]
+    let mut a = 0
+    if jr_isctor(h, c) and c != h[P_Array] { a = jc_new1(h, w, c, j_int(n)) } else { a = ar_new(h, n) }
+    j_hold(h, a)
+    let mut i = 0
+    while i < n { ar_put(h, w, a, i, h[at + i])  i = i + 1 }
+    ar_setlen(h, w, a, n)
+    return a
+}
+
+//js Array.from/1
+fn n_ar_from(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let c = h[at - 5]
+    let items = h[at]
+    let f = h[at + 1]
+    let t = h[at + 2]
+    if f != UNDEF { ar_fn(h, f) }
+    if items == UNDEF or items == NULL { return jr_type(h, jr_show(h, items) + " is not iterable") }
+    let own = c == h[P_Array] or not jr_isctor(h, c)
+    if own and f == UNDEF and ji_plain(h, items) {
+        let len = h[(items >> 3) + 5] >> 3
+        if ar_dense(h, items, len) {
+            let a = ar_new(h, len)
+            if len > 0 and len <= AR_DENSE {
+                let s = h[(items >> 3) + 4] >> 3
+                let d = h[(a >> 3) + 4] >> 3
+                let mut i = 0
+                while i < len { let v = h[s + 1 + i]  h[d + 1 + i] = if v == 0 { UNDEF } else { v }  i = i + 1 }
+                return a
+            }
+        }
+    }
+    let m = jp_method(h, w, items, h[Y_iterator])
+    if m != UNDEF {
+        j_hold(h, m)
+        let slot = h[H_SP]
+        j_hold(h, UNDEF)
+        let a = if own { ar_new(h, 0) } else { jc_new(h, w, c, 0, c) }
+        h[slot] = a
+        let p = h[H_SP]
+        j_hold(h, UNDEF)
+        j_hold(h, UNDEF)
+        j_hold(h, TRUE)
+        j_hold(h, items)
+        if m == h[P_ArrayValues] and ji_plain(h, items) { ji_open(h, w, p, items, false) } else { ji_from(h, w, p, items, m) }
+        let call = ar_area(h)
+        let mut k = 0
+        while true {
+            let v = ji_next(h, w, p)
+            if h[H_DONE] == 8 { break }
+            h[call] = v
+            try {
+                if f != UNDEF {
+                    h[call + 1] = j_numi(k)
+                    let r = ar_call(h, w, f, t, call, 2)
+                    h[call] = r
+                }
+                ar_put(h, w, a, k, h[call])
+            } catch e {
+                if e == "js" { h[H_SP] = call + 4  ji_quiet(h, w, p) }
+                throw e
+            }
+            h[H_SP] = call + 4
+            k = k + 1
+            ar_tick(h, w)
+        }
+        ar_setlen(h, w, a, k)
+        return a
+    }
+    let o = jb_obj(h, items)
+    let len = ar_len(h, w, o)
+    let slot = h[H_SP]
+    j_hold(h, UNDEF)
+    let a = if own { ar_new(h, len) } else { jc_new1(h, w, c, j_numi(len)) }
+    h[slot] = a
+    let call = ar_area(h)
+    let mut k = 0
+    while k < len {
+        h[call] = ar_get(h, w, o, k)
+        if f != UNDEF {
+            h[call + 1] = j_numi(k)
+            let r = ar_call(h, w, f, t, call, 2)
+            h[call] = r
+        }
+        ar_put(h, w, a, k, h[call])
+        k = k + 1
+        ar_tick(h, w)
+    }
+    ar_setlen(h, w, a, len)
+    return a
+}
+
+// --- Array.fromAsync ---------------------------------------------------------
+// A list block keeps where we are; two functions made for it go on when a promise settles.
+
+let FA_PROMISE = 0
+let FA_A = 1
+let FA_KIND = 2       // 0 array-like, 1 sync iterator, 2 async iterator
+let FA_IT = 3         // the iterator, or the object
+let FA_NEXT = 4
+let FA_MAP = 5
+let FA_THIS = 6
+let FA_K = 7
+let FA_LEN = 8
+let FA_YES = 9
+let FA_NO = 10
+let FA_PHASE = 11     // what is awaited: 1 result of next, 2 value, 3 mapped value, 4 return()
+let FA_ERR = 12
+let FA_SIZE = 13
+
+fn ar_fa(h: [i64], s: i64, i: i64) -> i64 { return h[s + 2 + i] }
+fn ar_fawait(h: [i64], w: World, s: i64, v: i64, phase: i64) {
+    let p = jq_from(h, w, v)
+    h[s + 2 + FA_PHASE] = phase * 8
+    jq_wait(h, p, 0, 0, ar_fa(h, s, FA_YES), ar_fa(h, s, FA_NO))
+}
+fn ar_fasettle(h: [i64], w: World, s: i64, good: bool, v: i64) {
+    let p = ar_fa(h, s, FA_PROMISE) >> 3
+    if good { jq_resolve(h, w, p, v) } else { jq_reject(h, w, p, v) }
+}
+// The next round.
+fn ar_fastep(h: [i64], w: World, s: i64) {
+    let k = ar_fa(h, s, FA_K) >> 3
+    let a = ar_fa(h, s, FA_A)
+    let kind = ar_fa(h, s, FA_KIND) >> 3
+    if kind == 0 {
+        if k >= (ar_fa(h, s, FA_LEN) >> 3) {
+            ar_setlen(h, w, a, k)
+            ar_fasettle(h, w, s, true, a)
+            return
+        }
+        let v = ar_get(h, w, ar_fa(h, s, FA_IT), k)
+        j_hold(h, v)
+        ar_fawait(h, w, s, v, 2)
+        return
+    }
+    let next = ar_fa(h, s, FA_NEXT)
+    if not jr_callable(h, next) { jr_type(h, jr_show(h, next) + " is not a function") }
+    let r = jc_call0(h, w, next, ar_fa(h, s, FA_IT))
+    j_hold(h, r)
+    if kind == 2 { ar_fawait(h, w, s, r, 1)  return }
+    if not j_isobj(r) { jr_type(h, "Iterator result " + jr_show(h, r) + " is not an object") }
+    if jr_bool(h, jp_get(h, w, r, h[K_done], r)) {
+        ar_setlen(h, w, a, k)
+        ar_fasettle(h, w, s, true, a)
+        return
+    }
+    let v = jp_get(h, w, r, h[K_value], r)
+    j_hold(h, v)
+    // a promise that cannot be looked at closes the iterator too
+    h[s + 2 + FA_PHASE] = 16
+    ar_fawait(h, w, s, v, 2)
+}
+// v arrived.
+fn ar_fagot(h: [i64], w: World, s: i64, v: i64) {
+    let phase = ar_fa(h, s, FA_PHASE) >> 3
+    let k = ar_fa(h, s, FA_K) >> 3
+    if phase == 4 { ar_fasettle(h, w, s, false, ar_fa(h, s, FA_ERR))  return }
+    let mut x = v
+    if phase == 1 {
+        h[s + 2 + FA_PHASE] = 0
+        if not j_isobj(v) { jr_type(h, "Iterator result " + jr_show(h, v) + " is not an object") }
+        if jr_bool(h, jp_get(h, w, v, h[K_done], v)) {
+            ar_setlen(h, w, ar_fa(h, s, FA_A), k)
+            ar_fasettle(h, w, s, true, ar_fa(h, s, FA_A))
+            return
+        }
+        x = jp_get(h, w, v, h[K_value], v)
+        j_hold(h, x)
+    }
+    let f = ar_fa(h, s, FA_MAP)
+    // from here on an error closes the iterator
+    h[s + 2 + FA_PHASE] = 24
+    if phase != 3 and f != UNDEF {
+        let r = jc_call2(h, w, f, ar_fa(h, s, FA_THIS), x, j_numi(k))
+        j_hold(h, r)
+        ar_fawait(h, w, s, r, 3)
+        return
+    }
+    ar_put(h, w, ar_fa(h, s, FA_A), k, x)
+    h[s + 2 + FA_K] = (k + 1) * 8
+    h[s + 2 + FA_PHASE] = 0
+    ar_fastep(h, w, s)
+}
+// Something was thrown: close the iterator where the standard does, then refuse.
+fn ar_fafail(h: [i64], w: World, s: i64, x: i64) {
+    let phase = ar_fa(h, s, FA_PHASE) >> 3
+    let kind = ar_fa(h, s, FA_KIND) >> 3
+    h[s + 2 + FA_PHASE] = 0
+    h[s + 2 + FA_ERR] = x
+    if (kind == 1 and (phase == 2 or phase == 3)) or (kind == 2 and phase == 3) {
+        let sp = h[H_SP]
+        try {
+            let it = ar_fa(h, s, FA_IT)
+            let m = jp_method(h, w, it, h[K_return])
+            if m != UNDEF {
+                let r = jc_call0(h, w, m, it)
+                j_hold(h, r)
+                if kind == 2 { ar_fawait(h, w, s, r, 4)  return }
+            }
+        } catch e {
+            if e != "js" { throw e }
+            h[H_SP] = sp
+            h[H_EXC] = 0
+        }
+    }
+    ar_fasettle(h, w, s, false, x)
+}
+fn ar_farun(h: [i64], w: World, s: i64, good: bool, v: i64) {
+    let sp = h[H_SP]
+    let mut again = false
+    let mut x = v
+    try {
+        if good { ar_fagot(h, w, s, v) } else { again = true }
+    } catch e {
+        if e != "js" { throw e }
+        h[H_SP] = sp
+        x = h[H_EXC]
+        h[H_EXC] = 0
+        j_hold(h, x)
+        again = true
+    }
+    if again {
+        if (ar_fa(h, s, FA_PHASE) >> 3) == 4 { ar_fasettle(h, w, s, false, ar_fa(h, s, FA_ERR)) } else { ar_fafail(h, w, s, x) }
+    }
+    h[H_SP] = sp
+}
+//js hidden ar_fayes/1
+fn n_ar_fayes(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    ar_farun(h, w, h[(h[at - 6] >> 3) + NX_A] >> 3, true, h[at])
+    return UNDEF
+}
+//js hidden ar_fano/1
+fn n_ar_fano(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    ar_farun(h, w, h[(h[at - 6] >> 3) + NX_A] >> 3, false, h[at])
+    return UNDEF
+}
+fn ar_fabegin(h: [i64], w: World, s: i64, c: i64, items: i64, f: i64) {
+    if f != UNDEF { ar_fn(h, f) }
+    if items == UNDEF or items == NULL { jr_type(h, jr_show(h, items) + " is not iterable") }
+    let mut kind = 2
+    let mut m = jp_method(h, w, items, h[Y_asyncIterator])
+    if m == UNDEF { kind = 1  m = jp_method(h, w, items, h[Y_iterator]) }
+    if m != UNDEF {
+        j_hold(h, m)
+        h[s + 2 + FA_KIND] = kind * 8
+        h[s + 2 + FA_A] = if jr_isctor(h, c) { jc_new(h, w, c, 0, c) } else { ar_new(h, 0) }
+        let it = jc_call0(h, w, m, items)
+        if not j_isobj(it) { jr_type(h, "Result of the Symbol.iterator method is not an object") }
+        h[s + 2 + FA_IT] = it
+        h[s + 2 + FA_NEXT] = jp_get(h, w, it, h[K_next], it)
+    } else {
+        let o = jb_obj(h, items)
+        h[s + 2 + FA_IT] = o
+        let len = ar_len(h, w, o)
+        h[s + 2 + FA_LEN] = len * 8
+        h[s + 2 + FA_A] = if jr_isctor(h, c) { jc_new1(h, w, c, j_numi(len)) } else { ar_new(h, len) }
+    }
+    ar_fastep(h, w, s)
+}
+//js Array.fromAsync/1
+fn n_ar_fromAsync(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let s = jl_new(h, FA_SIZE)
+    h[s + 1] = FA_SIZE * 8
+    let mut i = 0
+    while i < FA_SIZE { h[s + 2 + i] = if i == FA_KIND or i == FA_K or i == FA_LEN or i == FA_PHASE { 0 } else { UNDEF }  i = i + 1 }
+    j_hold(h, j_ref(s))
+    let p = jq_new(h) * 8 + 1
+    h[s + 2 + FA_PROMISE] = p
+    h[s + 2 + FA_MAP] = h[at + 1]
+    h[s + 2 + FA_THIS] = h[at + 2]
+    let y = jr_native(h, NATIVE_ar_fayes, h[H_BASE], 1, false)
+    h[y + NX_A] = j_ref(s)
+    h[s + 2 + FA_YES] = y * 8 + 1
+    let no = jr_native(h, NATIVE_ar_fano, h[H_BASE], 1, false)
+    h[no + NX_A] = j_ref(s)
+    h[s + 2 + FA_NO] = no * 8 + 1
+    let sp = h[H_SP]
+    try { ar_fabegin(h, w, s, h[at - 5], h[at], h[at + 1]) } catch e {
+        if e != "js" { throw e }
+        h[H_SP] = sp
+        let x = h[H_EXC]
+        h[H_EXC] = 0
+        j_hold(h, x)
+        ar_fafail(h, w, s, x)
+    }
+    return p
+}
+
+// --- join, toString ------------------------------------------------------------
+
+fn ar_digits(n: i64) -> i64 {
+    let mut x = if n < 0 { 0 - n } else { n }
+    let mut d = if n < 0 { 2 } else { 1 }
+    while x >= 10 { x = x / 10  d = d + 1 }
+    return d
+}
+fn ar_putnum(h: [i64], to: i64, at: i64, n: i64, d: i64) {
+    let mut x = if n < 0 { js_put(h, to, at, 45)  0 - n } else { n }
+    let mut i = at + d - 1
+    while true {
+        js_put(h, to, i, 48 + x % 10)
+        x = x / 10
+        i = i - 1
+        if x == 0 { break }
+    }
+}
+// Length of the joined text of n elements from block e on, or -1 when one of them needs more.
+fn ar_joinsize(h: [i64], e: i64, n: i64) -> i64 {
+    let mut total = 0
+    let mut i = 0
+    while i < n {
+        let v = h[e + 1 + i]
+        i = i + 1
+        if (v & -562949953421305) == 2 { total = total + (h[(v >> 3) + 1] >> 8) }
+        elif (v >> 49) == -1 { total = total + ar_digits((v << 32) >> 32) }
+        elif v != UNDEF and v != NULL and v != 0 { return -1 }
+        if total > AR_TEXT { return total }
+    }
+    return total
+}
+// A plain list of texts, whole numbers and nothings, without running anything. 0 when it cannot.
+fn ar_joinflat(h: [i64], o: i64, len: i64, sep: i64) -> i64 {
+    if len == 0 { return h[H_BASE] }
+    if not ar_dense(h, o, len) { return 0 }
+    let e = h[(o >> 3) + 4] >> 3
+    let body = ar_joinsize(h, e, len)
+    if body < 0 { return 0 }
+    let s = js_len(h, sep)
+    let total = body + (len - 1) * s
+    if total > AR_TEXT { jr_range(h, "Invalid string length") }
+    if total == 0 { return h[H_BASE] }
+    let sf = js_flat(h, sep)
+    let c = if s == 1 { js_get(h, sf, 0) } else { 0 }
+    let r = js_blank(h, total)
+    let mut pos = 0
+    let mut i = 0
+    while i < len {
+        if i != 0 {
+            if s == 1 { js_put(h, r, pos, c) } elif s != 0 { js_copy(h, sf, 0, r, pos, s) }
+            pos = pos + s
+        }
+        let v = h[e + 1 + i]
+        i = i + 1
+        if (v & -562949953421305) == 2 {
+            let f = js_flat(h, v)
+            let n = h[f + 1] >> 8
+            js_copy(h, f, 0, r, pos, n)
+            pos = pos + n
+        } elif (v >> 49) == -1 {
+            let x = (v << 32) >> 32
+            let d = ar_digits(x)
+            ar_putnum(h, r, pos, x, d)
+            pos = pos + d
+        }
+    }
+    return r * 8 + 2
+}
+// Is o being joined already? Otherwise it is noted as such.
+fn ar_enter(h: [i64], o: i64) -> bool {
+    let l = h[P_ArrayJoining] >> 3
+    let n = jl_len(h, l)
+    let mut i = 0
+    while i < n { if h[l + 2 + i] == o { return false }  i = i + 1 }
+    if n >= AR_DEEP { throw "stack" }
+    h[P_ArrayJoining] = j_ref(jl_push(h, l, o))
+    return true
+}
+fn ar_leave(h: [i64]) {
+    let l = h[P_ArrayJoining] >> 3
+    h[l + 1] = h[l + 1] - 8
+    h[l + 2 + (h[l + 1] >> 3)] = 0
+}
+// The general way; locale: each element by its toLocaleString, which gets argn arguments from argp on.
+fn ar_joinany(h: [i64], w: World, o: i64, len: i64, sep: i64, locale: bool, argp: i64, argn: i64) -> i64 {
+    let s = js_len(h, sep)
+    if len > 1 and s > 0 { if len - 1 > AR_TEXT / s { jr_range(h, "Invalid string length") } }
+    // the texts that are not empty, each after its position
+    let keep = h[H_SP]
+    j_hold(h, j_ref(jl_new(h, 16)))
+    let mut total = if len > 1 { (len - 1) * s } else { 0 }
+    let mut k = 0
+    while k < len {
+        let sp = h[H_SP]
+        let mut v = ar_get(h, w, o, k)
+        if v != UNDEF and v != NULL {
+            j_hold(h, v)
+            if locale {
+                let m = jp_getv(h, w, v, h[K_toLocaleString])
+                ar_fn(h, m)
+                j_hold(h, m)
+                v = jc_apply(h, w, m, v, argp, argn, UNDEF)
+                j_hold(h, v)
+            }
+            let t = jr_str(h, w, v)
+            let n = js_len(h, t)
+            if n > 0 {
+                total = total + n
+                if total > AR_TEXT { jr_range(h, "Invalid string length") }
+                let l = jl_push(h, h[keep] >> 3, j_numi(k))
+                h[keep] = j_ref(jl_push(h, l, t))
+            }
+        }
+        h[H_SP] = sp
+        k = k + 1
+        ar_tick(h, w)
+    }
+    if total == 0 { return h[H_BASE] }
+    let l = h[keep] >> 3
+    let m = jl_len(h, l)
+    let sf = js_flat(h, sep)
+    let r = js_blank(h, total)
+    let mut pos = 0
+    let mut done = 0      // separators written
+    let mut i = 0
+    while i <= m {
+        let upto = if i < m { j_toint_big(h[l + 2 + i]) } else { len - 1 }
+        if s > 0 { while done < upto { js_copy(h, sf, 0, r, pos, s)  pos = pos + s  done = done + 1 } }
+        if i < m {
+            let f = js_flat(h, h[l + 3 + i])
+            let n = h[f + 1] >> 8
+            js_copy(h, f, 0, r, pos, n)
+            pos = pos + n
+        }
+        i = i + 2
+        if i > m and i - 2 < m { if s > 0 { while done < len - 1 { js_copy(h, sf, 0, r, pos, s)  pos = pos + s  done = done + 1 } } }
+    }
+    return r * 8 + 2
+}
+fn j_toint_big(v: i64) -> i64 { if j_isint(v) { return j_toint(v) }  return j_f64(v) as i64 }
+fn ar_joinguard(h: [i64], w: World, o: i64, len: i64, sep: i64, locale: bool, argp: i64, argn: i64) -> i64 {
+    if not ar_enter(h, o) { return h[H_BASE] }
+    let mut r = 0
+    try { r = ar_joinany(h, w, o, len, sep, locale, argp, argn) } catch e {
+        ar_leave(h)
+        throw e
+    }
+    ar_leave(h)
+    return r
+}
+//js Array.prototype.join/1
+fn n_ar_join(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let o = ar_this(h, at, "join")
+    let len = ar_len(h, w, o)
+    let mut sep = 0
+    if h[at] == UNDEF { sep = js_letter(h, 44) } else { sep = jr_str(h, w, h[at]) }
+    j_hold(h, sep)
+    let r = ar_joinflat(h, o, len, sep)
+    if r != 0 { return r }
+    return ar_joinguard(h, w, o, len, sep, false, at, 0)
+}
+//js Array.prototype.toLocaleString/0
+fn n_ar_toLocaleString(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let o = ar_this(h, at, "toLocaleString")
+    let len = ar_len(h, w, o)
+    let sep = js_letter(h, 44)
+    return ar_joinguard(h, w, o, len, sep, true, at, min(n, 2))
+}
+//js Array.prototype.toString/0 as ArrayToString
+fn n_ar_toString(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let o = ar_this(h, at, "toString")
+    let f = jp_get(h, w, o, h[K_join], o)
+    if jr_callable(h, f) { return jc_call0(h, w, f, o) }
+    return jc_call0(h, w, h[P_ObjectToString], o)
+}
+
+// --- push, pop, shift, unshift -----------------------------------------------
+
+//js Array.prototype.push/1
+fn n_ar_push(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let v = h[at - 5]
+    if j_isobj(v) and ar_plain(h, v) and h[H_ODDINDEX] == 0 {
+        let o = v >> 3
+        let len = h[o + 5] >> 3
+        if len + n < 4294967295 and je_grow(h, o, len + n) {
+            let e = h[o + 4] >> 3
+            let mut i = 0
+            while i < n { h[e + 1 + len + i] = h[at + i]  i = i + 1 }
+            h[o + 5] = (len + n) * 8
+            return j_numi(len + n)
+        }
+    }
+    let o = ar_this(h, at, "push")
+    let len = ar_len(h, w, o)
+    if len + n > AR_MOST { return jr_type(h, "Pushing {n} elements on an array-like of length {len} is disallowed, as the total surpasses 2**53-1") }
+    let mut i = 0
+    while i < n { ar_set(h, w, o, len + i, h[at + i])  i = i + 1 }
+    jp_setv(h, w, o, h[K_length], j_numi(len + n))
+    return j_numi(len + n)
+}
+//js Array.prototype.pop/0
+fn n_ar_pop(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let v = h[at - 5]
+    if j_isobj(v) and ar_plain(h, v) {
+        let o = v >> 3
+        let len = h[o + 5] >> 3
+        if len == 0 { return UNDEF }
+        let e = h[o + 4] >> 3
+        if e != 0 and len < (h[e] >> 8) {
+            let x = h[e + len]
+            if x != 0 {
+                h[e + len] = 0
+                h[o + 5] = (len - 1) * 8
+                return x
+            }
+        }
+    }
+    let o = ar_this(h, at, "pop")
+    let len = ar_len(h, w, o)
+    if len == 0 { jp_setv(h, w, o, h[K_length], JZERO)  return UNDEF }
+    let x = ar_get(h, w, o, len - 1)
+    j_hold(h, x)
+    ar_del(h, w, o, len - 1)
+    jp_setv(h, w, o, h[K_length], j_numi(len - 1))
+    return x
+}
+//js Array.prototype.shift/0
+fn n_ar_shift(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let v = h[at - 5]
+    if j_isobj(v) {
+        let o = v >> 3
+        let len = h[o + 5] >> 3
+        if len > 0 and ar_dense(h, v, len) {
+            let e = h[o + 4] >> 3
+            let x = h[e + 1]
+            if len == 1 { h[o + 4] = 0 }
+            elif len > 48 { ar_trim(h, o, 1) }
+            else {
+                let mut i = 1
+                while i < len { h[e + i] = h[e + i + 1]  i = i + 1 }
+                h[e + len] = 0
+            }
+            h[o + 5] = (len - 1) * 8
+            return if x == 0 { UNDEF } else { x }
+        }
+    }
+    let o = ar_this(h, at, "shift")
+    let len = ar_len(h, w, o)
+    if len == 0 { jp_setv(h, w, o, h[K_length], JZERO)  return UNDEF }
+    let x = ar_get(h, w, o, 0)
+    j_hold(h, x)
+    let mut k = 1
+    while k < len { ar_move(h, w, o, k, k - 1)  k = k + 1  ar_tick(h, w) }
+    ar_del(h, w, o, len - 1)
+    jp_setv(h, w, o, h[K_length], j_numi(len - 1))
+    return x
+}
+//js Array.prototype.unshift/1
+fn n_ar_unshift(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let v = h[at - 5]
+    if n > 0 and j_isobj(v) {
+        let o = v >> 3
+        let len = h[o + 5] >> 3
+        if ar_dense(h, v, len) and len + n <= 60000000 {
+            ar_front(h, o, len, n)
+            let e = h[o + 4] >> 3
+            let mut i = 0
+            while i < n { h[e + 1 + i] = h[at + i]  i = i + 1 }
+            h[o + 5] = (len + n) * 8
+            return j_numi(len + n)
+        }
+    }
+    let o = ar_this(h, at, "unshift")
+    let len = ar_len(h, w, o)
+    if n > 0 {
+        if len + n > AR_MOST { return jr_type(h, "Unshifting {n} elements on an array-like of length {len} is disallowed, as the total surpasses 2**53-1") }
+        let mut k = len
+        while k > 0 { ar_move(h, w, o, k - 1, k + n - 1)  k = k - 1  ar_tick(h, w) }
+        let mut i = 0
+        while i < n { ar_set(h, w, o, i, h[at + i])  i = i + 1 }
+    }
+    jp_setv(h, w, o, h[K_length], j_numi(len + n))
+    return j_numi(len + n)
+}
+
+// --- splice, slice, concat ---------------------------------------------------
+
+// count places of block words from `from` to `to`, which may overlap.
+fn ar_shunt(h: [i64], from: i64, to: i64, count: i64) {
+    if to < from {
+        let mut i = 0
+        while i < count { h[to + i] = h[from + i]  i = i + 1 }
+    } elif to > from {
+        let mut i = count - 1
+        while i >= 0 { h[to + i] = h[from + i]  i = i - 1 }
+    }
+}
+// splice on a dense list: n arguments of which the items start at at + 2.
+fn ar_cutin(h: [i64], p: i64, len: i64, start: i64, del: i64, at: i64, items: i64) {
+    let now = len - del + items
+    if items < del {
+        let gone = del - items
+        if now == 0 { h[p + 4] = 0 }
+        elif start == 0 and len > 48 { ar_trim(h, p, gone) }
+        else {
+            let e = h[p + 4] >> 3
+            ar_shunt(h, e + 1 + start + del, e + 1 + start + items, len - start - del)
+            let mut i = now
+            while i < len { h[e + 1 + i] = 0  i = i + 1 }
+        }
+    } elif items > del {
+        let more = items - del
+        if start == 0 { ar_front(h, p, len, more) } else {
+            je_grow(h, p, now)
+            let e = h[p + 4] >> 3
+            ar_shunt(h, e + 1 + start + del, e + 1 + start + items, len - start - del)
+        }
+    }
+    if items > 0 {
+        let e = h[p + 4] >> 3
+        let mut i = 0
+        while i < items { h[e + 1 + start + i] = h[at + 2 + i]  i = i + 1 }
+    }
+    h[p + 5] = now * 8
+}
+// A new list with the words a .. z of a dense one, gaps and all.
+fn ar_copyof(h: [i64], o: i64, a: i64, z: i64) -> i64 {
+    let count = z - a
+    let r = ja_new(h, count)
+    if count > 0 {
+        let s = (h[(o >> 3) + 4] >> 3) + 1 + a
+        let d = (h[r + 4] >> 3) + 1
+        let mut i = 0
+        while i < count { h[d + i] = h[s + i]  i = i + 1 }
+    }
+    h[r + 5] = count * 8
+    return r * 8 + 1
+}
+//js Array.prototype.splice/2
+fn n_ar_splice(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let o = ar_this(h, at, "splice")
+    let len = ar_len(h, w, o)
+    let start = jr_within(h, w, h[at], len, 0)
+    let mut items = 0
+    let mut del = 0
+    if n == 1 { del = len - start }
+    elif n > 1 {
+        items = n - 2
+        del = max(0, min(jr_whole(h, w, h[at + 1]), len - start))
+    }
+    ar_toomuch(h, len + items - del)
+    if ar_dense(h, o, len) and ar_ordinary(h, o) and len - del + items <= 60000000 {
+        let a = ar_copyof(h, o, start, start + del)
+        ar_cutin(h, o >> 3, len, start, del, at, items)
+        return a
+    }
+    let a = ar_species(h, w, o, del)
+    j_hold(h, a)
+    let mut k = 0
+    while k < del {
+        let v = ar_probe(h, w, o, start + k)
+        if v != 0 { ar_put(h, w, a, k, v) }
+        k = k + 1
+        ar_tick(h, w)
+    }
+    jp_setv(h, w, a, h[K_length], j_numi(del))
+    if items < del {
+        k = start
+        while k < len - del { ar_move(h, w, o, k + del, k + items)  k = k + 1  ar_tick(h, w) }
+        k = len
+        while k > len - del + items { ar_del(h, w, o, k - 1)  k = k - 1  ar_tick(h, w) }
+    } elif items > del {
+        k = len - del
+        while k > start { ar_move(h, w, o, k + del - 1, k + items - 1)  k = k - 1  ar_tick(h, w) }
+    }
+    k = 0
+    while k < items { ar_set(h, w, o, start + k, h[at + 2 + k])  k = k + 1 }
+    jp_setv(h, w, o, h[K_length], j_numi(len - del + items))
+    return a
+}
+//js Array.prototype.slice/2
+fn n_ar_slice(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let o = ar_this(h, at, "slice")
+    let len = ar_len(h, w, o)
+    let mut k = jr_within(h, w, h[at], len, 0)
+    let fin = jr_within(h, w, h[at + 1], len, len)
+    let count = max(0, fin - k)
+    if ar_dense(h, o, len) and ar_ordinary(h, o) { return ar_copyof(h, o, k, k + count) }
+    let a = ar_species(h, w, o, count)
+    j_hold(h, a)
+    let mut m = 0
+    while k < fin {
+        let v = ar_probe(h, w, o, k)
+        if v != 0 { ar_put(h, w, a, m, v) }
+        k = k + 1
+        m = m + 1
+        ar_tick(h, w)
+    }
+    jp_setv(h, w, a, h[K_length], j_numi(m))
+    return a
+}
+fn ar_spreads(h: [i64], w: World, v: i64) -> bool {
+    if not j_isobj(v) { return false }
+    let s = jp_get(h, w, v, h[Y_isConcatSpreadable], v)
+    if s != UNDEF { return jr_bool(h, s) }
+    return jr_isarray(h, v)
+}
+//js Array.prototype.concat/1
+fn n_ar_concat(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let o = ar_this(h, at, "concat")
+    let a = ar_species(h, w, o, 0)
+    j_hold(h, a)
+    let mut m = 0
+    let mut i = -1
+    while i < n {
+        let v = if i < 0 { o } else { h[at + i] }
+        i = i + 1
+        let sp = h[H_SP]
+        if ar_spreads(h, w, v) {
+            let len = ar_len(h, w, v)
+            ar_toomuch(h, m + len)
+            // both plain: the words go over at once
+            if ar_dense(h, v, len) and ar_plain(h, a) and (h[(a >> 3) + 5] >> 3) == m and m + len <= 60000000 {
+                if len > 0 {
+                    je_grow(h, a >> 3, m + len)
+                    let s = (h[(v >> 3) + 4] >> 3) + 1
+                    let d = (h[(a >> 3) + 4] >> 3) + 1 + m
+                    let mut k = 0
+                    while k < len { h[d + k] = h[s + k]  k = k + 1 }
+                    h[(a >> 3) + 5] = (m + len) * 8
+                }
+                m = m + len
+            } else {
+                let mut k = 0
+                while k < len {
+                    let x = ar_probe(h, w, v, k)
+                    if x != 0 { ar_put(h, w, a, m, x) }
+                    k = k + 1
+                    m = m + 1
+                    ar_tick(h, w)
+                }
+            }
+        } else {
+            ar_toomuch(h, m + 1)
+            ar_put(h, w, a, m, v)
+            m = m + 1
+        }
+        h[H_SP] = sp
+    }
+    jp_setv(h, w, a, h[K_length], j_numi(m))
+    return a
+}
+
+// --- the ones with a function ------------------------------------------------
+
+//js Array.prototype.forEach/1
+fn n_ar_forEach(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let o = ar_this(h, at, "forEach")
+    let len = ar_len(h, w, o)
+    let f = h[at]
+    ar_fn(h, f)
+    let t = h[at + 1]
+    let c = ar_area(h)
+    let p = o >> 3
+    let mut k = 0
+    while k < len {
+        let mut v = 0
+        if (h[p + 1] & 16384) == 0 { let e = h[p + 4] >> 3  if e != 0 and k + 1 < (h[e] >> 8) { v = h[e + 1 + k] } }
+        if v == 0 { v = ar_probe(h, w, o, k)  if v == 0 { ar_tick(h, w) } }
+        if v != 0 {
+            h[c] = v
+            h[c + 1] = j_numi(k)
+            h[c + 2] = o
+            ar_call(h, w, f, t, c, 3)
+        }
+        k = k + 1
+    }
+    return UNDEF
+}
+//js Array.prototype.map/1
+fn n_ar_map(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let o = ar_this(h, at, "map")
+    let len = ar_len(h, w, o)
+    let f = h[at]
+    ar_fn(h, f)
+    let t = h[at + 1]
+    let a = if ar_ordinary(h, o) { ar_new(h, len) } else { ar_species(h, w, o, len) }
+    j_hold(h, a)
+    let c = ar_area(h)
+    let p = o >> 3
+    let q = a >> 3
+    let mut k = 0
+    while k < len {
+        let mut v = 0
+        if (h[p + 1] & 16384) == 0 { let e = h[p + 4] >> 3  if e != 0 and k + 1 < (h[e] >> 8) { v = h[e + 1 + k] } }
+        if v == 0 { v = ar_probe(h, w, o, k)  if v == 0 { ar_tick(h, w) } }
+        if v != 0 {
+            h[c] = v
+            h[c + 1] = j_numi(k)
+            h[c + 2] = o
+            let r = ar_call(h, w, f, t, c, 3)
+            let d = h[q + 4] >> 3
+            if d != 0 and k + 1 < (h[d] >> 8) and ar_plain(h, a) and k < (h[q + 5] >> 3) { h[d + 1 + k] = r } else { ar_put(h, w, a, k, r) }
+        }
+        k = k + 1
+    }
+    return a
+}
+//js Array.prototype.filter/1
+fn n_ar_filter(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let o = ar_this(h, at, "filter")
+    let len = ar_len(h, w, o)
+    let f = h[at]
+    ar_fn(h, f)
+    let t = h[at + 1]
+    let a = if ar_ordinary(h, o) { ar_new(h, 0) } else { ar_species(h, w, o, 0) }
+    j_hold(h, a)
+    let c = ar_area(h)
+    let p = o >> 3
+    let mut k = 0
+    let mut m = 0
+    while k < len {
+        let mut v = 0
+        if (h[p + 1] & 16384) == 0 { let e = h[p + 4] >> 3  if e != 0 and k + 1 < (h[e] >> 8) { v = h[e + 1 + k] } }
+        if v == 0 { v = ar_probe(h, w, o, k)  if v == 0 { ar_tick(h, w) } }
+        if v != 0 {
+            h[c] = v
+            h[c + 1] = j_numi(k)
+            h[c + 2] = o
+            h[c + 3] = v      // the function may write its parameter
+            if jr_bool(h, ar_call(h, w, f, t, c, 3)) {
+                ar_put(h, w, a, m, h[c + 3])
+                m = m + 1
+            }
+        }
+        k = k + 1
+    }
+    return a
+}
+//js Array.prototype.every/1 #0
+//js Array.prototype.some/1 #1
+fn n_ar_every(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let some = h[(h[at - 6] >> 3) + NX_A] != 0
+    let o = ar_this(h, at, if some { "some" } else { "every" })
+    let len = ar_len(h, w, o)
+    let f = h[at]
+    ar_fn(h, f)
+    let t = h[at + 1]
+    let c = ar_area(h)
+    let p = o >> 3
+    let mut k = 0
+    while k < len {
+        let mut v = 0
+        if (h[p + 1] & 16384) == 0 { let e = h[p + 4] >> 3  if e != 0 and k + 1 < (h[e] >> 8) { v = h[e + 1 + k] } }
+        if v == 0 { v = ar_probe(h, w, o, k)  if v == 0 { ar_tick(h, w) } }
+        if v != 0 {
+            h[c] = v
+            h[c + 1] = j_numi(k)
+            h[c + 2] = o
+            if jr_bool(h, ar_call(h, w, f, t, c, 3)) == some { return j_bool(some) }
+        }
+        k = k + 1
+    }
+    return j_bool(not some)
+}
+//js Array.prototype.find/1 #0
+//js Array.prototype.findIndex/1 #1
+//js Array.prototype.findLast/1 #2
+//js Array.prototype.findLastIndex/1 #3
+fn n_ar_find(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let kind = h[(h[at - 6] >> 3) + NX_A] >> 3
+    let o = ar_this(h, at, if kind == 0 { "find" } elif kind == 1 { "findIndex" } elif kind == 2 { "findLast" } else { "findLastIndex" })
+    let len = ar_len(h, w, o)
+    let f = h[at]
+    ar_fn(h, f)
+    let t = h[at + 1]
+    let c = ar_area(h)
+    let p = o >> 3
+    let back = kind >= 2
+    let index = (kind & 1) != 0
+    let step = if back { -1 } else { 1 }
+    let mut k = if back { len - 1 } else { 0 }
+    while k >= 0 and k < len {
+        let mut v = 0
+        if (h[p + 1] & 16384) == 0 { let e = h[p + 4] >> 3  if e != 0 and k + 1 < (h[e] >> 8) { v = h[e + 1 + k] } }
+        if v == 0 { v = ar_get(h, w, o, k)  ar_tick(h, w) }
+        h[c] = v
+        h[c + 1] = j_numi(k)
+        h[c + 2] = o
+        h[c + 3] = v
+        if jr_bool(h, ar_call(h, w, f, t, c, 3)) { return if index { j_numi(k) } else { h[c + 3] } }
+        k = k + step
+    }
+    return if index { j_int(-1) } else { UNDEF }
+}
+//js Array.prototype.reduce/1 #0
+//js Array.prototype.reduceRight/1 #1
+fn n_ar_reduce(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let back = h[(h[at - 6] >> 3) + NX_A] != 0
+    let o = ar_this(h, at, if back { "reduceRight" } else { "reduce" })
+    let len = ar_len(h, w, o)
+    let f = h[at]
+    ar_fn(h, f)
+    let step = if back { -1 } else { 1 }
+    let mut k = if back { len - 1 } else { 0 }
+    let slot = h[H_SP]
+    j_hold(h, h[at + 1])
+    if n < 2 {
+        let mut x = 0
+        while x == 0 {
+            if k < 0 or k >= len { return jr_type(h, "Reduce of empty array with no initial value") }
+            x = ar_probe(h, w, o, k)
+            k = k + step
+            ar_tick(h, w)
+        }
+        h[slot] = x
+    }
+    let c = ar_area(h)
+    let p = o >> 3
+    while k >= 0 and k < len {
+        let mut v = 0
+        if (h[p + 1] & 16384) == 0 { let e = h[p + 4] >> 3  if e != 0 and k + 1 < (h[e] >> 8) { v = h[e + 1 + k] } }
+        if v == 0 { v = ar_probe(h, w, o, k)  if v == 0 { ar_tick(h, w) } }
+        if v != 0 {
+            h[c] = h[slot]
+            h[c + 1] = v
+            h[c + 2] = j_numi(k)
+            h[c + 3] = o
+            let r = ar_call(h, w, f, UNDEF, c, 4)
+            h[slot] = r
+        }
+        k = k + step
+    }
+    return h[slot]
+}
+
+// --- flat --------------------------------------------------------------------
+
+// Flattens source into a from position m on and gives the position after.
+fn ar_flatten(h: [i64], w: World, a: i64, source: i64, len: i64, start: i64, depth: i64, f: i64, t: i64, level: i64) -> i64 {
+    if level > AR_DEEP { throw "stack" }
+    let mut m = start
+    let mut k = 0
+    while k < len {
+        let sp = h[H_SP]
+        let mut v = ar_probe(h, w, source, k)
+        if v != 0 {
+            j_hold(h, v)
+            if f != 0 {
+                v = jc_call3(h, w, f, t, v, j_numi(k), source)
+                j_hold(h, v)
+            }
+            if depth > 0 and jr_isarray(h, v) {
+                let n = ar_len(h, w, v)
+                m = ar_flatten(h, w, a, v, n, m, depth - 1, 0, UNDEF, level + 1)
+            } else {
+                ar_toomuch(h, m + 1)
+                ar_put(h, w, a, m, v)
+                m = m + 1
+            }
+        }
+        h[H_SP] = sp
+        k = k + 1
+        ar_tick(h, w)
+    }
+    return m
+}
+//js Array.prototype.flat/0
+fn n_ar_flat(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let o = ar_this(h, at, "flat")
+    let len = ar_len(h, w, o)
+    let mut depth = 1
+    if h[at] != UNDEF { depth = max(0, jr_whole(h, w, h[at])) }
+    let a = ar_species(h, w, o, 0)
+    j_hold(h, a)
+    ar_flatten(h, w, a, o, len, 0, depth, 0, UNDEF, 0)
+    return a
+}
+//js Array.prototype.flatMap/1
+fn n_ar_flatMap(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let o = ar_this(h, at, "flatMap")
+    let len = ar_len(h, w, o)
+    if not jr_callable(h, h[at]) { return jr_type(h, "flatMap mapper function is not callable") }
+    let a = ar_species(h, w, o, 0)
+    j_hold(h, a)
+    ar_flatten(h, w, a, o, len, 0, 1, h[at], h[at + 1], 0)
+    return a
+}
+
+// --- searching ---------------------------------------------------------------
+
+// First place from i to z (step) that is x, is a gap, or else z.
+fn ar_same_word(h: [i64], base: i64, i: i64, z: i64, x: i64, step: i64) -> i64 {
+    let mut k = i
+    while k != z {
+        let v = h[base + k]
+        if v == x or v == 0 { return k }
+        k = k + step
+    }
+    return z
+}
+// The same for numbers: two ways of writing may mean the same number.
+fn ar_same_num(h: [i64], base: i64, i: i64, z: i64, x: i64, step: i64) -> i64 {
+    let f = j_f64(x)
+    let whole = (x >> 49) == -1
+    let mut k = i
+    while k != z {
+        let v = h[base + k]
+        if v == x or v == 0 { return k }
+        if (v >> 49) != 0 { if not whole or (v >> 49) != -1 { if j_f64(v) == f { return k } } }
+        k = k + step
+    }
+    return z
+}
+// Where x is in o, looking from k towards end (not included), or -1.
+// zero: as includes does it (NaN is found, a gap is undefined).
+fn ar_search(h: [i64], w: World, o: i64, x: i64, k0: i64, end: i64, step: i64, zero: bool) -> i64 {
+    let mut k = k0
+    // by the word itself unless a number, a text or a big one
+    let num = (x >> 49) != 0 and x != JNAN
+    let word = not num and not j_isstr(x) and not j_isbig(x)
+    let p = o >> 3
+    while k != end {
+        if (h[p + 1] & 16384) == 0 {
+            let e = h[p + 4] >> 3
+            if e != 0 {
+                let room = (h[e] >> 8) - 1
+                if k < room {
+                    let z = if step > 0 { min(end, room) } else { end }
+                    if num { k = ar_same_num(h, e + 1, k, z, x, step) }
+                    elif word { k = ar_same_word(h, e + 1, k, z, x, step) }
+                    if k == end { return -1 }
+                }
+            }
+        }
+        let v = if zero { ar_get(h, w, o, k) } else { ar_probe(h, w, o, k) }
+        if v != 0 {
+            if v == x { if zero or x != JNAN { return k } }
+            elif word {}
+            elif zero { if jr_same(h, v, x, true) { return k } }
+            elif jr_seq(h, v, x) { return k }
+        }
+        k = k + step
+        ar_tick(h, w)
+    }
+    return -1
+}
+//js Array.prototype.indexOf/1
+fn n_ar_indexOf(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let o = ar_this(h, at, "indexOf")
+    let len = ar_len(h, w, o)
+    if len == 0 { return j_int(-1) }
+    let k = jr_within(h, w, h[at + 1], len, 0)
+    if k >= len { return j_int(-1) }
+    return j_numi(ar_search(h, w, o, h[at], k, len, 1, false))
+}
+//js Array.prototype.includes/1
+fn n_ar_includes(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let o = ar_this(h, at, "includes")
+    let len = ar_len(h, w, o)
+    if len == 0 { return FALSE }
+    let k = jr_within(h, w, h[at + 1], len, 0)
+    if k >= len { return FALSE }
+    return j_bool(ar_search(h, w, o, h[at], k, len, 1, true) >= 0)
+}
+//js Array.prototype.lastIndexOf/1
+fn n_ar_lastIndexOf(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let o = ar_this(h, at, "lastIndexOf")
+    let len = ar_len(h, w, o)
+    if len == 0 { return j_int(-1) }
+    let mut k = len - 1
+    if n > 1 {
+        let from = jr_whole(h, w, h[at + 1])
+        k = if from >= 0 { min(from, len - 1) } else { len + from }
+    }
+    if k < 0 { return j_int(-1) }
+    return j_numi(ar_search(h, w, o, h[at], k, -1, -1, false))
+}
+//js Array.prototype.at/1
+fn n_ar_at(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let o = ar_this(h, at, "at")
+    let len = ar_len(h, w, o)
+    let mut k = jr_whole(h, w, h[at])
+    if k < 0 { k = k + len }
+    if k < 0 or k >= len { return UNDEF }
+    return ar_get(h, w, o, k)
+}
+
+// --- in place ----------------------------------------------------------------
+
+//js Array.prototype.reverse/0
+fn n_ar_reverse(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let o = ar_this(h, at, "reverse")
+    let len = ar_len(h, w, o)
+    if ar_dense(h, o, len) {
+        if len > 1 {
+            let e = (h[(o >> 3) + 4] >> 3) + 1
+            let mut i = 0
+            let mut j = len - 1
+            while i < j { let t = h[e + i]  h[e + i] = h[e + j]  h[e + j] = t  i = i + 1  j = j - 1 }
+        }
+        return o
+    }
+    let mut lower = 0
+    let slot = h[H_SP]
+    j_hold(h, UNDEF)
+    while lower < len / 2 {
+        let upper = len - lower - 1
+        let a = ar_probe(h, w, o, lower)
+        h[slot] = if a == 0 { UNDEF } else { a }
+        let b = ar_probe(h, w, o, upper)
+        let sp = h[H_SP]
+        if b != 0 { ar_set(h, w, o, lower, b) } elif a != 0 { ar_del(h, w, o, lower) }
+        if a != 0 { ar_set(h, w, o, upper, h[slot]) } elif b != 0 { ar_del(h, w, o, upper) }
+        h[H_SP] = sp
+        lower = lower + 1
+        ar_tick(h, w)
+    }
+    return o
+}
+//js Array.prototype.fill/1
+fn n_ar_fill(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let o = ar_this(h, at, "fill")
+    let len = ar_len(h, w, o)
+    let mut k = jr_within(h, w, h[at + 1], len, 0)
+    let fin = jr_within(h, w, h[at + 2], len, len)
+    let v = h[at]
+    if ar_dense(h, o, len) and k < fin {
+        let e = (h[(o >> 3) + 4] >> 3) + 1
+        while k < fin { h[e + k] = v  k = k + 1 }
+        return o
+    }
+    // new Array(n).fill(v): room for all of it is made at once
+    if ar_clean(h, o) and k < fin and fin == len and len <= AR_DENSE and (h[(o >> 3) + 5] >> 3) == len {
+        if je_grow(h, o >> 3, len) {
+            let e = (h[(o >> 3) + 4] >> 3) + 1
+            while k < fin { h[e + k] = v  k = k + 1 }
+            return o
+        }
+    }
+    while k < fin { ar_set(h, w, o, k, v)  k = k + 1  ar_tick(h, w) }
+    return o
+}
+//js Array.prototype.copyWithin/2
+fn n_ar_copyWithin(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let o = ar_this(h, at, "copyWithin")
+    let len = ar_len(h, w, o)
+    let mut to = jr_within(h, w, h[at], len, 0)
+    let mut from = jr_within(h, w, h[at + 1], len, 0)
+    let fin = jr_within(h, w, h[at + 2], len, len)
+    let mut count = min(fin - from, len - to)
+    if count <= 0 { return o }
+    if ar_dense(h, o, len) {
+        let e = (h[(o >> 3) + 4] >> 3) + 1
+        ar_shunt(h, e + from, e + to, count)
+        return o
+    }
+    let mut dir = 1
+    if from < to and to < from + count {
+        dir = -1
+        from = from + count - 1
+        to = to + count - 1
+    }
+    while count > 0 {
+        ar_move(h, w, o, from, to)
+        from = from + dir
+        to = to + dir
+        count = count - 1
+        ar_tick(h, w)
+    }
+    return o
+}
+
+// --- new lists from old ------------------------------------------------------
+
+// Result of the copying methods: n long, to be filled from the start.
+fn ar_fresh(h: [i64], n: i64) -> i64 {
+    if n > AR_DENSE * 12 { jr_range(h, "Invalid array length") }
+    return ar_new(h, n)
+}
+// Get of every place a .. z, written from position m on.
+fn ar_fetch(h: [i64], w: World, a: i64, m: i64, o: i64, from: i64, to: i64) {
+    let mut k = from
+    let mut d = m
+    let n = to - from
+    let len = ar_len(h, w, o)
+    if ar_dense(h, o, len) and to <= (h[(o >> 3) + 5] >> 3) and n > 0 and ar_plain(h, a) and m + n <= je_room(h, a >> 3) {
+        let s = (h[(o >> 3) + 4] >> 3) + 1 + from
+        let t = (h[(a >> 3) + 4] >> 3) + 1 + m
+        let mut i = 0
+        while i < n { let v = h[s + i]  h[t + i] = if v == 0 { UNDEF } else { v }  i = i + 1 }
+        return
+    }
+    while k < to {
+        ar_put(h, w, a, d, ar_get(h, w, o, k))
+        k = k + 1
+        d = d + 1
+        ar_tick(h, w)
+    }
+}
+//js Array.prototype.toReversed/0
+fn n_ar_toReversed(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let o = ar_this(h, at, "toReversed")
+    let len = ar_len(h, w, o)
+    let a = ar_fresh(h, len)
+    j_hold(h, a)
+    let mut k = 0
+    while k < len {
+        ar_put(h, w, a, k, ar_get(h, w, o, len - 1 - k))
+        k = k + 1
+        ar_tick(h, w)
+    }
+    return a
+}
+//js Array.prototype.toSpliced/2
+fn n_ar_toSpliced(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let o = ar_this(h, at, "toSpliced")
+    let len = ar_len(h, w, o)
+    let start = jr_within(h, w, h[at], len, 0)
+    let mut items = 0
+    let mut del = 0
+    if n == 1 { del = len - start }
+    elif n > 1 {
+        items = n - 2
+        del = max(0, min(jr_whole(h, w, h[at + 1]), len - start))
+    }
+    let now = len - del + items
+    ar_toomuch(h, now)
+    let a = ar_fresh(h, now)
+    j_hold(h, a)
+    ar_fetch(h, w, a, 0, o, 0, start)
+    let mut i = 0
+    while i < items { ar_put(h, w, a, start + i, h[at + 2 + i])  i = i + 1 }
+    ar_fetch(h, w, a, start + items, o, start + del, len)
+    return a
+}
+//js Array.prototype.with/2
+fn n_ar_with(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let o = ar_this(h, at, "with")
+    let len = ar_len(h, w, o)
+    let rel = jr_whole(h, w, h[at])
+    let k = if rel >= 0 { rel } else { len + rel }
+    if k < 0 or k >= len { return jr_range(h, "Invalid index : " + jr_show(h, j_numi(rel))) }
+    let a = ar_fresh(h, len)
+    j_hold(h, a)
+    ar_fetch(h, w, a, 0, o, 0, k)
+    ar_put(h, w, a, k, h[at + 1])
+    ar_fetch(h, w, a, k + 1, o, k + 1, len)
+    return a
+}
+
+//js setup
+fn ar_setup(h: [i64], w: World) {
+    h[P_ArrayJoining] = j_ref(jl_new(h, 8))
+    let c = h[P_Array] >> 3
+    let s = sh_find(h, h[c + 2] >> 3, h[Y_species])
+    h[P_ArraySpeciesPair] = jo_slot(h, c, s >> 4)
+    let u = jo_new(h, NULL)
+    let t = TRUE
+    jo_add(h, u, h[K_at], t, A_ALL)
+    jo_add(h, u, h[K_copyWithin], t, A_ALL)
+    jo_add(h, u, h[K_entries], t, A_ALL)
+    jo_add(h, u, h[K_fill], t, A_ALL)
+    jo_add(h, u, h[K_find], t, A_ALL)
+    jo_add(h, u, h[K_findIndex], t, A_ALL)
+    jo_add(h, u, h[K_findLast], t, A_ALL)
+    jo_add(h, u, h[K_findLastIndex], t, A_ALL)
+    jo_add(h, u, h[K_flat], t, A_ALL)
+    jo_add(h, u, h[K_flatMap], t, A_ALL)
+    jo_add(h, u, h[K_includes], t, A_ALL)
+    jo_add(h, u, h[K_keys], t, A_ALL)
+    jo_add(h, u, h[K_toReversed], t, A_ALL)
+    jo_add(h, u, h[K_toSorted], t, A_ALL)
+    jo_add(h, u, h[K_toSpliced], t, A_ALL)
+    jo_add(h, u, h[K_values], t, A_ALL)
+    jo_add(h, h[P_ArrayPrototype] >> 3, h[Y_unscopables], u * 8 + 1, A_C)
+}

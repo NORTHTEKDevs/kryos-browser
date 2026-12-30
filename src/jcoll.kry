@@ -1,0 +1,800 @@
+// The script language: Map, Set, WeakMap, WeakSet, WeakRef, FinalizationRegistry.
+// The four collections share one table. Fields of the object: MX_ITEMS, MX_HASH,
+// MX_USED, MX_COUNT (jgc.kry knows them).
+//   items: [head, key, value, next * 8 per entry.., newer block, entries it took * 8]
+//          in insertion order; a removed entry has key 0. VALS, for the weak kinds RAW.
+//   hash:  [head RAW, first entry + 1 of every chain..]; as many as there are entries
+// A table that is rebuilt or cleared points at the newer one, and the next word of
+// each old entry says where its position went: running iterators follow that.
+use js
+use jsk
+use jval
+use jprop
+use jrun
+use jbase
+use jnum
+use jworld
+use jgc
+
+let C_KITER = 31        // iterator of a Map or Set: own fields kind, map, block, position
+let JCL_MOST = 16777216
+
+// --- keys ---------------------------------------------------------------------
+
+// Numbers in one form only, -0 as 0.
+fn jcl_key(k: i64) -> i64 {
+    let top = k >> 49
+    if top == 0 or top == -1 { return k }
+    let f = j_f64(k)
+    if f == 0.0 { return JZERO }
+    return j_num(f)
+}
+fn jcl_hash(h: [i64], k: i64) -> i64 {
+    if (k >> 49) == 0 {
+        let t = k & 7
+        // the lowest bit of a text's hash is always set
+        if t == 2 { return js_hash(h, js_flat(h, k)) >> 1 }
+        if t == 4 { return jcl_bighash(h, k >> 3) }
+    }
+    return wrapping_mul(k, -7046029254386353131) >> 32
+}
+fn jcl_bighash(h: [i64], a: i64) -> i64 {
+    let n = h[a] >> 8
+    let mut x = 0
+    let mut i = 1
+    while i < n { x = wrapping_mul(x ^ h[a + i], -7046029254386353131)  i = i + 1 }
+    return x >> 32
+}
+// Two texts or two bigints with the same content.
+fn jcl_alike(h: [i64], a: i64, b: i64) -> bool {
+    if (b & 7) == 2 { return js_same(h, a, b) }
+    let p = a >> 3
+    let q = b >> 3
+    let n = h[q + 1] >> 1
+    if h[p + 1] != h[q + 1] { return false }
+    let mut i = 0
+    while i < n { if h[p + 2 + i] != h[q + 2 + i] { return false }  i = i + 1 }
+    return true
+}
+
+// --- the table ----------------------------------------------------------------
+
+// Where the entry of a (normalized) key is, or 0.
+fn jcl_find(h: [i64], o: i64, k: i64, x: i64) -> i64 {
+    let b = h[o + MX_HASH] >> 3
+    if b == 0 { return 0 }
+    let t = h[o + MX_ITEMS] >> 3
+    let mut e = h[b + 1 + (x & ((h[b] >> 8) - 2))]
+    let odd = (k >> 49) == 0 and ((k & 7) == 2 or (k & 7) == 4)
+    while e != 0 {
+        let p = t + e * 3 - 2
+        let q = h[p]
+        if q == k { return p }
+        if odd and (q >> 49) == 0 and (q & 7) == (k & 7) { if jcl_alike(h, q, k) { return p } }
+        e = h[p + 2] >> 3
+    }
+    return 0
+}
+fn jcl_lookup(h: [i64], o: i64, key: i64) -> i64 {
+    let k = jcl_key(key)
+    return jcl_find(h, o, k, jcl_hash(h, k))
+}
+// Entries a block of items has room for.
+fn jcl_room(h: [i64], t: i64) -> i64 { if t == 0 { return 0 }  return (h[t] >> 8) / 3 - 1 }
+
+fn jcl_weak(h: [i64], o: i64) -> bool {
+    let c = (h[o + 1] >> 3) & 255
+    return c == C_WEAKMAP or c == C_WEAKSET
+}
+// New blocks with room for cap entries; what lives is moved over.
+fn jcl_rebuild(h: [i64], o: i64, cap: i64) {
+    let feeble = jcl_weak(h, o)
+    let old = h[o + MX_ITEMS] >> 3
+    let t = j_alloc(h, cap * 3 + 3, if feeble { T_RAW } else { T_VALS })
+    // one more word than chains: the number of chains must be a power of two
+    let b = j_alloc(h, cap + 1, T_RAW)
+    let mut live = 0
+    if old != 0 {
+        let was = jcl_room(h, old)
+        let mut i = 0
+        while i < was {
+            let p = old + 1 + i * 3
+            i = i + 1
+            let k = h[p]
+            let v = h[p + 1]
+            if not feeble { h[p] = 0  h[p + 1] = 0  h[p + 2] = live * 8 }
+            if k == 0 { continue }
+            let q = t + 1 + live * 3
+            h[q] = k
+            h[q + 1] = v
+            let c = b + 1 + (jcl_hash(h, k) & (cap - 1))
+            h[q + 2] = h[c] * 8
+            live = live + 1
+            h[c] = live
+        }
+        if not feeble { h[old + was * 3 + 1] = j_ref(t)  h[old + was * 3 + 2] = live * 8 }
+    }
+    h[o + MX_ITEMS] = j_ref(t)
+    h[o + MX_HASH] = j_ref(b)
+    h[o + MX_USED] = live * 8
+}
+fn jcl_grow(h: [i64], o: i64) {
+    let cap = jcl_room(h, h[o + MX_ITEMS] >> 3)
+    let count = h[o + MX_COUNT] >> 3
+    let want = if cap == 0 { 4 } elif count * 2 <= cap { cap } else { cap * 2 }
+    if want > JCL_MOST {
+        let c = (h[o + 1] >> 3) & 255
+        jr_range(h, (if c == C_SET or c == C_WEAKSET { "Set" } else { "Map" }) + " maximum size exceeded")
+    }
+    jcl_rebuild(h, o, want)
+}
+// Adds a (normalized) key that is not there.
+fn jcl_add(h: [i64], o: i64, k: i64, x: i64, v: i64) {
+    let mut used = h[o + MX_USED] >> 3
+    let mut t = h[o + MX_ITEMS] >> 3
+    if used >= jcl_room(h, t) {
+        jcl_grow(h, o)
+        used = h[o + MX_USED] >> 3
+        t = h[o + MX_ITEMS] >> 3
+    }
+    let p = t + 1 + used * 3
+    h[p] = k
+    h[p + 1] = v
+    let b = h[o + MX_HASH] >> 3
+    let c = b + 1 + (x & ((h[b] >> 8) - 2))
+    h[p + 2] = h[c] * 8
+    h[c] = used + 1
+    h[o + MX_USED] = (used + 1) * 8
+    h[o + MX_COUNT] = h[o + MX_COUNT] + 8
+}
+fn jcl_put(h: [i64], o: i64, key: i64, v: i64) {
+    let k = jcl_key(key)
+    let x = jcl_hash(h, k)
+    let p = jcl_find(h, o, k, x)
+    if p != 0 { h[p + 1] = v  return }
+    jcl_add(h, o, k, x, v)
+}
+// A member of a set.
+fn jcl_insert(h: [i64], o: i64, key: i64) {
+    let k = jcl_key(key)
+    let x = jcl_hash(h, k)
+    if jcl_find(h, o, k, x) == 0 { jcl_add(h, o, k, x, 0) }
+}
+fn jcl_remove(h: [i64], o: i64, key: i64) -> bool {
+    let p = jcl_lookup(h, o, key)
+    if p == 0 { return false }
+    h[p] = 0
+    h[p + 1] = 0
+    let count = (h[o + MX_COUNT] >> 3) - 1
+    h[o + MX_COUNT] = count * 8
+    let cap = jcl_room(h, h[o + MX_ITEMS] >> 3)
+    if cap > 16 and count * 8 < cap {
+        let mut want = 8
+        while want < count * 2 { want = want * 2 }
+        jcl_rebuild(h, o, want)
+    }
+    return true
+}
+fn jcl_empty(h: [i64], o: i64) {
+    if h[o + MX_USED] == 0 { return }
+    let old = h[o + MX_ITEMS] >> 3
+    let was = jcl_room(h, old)
+    let mut i = 0
+    while i < was * 3 { h[old + 1 + i] = 0  i = i + 1 }
+    h[o + MX_ITEMS] = 0
+    h[o + MX_HASH] = 0
+    h[o + MX_USED] = 0
+    h[o + MX_COUNT] = 0
+    jcl_rebuild(h, o, 4)
+    h[old + was * 3 + 1] = h[o + MX_ITEMS]
+}
+// The next entry of the map o for a walker: h[s] its block (or 0), h[s + 1] position * 8.
+// Gives the place of the entry, or 0 at the end.
+fn jcl_step(h: [i64], o: i64, s: i64) -> i64 {
+    let mut t = h[s] >> 3
+    let mut pos = h[s + 1] >> 3
+    if t == 0 { t = h[o + MX_ITEMS] >> 3 } else {
+        while true {
+            let cap = jcl_room(h, t)
+            let newer = h[t + cap * 3 + 1]
+            if newer == 0 { break }
+            pos = if pos < cap { h[t + 3 + pos * 3] >> 3 } else { h[t + cap * 3 + 2] >> 3 }
+            t = newer >> 3
+        }
+    }
+    if t == 0 { return 0 }
+    let used = h[o + MX_USED] >> 3
+    let mut p = 0
+    while pos < used {
+        let q = t + 1 + pos * 3
+        pos = pos + 1
+        if h[q] != 0 { p = q  break }
+    }
+    h[s] = j_ref(t)
+    h[s + 1] = pos * 8
+    return p
+}
+
+// --- objects ------------------------------------------------------------------
+
+fn jcl_make(h: [i64], class: i64, proto: i64) -> i64 { return jo_make(h, class, sh_root(h, proto), 4, 2) }
+
+// The place of `this` when it is of the class, else a TypeError.
+fn jcl_this(h: [i64], at: i64, class: i64, what: str) -> i64 {
+    let v = h[at - 5]
+    if j_isobj(v) { if ((h[(v >> 3) + 1] >> 3) & 255) == class { return v >> 3 } }
+    jr_type(h, "Method " + what + " called on incompatible receiver " + jr_show(h, v))
+    return 0
+}
+// May v be held without keeping it alive?
+fn jcl_holdable(h: [i64], v: i64) -> bool {
+    if j_isobj(v) { return true }
+    return j_issym(v) and not jy_known(h, v)
+}
+
+// The constructors: walks the iterable and hands every value to the adder.
+fn jcl_fill(h: [i64], w: World, o: i64, from: i64, adder: i64, plain: i64, pairs: bool) {
+    let mine = o * 8 + 1
+    j_hold(h, adder)
+    if not jr_callable(h, adder) { jr_type(h, jr_show(h, adder) + " is not a function") }
+    let direct = adder == plain
+    let feeble = jcl_weak(h, o)
+    let p = ji_start(h, w, from)
+    while ji_step(h, w, p) {
+        try {
+            let x = h[p + 3]
+            if pairs {
+                if not j_isobj(x) { jr_type(h, "Iterator value " + jr_show(h, x) + " is not an entry object") }
+                let k = jp_geti(h, w, x, 0)
+                j_hold(h, k)
+                let v = jp_geti(h, w, x, 1)
+                j_hold(h, v)
+                if direct {
+                    if feeble { jcl_needkey(h, k) }
+                    jcl_put(h, o, k, v)
+                } else { jc_call2(h, w, adder, mine, k, v) }
+            } elif direct {
+                if feeble { jcl_needmember(h, x) }
+                jcl_insert(h, o, x)
+            } else { jc_call1(h, w, adder, mine, x) }
+        } catch e { ji_fail(h, w, p, e) }
+    }
+    h[H_SP] = p
+}
+fn jcl_needkey(h: [i64], k: i64) { if not jcl_holdable(h, k) { jr_type(h, "Invalid value used as weak map key") } }
+fn jcl_needmember(h: [i64], k: i64) { if not jcl_holdable(h, k) { jr_type(h, "Invalid value used in weak set") } }
+
+fn jcl_construct(h: [i64], w: World, at: i64, class: i64, name: str, proto: i64) -> i64 {
+    if h[at - 2] == UNDEF { return jr_type(h, "Constructor " + name + " requires 'new'") }
+    let p = jr_protofrom(h, w, h[at - 2], proto)
+    j_hold(h, p)
+    let o = jcl_make(h, class, p)
+    j_hold(h, o * 8 + 1)
+    if h[at] != UNDEF and h[at] != NULL {
+        let pairs = class == C_MAP or class == C_WEAKMAP
+        let adder = jp_get(h, w, o * 8 + 1, if pairs { h[K_set] } else { h[K_add] }, o * 8 + 1)
+        let plain = if class == C_MAP { h[P_MapSet] } elif class == C_SET { h[P_SetAdd] } elif class == C_WEAKMAP { h[P_WeakMapSet] } else { h[P_WeakSetAdd] }
+        jcl_fill(h, w, o, h[at], adder, plain, pairs)
+    }
+    return o * 8 + 1
+}
+
+// --- Map ----------------------------------------------------------------------
+
+//js class Map/0
+//js tag Map.prototype "Map"
+fn n_Map(h: [i64], w: World, at: i64, n: i64) -> i64 { return jcl_construct(h, w, at, C_MAP, "Map", h[P_MapPrototype]) }
+//js get Map[@@species]
+//js get Set[@@species]
+fn n_coll_species(h: [i64], w: World, at: i64, n: i64) -> i64 { return h[at - 5] }
+//js Map.prototype.get/1
+fn n_Map_get(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let o = jcl_this(h, at, C_MAP, "Map.prototype.get")
+    let p = jcl_lookup(h, o, h[at])
+    return if p == 0 { UNDEF } else { h[p + 1] }
+}
+//js Map.prototype.set/2 as MapSet
+fn n_Map_set(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let o = jcl_this(h, at, C_MAP, "Map.prototype.set")
+    jcl_put(h, o, h[at], h[at + 1])
+    return h[at - 5]
+}
+//js Map.prototype.has/1
+fn n_Map_has(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let o = jcl_this(h, at, C_MAP, "Map.prototype.has")
+    return j_bool(jcl_lookup(h, o, h[at]) != 0)
+}
+//js Map.prototype.delete/1
+fn n_Map_delete(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let o = jcl_this(h, at, C_MAP, "Map.prototype.delete")
+    return j_bool(jcl_remove(h, o, h[at]))
+}
+//js Map.prototype.clear/0
+fn n_Map_clear(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    jcl_empty(h, jcl_this(h, at, C_MAP, "Map.prototype.clear"))
+    return UNDEF
+}
+//js get Map.prototype.size
+fn n_Map_size(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let o = jcl_this(h, at, C_MAP, "get Map.prototype.size")
+    return j_int(h[o + MX_COUNT] >> 3)
+}
+//js Map.prototype.getOrInsert/2
+fn n_Map_getOrInsert(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let o = jcl_this(h, at, C_MAP, "Map.prototype.getOrInsert")
+    return jcl_orput(h, o, h[at], h[at + 1])
+}
+fn jcl_orput(h: [i64], o: i64, key: i64, v: i64) -> i64 {
+    let k = jcl_key(key)
+    let x = jcl_hash(h, k)
+    let p = jcl_find(h, o, k, x)
+    if p != 0 { return h[p + 1] }
+    jcl_add(h, o, k, x, v)
+    return v
+}
+//js Map.prototype.getOrInsertComputed/2
+fn n_Map_getOrInsertComputed(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let o = jcl_this(h, at, C_MAP, "Map.prototype.getOrInsertComputed")
+    return jcl_compute(h, w, o, h[at], h[at + 1])
+}
+fn jcl_compute(h: [i64], w: World, o: i64, key: i64, f: i64) -> i64 {
+    if not jr_callable(h, f) { jr_type(h, jr_show(h, f) + " is not a function") }
+    let k = jcl_key(key)
+    let p = jcl_find(h, o, k, jcl_hash(h, k))
+    if p != 0 { return h[p + 1] }
+    let v = jc_call1(h, w, f, UNDEF, k)
+    j_hold(h, v)
+    // the function may have put something there itself
+    jcl_put(h, o, k, v)
+    return v
+}
+//js Map.prototype.forEach/1
+fn n_Map_forEach(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    jcl_each(h, w, at, jcl_this(h, at, C_MAP, "Map.prototype.forEach"), false)
+    return UNDEF
+}
+//js Set.prototype.forEach/1
+fn n_Set_forEach(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    jcl_each(h, w, at, jcl_this(h, at, C_SET, "Set.prototype.forEach"), true)
+    return UNDEF
+}
+fn jcl_each(h: [i64], w: World, at: i64, o: i64, set: bool) {
+    let f = h[at]
+    let this = h[at + 1]
+    let mine = h[at - 5]
+    if not jr_callable(h, f) { jr_type(h, jr_show(h, f) + " is not a function") }
+    let s = h[H_SP]
+    j_hold(h, 0)
+    j_hold(h, 0)
+    while true {
+        h[H_SP] = s + 2
+        let p = jcl_step(h, o, s)
+        if p == 0 { break }
+        let k = h[p]
+        let v = if set { k } else { h[p + 1] }
+        j_hold(h, k)
+        j_hold(h, v)
+        jc_call3(h, w, f, this, v, k, mine)
+    }
+    h[H_SP] = s
+}
+//js Map.groupBy/2
+fn n_Map_groupBy(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let items = h[at]
+    let f = h[at + 1]
+    if items == UNDEF or items == NULL { return jr_type(h, jr_show(h, items) + " is not iterable") }
+    if not jr_callable(h, f) { return jr_type(h, jr_show(h, f) + " is not a function") }
+    let o = jcl_make(h, C_MAP, h[P_MapPrototype])
+    j_hold(h, o * 8 + 1)
+    let p = ji_start(h, w, items)
+    let mut i = 0
+    while ji_step(h, w, p) {
+        try {
+            let x = h[p + 3]
+            let k = jc_call2(h, w, f, UNDEF, x, j_numi(i))
+            j_hold(h, k)
+            let q = jcl_lookup(h, o, k)
+            if q != 0 { ja_push(h, h[q + 1] >> 3, x) } else {
+                let l = ja_new(h, 2)
+                ja_push(h, l, x)
+                jcl_put(h, o, k, l * 8 + 1)
+            }
+        } catch e { ji_fail(h, w, p, e) }
+        i = i + 1
+    }
+    h[H_SP] = p
+    return o * 8 + 1
+}
+
+// --- Set ----------------------------------------------------------------------
+
+//js class Set/0
+//js tag Set.prototype "Set"
+fn n_Set(h: [i64], w: World, at: i64, n: i64) -> i64 { return jcl_construct(h, w, at, C_SET, "Set", h[P_SetPrototype]) }
+//js Set.prototype.add/1 as SetAdd
+fn n_Set_add(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let o = jcl_this(h, at, C_SET, "Set.prototype.add")
+    jcl_insert(h, o, h[at])
+    return h[at - 5]
+}
+//js Set.prototype.has/1
+fn n_Set_has(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let o = jcl_this(h, at, C_SET, "Set.prototype.has")
+    return j_bool(jcl_lookup(h, o, h[at]) != 0)
+}
+//js Set.prototype.delete/1
+fn n_Set_delete(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let o = jcl_this(h, at, C_SET, "Set.prototype.delete")
+    return j_bool(jcl_remove(h, o, h[at]))
+}
+//js Set.prototype.clear/0
+fn n_Set_clear(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    jcl_empty(h, jcl_this(h, at, C_SET, "Set.prototype.clear"))
+    return UNDEF
+}
+//js get Set.prototype.size
+fn n_Set_size(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let o = jcl_this(h, at, C_SET, "get Set.prototype.size")
+    return j_int(h[o + MX_COUNT] >> 3)
+}
+
+// --- the set operations ---
+// What the standard calls a set record, in four held words from r on: the object,
+// its has, its keys, its size * 8.
+fn jcl_record(h: [i64], w: World, other: i64, name: str) -> i64 {
+    if not j_isobj(other) { jr_type(h, "Set.prototype." + name + " argument must be an object") }
+    let size = jr_num(h, w, jp_get(h, w, other, h[K_size], other))
+    let f = j_f64(size)
+    if f != f { jr_type(h, "The .size property is NaN") }
+    if f <= -1.0 { jr_range(h, "'" + js_str(h, js_ofnum(h, j_num((f as i64) as f64))) + "' is an invalid size") }
+    let whole = if f >= 1000000000000.0 { 1000000000000 } else { f as i64 }
+    let has = jp_get(h, w, other, h[K_has], other)
+    if not jr_callable(h, has) { jr_type(h, "string \"has\" is not a function") }
+    j_hold(h, has)
+    let keys = jp_get(h, w, other, h[K_keys], other)
+    if not jr_callable(h, keys) { jr_type(h, "string \"keys\" is not a function") }
+    let r = h[H_SP]
+    j_hold(h, other)
+    j_hold(h, has)
+    j_hold(h, keys)
+    j_hold(h, whole * 8)
+    return r
+}
+// The iterator over the keys of the other one, for ji_step.
+fn jcl_keys(h: [i64], w: World, r: i64) -> i64 {
+    let p = h[H_SP]
+    j_hold(h, UNDEF)
+    j_hold(h, UNDEF)
+    j_hold(h, TRUE)
+    j_hold(h, UNDEF)
+    let it = jc_call0(h, w, h[r + 2], h[r])
+    if not j_isobj(it) { jr_type(h, "Result of the keys method is not an object") }
+    h[p] = it
+    let next = jp_get(h, w, it, h[K_next], it)
+    if not jr_callable(h, next) { jr_type(h, jr_show(h, next) + " is not a function") }
+    h[p + 1] = next
+    h[p + 2] = FALSE
+    return p
+}
+fn jcl_newset(h: [i64]) -> i64 {
+    let o = jcl_make(h, C_SET, h[P_SetPrototype])
+    j_hold(h, o * 8 + 1)
+    return o
+}
+fn jcl_copy(h: [i64], from: i64) -> i64 {
+    let o = jcl_newset(h)
+    let t = h[from + MX_ITEMS] >> 3
+    let used = h[from + MX_USED] >> 3
+    let mut i = 0
+    while i < used {
+        let k = h[t + 1 + i * 3]
+        i = i + 1
+        if k != 0 { jcl_add(h, o, k, jcl_hash(h, k), 0) }
+    }
+    return o
+}
+// Is k in the other one, as its has says?
+fn jcl_asks(h: [i64], w: World, r: i64, k: i64) -> bool {
+    j_hold(h, k)
+    return jr_bool(h, jc_call1(h, w, h[r + 1], h[r], k))
+}
+// Two held words that walk a set.
+fn jcl_walker(h: [i64]) -> i64 {
+    let s = h[H_SP]
+    j_hold(h, 0)
+    j_hold(h, 0)
+    return s
+}
+
+//js Set.prototype.union/1
+fn n_Set_union(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let o = jcl_this(h, at, C_SET, "Set.prototype.union")
+    let r = jcl_record(h, w, h[at], "union")
+    let p = jcl_keys(h, w, r)
+    let out = jcl_copy(h, o)
+    // ji_step drops what was held after the iterator: the result has its place before
+    let held = jcl_under(h, p, out * 8 + 1)
+    while ji_step(h, w, held) { jcl_insert(h, out, h[held + 3]) }
+    return out * 8 + 1
+}
+// Puts v below the iterator at p; gives where the iterator is now.
+fn jcl_under(h: [i64], p: i64, v: i64) -> i64 {
+    h[H_SP] = p + 5
+    h[p + 4] = h[p + 3]
+    h[p + 3] = h[p + 2]
+    h[p + 2] = h[p + 1]
+    h[p + 1] = h[p]
+    h[p] = v
+    return p + 1
+}
+//js Set.prototype.intersection/1
+fn n_Set_intersection(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let o = jcl_this(h, at, C_SET, "Set.prototype.intersection")
+    let r = jcl_record(h, w, h[at], "intersection")
+    let out = jcl_newset(h)
+    if (h[o + MX_COUNT] >> 3) <= (h[r + 3] >> 3) {
+        let s = jcl_walker(h)
+        while true {
+            h[H_SP] = s + 2
+            let p = jcl_step(h, o, s)
+            if p == 0 { break }
+            let k = h[p]
+            if jcl_asks(h, w, r, k) { jcl_insert(h, out, k) }
+        }
+    } else {
+        let it = jcl_keys(h, w, r)
+        while ji_step(h, w, it) {
+            let k = h[it + 3]
+            if jcl_lookup(h, o, k) != 0 { jcl_insert(h, out, k) }
+        }
+    }
+    return out * 8 + 1
+}
+//js Set.prototype.difference/1
+fn n_Set_difference(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let o = jcl_this(h, at, C_SET, "Set.prototype.difference")
+    let r = jcl_record(h, w, h[at], "difference")
+    let out = jcl_copy(h, o)
+    if (h[o + MX_COUNT] >> 3) <= (h[r + 3] >> 3) {
+        let s = jcl_walker(h)
+        while true {
+            h[H_SP] = s + 2
+            let p = jcl_step(h, out, s)
+            if p == 0 { break }
+            let k = h[p]
+            if jcl_asks(h, w, r, k) { jcl_remove(h, out, k) }
+        }
+    } else {
+        let it = jcl_keys(h, w, r)
+        while ji_step(h, w, it) { jcl_remove(h, out, h[it + 3]) }
+    }
+    return out * 8 + 1
+}
+//js Set.prototype.symmetricDifference/1
+fn n_Set_symmetricDifference(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let o = jcl_this(h, at, C_SET, "Set.prototype.symmetricDifference")
+    let r = jcl_record(h, w, h[at], "symmetricDifference")
+    let p = jcl_keys(h, w, r)
+    let out = jcl_copy(h, o)
+    let it = jcl_under(h, p, out * 8 + 1)
+    while ji_step(h, w, it) {
+        let k = h[it + 3]
+        if jcl_lookup(h, o, k) != 0 { jcl_remove(h, out, k) } else { jcl_insert(h, out, k) }
+    }
+    return out * 8 + 1
+}
+// Every member of o, until has() answers `stop`.
+fn jcl_all(h: [i64], w: World, o: i64, r: i64, stop: bool) -> bool {
+    let s = jcl_walker(h)
+    while true {
+        h[H_SP] = s + 2
+        let p = jcl_step(h, o, s)
+        if p == 0 { break }
+        if jcl_asks(h, w, r, h[p]) == stop { return false }
+    }
+    return true
+}
+//js Set.prototype.isSubsetOf/1
+fn n_Set_isSubsetOf(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let o = jcl_this(h, at, C_SET, "Set.prototype.isSubsetOf")
+    let r = jcl_record(h, w, h[at], "isSubsetOf")
+    if (h[o + MX_COUNT] >> 3) > (h[r + 3] >> 3) { return FALSE }
+    return j_bool(jcl_all(h, w, o, r, false))
+}
+//js Set.prototype.isSupersetOf/1
+fn n_Set_isSupersetOf(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let o = jcl_this(h, at, C_SET, "Set.prototype.isSupersetOf")
+    let r = jcl_record(h, w, h[at], "isSupersetOf")
+    if (h[o + MX_COUNT] >> 3) < (h[r + 3] >> 3) { return FALSE }
+    let it = jcl_keys(h, w, r)
+    while ji_step(h, w, it) {
+        if jcl_lookup(h, o, h[it + 3]) == 0 { ji_close(h, w, it)  return FALSE }
+    }
+    return TRUE
+}
+//js Set.prototype.isDisjointFrom/1
+fn n_Set_isDisjointFrom(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let o = jcl_this(h, at, C_SET, "Set.prototype.isDisjointFrom")
+    let r = jcl_record(h, w, h[at], "isDisjointFrom")
+    if (h[o + MX_COUNT] >> 3) <= (h[r + 3] >> 3) { return j_bool(jcl_all(h, w, o, r, true)) }
+    let it = jcl_keys(h, w, r)
+    while ji_step(h, w, it) {
+        if jcl_lookup(h, o, h[it + 3]) != 0 { ji_close(h, w, it)  return FALSE }
+    }
+    return TRUE
+}
+
+// --- iterators ----------------------------------------------------------------
+// kind: 0 keys, 1 values, 2 entries; 4 more for those of a Set
+
+//js proto MapIteratorPrototype : IteratorPrototype "Map Iterator"
+//js proto SetIteratorPrototype : IteratorPrototype "Set Iterator"
+//js Map.prototype.keys/0 #0
+//js Map.prototype.values/0 #1
+//js Map.prototype.entries/0 #2 as MapEntries
+//js alias Map.prototype[@@iterator] = Map.prototype.entries
+fn n_Map_iter(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let o = jcl_this(h, at, C_MAP, "Map.prototype.entries")
+    return jcl_iter(h, o, h[(h[at - 6] >> 3) + NX_A] >> 3, h[P_MapIteratorPrototype])
+}
+//js Set.prototype.values/0 #5
+//js Set.prototype.entries/0 #6
+//js alias Set.prototype.keys = Set.prototype.values
+//js alias Set.prototype[@@iterator] = Set.prototype.values
+fn n_Set_iter(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let o = jcl_this(h, at, C_SET, "Set.prototype.values")
+    return jcl_iter(h, o, h[(h[at - 6] >> 3) + NX_A] >> 3, h[P_SetIteratorPrototype])
+}
+fn jcl_iter(h: [i64], map: i64, kind: i64, proto: i64) -> i64 {
+    let o = jo_make(h, C_KITER, sh_root(h, proto), 4, 2)
+    h[o + 6] = kind * 8
+    h[o + 7] = map * 8 + 1
+    return o * 8 + 1
+}
+//js MapIteratorPrototype.next/0 #0
+fn n_MapIterator_next(h: [i64], w: World, at: i64, n: i64) -> i64 { return jcl_next(h, at, 0, "Map Iterator.prototype.next") }
+//js SetIteratorPrototype.next/0 #0
+fn n_SetIterator_next(h: [i64], w: World, at: i64, n: i64) -> i64 { return jcl_next(h, at, 4, "Set Iterator.prototype.next") }
+fn jcl_next(h: [i64], at: i64, family: i64, what: str) -> i64 {
+    let o = jcl_this(h, at, C_KITER, what)
+    let kind = h[o + 6] >> 3
+    if (kind & 4) != family or kind > 7 { jr_type(h, "Method " + what + " called on incompatible receiver " + jr_show(h, h[at - 5])) }
+    let m = h[o + 7]
+    if m == UNDEF { return ji_result(h, UNDEF, true) }
+    let p = jcl_step(h, m >> 3, o + 8)
+    if p == 0 {
+        h[o + 7] = UNDEF
+        h[o + 8] = 0
+        return ji_result(h, UNDEF, true)
+    }
+    let k = h[p]
+    let what2 = kind & 3
+    if what2 == 0 or kind == 5 { return ji_result(h, k, false) }
+    if what2 == 1 { return ji_result(h, h[p + 1], false) }
+    return ji_result(h, jb_two(h, k, if family == 4 { k } else { h[p + 1] }), false)
+}
+
+// --- WeakMap, WeakSet ---------------------------------------------------------
+
+//js class WeakMap/0
+//js tag WeakMap.prototype "WeakMap"
+fn n_WeakMap(h: [i64], w: World, at: i64, n: i64) -> i64 { return jcl_construct(h, w, at, C_WEAKMAP, "WeakMap", h[P_WeakMapPrototype]) }
+//js WeakMap.prototype.get/1
+fn n_WeakMap_get(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let o = jcl_this(h, at, C_WEAKMAP, "WeakMap.prototype.get")
+    let p = jcl_lookup(h, o, h[at])
+    return if p == 0 { UNDEF } else { h[p + 1] }
+}
+//js WeakMap.prototype.set/2 as WeakMapSet
+fn n_WeakMap_set(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let o = jcl_this(h, at, C_WEAKMAP, "WeakMap.prototype.set")
+    jcl_needkey(h, h[at])
+    jcl_put(h, o, h[at], h[at + 1])
+    return h[at - 5]
+}
+//js WeakMap.prototype.has/1
+fn n_WeakMap_has(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let o = jcl_this(h, at, C_WEAKMAP, "WeakMap.prototype.has")
+    return j_bool(jcl_lookup(h, o, h[at]) != 0)
+}
+//js WeakMap.prototype.delete/1
+fn n_WeakMap_delete(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let o = jcl_this(h, at, C_WEAKMAP, "WeakMap.prototype.delete")
+    return j_bool(jcl_remove(h, o, h[at]))
+}
+//js WeakMap.prototype.getOrInsert/2
+fn n_WeakMap_getOrInsert(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let o = jcl_this(h, at, C_WEAKMAP, "WeakMap.prototype.getOrInsert")
+    jcl_needkey(h, h[at])
+    return jcl_orput(h, o, h[at], h[at + 1])
+}
+//js WeakMap.prototype.getOrInsertComputed/2
+fn n_WeakMap_getOrInsertComputed(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let o = jcl_this(h, at, C_WEAKMAP, "WeakMap.prototype.getOrInsertComputed")
+    jcl_needkey(h, h[at])
+    return jcl_compute(h, w, o, h[at], h[at + 1])
+}
+//js class WeakSet/0
+//js tag WeakSet.prototype "WeakSet"
+fn n_WeakSet(h: [i64], w: World, at: i64, n: i64) -> i64 { return jcl_construct(h, w, at, C_WEAKSET, "WeakSet", h[P_WeakSetPrototype]) }
+//js WeakSet.prototype.add/1 as WeakSetAdd
+fn n_WeakSet_add(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let o = jcl_this(h, at, C_WEAKSET, "WeakSet.prototype.add")
+    jcl_needmember(h, h[at])
+    jcl_insert(h, o, h[at])
+    return h[at - 5]
+}
+//js WeakSet.prototype.has/1
+fn n_WeakSet_has(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let o = jcl_this(h, at, C_WEAKSET, "WeakSet.prototype.has")
+    return j_bool(jcl_lookup(h, o, h[at]) != 0)
+}
+//js WeakSet.prototype.delete/1
+fn n_WeakSet_delete(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let o = jcl_this(h, at, C_WEAKSET, "WeakSet.prototype.delete")
+    return j_bool(jcl_remove(h, o, h[at]))
+}
+
+// --- WeakRef, FinalizationRegistry --------------------------------------------
+
+// What was looked at stays alive until the running job is over (jq_run forgets the set).
+fn jcl_keep(h: [i64], v: i64) {
+    if h[P_WeakKept] == 0 { h[P_WeakKept] = jcl_make(h, C_SET, NULL) * 8 + 1 }
+    jcl_insert(h, h[P_WeakKept] >> 3, v)
+}
+//js class WeakRef/1
+//js tag WeakRef.prototype "WeakRef"
+fn n_WeakRef(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    if h[at - 2] == UNDEF { return jr_type(h, "Constructor WeakRef requires 'new'") }
+    let v = h[at]
+    if not jcl_holdable(h, v) { return jr_type(h, "WeakRef: invalid target") }
+    let p = jr_protofrom(h, w, h[at - 2], h[P_WeakRefPrototype])
+    j_hold(h, p)
+    let o = jo_make(h, C_WEAKREF, sh_root(h, p), 2, 2)
+    h[o + WX_TARGET] = v & ~7
+    h[o + WX_TARGET + 1] = (v & 7) * 8
+    jcl_keep(h, v)
+    return o * 8 + 1
+}
+//js WeakRef.prototype.deref/0
+fn n_WeakRef_deref(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let o = jcl_this(h, at, C_WEAKREF, "WeakRef.prototype.deref")
+    let v = h[o + WX_TARGET] | (h[o + WX_TARGET + 1] >> 3)
+    if v == 0 { return UNDEF }
+    jcl_keep(h, v)
+    return v
+}
+// Own fields: the function (never called: the standard allows that), and a WeakMap
+// of the tokens that have something registered.
+//js class FinalizationRegistry/1
+//js tag FinalizationRegistry.prototype "FinalizationRegistry"
+fn n_FinalizationRegistry(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    if h[at - 2] == UNDEF { return jr_type(h, "Constructor FinalizationRegistry requires 'new'") }
+    if not jr_callable(h, h[at]) { return jr_type(h, "FinalizationRegistry: cleanup must be callable") }
+    let p = jr_protofrom(h, w, h[at - 2], h[P_FinalizationRegistryPrototype])
+    j_hold(h, p)
+    let o = jo_make(h, C_FINREG, sh_root(h, p), 2, 2)
+    h[o + 6] = h[at]
+    h[o + 7] = jcl_make(h, C_WEAKMAP, NULL) * 8 + 1
+    return o * 8 + 1
+}
+fn jcl_token(h: [i64], v: i64) { if not jcl_holdable(h, v) { jr_type(h, "Invalid unregisterToken ('" + jr_show(h, v) + "')") } }
+//js FinalizationRegistry.prototype.register/2
+fn n_FinalizationRegistry_register(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let o = jcl_this(h, at, C_FINREG, "FinalizationRegistry.prototype.register")
+    let v = h[at]
+    if not jcl_holdable(h, v) { return jr_type(h, "FinalizationRegistry.prototype.register: invalid target") }
+    if jr_same(h, v, h[at + 1], false) { return jr_type(h, "FinalizationRegistry.prototype.register: target and holdings must not be same") }
+    let t = h[at + 2]
+    if t != UNDEF {
+        jcl_token(h, t)
+        jcl_put(h, h[o + 7] >> 3, t, TRUE)
+    }
+    return UNDEF
+}
+//js FinalizationRegistry.prototype.unregister/1
+fn n_FinalizationRegistry_unregister(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let o = jcl_this(h, at, C_FINREG, "FinalizationRegistry.prototype.unregister")
+    jcl_token(h, h[at])
+    return j_bool(jcl_remove(h, h[o + 7] >> 3, h[at]))
+}
