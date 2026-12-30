@@ -1,0 +1,1268 @@
+// SVG: drawing, geometry and SVG files as pictures. Prefix sv_.
+//
+// THE CALL OF THE PAINTER (an inline <svg> box):
+//   sv_draw(h, w, y, x, fs, node, g, px, m, vw, vh)
+//     node     the <svg> element, styles worked out
+//     g, px    a path.kry canvas and its pixels; its clip, op and alpha apply
+//     m        maps CSS px of the element's content box (origin at its top
+//              left corner) to pixels of the canvas
+//     vw, vh   the content box in CSS px
+//   The element's own box effects (background, border, opacity, transform,
+//   filter, clip of CSS boxes) are the painter's; everything inside is drawn here.
+//
+// SVG files (<img>, background images):
+//   sv_size(bytes) -> [w, h, ratio_w, ratio_h]   0 where the file says nothing
+//   sv_pict(bytes, wpx, hpx) -> Pict             no text (no fonts)
+//   sv_heap() / sv_styles(h) / sv_pict_in(h, w, y, x, fs, bytes, wpx, hpx)
+//     the same with a heap and fonts kept by the caller: much faster for many
+//     pictures (setting a heap up costs about 20 ms).
+//
+// Nothing outside the document is ever loaded and no script runs.
+use js
+use jsk
+use dom
+use style
+use jworld
+use bnode
+use cssel
+use cshost
+use xread
+use la
+use latext
+use font
+use shape
+use path
+use pict
+use svgfx
+use svgtext
+use svgfile
+
+let SV_PI = 3.14159265358979
+
+// the inherited properties an element draws with ("record")
+let SR_FILL = 0
+let SR_FILL_OP = 1
+let SR_FILL_RULE = 2
+let SR_CLIP_RULE = 3
+let SR_STROKE = 4
+let SR_STROKE_OP = 5
+let SR_WIDTH = 6
+let SR_CAP = 7
+let SR_JOIN = 8
+let SR_MITER = 9
+let SR_DASH = 10
+let SR_DASHOFF = 11
+let SR_COLOR = 12
+let SR_VIS = 13
+let SR_ANCHOR = 14
+let SR_ORDER = 15
+let SR_MSTART = 16
+let SR_MMID = 17
+let SR_MEND = 18
+let SR_CRISP = 19
+let SR_LINEAR = 20
+let SR_FILLCUR = 21    // 1: fill follows the colour of the record
+let SR_STROKECUR = 22
+let SR_STYLE = 23      // the style that fonts are read from
+let SR_SIZE = 24
+
+// ctx: counters and what markers and <use> hand down
+let SX_BUDGET = 0
+let SX_DEPTH = 1
+let SX_PIXELS = 2      // pixels of layers still allowed
+let SX_CFILL = 3       // paint list for context-fill, 0 none
+let SX_CSTROKE = 4
+let SX_USED = 5        // above 0: inside the copy a <use> draws
+let SX_CLIP = 6        // 1: drawing the shapes of a clip path
+let SX_TEXTS = 7
+let SX_SIZE = 8
+
+fn sv_ctx() -> [i64] { return [20000, 0, 40000000, 0, 0, 0, 0, 0] }
+
+// --- letters and numbers ---------------------------------------------------------
+
+// The code points of a text value, at most `most`.
+fn sv_cps(h: [i64], v: i64, most: i64) -> [i64] {
+    let out: [i64] = []
+    if v == 0 { return out }
+    let n = min(js_len(h, v), most)
+    let f = js_flat(h, v)
+    let mut i = 0
+    while i < n {
+        let c = js_get(h, f, i)
+        if c >= 55296 and c < 56320 and i + 1 < n {
+            let d = js_get(h, f, i + 1)
+            if d >= 56320 and d < 57344 { push(out, 65536 + ((c - 55296) << 10) + (d - 56320))  i = i + 2  continue }
+        }
+        push(out, c)
+        i = i + 1
+    }
+    return out
+}
+fn sv_av(h: [i64], e: i64, name: i64) -> [i64] { return sv_cps(h, dm_attr(h, e, name), 4000000) }
+fn sv_named(h: [i64], e: i64, name: str) -> [i64] { return sv_cps(h, sm_attrs(h, e, name), 4000000) }
+fn sv_has(h: [i64], e: i64, name: i64) -> bool { return dm_attr(h, e, name) != 0 }
+// is the attribute exactly this word (ASCII)
+fn sv_is(h: [i64], e: i64, name: i64, word: str) -> bool { return sv_wordeq(sv_cps(h, dm_attr(h, e, name), 64), word) }
+fn sv_wordeq(u: [i64], word: str) -> bool {
+    let mut a = 0
+    let mut z = len(u)
+    while a < z and u[a] <= 32 { a = a + 1 }
+    while z > a and u[z - 1] <= 32 { z = z - 1 }
+    if z - a != len(word) { return false }
+    let mut i = 0
+    while i < z - a {
+        if u[a + i] != byte_at(word, i) { return false }
+        i = i + 1
+    }
+    return true
+}
+fn sv_space(c: i64) -> bool { return c == 32 or c == 9 or c == 10 or c == 13 or c == 12 }
+fn sv_skip(u: [i64], p: [i64]) {
+    let n = len(u)
+    let mut i = p[0]
+    while i < n and (sv_space(u[i]) or u[i] == 44) { i = i + 1 }
+    p[0] = i
+}
+// A number at p[0]; p[1] is set to 0 when there is none.
+fn sv_num(u: [i64], p: [i64]) -> f64 {
+    sv_skip(u, p)
+    let n = len(u)
+    let mut i = p[0]
+    let mut sign = 1.0
+    if i < n and (u[i] == 43 or u[i] == 45) { if u[i] == 45 { sign = -1.0 }  i = i + 1 }
+    let mut v = 0.0
+    let mut digits = 0
+    let mut scale = 0
+    while i < n and u[i] >= 48 and u[i] <= 57 {
+        if digits < 17 { v = v * 10.0 + ((u[i] - 48) as f64) } else { scale = scale + 1 }
+        digits = digits + 1
+        i = i + 1
+    }
+    if i < n and u[i] == 46 {
+        i = i + 1
+        while i < n and u[i] >= 48 and u[i] <= 57 {
+            if digits < 17 { v = v * 10.0 + ((u[i] - 48) as f64)  scale = scale - 1 }
+            digits = digits + 1
+            i = i + 1
+        }
+    }
+    if digits == 0 { p[1] = 0  return 0.0 }
+    if i + 1 < n and (u[i] == 101 or u[i] == 69) {
+        let mut j = i + 1
+        let mut es = 1
+        if u[j] == 43 or u[j] == 45 { if u[j] == 45 { es = -1 }  j = j + 1 }
+        if j < n and u[j] >= 48 and u[j] <= 57 {
+            let mut e = 0
+            while j < n and u[j] >= 48 and u[j] <= 57 { e = min(999, e * 10 + u[j] - 48)  j = j + 1 }
+            scale = scale + es * e
+            i = j
+        }
+    }
+    p[0] = i
+    p[1] = 1
+    let k = min(400, max(-400, scale))
+    let mut j = 0
+    let mut f = 1.0
+    while j < (if k < 0 { 0 - k } else { k }) { f = f * 10.0  j = j + 1 }
+    v = if k < 0 { v / f } else { v * f }
+    if not (v < 1000000000.0) { v = 1000000000.0 }
+    return sign * v
+}
+fn sv_numbers(u: [i64], most: i64) -> [f64] {
+    let out: [f64] = []
+    let p = [0, 1]
+    while len(out) < most {
+        let v = sv_num(u, p)
+        if p[1] == 0 { break }
+        push(out, v)
+    }
+    return out
+}
+// A length: number and unit. base is what 100% means, em the font size.
+fn sv_length(u: [i64], base: f64, em: f64, missing: f64) -> f64 {
+    let p = [0, 1]
+    let v = sv_num(u, p)
+    if p[1] == 0 { return missing }
+    let i = p[0]
+    let n = len(u)
+    if i >= n { return v }
+    let a = u[i] | 32
+    if u[i] == 37 { return v * base / 100.0 }
+    let b = if i + 1 < n { u[i + 1] | 32 } else { 0 }
+    if a == 101 and b == 109 { return v * em }
+    if a == 101 and b == 120 { return v * em * 0.5 }
+    if a == 112 and b == 116 { return v * 4.0 / 3.0 }
+    if a == 112 and b == 99 { return v * 16.0 }
+    if a == 105 and b == 110 { return v * 96.0 }
+    if a == 99 and b == 109 { return v * 96.0 / 2.54 }
+    if a == 109 and b == 109 { return v * 96.0 / 25.4 }
+    return v
+}
+fn sv_al(h: [i64], e: i64, name: i64, base: f64, em: f64, missing: f64) -> f64 {
+    if not sv_has(h, e, name) { return missing }
+    return sv_length(sv_cps(h, dm_attr(h, e, name), 64), base, em, missing)
+}
+
+// --- the values of a style -------------------------------------------------------
+
+// a length of the style in CSS px; base in CSS px
+fn sv_sl(y: [i64], v: i64, base: f64) -> f64 {
+    let k = v & 15
+    if k == 0 { return ((v >> 4) as f64) / 64.0 }
+    if k == 13 { return ((v >> 4) as f64) / 1000.0 }
+    if k == 1 { return base * ((v >> 4) as f64) / 1000000.0 }
+    if k == 10 { return (sp_len(y, v, (max(-1000000.0, min(1000000.0, base)) * 64.0) as i64) as f64) / 64.0 }
+    return 0.0
+}
+fn sv_frac(n: i64) -> f64 { return max(0.0, min(1.0, (n as f64) / 1000.0)) }
+fn sv_em(y: [i64], s: i64) -> f64 { return max(0.0, min(10000.0, sv_sl(y, y[s + SP_font_size], 16.0))) }
+// the length of the diagonal that percentages of r and widths refer to
+fn sv_diag(vw: f64, vh: f64) -> f64 { return sqrt((vw * vw + vh * vh) / 2.0) }
+
+fn sv_attrcurrent(h: [i64], e: i64, name: i64) -> bool { return sv_is(h, e, name, "currentColor") or sv_is(h, e, name, "currentcolor") }
+
+// The record of e. Outside a <use> copy it is the computed style. Inside one, a
+// property the element did not set itself comes from the context (`up`).
+fn sv_rec(h: [i64], y: [i64], e: i64, up: [i64], ctx: [i64]) -> [i64] {
+    let s = h[e + DN_STYLE] >> 3
+    let r: [i64] = [y[s + SP_fill], y[s + SP_fill_opacity], y[s + SP_fill_rule], y[s + SP_clip_rule], y[s + SP_stroke], y[s + SP_stroke_opacity], y[s + SP_stroke_width], y[s + SP_stroke_linecap], y[s + SP_stroke_linejoin], y[s + SP_stroke_miterlimit], y[s + SP_stroke_dasharray], y[s + SP_stroke_dashoffset], y[s + SP_color], y[s + SP_visibility], y[s + SP_text_anchor], y[s + SP_paint_order], y[s + SP_marker_start], y[s + SP_marker_mid], y[s + SP_marker_end], y[s + SP_shape_rendering], y[s + SP_color_interpolation_filters], 0, 0, s]
+    if len(up) != SR_SIZE or ctx[SX_USED] == 0 { return r }
+    let parent = dm_parent(h, e)
+    let ps = if parent != 0 and dm_iselement(h, parent) { h[parent + DN_STYLE] >> 3 } else { 0 }
+    let sheet = sm_attrs(h, e, "style")
+    let text = if sheet == 0 { "" } else { js_str(h, sheet) }
+    let props = [SP_fill, SP_fill_opacity, SP_fill_rule, SP_clip_rule, SP_stroke, SP_stroke_opacity, SP_stroke_width, SP_stroke_linecap, SP_stroke_linejoin, SP_stroke_miterlimit, SP_stroke_dasharray, SP_stroke_dashoffset, SP_color, SP_visibility, SP_text_anchor, SP_paint_order, SP_marker_start, SP_marker_mid, SP_marker_end, SP_shape_rendering, SP_color_interpolation_filters]
+    let names = ["fill", "fill-opacity", "fill-rule", "clip-rule", "stroke", "stroke-opacity", "stroke-width", "stroke-linecap", "stroke-linejoin", "stroke-miterlimit", "stroke-dasharray", "stroke-dashoffset", "color", "visibility", "text-anchor", "paint-order", "marker-start", "marker-mid", "marker-end", "shape-rendering", "color-interpolation-filters"]
+    let mut i = 0
+    while i < 21 {
+        // the same as the parent's and not written here: inherited, so the context's
+        let same = ps == 0 or y[s + props[i]] == y[ps + props[i]]
+        if same and sm_attrs(h, e, names[i]) == 0 and not contains(text, names[i]) {
+            r[i] = up[i]
+            if i == SR_FILL { r[SR_FILLCUR] = up[SR_FILLCUR] }
+            if i == SR_STROKE { r[SR_STROKECUR] = up[SR_STROKECUR] }
+        }
+        i = i + 1
+    }
+    if sv_attrcurrent(h, e, h[K_fill]) { r[SR_FILLCUR] = 1 }
+    if sv_attrcurrent(h, e, h[K_stroke]) { r[SR_STROKECUR] = 1 }
+    return r
+}
+
+// --- transforms ------------------------------------------------------------------
+
+fn sv_word(u: [i64], p: [i64]) -> str {
+    sv_skip(u, p)
+    let mut i = p[0]
+    let out: [str] = []
+    while i < len(u) and ((u[i] | 32) >= 97 and (u[i] | 32) <= 122) and len(out) < 16 { push(out, chr(u[i]))  i = i + 1 }
+    p[0] = i
+    return join(out, "")
+}
+// the transform attribute (also gradientTransform and patternTransform)
+fn sv_tattr(u: [i64]) -> [f64] {
+    let mut m = pa_identity()
+    let p = [0, 1]
+    let mut rounds = 0
+    while p[0] < len(u) and rounds < 200 {
+        rounds = rounds + 1
+        let name = sv_word(u, p)
+        sv_skip(u, p)
+        if name == "" or p[0] >= len(u) or u[p[0]] != 40 { break }
+        p[0] = p[0] + 1
+        let a: [f64] = []
+        while len(a) < 6 {
+            let v = sv_num(u, p)
+            if p[1] == 0 { break }
+            push(a, v)
+            // units of CSS written here are read over
+            while p[0] < len(u) and ((u[p[0]] | 32) >= 97 and (u[p[0]] | 32) <= 122 or u[p[0]] == 37) { p[0] = p[0] + 1 }
+        }
+        sv_skip(u, p)
+        if p[0] >= len(u) or u[p[0]] != 41 { break }
+        p[0] = p[0] + 1
+        let n = len(a)
+        if name == "matrix" and n == 6 { m = pa_mul(m, a) }
+        elif name == "translate" and n >= 1 { m = pa_translate(m, a[0], if n > 1 { a[1] } else { 0.0 }) }
+        elif name == "scale" and n >= 1 { m = pa_scale(m, a[0], if n > 1 { a[1] } else { a[0] }) }
+        elif name == "rotate" and n >= 3 { m = pa_translate(pa_rotate(pa_translate(m, a[1], a[2]), a[0] * SV_PI / 180.0), 0.0 - a[1], 0.0 - a[2]) }
+        elif name == "rotate" and n >= 1 { m = pa_rotate(m, a[0] * SV_PI / 180.0) }
+        elif name == "skewX" and n >= 1 { m = pa_mul(m, [1.0, 0.0, tan(a[0] * SV_PI / 180.0), 1.0, 0.0, 0.0]) }
+        elif name == "skewY" and n >= 1 { m = pa_mul(m, [1.0, tan(a[0] * SV_PI / 180.0), 0.0, 1.0, 0.0, 0.0]) }
+        else { break }
+    }
+    return m
+}
+// The CSS transform list of a style; percentages refer to the viewport.
+fn sv_tcss(y: [i64], s: i64, vw: f64, vh: f64) -> [f64] {
+    let mut m = pa_identity()
+    let t = y[s + SP_translate]
+    if t != 0 { m = pa_translate(m, sv_sl(y, y[t], vw), sv_sl(y, y[t + 1], vh)) }
+    let r = y[s + SP_rotate]
+    if r != 0 and y[r + 2] != 0 { m = pa_rotate(m, (y[r + 3] as f64) / 1000.0 * SV_PI / 180.0) }
+    let sc = y[s + SP_scale]
+    if sc != 0 { m = pa_scale(m, (y[sc] as f64) / 1000000.0, (y[sc + 1] as f64) / 1000000.0) }
+    let p = y[s + SP_transform]
+    if p == 0 { return m }
+    let n = min(y[p], 200)
+    let mut at = p + 1
+    let mut i = 0
+    while i < n {
+        let f = y[at]
+        let c = y[at + 1]
+        let a = at + 2
+        if f == 1 and c >= 2 { m = pa_translate(m, sv_sl(y, y[a], vw), sv_sl(y, y[a + 1], vh)) }
+        elif f == 2 and c >= 2 { m = pa_scale(m, (y[a] as f64) / 1000000.0, (y[a + 1] as f64) / 1000000.0) }
+        elif f == 3 and c >= 1 { m = pa_rotate(m, (y[a] as f64) / 1000.0 * SV_PI / 180.0) }
+        elif f == 5 and c >= 2 { m = pa_mul(m, [1.0, tan((y[a + 1] as f64) / 1000.0 * SV_PI / 180.0), tan((y[a] as f64) / 1000.0 * SV_PI / 180.0), 1.0, 0.0, 0.0]) }
+        elif f == 6 and c >= 6 { m = pa_mul(m, [(y[a] as f64) / 1000000.0, (y[a + 1] as f64) / 1000000.0, (y[a + 2] as f64) / 1000000.0, (y[a + 3] as f64) / 1000000.0, (y[a + 4] as f64) / 1000000.0, (y[a + 5] as f64) / 1000000.0]) }
+        elif f == 7 and c >= 16 { m = pa_mul(m, [(y[a] as f64) / 1000000.0, (y[a + 1] as f64) / 1000000.0, (y[a + 4] as f64) / 1000000.0, (y[a + 5] as f64) / 1000000.0, (y[a + 12] as f64) / 1000000.0, (y[a + 13] as f64) / 1000000.0]) }
+        at = a + c
+        i = i + 1
+    }
+    return m
+}
+// m times the element's own transform (CSS wins over the attribute).
+fn sv_local(h: [i64], y: [i64], e: i64, m: [f64], vw: f64, vh: f64) -> [f64] {
+    let s = h[e + DN_STYLE] >> 3
+    let css = y[s + SP_transform] != 0 or y[s + SP_translate] != 0 or y[s + SP_rotate] != 0 or y[s + SP_scale] != 0
+    let has = sv_has(h, e, h[K_transform])
+    if not css and not has { return m }
+    let t = if css { sv_tcss(y, s, vw, vh) } else { sv_tattr(sv_av(h, e, h[K_transform])) }
+    // the UA sheet makes the origin of SVG elements 0 0
+    let ox = sv_sl(y, y[s + SP_transform_origin_x], vw)
+    let oy = sv_sl(y, y[s + SP_transform_origin_y], vh)
+    if ox == 0.0 and oy == 0.0 { return pa_mul(m, t) }
+    return pa_translate(pa_mul(pa_translate(m, ox, oy), t), 0.0 - ox, 0.0 - oy)
+}
+
+// The matrix that puts the box vb (x, y, w, h) into a w x h area as
+// preserveAspectRatio says.
+fn sv_fit(vb: [f64], par: [i64], w: f64, hh: f64) -> [f64] {
+    let mut sx = w / vb[2]
+    let mut sy = hh / vb[3]
+    let p = [0, 1]
+    let mut align = sv_word(par, p)
+    if align == "defer" { align = sv_word(par, p) }
+    let mut ax = 1
+    let mut ay = 1
+    let mut none_ = align == "none"
+    if len(align) == 8 {
+        let a = substr(align, 1, 4)
+        let b = substr(align, 5, 8)
+        ax = if a == "Min" { 0 } elif a == "Max" { 2 } else { 1 }
+        ay = if b == "Min" { 0 } elif b == "Max" { 2 } else { 1 }
+    }
+    if not none_ {
+        let slice_ = sv_word(par, p) == "slice"
+        let s = if slice_ { max(sx, sy) } else { min(sx, sy) }
+        sx = s
+        sy = s
+    }
+    let tx = (w - vb[2] * sx) * (ax as f64) / 2.0 - vb[0] * sx
+    let ty = (hh - vb[3] * sy) * (ay as f64) / 2.0 - vb[1] * sy
+    if none_ { return [sx, 0.0, 0.0, sy, 0.0 - vb[0] * sx, 0.0 - vb[1] * sy] }
+    return [sx, 0.0, 0.0, sy, tx, ty]
+}
+// the four numbers of viewBox, empty when there is none or it draws nothing
+fn sv_viewbox(h: [i64], e: i64) -> [f64] {
+    let v = sv_numbers(sv_av(h, e, h[K_viewBox]), 4)
+    let none_: [f64] = []
+    if len(v) != 4 or not (v[2] > 0.0 and v[3] > 0.0) { return none_ }
+    return v
+}
+
+// --- paths -----------------------------------------------------------------------
+
+// the d of a path: commands as in SVG, stops at the first error
+fn sv_d(u: [i64], out: [f64]) {
+    let p = [0, 1]
+    let n = len(u)
+    let mut cmd = 0
+    let mut x = 0.0
+    let mut y = 0.0
+    let mut sx = 0.0
+    let mut sy = 0.0
+    let mut qx = 0.0
+    let mut qy = 0.0
+    let mut last = 0
+    let mut count = 0
+    while count < 200000 {
+        count = count + 1
+        sv_skip(u, p)
+        if p[0] >= n { break }
+        let c = u[p[0]]
+        let l = c | 32
+        if l >= 97 and l <= 122 {
+            cmd = c
+            p[0] = p[0] + 1
+            if cmd == 122 or cmd == 90 {
+                pa_close(out)
+                x = sx
+                y = sy
+                last = 122
+                cmd = 0
+                continue
+            }
+        } elif cmd == 0 { break }
+        let k = cmd | 32
+        let rel = cmd >= 97
+        let bx = if rel { x } else { 0.0 }
+        let by = if rel { y } else { 0.0 }
+        if len(out) == 0 and k != 109 { break }
+        if k == 109 or k == 108 {
+            let a = sv_num(u, p)
+            if p[1] == 0 { break }
+            let b = sv_num(u, p)
+            if p[1] == 0 { break }
+            x = a + bx
+            y = b + by
+            if k == 109 {
+                pa_move(out, x, y)
+                sx = x
+                sy = y
+                // more pairs after a move are lines
+                cmd = if rel { 108 } else { 76 }
+            } else { pa_line(out, x, y) }
+        } elif k == 104 {
+            let a = sv_num(u, p)
+            if p[1] == 0 { break }
+            x = a + bx
+            pa_line(out, x, y)
+        } elif k == 118 {
+            let a = sv_num(u, p)
+            if p[1] == 0 { break }
+            y = a + by
+            pa_line(out, x, y)
+        } elif k == 99 or k == 115 {
+            let mut ax = x
+            let mut ay = y
+            if k == 115 and (last == 99 or last == 115) { ax = 2.0 * x - qx  ay = 2.0 * y - qy }
+            if k == 99 {
+                let a = sv_num(u, p)
+                if p[1] == 0 { break }
+                let b = sv_num(u, p)
+                if p[1] == 0 { break }
+                ax = a + bx
+                ay = b + by
+            }
+            let c1 = sv_num(u, p)
+            if p[1] == 0 { break }
+            let c2 = sv_num(u, p)
+            if p[1] == 0 { break }
+            let e1 = sv_num(u, p)
+            if p[1] == 0 { break }
+            let e2 = sv_num(u, p)
+            if p[1] == 0 { break }
+            qx = c1 + bx
+            qy = c2 + by
+            x = e1 + bx
+            y = e2 + by
+            pa_cubic(out, ax, ay, qx, qy, x, y)
+        } elif k == 113 or k == 116 {
+            let mut ax = x
+            let mut ay = y
+            if k == 116 and (last == 113 or last == 116) { ax = 2.0 * x - qx  ay = 2.0 * y - qy }
+            if k == 113 {
+                let a = sv_num(u, p)
+                if p[1] == 0 { break }
+                let b = sv_num(u, p)
+                if p[1] == 0 { break }
+                ax = a + bx
+                ay = b + by
+            }
+            let e1 = sv_num(u, p)
+            if p[1] == 0 { break }
+            let e2 = sv_num(u, p)
+            if p[1] == 0 { break }
+            qx = ax
+            qy = ay
+            x = e1 + bx
+            y = e2 + by
+            pa_quad(out, qx, qy, x, y)
+        } elif k == 97 {
+            let rx = sv_num(u, p)
+            if p[1] == 0 { break }
+            let ry = sv_num(u, p)
+            if p[1] == 0 { break }
+            let rot = sv_num(u, p)
+            if p[1] == 0 { break }
+            // the two flags are single digits and may touch what follows
+            sv_skip(u, p)
+            if p[0] >= n or (u[p[0]] != 48 and u[p[0]] != 49) { break }
+            let large = u[p[0]] == 49
+            p[0] = p[0] + 1
+            sv_skip(u, p)
+            if p[0] >= n or (u[p[0]] != 48 and u[p[0]] != 49) { break }
+            let sweep = u[p[0]] == 49
+            p[0] = p[0] + 1
+            let e1 = sv_num(u, p)
+            if p[1] == 0 { break }
+            let e2 = sv_num(u, p)
+            if p[1] == 0 { break }
+            x = e1 + bx
+            y = e2 + by
+            pa_svg_arc(out, rx, ry, rot, large, sweep, x, y)
+        } else { break }
+        last = k
+    }
+}
+
+// The outline of a shape element in its own units; empty when it draws nothing.
+// vw, vh: the viewport that percentages refer to.
+fn sv_outline(h: [i64], y: [i64], e: i64, vw: f64, vh: f64) -> [f64] {
+    let out: [f64] = []
+    let s = h[e + DN_STYLE] >> 3
+    if s == 0 { return out }
+    let name = h[e + DN_NAME]
+    let em = sv_em(y, s)
+    if name == h[K_path] {
+        let d = y[s + SP_svg_d]
+        if d != 0 { sv_d(sv_cps(h, y[d], 4000000), out) }
+        else { sv_d(sv_av(h, e, h[K_d]), out) }
+    } elif name == h[K_rect] {
+        let x = sv_sl(y, y[s + SP_svg_x], vw)
+        let yy = sv_sl(y, y[s + SP_svg_y], vh)
+        let w = if (y[s + SP_width] & 15) == 2 { 0.0 } else { sv_sl(y, y[s + SP_width], vw) }
+        let hh = if (y[s + SP_height] & 15) == 2 { 0.0 } else { sv_sl(y, y[s + SP_height], vh) }
+        if not (w > 0.0 and hh > 0.0) { return out }
+        let ax = y[s + SP_svg_rx]
+        let ay = y[s + SP_svg_ry]
+        let autox = (ax & 15) == 2
+        let autoy = (ay & 15) == 2
+        let mut rx = if autox { 0.0 } else { sv_sl(y, ax, vw) }
+        let mut ry = if autoy { 0.0 } else { sv_sl(y, ay, vh) }
+        if autox and not autoy { rx = ry }
+        if autoy and not autox { ry = rx }
+        rx = max(0.0, min(rx, w / 2.0))
+        ry = max(0.0, min(ry, hh / 2.0))
+        if rx > 0.0 and ry > 0.0 { pa_round_rect(out, x, yy, w, hh, [rx, ry, rx, ry, rx, ry, rx, ry]) }
+        else { pa_rect(out, x, yy, w, hh) }
+    } elif name == h[K_circle] or name == h[K_ellipse] {
+        let cx = sv_sl(y, y[s + SP_svg_cx], vw)
+        let cy = sv_sl(y, y[s + SP_svg_cy], vh)
+        let mut rx = 0.0
+        let mut ry = 0.0
+        if name == h[K_circle] {
+            rx = sv_sl(y, y[s + SP_svg_r], sv_diag(vw, vh))
+            ry = rx
+        } else {
+            let ax = y[s + SP_svg_rx]
+            let ay = y[s + SP_svg_ry]
+            rx = if (ax & 15) == 2 { sv_sl(y, ay, vh) } else { sv_sl(y, ax, vw) }
+            ry = if (ay & 15) == 2 { sv_sl(y, ax, vw) } else { sv_sl(y, ay, vh) }
+        }
+        if not (rx > 0.0 and ry > 0.0) { return out }
+        pa_move(out, cx + rx, cy)
+        pa_ellipse(out, cx, cy, rx, ry, 0.0, 0.0, 2.0 * SV_PI, false)
+        pa_close(out)
+    } elif name == h[K_line] {
+        pa_move(out, sv_al(h, e, h[K_x1], vw, em, 0.0), sv_al(h, e, h[K_y1], vh, em, 0.0))
+        pa_line(out, sv_al(h, e, h[K_x2], vw, em, 0.0), sv_al(h, e, h[K_y2], vh, em, 0.0))
+    } elif name == h[K_polyline] or name == h[K_polygon] {
+        let v = sv_numbers(sv_av(h, e, h[K_points]), 400000)
+        let mut i = 0
+        while i + 1 < len(v) {
+            if i == 0 { pa_move(out, v[0], v[1]) } else { pa_line(out, v[i], v[i + 1]) }
+            i = i + 2
+        }
+        if name == h[K_polygon] and len(out) > 0 { pa_close(out) }
+    }
+    return out
+}
+fn sv_isshape(h: [i64], name: i64) -> bool {
+    return name == h[K_path] or name == h[K_rect] or name == h[K_circle] or name == h[K_ellipse] or name == h[K_line] or name == h[K_polyline] or name == h[K_polygon]
+}
+
+// Walks the commands of a path: the number of numbers of command kind k.
+fn sv_size_of(k: i64) -> i64 { return if k == 2 { 5 } elif k == 3 { 7 } else { 3 } }
+
+// adds src, taken through m, to dst
+fn sv_append(dst: [f64], src: [f64], m: [f64]) {
+    let n = len(src)
+    let mut i = 0
+    while i + 2 < n {
+        let code = pa_word(src[i])
+        if code < 0 { break }
+        let k = code & 7
+        let size = sv_size_of(k)
+        if i + size > n or len(dst) > 4000000 { break }
+        let p: [f64] = []
+        let mut j = 1
+        while j + 1 < size {
+            push(p, m[0] * src[i + j] + m[2] * src[i + j + 1] + m[4])
+            push(p, m[1] * src[i + j] + m[3] * src[i + j + 1] + m[5])
+            j = j + 2
+        }
+        if k == 0 { pa_move(dst, p[0], p[1]) }
+        elif k == 1 { pa_line(dst, p[0], p[1]) }
+        elif k == 2 { pa_quad(dst, p[0], p[1], p[2], p[3]) }
+        elif k == 3 { pa_cubic(dst, p[0], p[1], p[2], p[3], p[4], p[5]) }
+        elif k == 4 { pa_close(dst) }
+        i = i + size
+    }
+}
+// grows box [x0, y0, x1, y1] by the points of the path taken through m, curves flattened
+fn sv_extend(box: [f64], path: [f64], m: [f64]) {
+    if len(path) == 0 { return }
+    let pts: [f64] = []
+    let subs: [i64] = []
+    pa_flat(path, m, 0.1, pts, subs)
+    let n = len(pts)
+    let mut i = 0
+    while i + 1 < n {
+        let x = pts[i]
+        let y = pts[i + 1]
+        if x < box[0] { box[0] = x }
+        if y < box[1] { box[1] = y }
+        if x > box[2] { box[2] = x }
+        if y > box[3] { box[3] = y }
+        i = i + 2
+    }
+}
+fn sv_nobox() -> [f64] { return [1000000000000.0, 1000000000000.0, -1000000000000.0, -1000000000000.0] }
+
+// --- references ------------------------------------------------------------------
+
+// The element an address names: "#id" or "url(#id)" or a whole address with #.
+fn sv_target(h: [i64], e: i64, u: [i64]) -> i64 {
+    let n = len(u)
+    let mut a = 0
+    while a < n and u[a] != 35 { a = a + 1 }
+    if a >= n { return 0 }
+    a = a + 1
+    let mut z = a
+    while z < n and u[z] != 41 and u[z] != 34 and u[z] != 39 { z = z + 1 }
+    if z == a or z - a > 2000 { return 0 }
+    let id = js_atom(h, js_from(h, u, a, z))
+    let mut root = dm_doc(h, e)
+    if root == 0 or not dm_bit(h, e, DB_IN) {
+        root = e
+        let mut k = 0
+        while dm_parent(h, root) != 0 and k < 1000 { root = dm_parent(h, root)  k = k + 1 }
+        return bn_byid(h, root, id)
+    }
+    return bn_byidfast(h, root, id)
+}
+// href or xlink:href as letters
+fn sv_href(h: [i64], e: i64) -> [i64] {
+    if sv_has(h, e, h[K_href]) { return sv_av(h, e, h[K_href]) }
+    return sv_named(h, e, "xlink:href")
+}
+// an attribute of a gradient or pattern, taken from the ones it refers to when missing
+fn sv_inherited(h: [i64], e: i64, name: i64) -> i64 {
+    let mut n = e
+    let mut i = 0
+    while n != 0 and i < 16 {
+        if sv_has(h, n, name) { return n }
+        n = sv_target(h, n, sv_href(h, n))
+        i = i + 1
+    }
+    return 0
+}
+
+// --- paint -----------------------------------------------------------------------
+
+fn sv_alpha(c: i64, k: f64) -> i64 {
+    let a = (((c >> 24) & 255) as f64) * max(0.0, min(1.0, k))
+    return (((a + 0.5) as i64) << 24) | (c & 16777215)
+}
+// gradient or pattern coordinate: a plain number or percentage of 1 in box units
+fn sv_coord(h: [i64], g: i64, name: i64, boxed: bool, base: f64, em: f64, missing: f64) -> f64 {
+    let n = sv_inherited(h, g, name)
+    let u = if n == 0 { sv_named(h, g, "") } else { sv_cps(h, dm_attr(h, n, name), 64) }
+    if len(u) == 0 { return if boxed { missing / 100.0 } else { missing * base / 100.0 } }
+    return sv_length(u, if boxed { 1.0 } else { base }, em, 0.0)
+}
+
+// What fill or stroke paints with. which: SR_FILL or SR_STROKE. box: the
+// geometry box of the element in its units (x0 y0 x1 y1). m: its matrix.
+// Gives a list with one Paint, or none when nothing is to be painted.
+fn sv_paint(h: [i64], w: World, y: [i64], x: [La], fs: Fonts, ctx: [i64], e: i64, rec: [i64], which: i64, box: [f64], m: [f64], vp: [f64]) -> [Paint] {
+    let out: [Paint] = []
+    let opacity = sv_frac(rec[if which == SR_FILL { SR_FILL_OP } else { SR_STROKE_OP }])
+    let mut p = rec[which]
+    let current = rec[if which == SR_FILL { SR_FILLCUR } else { SR_STROKECUR }] != 0
+    if ctx[SX_CLIP] != 0 { if which == SR_FILL { push(out, pa_solid(4294967295)) }  return out }
+    if current { push(out, pa_solid(sv_alpha(rec[SR_COLOR], opacity)))  return out }
+    if p == 0 or opacity <= 0.0 { return out }
+    let mut kind = y[p]
+    if kind == 3 { p = ctx[SX_CFILL] } elif kind == 4 { p = ctx[SX_CSTROKE] }
+    if p == 0 { return out }
+    kind = y[p]
+    if kind == 1 { push(out, pa_solid(sv_alpha(y[p + 1], opacity)))  return out }
+    if kind != 2 { return out }
+    let t = sv_target(h, e, sv_cps(h, y[p + 2], 4000))
+    let name = if t == 0 { 0 } else { h[t + DN_NAME] }
+    if name == h[K_linearGradient] or name == h[K_radialGradient] {
+        sv_gradient(h, y, ctx, t, opacity, box, m, vp, out)
+        return out
+    }
+    if name == h[K_pattern] {
+        sv_pattern(h, w, y, x, fs, ctx, t, opacity, box, m, vp, out)
+        return out
+    }
+    if y[p + 3] != 0 { push(out, pa_solid(sv_alpha(y[p + 1], opacity))) }
+    return out
+}
+
+fn sv_gradient(h: [i64], y: [i64], ctx: [i64], g: i64, opacity: f64, box: [f64], m: [f64], vp: [f64], out: [Paint]) {
+    // the stops, from this gradient or the first referred one that has some
+    let mut owner = g
+    let mut i = 0
+    let mut found = false
+    while owner != 0 and i < 16 and not found {
+        let mut c = dm_firstel(h, owner)
+        while c != 0 and not found { if h[c + DN_NAME] == h[K_stop] { found = true }  c = dm_nextel(h, c) }
+        if not found { owner = sv_target(h, owner, sv_href(h, owner)) }
+        i = i + 1
+    }
+    if not found { return }
+    let stops: [f64] = []
+    let mut c = dm_firstel(h, owner)
+    let mut last = 0.0
+    while c != 0 and len(stops) < 8192 {
+        let s = h[c + DN_STYLE] >> 3
+        if h[c + DN_NAME] == h[K_stop] and s != 0 {
+            let mut at = sv_length(sv_cps(h, dm_attr(h, c, h[K_offset]), 64), 1.0, 0.0, 0.0)
+            at = max(last, min(1.0, at))
+            last = at
+            push(stops, at)
+            push(stops, sv_alpha(y[s + SP_stop_color], sv_frac(y[s + SP_stop_opacity]) * opacity) as f64)
+        }
+        c = dm_nextel(h, c)
+    }
+    if len(stops) == 0 { return }
+    if len(stops) == 2 { push(out, pa_solid(stops[1] as i64))  return }
+    let un = sv_inherited(h, g, h[K_gradientUnits])
+    let boxed = un == 0 or not sv_is(h, un, h[K_gradientUnits], "userSpaceOnUse")
+    let mut gm = m
+    if boxed {
+        let bw = box[2] - box[0]
+        let bh = box[3] - box[1]
+        if not (bw > 0.0 and bh > 0.0) { return }
+        gm = pa_mul(m, [bw, 0.0, 0.0, bh, box[0], box[1]])
+    }
+    let tn = sv_inherited(h, g, h[K_gradientTransform])
+    if tn != 0 { gm = pa_mul(gm, sv_tattr(sv_av(h, tn, h[K_gradientTransform]))) }
+    let sn = sv_inherited(h, g, h[K_spreadMethod])
+    let mut spread = PA_PLAIN
+    if sn != 0 and sv_is(h, sn, h[K_spreadMethod], "repeat") { spread = spread + 1 }
+    if sn != 0 and sv_is(h, sn, h[K_spreadMethod], "reflect") { spread = spread + 2 }
+    let em = 16.0
+    let vw = vp[0]
+    let vh = vp[1]
+    if h[g + DN_NAME] == h[K_linearGradient] {
+        let x1 = sv_coord(h, g, h[K_x1], boxed, vw, em, 0.0)
+        let y1 = sv_coord(h, g, h[K_y1], boxed, vh, em, 0.0)
+        let x2 = sv_coord(h, g, h[K_x2], boxed, vw, em, 100.0)
+        let y2 = sv_coord(h, g, h[K_y2], boxed, vh, em, 0.0)
+        if x1 == x2 and y1 == y2 { push(out, pa_solid(stops[len(stops) - 1] as i64))  return }
+        push(out, pa_linear(x1, y1, x2, y2, stops, spread, gm))
+        return
+    }
+    let dg = sv_diag(vw, vh)
+    let cx = sv_coord(h, g, h[K_cx], boxed, vw, em, 50.0)
+    let cy = sv_coord(h, g, h[K_cy], boxed, vh, em, 50.0)
+    let r = sv_coord(h, g, h[K_r], boxed, dg, em, 50.0)
+    let fx = if sv_inherited(h, g, h[K_fx]) == 0 { cx } else { sv_coord(h, g, h[K_fx], boxed, vw, em, 50.0) }
+    let fy = if sv_inherited(h, g, h[K_fy]) == 0 { cy } else { sv_coord(h, g, h[K_fy], boxed, vh, em, 50.0) }
+    let fr = if sv_inherited(h, g, h[K_fr]) == 0 { 0.0 } else { sv_coord(h, g, h[K_fr], boxed, dg, em, 0.0) }
+    if not (r > 0.0) { push(out, pa_solid(stops[len(stops) - 1] as i64))  return }
+    push(out, pa_radial(fx, fy, max(0.0, fr), cx, cy, r, stops, spread, gm))
+}
+
+// A pattern: its content is drawn once into a tile at the size it has on screen.
+fn sv_pattern(h: [i64], w: World, y: [i64], x: [La], fs: Fonts, ctx: [i64], g: i64, opacity: f64, box: [f64], m: [f64], vp: [f64], out: [Paint]) {
+    if ctx[SX_DEPTH] > 8 { return }
+    let un = sv_inherited(h, g, h[K_patternUnits])
+    let boxed = un == 0 or not sv_is(h, un, h[K_patternUnits], "userSpaceOnUse")
+    let bw = box[2] - box[0]
+    let bh = box[3] - box[1]
+    let mut px0 = sv_coord(h, g, h[K_x], boxed, vp[0], 16.0, 0.0)
+    let mut py0 = sv_coord(h, g, h[K_y], boxed, vp[1], 16.0, 0.0)
+    let mut pw = sv_coord(h, g, h[K_width], boxed, vp[0], 16.0, 0.0)
+    let mut ph = sv_coord(h, g, h[K_height], boxed, vp[1], 16.0, 0.0)
+    if boxed {
+        px0 = box[0] + px0 * bw
+        py0 = box[1] + py0 * bh
+        pw = pw * bw
+        ph = ph * bh
+    }
+    if not (pw > 0.0 and ph > 0.0) { return }
+    let tn = sv_inherited(h, g, h[K_patternTransform])
+    let pt = if tn != 0 { sv_tattr(sv_av(h, tn, h[K_patternTransform])) } else { pa_identity() }
+    let full = pa_mul(m, pt)
+    let sx = sqrt(full[0] * full[0] + full[1] * full[1])
+    let sy = sqrt(full[2] * full[2] + full[3] * full[3])
+    let tw = max(1, min(1024, (pw * sx + 0.999) as i64))
+    let th = max(1, min(1024, (ph * sy + 0.999) as i64))
+    if tw * th > ctx[SX_PIXELS] { return }
+    ctx[SX_PIXELS] = ctx[SX_PIXELS] - tw * th
+    let tile = pa_new(tw, th, true)
+    let pix = pa_layer(tile)
+    let kx = (tw as f64) / pw
+    let ky = (th as f64) / ph
+    let mut cm: [f64] = [kx, 0.0, 0.0, ky, 0.0, 0.0]
+    // the content comes from this pattern or the one it refers to
+    let mut owner = g
+    let mut i = 0
+    while owner != 0 and i < 16 and dm_firstel(h, owner) == 0 { owner = sv_target(h, owner, sv_href(h, owner))  i = i + 1 }
+    if owner == 0 { return }
+    let vn = sv_inherited(h, g, h[K_viewBox])
+    let vb = if vn != 0 { sv_viewbox(h, vn) } else { sv_nobox() }
+    let cu = sv_inherited(h, g, h[K_patternContentUnits])
+    if vn != 0 and len(vb) == 4 {
+        let an = sv_inherited(h, g, h[K_preserveAspectRatio])
+        let par = if an != 0 { sv_av(h, an, h[K_preserveAspectRatio]) } else { sv_named(h, g, "") }
+        cm = pa_mul(cm, sv_fit(vb, par, pw, ph))
+    } elif cu != 0 and sv_is(h, cu, h[K_patternContentUnits], "objectBoundingBox") { cm = pa_scale(cm, bw, bh) }
+    ctx[SX_DEPTH] = ctx[SX_DEPTH] + 1
+    let used = ctx[SX_USED]
+    ctx[SX_USED] = 0
+    let none_: [i64] = []
+    let rec = sv_rec(h, y, owner, none_, ctx)
+    let mut c = dm_firstel(h, owner)
+    while c != 0 {
+        sv_node(h, w, y, x, fs, ctx, tile, pix, c, cm, rec, vp)
+        c = dm_nextel(h, c)
+    }
+    ctx[SX_USED] = used
+    ctx[SX_DEPTH] = ctx[SX_DEPTH] - 1
+    if opacity < 1.0 {
+        let k = (opacity * 256.0) as i64
+        let mut j = 0
+        while j < len(pix) { pix[j] = sv_scalepx(pix[j], k)  j = j + 1 }
+    }
+    let pic = Pict { w: tw, h: th, px: pix, clear: true }
+    push(out, pa_pattern(pic, 0, true, pa_mul(full, [1.0 / kx, 0.0, 0.0, 1.0 / ky, px0, py0])))
+}
+// a multiplied pixel times k / 256
+fn sv_scalepx(c: i64, k: i64) -> i64 {
+    return (((c >> 24) * k >> 8) << 24) | ((((c >> 16) & 255) * k >> 8) << 16) | ((((c >> 8) & 255) * k >> 8) << 8) | (((c & 255) * k) >> 8)
+}
+
+// --- fill, stroke and markers of one shape ---------------------------------------
+
+fn sv_pen(y: [i64], h: [i64], e: i64, rec: [i64], vp: [f64], scale: f64) -> Pen {
+    let dg = sv_diag(vp[0], vp[1])
+    let width = max(0.0, sv_sl(y, rec[SR_WIDTH], dg)) * scale
+    let cap = if rec[SR_CAP] == V_round { 1 } elif rec[SR_CAP] == V_square { 2 } else { 0 }
+    let join_ = if rec[SR_JOIN] == V_round { 1 } elif rec[SR_JOIN] == V_bevel { 2 } else { 0 }
+    let dash: [f64] = []
+    // pathLength says how long the author takes the path to be
+    let mut k = scale
+    if rec[SR_DASH] != 0 and sv_has(h, e, h[K_pathLength]) {
+        let said = sv_al(h, e, h[K_pathLength], 0.0, 0.0, 0.0)
+        if said > 0.0 { k = scale * sv_total(sv_outline(h, y, e, vp[0], vp[1])) / said }
+    }
+    let d = rec[SR_DASH]
+    if d != 0 {
+        let n = min(y[d], 1000)
+        let mut i = 0
+        while i < n { push(dash, sv_sl(y, y[d + 1 + i], dg) * k)  i = i + 1 }
+    }
+    return Pen { width: width, cap: cap, join: join_, limit: max(1.0, (rec[SR_MITER] as f64) / 1000.0), dash: dash, offset: sv_sl(y, rec[SR_DASHOFF], dg) * k, dots: true }
+}
+
+fn sv_shape(h: [i64], w: World, y: [i64], x: [La], fs: Fonts, ctx: [i64], g: [Gfx], px: [i64], e: i64, m: [f64], rec: [i64], vp: [f64]) {
+    if rec[SR_VIS] != V_visible and rec[SR_VIS] != 0 { return }
+    let s = h[e + DN_STYLE] >> 3
+    let path = sv_outline(h, y, e, vp[0], vp[1])
+    if len(path) == 0 { return }
+    if ctx[SX_CLIP] != 0 {
+        pa_fill(g, px, path, m, pa_solid(4294967295), rec[SR_CLIP_RULE] == V_evenodd)
+        return
+    }
+    let box = sv_nobox()
+    let sp = rec[SR_STROKE]
+    let fp = rec[SR_FILL]
+    // only a gradient or pattern needs the box
+    if (sp != 0 and y[sp] != 1) or (fp != 0 and y[fp] != 1) { sv_extend(box, path, pa_identity()) }
+    let mut order = rec[SR_ORDER]
+    if order == 0 { order = 1 | (2 << 2) | (3 << 4) }
+    let mut i = 0
+    while i < 3 {
+        let what = (order >> (i * 2)) & 3
+        if what == 1 {
+            let p = sv_paint(h, w, y, x, fs, ctx, e, rec, SR_FILL, box, m, vp)
+            if len(p) > 0 { pa_fill(g, px, path, m, p[0], rec[SR_FILL_RULE] == V_evenodd) }
+        } elif what == 2 and rec[SR_STROKE] != 0 {
+            let p = sv_paint(h, w, y, x, fs, ctx, e, rec, SR_STROKE, box, m, vp)
+            if len(p) > 0 {
+                if y[s + SP_vector_effect] == V_non_scaling_stroke {
+                    // the pen keeps its width on screen: draw the moved path
+                    let moved: [f64] = []
+                    sv_append(moved, path, m)
+                    let pen = sv_pen(y, h, e, rec, vp, sqrt(pa_absf(ctx_scale(m, ctx))))
+                    pa_stroke(g, px, moved, pa_identity(), pen, p[0])
+                } else {
+                    let pen = sv_pen(y, h, e, rec, vp, 1.0)
+                    pa_stroke(g, px, path, m, pen, p[0])
+                }
+            }
+        } elif what == 3 and (rec[SR_MSTART] != 0 or rec[SR_MMID] != 0 or rec[SR_MEND] != 0) {
+            let name = h[e + DN_NAME]
+            if name == h[K_path] or name == h[K_line] or name == h[K_polyline] or name == h[K_polygon] {
+                sv_markers(h, w, y, x, fs, ctx, g, px, e, path, m, rec, vp)
+            }
+        }
+        i = i + 1
+    }
+}
+// The determinant that a stroke of fixed screen width is scaled by. The canvas
+// matrix already holds the screen's scale, which is what one CSS px means.
+fn ctx_scale(m: [f64], ctx: [i64]) -> f64 { return 1.0 }
+
+// The places of a path where markers go: x, y, direction in, direction out.
+fn sv_vertices(path: [f64], out: [f64]) {
+    let n = len(path)
+    let mut i = 0
+    let mut x = 0.0
+    let mut y = 0.0
+    let mut sx = 0.0
+    let mut sy = 0.0
+    let mut first = -1
+    while i + 2 < n and len(out) < 40000 {
+        let code = pa_word(path[i])
+        if code < 0 { break }
+        let k = code & 7
+        let size = sv_size_of(k)
+        if i + size > n { break }
+        let ex = path[i + size - 2]
+        let ey = path[i + size - 1]
+        if k == 0 {
+            push(out, ex)
+            push(out, ey)
+            push(out, 1000.0)
+            push(out, 1000.0)
+            first = len(out) - 4
+            x = ex
+            y = ey
+            sx = ex
+            sy = ey
+        } else {
+            // the directions at both ends of the segment
+            let mut ax = path[i + 1] - x
+            let mut ay = path[i + 2] - y
+            if ax == 0.0 and ay == 0.0 { ax = ex - x  ay = ey - y }
+            let mut bx = if size > 3 { ex - path[i + size - 4] } else { ex - x }
+            let mut by = if size > 3 { ey - path[i + size - 3] } else { ey - y }
+            if bx == 0.0 and by == 0.0 { bx = ex - x  by = ey - y }
+            let moving = ax != 0.0 or ay != 0.0
+            let last = len(out) - 4
+            if last >= 0 and moving {
+                out[last + 3] = pa_atan2(ay, ax)
+                if out[last + 2] == 1000.0 and k != 4 { out[last + 2] = 1000.0 }
+            }
+            push(out, ex)
+            push(out, ey)
+            push(out, if moving { pa_atan2(by, bx) } else { 1000.0 })
+            push(out, 1000.0)
+            if k == 4 and first >= 0 and moving {
+                // the closing corner: comes in here, goes out as the first segment did
+                out[len(out) - 1] = out[first + 3]
+                out[first + 2] = pa_atan2(by, bx)
+            }
+            x = ex
+            y = ey
+        }
+        i = i + size
+    }
+}
+fn sv_mid(a: f64, b: f64) -> f64 {
+    if a == 1000.0 { return if b == 1000.0 { 0.0 } else { b } }
+    if b == 1000.0 { return a }
+    let mut d = b - a
+    while d > SV_PI { d = d - 2.0 * SV_PI }
+    while d < 0.0 - SV_PI { d = d + 2.0 * SV_PI }
+    return a + d / 2.0
+}
+
+fn sv_markers(h: [i64], w: World, y: [i64], x: [La], fs: Fonts, ctx: [i64], g: [Gfx], px: [i64], e: i64, path: [f64], m: [f64], rec: [i64], vp: [f64]) {
+    if ctx[SX_DEPTH] > 8 { return }
+    let v: [f64] = []
+    sv_vertices(path, v)
+    let n = len(v) / 4
+    let mut i = 0
+    while i < n and ctx[SX_BUDGET] > 0 {
+        let which = if i == 0 { SR_MSTART } elif i == n - 1 { SR_MEND } else { SR_MMID }
+        let url = rec[which]
+        if url != 0 {
+            let mk = sv_target(h, e, sv_cps(h, url, 4000))
+            if mk != 0 and h[mk + DN_NAME] == h[K_marker] {
+                sv_marker(h, w, y, x, fs, ctx, g, px, mk, v[i * 4], v[i * 4 + 1], sv_mid(v[i * 4 + 2], v[i * 4 + 3]), i == 0, m, rec, vp)
+            }
+        }
+        // a path of one point has both ends there
+        if n == 1 and which == SR_MSTART and rec[SR_MEND] != 0 {
+            let mk = sv_target(h, e, sv_cps(h, rec[SR_MEND], 4000))
+            if mk != 0 and h[mk + DN_NAME] == h[K_marker] { sv_marker(h, w, y, x, fs, ctx, g, px, mk, v[0], v[1], 0.0, false, m, rec, vp) }
+        }
+        i = i + 1
+    }
+}
+fn sv_marker(h: [i64], w: World, y: [i64], x: [La], fs: Fonts, ctx: [i64], g: [Gfx], px: [i64], mk: i64, vx: f64, vy: f64, angle: f64, start: bool, m: [f64], rec: [i64], vp: [f64]) {
+    ctx[SX_BUDGET] = ctx[SX_BUDGET] - 1
+    let s = h[mk + DN_STYLE] >> 3
+    if s == 0 { return }
+    let mw = sv_al(h, mk, h[K_markerWidth], vp[0], 16.0, 3.0)
+    let mh = sv_al(h, mk, h[K_markerHeight], vp[1], 16.0, 3.0)
+    if not (mw > 0.0 and mh > 0.0) { return }
+    let mut a = 0.0
+    let o = sv_av(h, mk, h[K_orient])
+    if sv_wordeq(o, "auto") { a = angle }
+    elif sv_wordeq(o, "auto-start-reverse") { a = if start { angle + SV_PI } else { angle } }
+    else {
+        let p = [0, 1]
+        let val = sv_num(o, p)
+        if p[1] == 1 {
+            a = val * SV_PI / 180.0
+            let unit = sv_word(o, p)
+            if unit == "rad" { a = val } elif unit == "turn" { a = val * 2.0 * SV_PI } elif unit == "grad" { a = val * SV_PI / 200.0 }
+        }
+    }
+    let mut t = pa_rotate(pa_translate(m, vx, vy), a)
+    if not sv_is(h, mk, h[K_markerUnits], "userSpaceOnUse") {
+        let k = max(0.0, sv_sl(y, rec[SR_WIDTH], sv_diag(vp[0], vp[1])))
+        t = pa_scale(t, k, k)
+    }
+    let vb = sv_viewbox(h, mk)
+    let mut inner = pa_identity()
+    if len(vb) == 4 { inner = sv_fit(vb, sv_av(h, mk, h[K_preserveAspectRatio]), mw, mh) }
+    let rx = sv_refpoint(h, mk, h[K_refX], if len(vb) == 4 { vb[2] } else { mw }, "left", "right")
+    let ry = sv_refpoint(h, mk, h[K_refY], if len(vb) == 4 { vb[3] } else { mh }, "top", "bottom")
+    // the reference point lands on the vertex
+    let tx = inner[0] * rx + inner[4]
+    let ty = inner[3] * ry + inner[5]
+    t = pa_translate(t, 0.0 - tx, 0.0 - ty)
+    let visible = y[s + SP_overflow_x] == V_visible
+    let cs = pa_clip_save(g)
+    if not visible {
+        let r: [f64] = []
+        pa_rect(r, 0.0, 0.0, mw, mh)
+        pa_clip_path(g, r, t, false)
+    }
+    let cm = pa_mul(t, inner)
+    let cf = ctx[SX_CFILL]
+    let ck = ctx[SX_CSTROKE]
+    let used = ctx[SX_USED]
+    ctx[SX_CFILL] = rec[SR_FILL]
+    ctx[SX_CSTROKE] = rec[SR_STROKE]
+    ctx[SX_USED] = 0
+    ctx[SX_DEPTH] = ctx[SX_DEPTH] + 1
+    let none_: [i64] = []
+    let mrec = sv_rec(h, y, mk, none_, ctx)
+    let mut c = dm_firstel(h, mk)
+    while c != 0 {
+        sv_node(h, w, y, x, fs, ctx, g, px, c, cm, mrec, vp)
+        c = dm_nextel(h, c)
+    }
+    ctx[SX_DEPTH] = ctx[SX_DEPTH] - 1
+    ctx[SX_CFILL] = cf
+    ctx[SX_CSTROKE] = ck
+    ctx[SX_USED] = used
+    pa_clip_back(g, cs)
+}
+fn sv_refpoint(h: [i64], e: i64, name: i64, size: f64, low: str, high: str) -> f64 {
+    let u = sv_av(h, e, name)
+    if sv_wordeq(u, low) { return 0.0 }
+    if sv_wordeq(u, "center") { return size / 2.0 }
+    if sv_wordeq(u, high) { return size }
+    return sv_length(u, size, 16.0, 0.0)
+}
+
+// --- the tree --------------------------------------------------------------------
+
+// elements that are only drawn when something refers to them
+fn sv_hidden(h: [i64], name: i64) -> bool {
+    return name == h[K_defs] or name == h[K_symbol] or name == h[K_clipPath] or name == h[K_mask] or name == h[K_marker] or name == h[K_pattern] or name == h[K_linearGradient] or name == h[K_radialGradient] or name == h[K_filter] or name == h[K_title] or name == h[K_desc] or name == h[K_metadata] or name == h[K_style] or name == h[K_script]
+}
+fn sv_group(h: [i64], name: i64) -> bool { return name == h[K_g] or name == h[K_a] or name == h[K_svg] or name == h[K_switch] }
+
+// Draws e and what is below it. m maps the parent's units to the canvas, up is
+// the parent's record.
+fn sv_node(h: [i64], w: World, y: [i64], x: [La], fs: Fonts, ctx: [i64], g: [Gfx], px: [i64], e: i64, m: [f64], up: [i64], vp: [f64]) {
+    if ctx[SX_BUDGET] <= 0 or ctx[SX_DEPTH] > 64 or not dm_iselement(h, e) { return }
+    ctx[SX_BUDGET] = ctx[SX_BUDGET] - 1
+    if h[e + DN_SPACE] != DS_SVG * 8 { return }
+    let name = h[e + DN_NAME]
+    if sv_hidden(h, name) { return }
+    let s = h[e + DN_STYLE] >> 3
+    if s == 0 or y[s + SP_display] == V_none { return }
+    let cm = sv_local(h, y, e, m, vp[0], vp[1])
+    if not (cm[0] * cm[3] - cm[1] * cm[2] != 0.0) { return }
+    let rec = sv_rec(h, y, e, up, ctx)
+    // effects on the whole group
+    let opacity = sv_frac(y[s + SP_opacity])
+    let blend = y[s + SP_mix_blend_mode]
+    let filter = y[s + SP_filter]
+    let clip = y[s + SP_clip_path]
+    let mask = y[s + SP_mask]
+    if ctx[SX_CLIP] == 0 {
+        if opacity <= 0.0 { return }
+        let blended = blend != V_normal and blend != 0
+        if opacity < 1.0 or blended or filter != 0 or mask != 0 or clip != 0 {
+            sv_effects(h, w, y, x, fs, ctx, g, px, e, cm, rec, vp)
+            return
+        }
+    } elif clip != 0 {
+        let cs = pa_clip_save(g)
+        sv_clip(h, w, y, x, fs, ctx, g, e, cm, vp)
+        sv_content(h, w, y, x, fs, ctx, g, px, e, cm, rec, vp)
+        pa_clip_back(g, cs)
+        return
+    }
+    sv_content(h, w, y, x, fs, ctx, g, px, e, cm, rec, vp)
+}
+
+// e itself, without its group effects
+fn sv_content(h: [i64], w: World, y: [i64], x: [La], fs: Fonts, ctx: [i64], g: [Gfx], px: [i64], e: i64, m: [f64], rec: [i64], vp: [f64]) {
+    let name = h[e + DN_NAME]
+    if sv_isshape(h, name) { sv_shape(h, w, y, x, fs, ctx, g, px, e, m, rec, vp) }
+    elif name == h[K_text] { sv_text(h, w, y, x, fs, ctx, g, px, e, m, rec, vp) }
+    elif name == h[K_use] { sv_use(h, w, y, x, fs, ctx, g, px, e, m, rec, vp) }
+    elif name == h[K_image] { sv_image(h, w, y, x, fs, ctx, g, px, e, m, rec, vp) }
+    elif name == h[K_svg] { sv_viewport(h, w, y, x, fs, ctx, g, px, e, m, rec, vp, -1.0, -1.0) }
+    elif name == h[K_switch] {
+        let c = sv_chosen(h, e)
+        if c != 0 { ctx[SX_DEPTH] = ctx[SX_DEPTH] + 1  sv_node(h, w, y, x, fs, ctx, g, px, c, m, rec, vp)  ctx[SX_DEPTH] = ctx[SX_DEPTH] - 1 }
+    } elif name == h[K_g] or name == h[K_a] { sv_children(h, w, y, x, fs, ctx, g, px, e, m, rec, vp) }
+}
+fn sv_children(h: [i64], w: World, y: [i64], x: [La], fs: Fonts, ctx: [i64], g: [Gfx], px: [i64], e: i64, m: [f64], rec: [i64], vp: [f64]) {
+    ctx[SX_DEPTH] = ctx[SX_DEPTH] + 1
+    let mut c = dm_firstel(h, e)
+    while c != 0 and ctx[SX_BUDGET] > 0 {
+        sv_node(h, w, y, x, fs, ctx, g, px, c, m, rec, vp)
+        c = dm_nextel(h, c)
+    }
+    ctx[SX_DEPTH] = ctx[SX_DEPTH] - 1
+}
+// the child a <switch> shows
+fn sv_chosen(h: [i64], e: i64) -> i64 {
+    let mut c = dm_firstel(h, e)
+    while c != 0 {
+        let mut good = h[c + DN_SPACE] == DS_SVG * 8 and not sv_hidden(h, h[c + DN_NAME])
+        if good and sv_has(h, c, h[K_requiredExtensions]) { good = false }
+        if good and sv_has(h, c, h[K_systemLanguage]) {
+            let u = sv_av(h, c, h[K_systemLanguage])
+            good = false
+            let mut i = 0
+            // a name in the list that is "en" or begins with "en-"
+            while i + 1 < len(u) {
+                if (u[i] | 32) == 101 and (u[i + 1] | 32) == 110 and (i == 0 or u[i - 1] == 44 or u[i - 1] == 32) and (i + 2 >= len(u) or u[i + 2] == 44 or u[i + 2] == 45 or u[i + 2] == 32) { good = true }
+                i = i + 1
+            }
+        }
+        if good { return c }
+        c = dm_nextel(h, c)
+    }
+    return 0
+}
+
+// An inner <svg>, or a <symbol> / <svg> drawn by <use> (uw, uh: the size it gives).
+fn sv_viewport(h: [i64], w: World, y: [i64], x: [La], fs: Fonts, ctx: [i64], g: [Gfx], px: [i64], e: i64, m: [f64], rec: [i64], vp: [f64], uw: f64, uh: f64) {
+    let s = h[e + DN_STYLE] >> 3
+    let em = sv_em(y, s)
+    let ox = if h[e + DN_NAME] == h[K_svg] { sv_al(h, e, h[K_x], vp[0], em, 0.0) } else { sv_al(h, e, h[K_x], vp[0], em, 0.0) }
+    let oy = sv_al(h, e, h[K_y], vp[1], em, 0.0)
+    let ww = if uw >= 0.0 { uw } else { sv_al(h, e, h[K_width], vp[0], em, vp[0]) }
+    let hh = if uh >= 0.0 { uh } else { sv_al(h, e, h[K_height], vp[1], em, vp[1]) }
+    if not (ww > 0.0 and hh > 0.0) { return }
+    let mut inner = pa_translate(m, ox, oy)
+    let cs = pa_clip_save(g)
+    if y[s + SP_overflow_x] != V_visible { sv_cliprect(g, inner, ww, hh) }
+    let vb = sv_viewbox(h, e)
+    let inside: [f64] = [ww, hh]
+    if len(vb) == 4 {
+        inner = pa_mul(inner, sv_fit(vb, sv_av(h, e, h[K_preserveAspectRatio]), ww, hh))
+        inside[0] = vb[2]
+        inside[1] = vb[3]
+    }
+    sv_children(h, w, y, x, fs, ctx, g, px, e, inner, rec, inside)
+    pa_clip_back(g, cs)
+}
+// clips to (0, 0, w, h) taken through m
+fn sv_cliprect(g: [Gfx], m: [f64], w: f64, hh: f64) {
+    if m[1] == 0.0 and m[2] == 0.0 {
+        let x0 = min(m[4], m[4] + m[0] * w)
+        let y0 = min(m[5], m[5] + m[3] * hh)
+        let x1 = max(m[4], m[4] + m[0] * w)
+        let y1 = max(m[5], m[5] + m[3] * hh)
+        let a = pa_safe(x0)
+        let b = pa_safe(y0)
+        let c = pa_safe(x1)
+        let d = pa_safe(y1)
+        let ia = (a + 0.001) as i64
+        let ib = (b + 0.001) as i64
+        let ic = (c + 0.999) as i64
+        let id = (d + 0.999) as i64
+        // whole pixels need no mask
+        if pa_absf(a - (ia as f64)) < 0.01 and pa_absf(b - (ib as f64)) < 0.01 and pa_absf(c - (ic as f64)) < 0.01 and pa_absf(d - (id as f64)) < 0.01 {
+            pa_clip_rect(g, ia, ib, ic - ia, id - ib)
+            return
+        }
+        if a <= 0.0 and b <= 0.0 and c >= (g[0].w as f64) and d >= (g[0].h as f64) { return }
+    }
+    let r: [f64] = []
+    pa_rect(r, 0.0, 0.0, w, hh)
+    pa_clip_path(g, r, m, false)
+}
+
+fn sv_use(h: [i64], w: World, y: [i64], x: [La], fs: Fonts, ctx: [i64], g: [Gfx], px: [i64], e: i64, m: [f64], rec: [i64], vp: [f64]) {
+    if ctx[SX_USED] >= 16 or ctx[SX_DEPTH] > 48 { return }
+    let t = sv_target(h, e, sv_href(h, e))
+    if t == 0 or h[t + DN_SPACE] != DS_SVG * 8 or (h[t + DN_STYLE] >> 3) == 0 { return }
+    // a reference to something that holds this <use> would never end
+    let mut up = e
+    let mut k = 0
+    while up != 0 and k < 200 { if up == t { return }  up = dm_parent(h, up)  k = k + 1 }
+    let s = h[e + DN_STYLE] >> 3
+    let em = sv_em(y, s)
+    let inner = pa_translate(m, sv_al(h, e, h[K_x], vp[0], em, 0.0), sv_al(h, e, h[K_y], vp[1], em, 0.0))
+    let uw = sv_al(h, e, h[K_width], vp[0], em, -1.0)
+    let uh = sv_al(h, e, h[K_height], vp[1], em, -1.0)
+    ctx[SX_USED] = ctx[SX_USED] + 1
+    ctx[SX_DEPTH] = ctx[SX_DEPTH] + 1
+    let name = h[t + DN_NAME]
+    let ts = h[t + DN_STYLE] >> 3
+    if name == h[K_symbol] or name == h[K_svg] {
+        let trec = sv_rec(h, y, t, rec, ctx)
+        if y[ts + SP_display] != V_none or name == h[K_symbol] {
+            sv_viewport(h, w, y, x, fs, ctx, g, px, t, inner, trec, vp, uw, uh)
+        }
+    } else { sv_node(h, w, y, x, fs, ctx, g, px, t, inner, rec, vp) }
+    ctx[SX_DEPTH] = ctx[SX_DEPTH] - 1
+    ctx[SX_USED] = ctx[SX_USED] - 1
+}
+
+// --- the call of the painter -----------------------------------------------------
+
+@capabilities(compute)
+fn sv_draw(h: [i64], w: World, y: [i64], x: [La], fs: Fonts, e: i64, g: [Gfx], px: [i64], m: [f64], vw: f64, vh: f64) {
+    let ctx = sv_ctx()
+    sv_root(h, w, y, x, fs, ctx, e, g, px, m, vw, vh)
+}
+fn sv_root(h: [i64], w: World, y: [i64], x: [La], fs: Fonts, ctx: [i64], e: i64, g: [Gfx], px: [i64], m: [f64], vw: f64, vh: f64) {
+    let s = h[e + DN_STYLE] >> 3
+    if s == 0 or not (vw > 0.0 and vh > 0.0 and vw < 1000000.0 and vh < 1000000.0) { return }
+    let cs = pa_clip_save(g)
+    if y[s + SP_overflow_x] != V_visible { sv_cliprect(g, m, vw, vh) }
+    let vp: [f64] = [vw, vh]
+    let mut inner = m
+    let vb = sv_viewbox(h, e)
+    if len(vb) == 4 {
+        inner = pa_mul(m, sv_fit(vb, sv_av(h, e, h[K_preserveAspectRatio]), vw, vh))
+        vp[0] = vb[2]
+        vp[1] = vb[3]
+    } elif sv_has(h, e, h[K_viewBox]) {
+        // a viewBox of nothing shows nothing
+        let v = sv_numbers(sv_av(h, e, h[K_viewBox]), 4)
+        if len(v) == 4 and (v[2] == 0.0 or v[3] == 0.0) { pa_clip_back(g, cs)  return }
+    }
+    let none_: [i64] = []
+    let rec = sv_rec(h, y, e, none_, ctx)
+    sv_children(h, w, y, x, fs, ctx, g, px, e, inner, rec, vp)
+    pa_clip_back(g, cs)
+}
