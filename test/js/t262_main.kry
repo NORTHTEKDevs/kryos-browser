@@ -1,0 +1,136 @@
+// Runs tests of test262. The memory with the built-in objects and the harness is kept and
+// copied back before each test. Arguments: folder of the harness, job file, first test.
+// Job: "flags include,include length" and a new line, then the text. Flags: r raw, m module, n plain.
+// Answer: "@ ok" or "@ error Name: text"; other lines come from print.
+use raw
+use js
+use jval
+use jprop
+use jrun
+use jcode
+use jgen
+use jbase
+use jworld
+use jgc
+use jtest
+@capabilities(all)
+fn mem(l: [i64]) -> i64 { return read_i64(arr_to_ptr(l) + 32) }
+fn t_name(h: [i64], w: World, v: i64) -> str {
+    if not j_isobj(v) { return "value " + jr_show(h, v) }
+    try {
+        let c = jp_get(h, w, v, h[K_constructor], v)
+        let n = if j_isobj(c) { js_str(h, jr_str(h, w, jp_get(h, w, c, h[K_name], c))) } else { "?" }
+        return n + " " + js_str(h, jr_str(h, w, jp_get(h, w, v, h[K_message], v)))
+    } catch e { return "unreadable" }
+}
+fn part(b: [i64], a: i64, z: i64) -> [i64] {
+    let o: [i64] = []
+    let mut i = a
+    while i < z { push(o, b[i])  i = i + 1 }
+    return o
+}
+// UTF-8 with halves of pairs allowed
+fn units(b: [i64], a: i64, z: i64) -> [i64] {
+    let u: [i64] = []
+    let mut i = a
+    while i < z {
+        let c = b[i]
+        if c < 128 { push(u, c)  i = i + 1 }
+        elif c < 224 { push(u, ((c & 31) << 6) | (b[i + 1] & 63))  i = i + 2 }
+        elif c < 240 { push(u, ((c & 15) << 12) | ((b[i + 1] & 63) << 6) | (b[i + 2] & 63))  i = i + 3 }
+        else {
+            let v = (((c & 7) << 18) | ((b[i + 1] & 63) << 12) | ((b[i + 2] & 63) << 6) | (b[i + 3] & 63)) - 65536
+            push(u, 55296 + (v >> 10))
+            push(u, 56320 + (v & 1023))
+            i = i + 4
+        }
+    }
+    return u
+}
+fn t_line(s: str) -> str { return replace(replace(s, "\n", " / "), "\r", " ") }
+fn t_run(h: [i64], w: World, src: i64, url: str) -> str {
+    let mut r = "ok"
+    try { jr_script(h, w, src, js_text(h, url)) } catch e {
+        if e == "js" { let v = h[H_EXC]  h[H_EXC] = 0  h[H_SP] = h[H_STACK]  r = "error " + t_line(t_name(h, w, v)) } else { return "stopped " + e }
+    }
+    try { jq_run(h, w) } catch e { if e == "js" { h[H_EXC] = 0  r = "error in jobs" } else { return "stopped " + e } }
+    return r
+}
+// Puts the state "from" back into h; only the words in use are touched.
+@capabilities(all)
+fn back(h: [i64], from: [i64], size: i64, copy: i64, zero: i64) {
+    let heap = from[H_HEAP]
+    let cur = from[H_CUR]
+    let top = if h[H_END] == size and h[H_RUNS] == 0 and h[H_LIVE] == 0 { h[H_CUR] } else { len(h) }
+    if top > cur { call2(zero, mem(h) + cur * 8, (top - cur) * 8) }
+    call3(copy, mem(h), mem(from), H_FIXED * 8)
+    call3(copy, mem(h) + heap * 8, mem(from) + heap * 8, (cur - heap) * 8)
+    if len(h) > size { h[size] = (len(h) - size) * 256  h[size + 1] = 0  h[H_RUNS] = size }
+}
+@capabilities(all)
+fn main() {
+    let a = args()
+    let dir = a[1]
+    let jobs = raw_load(a[2])
+    let first = parse_int(a[3])
+    let stress = len(a) > 4
+    let copy = sym(open("kernel32.dll"), "RtlMoveMemory")
+    let zero = sym(open("kernel32.dll"), "RtlZeroMemory")
+    let texts: [str] = []
+    let names: [str] = []
+    let h = j_new_heap(60000000)
+    let w0 = world_new()
+    push(w0[WN], 100)
+    jb_start(h, w0, 0)
+    // three states: bare, with the common files, with the files the test asks for
+    let bare: [i64] = []
+    let base: [i64] = []
+    let now: [i64] = []
+    let mut have = "?"
+    let mut i = 0
+    let size = h[H_END]
+    while i < size { push(bare, h[i])  push(base, 0)  push(now, 0)  i = i + 1 }
+    for f in ["assert.js", "sta.js", "doneprintHandle.js"] {
+        let r = t_run(h, w0, js_text(h, raw_text(raw_load(dir + f))), f)
+        if r != "ok" { println("HARNESS {f}: {r}") }
+    }
+    if h[H_END] != size or h[H_RUNS] != 0 { println("the first run of memory is used up") }
+    call3(copy, mem(base), mem(h), size * 8)
+    let mut p = 0
+    let mut k = 0
+    while p < len(jobs) {
+        let mut e = p
+        while jobs[e] != 10 { e = e + 1 }
+        let head = split(raw_text(part(jobs, p, e)), " ")
+        let n = parse_int(head[2])
+        p = e + 1
+        if k >= first {
+            let raw = contains(head[0], "r")
+            let mut bad = ""
+                    if not raw and head[1] != have {
+                back(h, base, size, copy, zero)
+                for f in split(head[1], ",") {
+                    if f != "-" {
+                        let r = t_run(h, w0, js_text(h, raw_text(raw_load(dir + f))), f)
+                        if r != "ok" { bad = "HARNESS {f}: {r}" }
+                    }
+                }
+                if h[H_END] != size or h[H_LIVE] != 0 { bad = "HARNESS too large" }
+                call3(copy, mem(now), mem(h), size * 8)
+                have = head[1]
+                if bad != "" { println(bad) }
+            } elif raw { back(h, bare, size, copy, zero) } else { back(h, now, size, copy, zero) }
+            let w = world_new()
+            push(w[WN], 60)
+            push_state(w)
+            if stress { h[H_STRESS] = 50  h[H_LIMIT] = 1 }
+            let u = units(jobs, p, p + n)
+            let mut r = t_run(h, w, js_from(h, u, 0, len(u)), "test.js")
+            if stress { let c = gc_check(h)  if c != "" { r = "BROKEN " + c } }
+            println("@ " + r)
+            if len(h) > 6000000 { println("@again")  return }
+        }
+        p = p + n
+        k = k + 1
+    }
+}
