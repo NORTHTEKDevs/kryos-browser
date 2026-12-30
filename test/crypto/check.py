@@ -5,9 +5,11 @@ import os, pathlib, random, shutil, subprocess, sys, tempfile, hashlib, hmac, js
 from concurrent.futures import ThreadPoolExecutor
 from cryptography.hazmat.primitives import hashes, serialization as ser
 from cryptography.hazmat.primitives.asymmetric import ec, rsa, padding, utils, x25519
-from cryptography.hazmat.primitives.ciphers.aead import ChaCha20Poly1305
+from cryptography.hazmat.primitives.ciphers.aead import ChaCha20Poly1305, AESGCM
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 root = pathlib.Path(__file__).resolve().parents[2]; here = pathlib.Path(__file__).resolve().parent
+if sys.argv[1:] == ["live"]:
+    sys.path.insert(0, str(here)); import live; live.main(root)
 rnd = random.Random(11); R = rnd.randbytes
 tmp = pathlib.Path(tempfile.mkdtemp(prefix="kryos-crypto-"))
 shutil.copytree(root/"src", tmp/"src"); shutil.copy(here/"main.kry", tmp/"src/main.kry"); shutil.copy(root/"kryos.toml", tmp)
@@ -56,14 +58,80 @@ for n, C in ((256, ec.SECP256R1), (384, ec.SECP384R1)):
             r, s = r.to_bytes(n//8, "big"), s.to_bytes(n//8, "big")
             t("ec", "true", two(n), q, h, r, s); t("ec", "false", two(n), q, flip(h), r, s) if hn <= n else None; t("ec", "false", two(n), q, h, flip(r), s)
             t("ec", "false", two(n), flip(q), h, r, s); t("ec", "false", two(n), q, h, b"\0", s); t("ec", "false", two(n), q, h, r, b"\0")
+# AES-GCM against OpenSSL, every length around the 16 and 64 byte edges
+for i in list(range(0, 70)) + [127, 128, 129, 255, 256, 1000, 4096, 16384]:
+    for kl in (16, 32):
+        k, n, a, d = R(kl), R(12), R(i % 23), R(i); c = AESGCM(k).encrypt(n, d, a)
+        t("gseal", c.hex(), k, n, a, d); t("gopen", d.hex() + "01", k, n, a, c)
+        x = bytearray(c); x[rnd.randrange(len(x))] ^= 1 << rnd.randrange(8); t("gopen", "", k, n, a, bytes(x))
+for bits, C in ((256, ec.SECP256R1), (384, ec.SECP384R1)):
+    size = bits // 8
+    order = {256: 0xffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551, 384: 0xffffffffffffffffffffffffffffffffffffffffffffffffc7634d81f4372ddf581a0db248b0a77aecec196accc52973}[bits]
+    for v in [1, 2, 3, 15, 16, order - 1, order - 2] + [rnd.randrange(1, order) for i in range(10)]:
+        k = ec.derive_private_key(v, C()); o = ec.generate_private_key(C())
+        enc = lambda q: q.public_bytes(ser.Encoding.X962, ser.PublicFormat.UncompressedPoint)
+        t("ecpub", enc(k.public_key()).hex(), two(bits), v.to_bytes(size, "big"))
+        t("ecdh", k.exchange(ec.ECDH(), o.public_key()).hex(), two(bits), v.to_bytes(size, "big"), enc(o.public_key()))
+        p = bytearray(enc(o.public_key())); p[rnd.randrange(1, len(p))] ^= 1
+        t("ecdh", "", two(bits), v.to_bytes(size, "big"), bytes(p))
+for i in [0, 1, 3, 71, 72, 73, 135, 136, 137, 167, 168, 169, 500]:
+    d = R(i)
+    t("sha3", hashlib.sha3_256(d).hexdigest(), d, b"\0"); t("sha3", hashlib.sha3_512(d).hexdigest(), d, b"\1")
+    for n in (32, 200, 700):
+        t("shake", hashlib.shake_128(d).hexdigest(n), d, bytes([0]) + two(n)); t("shake", hashlib.shake_256(d).hexdigest(n), d, bytes([1]) + two(n))
+# certificate chains, right and wrong
+import certs
+made, good_der = certs.cases(); made.append(certs.sha1_case(None))
+when = int(certs.now.timestamp()).to_bytes(8, "big")
+for name, host, want, root_der, chain in made:
+    T.append(("judge", [x.hex() or "-" for x in [host.encode(), when, root_der, *chain]], want.encode().hex()))
+# damaged input: any answer will do, it just has to answer
+middle = bytes.fromhex(T[-len(made)][1][4])
+for i, bad_der in enumerate(certs.damaged(good_der, 1200, 5)):
+    T.append(("judge", [x.hex() or "-" for x in [b"a.example.com", when, made[0][3], bad_der, middle]], None))
+for bad_der in certs.damaged(middle, 500, 6):
+    T.append(("judge", [x.hex() or "-" for x in [b"a.example.com", when, made[0][3], good_der, bad_der]], None))
+sid = R(32)
+ext = lambda k, b: two(k) + two(len(b)) + b
+exts = ext(43, b"\3\4") + ext(51, two(29) + two(32) + R(32))
+body = b"\3\3" + R(32) + bytes([32]) + sid + two(0x1303) + b"\0" + two(len(exts)) + exts
+shello = b"\2" + len(body).to_bytes(3, "big") + body
+t("shello", "true", shello, sid)
+for bad_hello in certs.damaged(shello, 1500, 7): T.append(("shello", [bad_hello.hex() or "-", sid.hex()], None))
+entry = len(good_der).to_bytes(3, "big") + good_der
+certmsg = b"\x0b\0\0\0" + (2 * len(entry)).to_bytes(3, "big") + entry + entry
+T.append(("certmsg", [certmsg.hex(), "0400"], "2"))
+for bad_msg in certs.damaged(certmsg, 600, 8):
+    T.append(("certmsg", [bad_msg.hex() or "-", rnd.choice(("0400", "0501"))], None))
 # Wycheproof: signatures and points chosen to break careless code
 skipped = 0
 for f in sorted((here/"wycheproof").glob("*.json")):
-    J = json.loads(f.read_text()); 
+    J = json.loads(f.read_text(encoding="utf8"))
     for g in J["testGroups"]:
         for c in g["tests"]:
             ok = c["result"] == "valid"
-            if "x25519" in f.name: t("x", c["shared"], F(c["private"]), F(c["public"]))
+            if "mlkem" in f.name:
+                if "keygen_seed" in f.name:
+                    seed = F(c["seed"]); t("kemkeys", c["ek"] + ":" + c["dk"], seed[:32], seed[32:])
+                elif "encaps" in f.name:
+                    t("kemenc", c["c"] + ":" + c["K"] if ok else "", F(c["ek"]), F(c["m"]) if c.get("m") else bytes(32))
+                elif "semi_expanded" in f.name:
+                    t("kemdec", c["K"] if ok else "", F(c["dk"]), F(c["c"]))
+                else:
+                    seed = F(c["seed"]); ct = F(c["c"])
+                    if len(seed) != 64: skipped += 1; continue
+                    t("kemboth", c["ek"] + ":" + c["K"] if ok else c.get("ek", "") + ":", seed[:32], seed[32:], ct)
+                continue
+            if "aes_gcm" in f.name:
+                if g["ivSize"] != 96 or g["tagSize"] != 128 or g["keySize"] == 192: skipped += 1; continue
+                t("gopen", c["msg"] + "01" if ok else "", F(c["key"]), F(c["iv"]), F(c["aad"]), F(c["ct"] + c["tag"]))
+            elif "ecdh" in f.name:
+                bits = 384 if "384" in f.name else 256; size = bits // 8
+                pub = F(c["public"]); v = int(c["private"], 16)
+                if len(pub) != 2 * size + 1 or pub[0] != 4:
+                    t("ecdh", "", two(bits), v.to_bytes(size, "big"), pub); continue
+                t("ecdh", c["shared"] if c["result"] != "invalid" else "", two(bits), v.to_bytes(size, "big"), pub)
+            elif "x25519" in f.name: t("x", c["shared"], F(c["private"]), F(c["public"]))
             elif "chacha" in f.name:
                 if g["ivSize"] != 96: skipped += 1; continue
                 t("unseal", c["msg"] + "01" if ok else "", F(c["key"]), F(c["iv"]), F(c["aad"]), F(c["ct"] + c["tag"]))
@@ -86,7 +154,7 @@ with ThreadPoolExecutor(W) as ex:
         if len(L) != len(parts[i]): bad += 1; print("FAIL stopped early:", r.stderr[:500], len(L), "of", len(parts[i]))
         for (n, a, want), l in zip(parts[i], L):
             got, ms = l.rsplit(" ", 1); count[n] += 1; slow[n] = max(slow[n], int(ms))
-            if got != want:
+            if want is not None and got != want:
                 bad += 1
                 if bad < 12: print("FAIL", n, [x[:40] for x in a], "want", want[:60], "got", got[:60])
 shutil.rmtree(tmp, ignore_errors=True)

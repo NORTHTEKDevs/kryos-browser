@@ -6,7 +6,8 @@ use big
 struct Cert {
     good: bool, all: [i64], tbs: [i64], issuer: [i64], subject: [i64], from: i64, to: i64,
     kind: str, k1: [i64], k2: [i64], names: [str], ca: bool, below: i64, signs: bool, serves: bool, strange: bool,
-    how: str, sig: [i64]
+    how: str, sig: [i64],
+    ips: [[i64]], talks: bool, only_dns: [str], not_dns: [str], only_ip: [[i64]], not_ip: [[i64]], only_dn: [[i64]], not_dn: [[i64]]
 }
 
 // The element at `at`: [tag, first byte inside, end]; tag -1 when it is broken.
@@ -58,9 +59,116 @@ fn d_time(b: [i64], e: [i64]) -> i64 {
 }
 
 fn cert_none() -> Cert {
-    return Cert { good: false, all: [], tbs: [], issuer: [], subject: [], from: 0, to: 0, kind: "", k1: [], k2: [], names: [], ca: false, below: 1000, signs: true, serves: true, strange: false, how: "", sig: [] }
+    return Cert { good: false, all: [], tbs: [], issuer: [], subject: [], from: 0, to: 0, kind: "", k1: [], k2: [], names: [], ca: false, below: 1000, signs: true, serves: true, strange: false, how: "", sig: [], ips: [], talks: true, only_dns: [], not_dns: [], only_ip: [], not_ip: [], only_dn: [], not_dn: [] }
 }
 
+// Printable ASCII in lower case, or "" for anything else.
+fn d_text(b: [i64], from: i64, to: i64) -> str {
+    let mut s = ""
+    let mut i = from
+    while i < to {
+        if b[i] < 33 or b[i] > 126 or to - from > 255 { return "" }
+        s = s + char_from(b[i])
+        i = i + 1
+    }
+    return to_lower(s)
+}
+
+// A distinguished name as "CN=..., O=..., C=..": the parts a person can use.
+// Control characters are left out and long values cut.
+@capabilities(compute)
+fn cert_dn(b: [i64]) -> str {
+    let parts: [str] = []
+    let n = len(b)
+    let mut p = 0
+    while p < n and len(parts) < 12 {
+        let set = d_at(b, p, n)
+        if set[0] != 49 { break }
+        p = set[2]
+        let seq = d_at(b, set[1], set[2])
+        if seq[0] != 48 { continue }
+        let id = d_at(b, seq[1], seq[2])
+        let v = d_at(b, id[2], seq[2])
+        if id[0] != 6 or v[0] < 0 { continue }
+        let oid = d_name(b, id)
+        let mut label = ""
+        if oid == "85.4.3." { label = "CN" }
+        if oid == "85.4.10." { label = "O" }
+        if oid == "85.4.11." { label = "OU" }
+        if oid == "85.4.6." { label = "C" }
+        if oid == "85.4.7." { label = "L" }
+        if oid == "85.4.8." { label = "ST" }
+        if len(label) == 0 { continue }
+        push(parts, label + "=" + d_value(b, v))
+    }
+    return join(parts, ", ")
+}
+
+// The characters of one value: UTF-8, two-byte (BMPString) or one-byte text.
+fn d_value(b: [i64], v: [i64]) -> str {
+    let mut out = ""
+    let mut i = v[1]
+    let mut count = 0
+    while i < v[2] and count < 128 {
+        let mut c = b[i]
+        let mut used = 1
+        if v[0] == 30 {
+            c = if i + 1 < v[2] { (b[i] << 8) | b[i + 1] } else { 63 }
+            used = 2
+        } elif v[0] == 12 and c >= 128 {
+            let more = if c >= 240 and c < 245 { 3 } elif c >= 224 and c < 240 { 2 } elif c >= 194 and c < 224 { 1 } else { 0 }
+            if more == 0 or i + more >= v[2] { c = 63 } else {
+                c = c & (127 >> (more + 1))
+                let mut k = 1
+                while k <= more {
+                    if (b[i + k] & 192) != 128 { c = 63  break }
+                    c = (c << 6) | (b[i + k] & 63)
+                    k = k + 1
+                }
+                used = more + 1
+            }
+        }
+        if c >= 55296 and c < 57344 or c > 1114111 { c = 63 }
+        // no control characters and nothing that reorders what is shown
+        if c >= 32 and not (c >= 127 and c < 160) and not (c >= 8203 and c <= 8207) and not (c >= 8234 and c <= 8238) and not (c >= 8294 and c <= 8297) { out = out + char_from(c) }
+        i = i + used
+        count = count + 1
+    }
+    return out
+}
+
+// Name constraints: one list of subtrees, allowed or forbidden.
+fn d_subtrees(b: [i64], e: [i64], c: [Cert], allowed: bool) -> bool {
+    let mut p = e[1]
+    let mut count = 0
+    while p < e[2] {
+        let t = d_at(b, p, e[2])
+        if t[0] != 48 or count > 512 { return false }
+        p = t[2]
+        count = count + 1
+        let g = d_at(b, t[1], t[2])
+        // a minimum or maximum is not allowed in certificates for the web
+        if g[0] < 0 or g[2] != t[2] { return false }
+        if g[0] == 130 {
+            let s = d_text(b, g[1], g[2])
+            if len(s) == 0 and g[2] > g[1] { return false }
+            if allowed { c[0].only_dns = push(c[0].only_dns, s) } else { c[0].not_dns = push(c[0].not_dns, s) }
+        } elif g[0] == 135 {
+            let n = g[2] - g[1]
+            if n != 8 and n != 32 { return false }
+            let v = b_cut(b, g[1], g[2])
+            if allowed { c[0].only_ip = push(c[0].only_ip, v) } else { c[0].not_ip = push(c[0].not_ip, v) }
+        } elif g[0] == 164 {
+            let name = d_at(b, g[1], g[2])
+            if name[0] != 48 { return false }
+            let v = b_cut(b, name[1], name[2])
+            if allowed { c[0].only_dn = push(c[0].only_dn, v) } else { c[0].not_dn = push(c[0].not_dn, v) }
+        }
+    }
+    return true
+}
+
+@capabilities(compute)
 fn cert_read(b: [i64]) -> Cert {
     let mut c = cert_none()
     c.all = b
@@ -72,7 +180,16 @@ fn cert_read(b: [i64]) -> Cert {
     if tbs[0] != 48 or alg[0] != 48 or sig[0] != 3 or sig[2] != top[2] or sig[2] - sig[1] < 2 or b[sig[1]] != 0 { return c }
     c.tbs = b_cut(b, top[1], tbs[2])
     c.sig = b_cut(b, sig[1] + 1, sig[2])
-    c.how = d_name(b, d_at(b, alg[1], alg[2]))
+    let oid = d_at(b, alg[1], alg[2])
+    c.how = d_name(b, oid)
+    if c.how == "42.134.72.134.247.13.1.1.10." {
+        // RSA-PSS names its hash in the parameters
+        let params = d_at(b, oid[2], alg[2])
+        let first = d_at(b, params[1], params[2])
+        let h = d_at(b, first[1], first[2])
+        let hid = d_at(b, h[1], h[2])
+        if first[0] == 160 and h[0] == 48 and hid[0] == 6 { c.how = "pss " + d_name(b, hid) }
+    }
     let ver = d_at(b, tbs[1], tbs[2])
     if ver[0] != 160 { return c }
     let serial = d_at(b, ver[2], tbs[2])
@@ -112,6 +229,8 @@ fn cert_read(b: [i64]) -> Cert {
         c.k1 = b_cut(b, kb[1] + 1, kb[2])
     }
     let mut p = key[2]
+    let seen: [str] = []
+    let holder: [Cert] = [c]
     while p < tbs[2] {
         let x = d_at(b, p, tbs[2])
         if x[0] < 0 { return c }
@@ -122,7 +241,7 @@ fn cert_read(b: [i64]) -> Cert {
         let mut q = list[1]
         while q < list[2] {
             let e = d_at(b, q, list[2])
-            if e[0] != 48 { return c }
+            if e[0] != 48 or len(seen) > 64 { return c }
             q = e[2]
             let id = d_at(b, e[1], e[2])
             let mut v = d_at(b, id[2], e[2])
@@ -130,49 +249,63 @@ fn cert_read(b: [i64]) -> Cert {
             if v[0] == 1 { must = v[2] > v[1] and b[v[1]] != 0  v = d_at(b, v[2], e[2]) }
             if id[0] != 6 or v[0] != 4 { return c }
             let name = d_name(b, id)
+            let mut k = 0
+            while k < len(seen) { if seen[k] == name { return c }  k = k + 1 }
+            push(seen, name)
             let w = d_at(b, v[1], v[2])
             if name == "85.29.17." {
+                if w[0] != 48 { return c }
                 let mut r = w[1]
                 while r < w[2] {
                     let g = d_at(b, r, w[2])
-                    if g[0] < 0 { return c }
+                    if g[0] < 0 or len(holder[0].names) > 2000 { return c }
                     if g[0] == 130 {
-                        let mut s = ""
-                        let mut i = g[1]
-                        while i < g[2] {
-                            if b[i] < 33 or b[i] > 126 { s = ""  break }
-                            s = s + char_from(b[i])
-                            i = i + 1
-                        }
-                        if len(s) > 0 { c.names = push(c.names, to_lower(s)) }
+                        let s = d_text(b, g[1], g[2])
+                        if len(s) > 0 { holder[0].names = push(holder[0].names, s) }
                     }
+                    if g[0] == 135 and (g[2] - g[1] == 4 or g[2] - g[1] == 16) { holder[0].ips = push(holder[0].ips, b_cut(b, g[1], g[2])) }
                     r = g[2]
                 }
             } elif name == "85.29.19." {
                 if w[0] != 48 { return c }
                 let a = d_at(b, w[1], w[2])
                 if a[0] == 1 and a[2] == a[1] + 1 {
-                    c.ca = b[a[1]] != 0
+                    holder[0].ca = b[a[1]] != 0
                     let l = d_at(b, a[2], w[2])
-                    if l[0] == 2 { c.below = if l[2] - l[1] == 1 { b[l[1]] } else { 0 } }
+                    if l[0] == 2 { holder[0].below = if l[2] - l[1] == 1 and b[l[1]] < 128 { b[l[1]] } else { 0 } }
                 }
             } elif name == "85.29.15." {
-                c.signs = w[0] == 3 and w[2] - w[1] >= 2 and (b[w[1] + 1] & 4) != 0
+                if w[0] != 3 or w[2] - w[1] < 2 { return c }
+                holder[0].signs = (b[w[1] + 1] & 4) != 0
+                holder[0].talks = (b[w[1] + 1] & 128) != 0
             } elif name == "85.29.37." {
-                c.serves = false
+                if w[0] != 48 { return c }
+                holder[0].serves = false
                 let mut r = w[1]
                 while r < w[2] {
                     let g = d_at(b, r, w[2])
                     if g[0] < 0 { return c }
                     let u = d_name(b, g)
-                    if u == "43.6.1.5.5.7.3.1." or u == "85.29.37.0." { c.serves = true }
+                    if u == "43.6.1.5.5.7.3.1." or u == "85.29.37.0." { holder[0].serves = true }
                     r = g[2]
                 }
-            } elif must and name != "85.29.32." { c.strange = true }
+            } elif name == "85.29.30." {
+                if w[0] != 48 { return c }
+                let mut r = w[1]
+                while r < w[2] {
+                    let g = d_at(b, r, w[2])
+                    if g[0] != 160 and g[0] != 161 { return c }
+                    if not d_subtrees(b, g, holder, g[0] == 160) { return c }
+                    r = g[2]
+                }
+            } elif must and name != "85.29.32." and name != "85.29.36." and name != "85.29.54." and name != "85.29.33." {
+                holder[0].strange = true
+            }
         }
     }
-    c.good = true
-    return c
+    let mut out = holder[0]
+    out.good = true
+    return out
 }
 
 fn ec_parts(sig: [i64]) -> [[i64]] {
@@ -193,41 +326,196 @@ fn key_check(c: Cert, how: str, bits: i64, d: [i64], sig: [i64]) -> bool {
     return false
 }
 
-fn cert_signed(c: Cert, by: Cert) -> bool {
-    if c.how == "42.134.72.134.247.13.1.1.11." { return key_check(by, "rsa", 256, c.tbs, c.sig) }
-    if c.how == "42.134.72.134.247.13.1.1.12." { return key_check(by, "rsa", 384, c.tbs, c.sig) }
-    if c.how == "42.134.72.134.247.13.1.1.13." { return key_check(by, "rsa", 512, c.tbs, c.sig) }
-    if c.how == "42.134.72.206.61.4.3.2." { return key_check(by, "ec", 256, c.tbs, c.sig) }
-    if c.how == "42.134.72.206.61.4.3.3." { return key_check(by, "ec", 384, c.tbs, c.sig) }
-    return false
+// 1 signed, 0 not, -1 it uses a hash that can be forged (SHA-1 or MD5)
+fn cert_signed(c: Cert, by: Cert) -> i64 {
+    let h = c.how
+    if h == "42.134.72.134.247.13.1.1.5." or h == "42.134.72.134.247.13.1.1.4." or h == "42.134.72.206.61.4.1." or h == "43.14.3.2.29." { return -1 }
+    let mut ok = false
+    if h == "42.134.72.134.247.13.1.1.11." { ok = key_check(by, "rsa", 256, c.tbs, c.sig) }
+    elif h == "42.134.72.134.247.13.1.1.12." { ok = key_check(by, "rsa", 384, c.tbs, c.sig) }
+    elif h == "42.134.72.134.247.13.1.1.13." { ok = key_check(by, "rsa", 512, c.tbs, c.sig) }
+    elif h == "42.134.72.206.61.4.3.2." { ok = key_check(by, "ec", 256, c.tbs, c.sig) }
+    elif h == "42.134.72.206.61.4.3.3." { ok = key_check(by, "ec", 384, c.tbs, c.sig) }
+    elif h == "42.134.72.206.61.4.3.4." { ok = key_check(by, "ec", 512, c.tbs, c.sig) }
+    elif h == "pss 96.134.72.1.101.3.4.2.1." { ok = key_check(by, "pss", 256, c.tbs, c.sig) }
+    elif h == "pss 96.134.72.1.101.3.4.2.2." { ok = key_check(by, "pss", 384, c.tbs, c.sig) }
+    elif h == "pss 96.134.72.1.101.3.4.2.3." { ok = key_check(by, "pss", 512, c.tbs, c.sig) }
+    return if ok { 1 } else { 0 }
+}
+
+// RSA of 2048 bits or more, or P-256 or P-384.
+fn cert_strong(c: Cert) -> bool {
+    if c.kind == "p256" { return len(c.k1) == 65 }
+    if c.kind == "p384" { return len(c.k1) == 97 }
+    return c.kind == "rsa" and len(b_lean(c.k1)) >= 256
+}
+
+// Endings under which anyone can register a name, so no certificate may cover
+// all of them.
+fn name_shared(rest: str) -> bool {
+    let p = split(rest, ".")
+    if len(p) != 2 or len(p[1]) != 2 { return false }
+    return p[0] == "co" or p[0] == "com" or p[0] == "org" or p[0] == "net" or p[0] == "gov" or p[0] == "edu" or p[0] == "ac"
 }
 
 fn name_fits(host: str, name: str) -> bool {
+    if contains(host, "*") { return false }
     if host == name { return true }
     if not starts_with(name, "*.") { return false }
     // one label only: *.a.com is for x.a.com, not for a.com or x.y.a.com
-    let rest = substr(name, 1, len(name))
-    if not ends_with(host, rest) or not contains(substr(rest, 1, len(rest)), ".") { return false }
-    let label = substr(host, 0, len(host) - len(rest))
+    let tail = substr(name, 1, len(name))
+    let rest = substr(name, 2, len(name))
+    if not ends_with(host, tail) or not contains(rest, ".") or name_shared(rest) { return false }
+    let label = substr(host, 0, len(host) - len(tail))
     return len(label) > 0 and not contains(label, ".")
 }
 
-fn cert_climb(at: Cert, given: [Cert], roots: [Cert], now: i64, depth: i64, tries: [i64]) -> bool {
-    let mut i = 0
-    while i < len(roots) {
-        if b_same(roots[i].subject, at.issuer) and now >= roots[i].from and now <= roots[i].to and depth <= roots[i].below {
-            tries[0] = tries[0] + 1
-            if tries[0] < 24 and cert_signed(at, roots[i]) { return true }
+// The bytes of an address written as text; [] when the host is a name.
+fn cert_address(host: str) -> [i64] {
+    if contains(host, ":") {
+        let halves = split(host, "::")
+        if len(halves) > 2 { return [] }
+        let front: [i64] = []
+        let back: [i64] = []
+        let mut h = 0
+        while h < len(halves) {
+            if len(halves[h]) > 0 {
+                let groups = split(halves[h], ":")
+                let mut i = 0
+                while i < len(groups) {
+                    let g = to_lower(groups[i])
+                    if len(g) == 0 or len(g) > 4 { return [] }
+                    let mut v = 0
+                    let mut k = 0
+                    while k < len(g) {
+                        let d = char_code(substr(g, k, k + 1))
+                        if d >= 48 and d <= 57 { v = v * 16 + d - 48 } elif d >= 97 and d <= 102 { v = v * 16 + d - 87 } else { return [] }
+                        k = k + 1
+                    }
+                    if h == 0 { push(front, v >> 8)  push(front, v & 255) } else { push(back, v >> 8)  push(back, v & 255) }
+                    i = i + 1
+                }
+            }
+            h = h + 1
         }
+        let gap = 16 - len(front) - len(back)
+        if gap < 0 or len(halves) == 1 and gap != 0 { return [] }
+        return b_join(b_join(front, b_zero(gap)), back)
+    }
+    let p = split(host, ".")
+    if len(p) != 4 { return [] }
+    let out: [i64] = []
+    let mut i = 0
+    while i < 4 {
+        let n = len(p[i])
+        if n == 0 or n > 3 { return [] }
+        let mut v = 0
+        let mut k = 0
+        while k < n {
+            let d = char_code(substr(p[i], k, k + 1))
+            if d < 48 or d > 57 { return [] }
+            v = v * 10 + d - 48
+            k = k + 1
+        }
+        if v > 255 { return [] }
+        push(out, v)
         i = i + 1
     }
-    if depth >= 6 { return false }
+    return out
+}
+
+// Is this name inside the constraint? "a.com" covers itself and everything
+// under it, ".a.com" only what is under it.
+fn nc_dns(name: str, rule: str) -> bool {
+    if len(rule) == 0 { return true }
+    if starts_with(rule, ".") { return ends_with(name, rule) }
+    return name == rule or ends_with(name, "." + rule)
+}
+fn nc_ip(ip: [i64], rule: [i64]) -> bool {
+    let n = len(ip)
+    if len(rule) != 2 * n { return false }
+    let mut i = 0
+    while i < n { if (ip[i] & rule[n + i]) != (rule[i] & rule[n + i]) { return false }  i = i + 1 }
+    return true
+}
+fn nc_dn(name: [i64], rule: [i64]) -> bool { return len(name) >= len(rule) and b_same(b_cut(name, 0, len(rule)), rule) }
+
+// Do all names in certificate c respect what signer s is limited to?
+fn nc_allows(s: Cert, c: Cert) -> bool {
+    let mut i = 0
+    while i < len(c.names) {
+        let n = c.names[i]
+        let mut ok = len(s.only_dns) == 0
+        let mut k = 0
+        while k < len(s.only_dns) { if nc_dns(n, s.only_dns[k]) { ok = true }  k = k + 1 }
+        k = 0
+        while k < len(s.not_dns) {
+            let r = s.not_dns[k]
+            // a wildcard must not reach into what is forbidden either
+            if nc_dns(n, r) or starts_with(n, "*.") and ends_with(r, substr(n, 1, len(n))) { ok = false }
+            k = k + 1
+        }
+        if not ok { return false }
+        i = i + 1
+    }
+    i = 0
+    while i < len(c.ips) {
+        let mut ok = len(s.only_ip) == 0
+        let mut k = 0
+        while k < len(s.only_ip) { if nc_ip(c.ips[i], s.only_ip[k]) { ok = true }  k = k + 1 }
+        k = 0
+        while k < len(s.not_ip) { if nc_ip(c.ips[i], s.not_ip[k]) { ok = false }  k = k + 1 }
+        if not ok { return false }
+        i = i + 1
+    }
+    if len(c.subject) > 0 {
+        let mut ok = len(s.only_dn) == 0
+        let mut k = 0
+        while k < len(s.only_dn) { if nc_dn(c.subject, s.only_dn[k]) { ok = true }  k = k + 1 }
+        k = 0
+        while k < len(s.not_dn) { if nc_dn(c.subject, s.not_dn[k]) { ok = false }  k = k + 1 }
+        if not ok { return false }
+    }
+    return true
+}
+
+// May `by` be the one above the last certificate of the path? tries[0] counts
+// signature checks, tries[1] remembers that one was refused for its hash.
+fn cert_vouches(by: Cert, path: [Cert], now: i64, between: i64, tries: [i64]) -> bool {
+    let at = path[len(path) - 1]
+    if not b_same(by.subject, at.issuer) or now < by.from or now > by.to or between > by.below or not cert_strong(by) { return false }
+    let mut i = 0
+    while i < len(path) {
+        // certificates a signer issued to itself are not held to the name rules
+        if (i == 0 or not b_same(path[i].subject, path[i].issuer)) and not nc_allows(by, path[i]) { return false }
+        i = i + 1
+    }
+    tries[0] = tries[0] + 1
+    if tries[0] > 24 { return false }
+    let got = cert_signed(at, by)
+    if got < 0 { tries[1] = 1 }
+    return got == 1
+}
+
+fn cert_climb(path: [Cert], given: [Cert], roots: [Cert], now: i64, between: i64, tries: [i64]) -> bool {
+    let mut i = 0
+    while i < len(roots) {
+        if cert_vouches(roots[i], path, now, between, tries) { return true }
+        i = i + 1
+    }
+    if len(path) >= 7 { return false }
     i = 0
     while i < len(given) {
         let g = given[i]
-        if g.good and g.ca and g.signs and g.serves and not g.strange and depth <= g.below and now >= g.from and now <= g.to and b_same(g.subject, at.issuer) {
-            tries[0] = tries[0] + 1
-            if tries[0] < 24 and cert_signed(at, g) and cert_climb(g, given, roots, now, depth + 1, tries) { return true }
+        let mut used = false
+        let mut k = 0
+        while k < len(path) { if b_same(path[k].all, g.all) { used = true }  k = k + 1 }
+        if not used and g.good and g.ca and g.signs and g.serves and not g.strange and cert_vouches(g, path, now, between, tries) {
+            push(path, g)
+            let own = if b_same(g.subject, g.issuer) { 0 } else { 1 }
+            let done = cert_climb(path, given, roots, now, between + own, tries)
+            pop(path)
+            if done { return true }
         }
         i = i + 1
     }
@@ -239,24 +527,34 @@ fn cert_climb(at: Cert, given: [Cert], roots: [Cert], now: i64, depth: i64, trie
 fn cert_judge(host: str, chain: [Cert], roots: [Cert], banned: [Cert], now: i64) -> str {
     if len(chain) == 0 or not chain[0].good { return "The site's certificate cannot be read." }
     let c = chain[0]
+    let ip = cert_address(host)
     let mut named = false
     let mut i = 0
-    while i < len(c.names) { if name_fits(host, c.names[i]) { named = true }  i = i + 1 }
+    if len(ip) > 0 {
+        while i < len(c.ips) { if b_same(c.ips[i], ip) { named = true }  i = i + 1 }
+    } else {
+        while i < len(c.names) { if name_fits(host, c.names[i]) { named = true }  i = i + 1 }
+    }
     if not named { return "The certificate belongs to a different site." }
     if now < c.from { return "The certificate is not valid yet." }
     if now > c.to { return "The certificate has run out." }
-    if c.strange or not c.serves { return "The certificate is not meant for websites." }
-    let mut ok: [Cert] = []
+    if c.strange or not c.serves or not c.talks { return "The certificate is not meant for websites." }
+    if not cert_strong(c) { return "The certificate uses a key that is too weak." }
+    let ok: [Cert] = []
     i = 0
     while i < len(chain) {
         let mut k = 0
         let mut bad = false
         while k < len(banned) { if b_same(chain[i].all, banned[k].all) { bad = true }  k = k + 1 }
         if bad and i == 0 { return "Windows lists this certificate as banned." }
-        if i > 0 and not bad { ok = push(ok, chain[i]) }
+        if i > 0 and not bad { push(ok, chain[i]) }
         i = i + 1
     }
-    let tries: [i64] = [0]
-    if not cert_climb(c, ok, roots, now, 0, tries) { return "Nobody we trust vouches for this certificate." }
+    let tries: [i64] = [0, 0]
+    let path: [Cert] = [c]
+    if not cert_climb(path, ok, roots, now, 0, tries) {
+        if tries[1] == 1 { return "The certificate is signed with SHA-1, which can be forged." }
+        return "Nobody we trust vouches for this certificate."
+    }
     return ""
 }

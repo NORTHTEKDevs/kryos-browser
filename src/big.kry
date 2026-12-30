@@ -1,13 +1,11 @@
-// Large numbers, and the signature checks built on them: RSA and ECDSA.
-// Only public values go through here, so the time it takes gives nothing away.
-// A number is a list of 24-bit parts, lowest first.
+// Large numbers: RSA and ECDSA signature checks, and ECDH on P-256 and P-384.
+// The field and point code has no branch and no memory index that depends on a
+// value, because ECDH sends a secret through it.
+// A number is a run of 24-bit parts, lowest first, inside a work list `w`.
 use consts
 use hash
 
 struct Mod { m: [i64], n: i64, inv: i64, rr: [i64] }
-struct Curve { p: Mod, q: Mod, b: [i64], gx: [i64], gy: [i64], size: i64 }
-// x / z^2, y / z^3; z = 0 is the point at infinity. All in Montgomery form.
-struct Spot { x: [i64], y: [i64], z: [i64] }
 
 fn n_read(b: [i64], parts: i64) -> [i64] {
     let out = b_zero(parts)
@@ -45,7 +43,7 @@ fn n_zero(a: [i64]) -> bool {
 }
 fn n_same(a: [i64], b: [i64]) -> bool { return not n_less(a, b) and not n_less(b, a) }
 
-// a - m in place; the parts beyond m count as well.
+// a - m in place, for public numbers
 fn n_take(a: [i64], m: [i64]) {
     let mut c = 0
     let mut i = 0
@@ -57,73 +55,98 @@ fn n_take(a: [i64], m: [i64]) {
     }
 }
 
-fn m_add(a: [i64], b: [i64], k: Mod) -> [i64] {
-    let mut o: [i64] = []
+// The work list begins with 2 n + 2 parts of scratch; numbers follow.
+// x_ functions take the places of their arguments in w.
+
+// Subtracts m from the number at o when carry is set or o is not below m.
+fn m_fit(w: [i64], o: i64, carry: i64, m: [i64], n: i64) {
+    let s = n + 1
     let mut c = 0
     let mut i = 0
-    while i < k.n {
-        let v = a[i] + b[i] + c
-        o = push(o, v & 16777215)
+    while i < n {
+        let v = w[o + i] - m[i] + c
+        w[s + i] = v & 16777215
         c = v >> 24
         i = i + 1
     }
-    if c > 0 or not n_less(o, k.m) { n_take(o, k.m) }
-    return o
-}
-fn m_sub(a: [i64], b: [i64], k: Mod) -> [i64] {
-    let mut o: [i64] = []
-    let mut c = 0
-    let mut i = 0
-    while i < k.n {
-        let v = a[i] - b[i] + c
-        o = push(o, v & 16777215)
-        c = v >> 24
-        i = i + 1
-    }
-    if c < 0 {
-        c = 0
-        i = 0
-        while i < k.n {
-            let v = o[i] + k.m[i] + c
-            o[i] = v & 16777215
-            c = v >> 24
-            i = i + 1
-        }
-    }
-    return o
+    let take = (carry + c) >> 63
+    let mask = take ^ -1
+    i = 0
+    while i < n { w[o + i] = (w[s + i] & mask) | (w[o + i] & take)  i = i + 1 }
 }
 
-// a * b / 2^(24 n) mod m
-fn m_mul(a: [i64], b: [i64], k: Mod) -> [i64] { return m_mul_in(a, b, k.m, k.n, k.inv) }
-fn m_mul_in(a: [i64], b: [i64], m: [i64], n: i64, inv: i64) -> [i64] {
-    let t = b_zero(n + 1)
+// o = a * b / 2^(24 n) mod m
+fn m_mul(w: [i64], o: i64, a: i64, b: i64, k_m: [i64], n: i64, inv: i64) {
     let mut i = 0
+    while i <= n { w[i] = 0  i = i + 1 }
+    let m0 = k_m[0]
+    i = 0
     while i < n {
-        let v = b[i]
-        let first = t[0] + a[0] * v
+        let v = w[b + i]
+        let first = w[0] + w[a] * v
         let q = ((first & 16777215) * inv) & 16777215
+        let c = (first + q * m0) >> 24
         let mut j = 1
-        let c = (first + q * m[0]) >> 24
         while j < n {
-            t[j - 1] = t[j] + a[j] * v + q * m[j]
+            w[j - 1] = w[j] + w[a + j] * v + q * k_m[j]
             j = j + 1
         }
-        t[n - 1] = 0
-        t[0] = t[0] + c
+        w[n - 1] = 0
+        w[0] = w[0] + c
         i = i + 1
     }
     let mut c = 0
-    let mut o: [i64] = []
     i = 0
     while i < n {
-        let v = t[i] + c
-        o = push(o, v & 16777215)
+        let v = w[i] + c
+        w[o + i] = v & 16777215
         c = v >> 24
         i = i + 1
     }
-    if c > 0 or not n_less(o, m) { n_take(o, m) }
-    return o
+    m_fit(w, o, c, k_m, n)
 }
+
+fn m_add(w: [i64], o: i64, a: i64, b: i64, m: [i64], n: i64) {
+    let mut c = 0
+    let mut i = 0
+    while i < n {
+        let v = w[a + i] + w[b + i] + c
+        w[o + i] = v & 16777215
+        c = v >> 24
+        i = i + 1
+    }
+    m_fit(w, o, c, m, n)
+}
+
+fn m_sub(w: [i64], o: i64, a: i64, b: i64, m: [i64], n: i64) {
+    let mut c = 0
+    let mut i = 0
+    while i < n {
+        let v = w[a + i] - w[b + i] + c
+        w[o + i] = v & 16777215
+        c = v >> 24
+        i = i + 1
+    }
+    let mask = c
+    c = 0
+    i = 0
+    while i < n {
+        let v = w[o + i] + (m[i] & mask) + c
+        w[o + i] = v & 16777215
+        c = v >> 24
+        i = i + 1
+    }
+}
+
+fn m_copy(w: [i64], o: i64, a: i64, n: i64) {
+    let mut i = 0
+    while i < n { w[o + i] = w[a + i]  i = i + 1 }
+}
+fn m_load(w: [i64], o: i64, a: [i64]) {
+    let mut i = 0
+    while i < len(a) { w[o + i] = a[i]  i = i + 1 }
+}
+fn m_save(w: [i64], o: i64, n: i64) -> [i64] { return b_cut(w, o, o + n) }
 
 // For an odd m with its highest part in use.
 fn mod_new(m: [i64]) -> Mod {
@@ -132,40 +155,46 @@ fn mod_new(m: [i64]) -> Mod {
     let mut v = 1
     let mut i = 0
     while i < 6 { v = (v * ((2 - m[0] * v) & 16777215)) & 16777215  i = i + 1 }
-    let k = Mod { m: m, n: n, inv: (0 - v) & 16777215, rr: [] }
-    let mut r = b_zero(n)
-    r[0] = 1
+    let inv = (0 - v) & 16777215
+    // 2 in Montgomery form by doubling, then raised to the power 24 n
+    let w = b_zero(2 * n + 2 + 2 * n)
+    let two = 2 * n + 2
+    let r = two + n
+    w[two] = 1
     i = 0
-    while i < 48 * n { r = m_add(r, r, k)  i = i + 1 }
-    return Mod { m: m, n: n, inv: k.inv, rr: r }
+    while i < 24 * n + 1 { m_add(w, two, two, two, m, n)  i = i + 1 }
+    m_copy(w, r, two, n)
+    let e = 24 * n
+    let mut bit = 30
+    while (e >> bit) == 0 { bit = bit - 1 }
+    bit = bit - 1
+    while bit >= 0 {
+        m_mul(w, r, r, r, m, n, inv)
+        if ((e >> bit) & 1) == 1 { m_mul(w, r, r, two, m, n, inv) }
+        bit = bit - 1
+    }
+    return Mod { m: m, n: n, inv: inv, rr: m_save(w, r, n) }
 }
-fn m_in(a: [i64], k: Mod) -> [i64] { return m_mul(a, k.rr, k) }
-fn m_out(a: [i64], k: Mod) -> [i64] {
-    let one = b_zero(k.n)
-    one[0] = 1
-    return m_mul(a, one, k)
-}
-fn m_pow(a: [i64], e: [i64], k: Mod) -> [i64] {
-    let one = b_zero(k.n)
-    one[0] = 1
-    let mut r = m_in(one, k)
+
+// o = a ^ e, all in Montgomery form. The exponent is public.
+fn m_pow(w: [i64], o: i64, a: i64, e: [i64], k: Mod) {
+    let n = k.n
     let mut i = len(e) * 24 - 1
     let mut begun = false
     while i >= 0 {
-        if begun { r = m_mul(r, r, k) }
-        if ((e[i / 24] >> (i % 24)) & 1) == 1 { r = m_mul(r, a, k)  begun = true }
+        if begun { m_mul(w, o, o, o, k.m, n, k.inv) }
+        if ((e[i / 24] >> (i % 24)) & 1) == 1 {
+            if begun { m_mul(w, o, o, a, k.m, n, k.inv) } else { m_copy(w, o, a, n)  begun = true }
+        }
         i = i - 1
     }
-    return r
 }
-// 1 / a for a prime m
-fn m_flip(a: [i64], k: Mod) -> [i64] {
+// o = 1 / a for a prime m, Montgomery form in and out
+fn m_flip(w: [i64], o: i64, a: i64, k: Mod) {
     let e = b_cut(k.m, 0, k.n)
     e[0] = e[0] - 2
-    return m_pow(a, e, k)
+    m_pow(w, o, a, e, k)
 }
-
-// --- RSA ---------------------------------------------------------------------
 
 fn b_lean(b: [i64]) -> [i64] {
     let mut i = 0
@@ -173,7 +202,10 @@ fn b_lean(b: [i64]) -> [i64] {
     return b_cut(b, i, len(b))
 }
 
+// --- RSA ---------------------------------------------------------------------
+
 // sig ^ e mod n as bytes; empty when the numbers make no sense.
+@capabilities(compute)
 fn rsa_open(modulus: [i64], exponent: [i64], sig: [i64]) -> [i64] {
     let m = b_lean(modulus)
     let e = b_lean(exponent)
@@ -185,16 +217,22 @@ fn rsa_open(modulus: [i64], exponent: [i64], sig: [i64]) -> [i64] {
     let s = n_read(sig, parts)
     if not n_less(s, mm) { return [] }
     let k = mod_new(mm)
-    return n_bytes(m_out(m_pow(m_in(s, k), n_read(e, 2), k), k), size)
-}
-
-fn hash_of(bits: i64, d: [i64]) -> [i64] {
-    if bits == 256 { return sha256(d) }
-    if bits == 384 { return sha384(d) }
-    return sha512(d)
+    let base = 2 * parts + 2
+    let a = base
+    let r = base + parts
+    let one = base + 2 * parts
+    let w = b_zero(base + 3 * parts)
+    m_load(w, a, s)
+    m_load(w, r, k.rr)
+    w[one] = 1
+    m_mul(w, a, a, r, mm, parts, k.inv)
+    m_pow(w, r, a, n_read(e, 2), k)
+    m_mul(w, r, r, one, mm, parts, k.inv)
+    return n_bytes(m_save(w, r, parts), size)
 }
 
 // The whole expected block is built and compared, so no padding trick fits in.
+@capabilities(compute)
 fn rsa_check(modulus: [i64], exponent: [i64], bits: i64, d: [i64], sig: [i64]) -> bool {
     let got = rsa_open(modulus, exponent, sig)
     let size = len(got)
@@ -212,6 +250,7 @@ fn rsa_check(modulus: [i64], exponent: [i64], bits: i64, d: [i64], sig: [i64]) -
 }
 
 // RSA-PSS with a salt as long as the hash, as TLS 1.3 demands.
+@capabilities(compute)
 fn rsa_check_pss(modulus: [i64], exponent: [i64], bits: i64, d: [i64], sig: [i64]) -> bool {
     let em = rsa_open(modulus, exponent, sig)
     let size = len(em)
@@ -239,103 +278,349 @@ fn rsa_check_pss(modulus: [i64], exponent: [i64], bits: i64, d: [i64], sig: [i64
 }
 
 // --- elliptic curves P-256 and P-384 -----------------------------------------
+// Points are (x : y : z) in Montgomery form, x = X / Z, three numbers in a row.
+// The formulas are the complete ones of Renes, Costello and Batina for a = -3:
+// one rule covers adding, doubling and the point at infinity, with no branches.
+
+struct Curve { p: Mod, q: Mod, b: [i64], gx: [i64], gy: [i64], size: i64 }
 
 fn curve_new(bits: i64) -> Curve {
     if bits == 256 {
-        let p = mod_new(n_read(P256_P, 11))
-        return Curve { p: p, q: mod_new(n_read(P256_N, 11)), b: m_in(n_read(P256_B, 11), p), gx: m_in(n_read(P256_X, 11), p), gy: m_in(n_read(P256_Y, 11), p), size: 32 }
+        return Curve { p: mod_new(n_read(P256_P(), 11)), q: mod_new(n_read(P256_N(), 11)), b: n_read(P256_B(), 11), gx: n_read(P256_X(), 11), gy: n_read(P256_Y(), 11), size: 32 }
     }
-    let p = mod_new(n_read(P384_P, 16))
-    return Curve { p: p, q: mod_new(n_read(P384_N, 16)), b: m_in(n_read(P384_B, 16), p), gx: m_in(n_read(P384_X, 16), p), gy: m_in(n_read(P384_Y, 16), p), size: 48 }
+    return Curve { p: mod_new(n_read(P384_P(), 16)), q: mod_new(n_read(P384_N(), 16)), b: n_read(P384_B(), 16), gx: n_read(P384_X(), 16), gy: n_read(P384_Y(), 16), size: 48 }
 }
 
-fn e_twice(a: Spot, k: Mod) -> Spot {
-    if n_zero(a.z) or n_zero(a.y) { return Spot { x: a.x, y: a.y, z: b_zero(k.n) } }
-    let d = m_mul(a.z, a.z, k)
-    let g = m_mul(a.y, a.y, k)
-    let b = m_mul(a.x, g, k)
-    let t = m_mul(m_sub(a.x, d, k), m_add(a.x, d, k), k)
-    let al = m_add(m_add(t, t, k), t, k)
-    let b2 = m_add(b, b, k)
-    let b4 = m_add(b2, b2, k)
-    let x = m_sub(m_mul(al, al, k), m_add(b4, b4, k), k)
-    let yz = m_add(a.y, a.z, k)
-    let z = m_sub(m_sub(m_mul(yz, yz, k), g, k), d, k)
-    let gg = m_mul(g, g, k)
-    let g2 = m_add(gg, gg, k)
-    let g4 = m_add(g2, g2, k)
-    let y = m_sub(m_mul(al, m_sub(b4, x, k), k), m_add(g4, g4, k), k)
-    return Spot { x: x, y: y, z: z }
+// Places in the work list, counted in numbers from the first one:
+// 0..4 spare, 5..7 the result being built, 8 b, 9 one, 10 one in Montgomery
+// form, 11 R^2, 12..14 the sum, 15..17 a looked-up point, 18.. tables.
+fn e_base(n: i64) -> i64 { return 2 * n + 2 }
+
+fn e_start(c: Curve, tables: i64) -> [i64] {
+    let n = c.p.n
+    let base = e_base(n)
+    let w = b_zero(base + (18 + tables * 48) * n)
+    m_load(w, base + 11 * n, c.p.rr)
+    w[base + 9 * n] = 1
+    m_mul(w, base + 10 * n, base + 9 * n, base + 11 * n, c.p.m, n, c.p.inv)
+    m_load(w, base + 8 * n, c.b)
+    m_mul(w, base + 8 * n, base + 8 * n, base + 11 * n, c.p.m, n, c.p.inv)
+    return w
 }
 
-fn e_add(a: Spot, b: Spot, k: Mod) -> Spot {
-    if n_zero(a.z) { return b }
-    if n_zero(b.z) { return a }
-    let za = m_mul(a.z, a.z, k)
-    let zb = m_mul(b.z, b.z, k)
-    let u1 = m_mul(a.x, zb, k)
-    let u2 = m_mul(b.x, za, k)
-    let s1 = m_mul(m_mul(a.y, b.z, k), zb, k)
-    let s2 = m_mul(m_mul(b.y, a.z, k), za, k)
-    let h = m_sub(u2, u1, k)
-    let r = m_sub(s2, s1, k)
-    if n_zero(h) {
-        if n_zero(r) { return e_twice(a, k) }
-        return Spot { x: a.x, y: a.y, z: b_zero(k.n) }
+// o = a + b for any two points; o may be a or b.
+fn e_add(w: [i64], o: i64, a: i64, b: i64, m: [i64], n: i64, inv: i64) {
+    let base = e_base(n)
+    let t0 = base
+    let t1 = base + n
+    let t2 = base + 2 * n
+    let t3 = base + 3 * n
+    let t4 = base + 4 * n
+    let x = base + 5 * n
+    let y = base + 6 * n
+    let z = base + 7 * n
+    let cb = base + 8 * n
+    let x1 = a
+    let y1 = a + n
+    let z1 = a + 2 * n
+    let x2 = b
+    let y2 = b + n
+    let z2 = b + 2 * n
+    m_mul(w, t0, x1, x2, m, n, inv)
+    m_mul(w, t1, y1, y2, m, n, inv)
+    m_mul(w, t2, z1, z2, m, n, inv)
+    m_add(w, t3, x1, y1, m, n)
+    m_add(w, t4, x2, y2, m, n)
+    m_mul(w, t3, t3, t4, m, n, inv)
+    m_add(w, t4, t0, t1, m, n)
+    m_sub(w, t3, t3, t4, m, n)
+    m_add(w, t4, y1, z1, m, n)
+    m_add(w, x, y2, z2, m, n)
+    m_mul(w, t4, t4, x, m, n, inv)
+    m_add(w, x, t1, t2, m, n)
+    m_sub(w, t4, t4, x, m, n)
+    m_add(w, x, x1, z1, m, n)
+    m_add(w, y, x2, z2, m, n)
+    m_mul(w, x, x, y, m, n, inv)
+    m_add(w, y, t0, t2, m, n)
+    m_sub(w, y, x, y, m, n)
+    m_mul(w, z, cb, t2, m, n, inv)
+    m_sub(w, x, y, z, m, n)
+    m_add(w, z, x, x, m, n)
+    m_add(w, x, x, z, m, n)
+    m_sub(w, z, t1, x, m, n)
+    m_add(w, x, t1, x, m, n)
+    m_mul(w, y, cb, y, m, n, inv)
+    m_add(w, t1, t2, t2, m, n)
+    m_add(w, t2, t1, t2, m, n)
+    m_sub(w, y, y, t2, m, n)
+    m_sub(w, y, y, t0, m, n)
+    m_add(w, t1, y, y, m, n)
+    m_add(w, y, t1, y, m, n)
+    m_add(w, t1, t0, t0, m, n)
+    m_add(w, t0, t1, t0, m, n)
+    m_sub(w, t0, t0, t2, m, n)
+    m_mul(w, t1, t4, y, m, n, inv)
+    m_mul(w, t2, t0, y, m, n, inv)
+    m_mul(w, y, x, z, m, n, inv)
+    m_add(w, y, y, t2, m, n)
+    m_mul(w, x, t3, x, m, n, inv)
+    m_sub(w, x, x, t1, m, n)
+    m_mul(w, z, t4, z, m, n, inv)
+    m_mul(w, t1, t3, t0, m, n, inv)
+    m_add(w, z, z, t1, m, n)
+    m_copy(w, o, x, n)
+    m_copy(w, o + n, y, n)
+    m_copy(w, o + 2 * n, z, n)
+}
+
+// o = 2 a; o may be a.
+fn e_twice(w: [i64], o: i64, a: i64, m: [i64], n: i64, inv: i64) {
+    let base = e_base(n)
+    let t0 = base
+    let t1 = base + n
+    let t2 = base + 2 * n
+    let t3 = base + 3 * n
+    let yz = base + 4 * n
+    let x = base + 5 * n
+    let y = base + 6 * n
+    let z = base + 7 * n
+    let cb = base + 8 * n
+    let ax = a
+    let ay = a + n
+    let az = a + 2 * n
+    m_mul(w, t0, ax, ax, m, n, inv)
+    m_mul(w, t1, ay, ay, m, n, inv)
+    m_mul(w, t2, az, az, m, n, inv)
+    m_mul(w, t3, ax, ay, m, n, inv)
+    m_add(w, t3, t3, t3, m, n)
+    m_mul(w, z, ax, az, m, n, inv)
+    m_add(w, z, z, z, m, n)
+    m_mul(w, yz, ay, az, m, n, inv)
+    m_mul(w, y, cb, t2, m, n, inv)
+    m_sub(w, y, y, z, m, n)
+    m_add(w, x, y, y, m, n)
+    m_add(w, y, x, y, m, n)
+    m_sub(w, x, t1, y, m, n)
+    m_add(w, y, t1, y, m, n)
+    m_mul(w, y, x, y, m, n, inv)
+    m_mul(w, x, x, t3, m, n, inv)
+    m_add(w, t3, t2, t2, m, n)
+    m_add(w, t2, t2, t3, m, n)
+    m_mul(w, z, cb, z, m, n, inv)
+    m_sub(w, z, z, t2, m, n)
+    m_sub(w, z, z, t0, m, n)
+    m_add(w, t3, z, z, m, n)
+    m_add(w, z, z, t3, m, n)
+    m_add(w, t3, t0, t0, m, n)
+    m_add(w, t0, t3, t0, m, n)
+    m_sub(w, t0, t0, t2, m, n)
+    m_mul(w, t0, t0, z, m, n, inv)
+    m_add(w, y, y, t0, m, n)
+    m_add(w, t0, yz, yz, m, n)
+    m_mul(w, z, t0, z, m, n, inv)
+    m_sub(w, x, x, z, m, n)
+    m_mul(w, z, t0, t1, m, n, inv)
+    m_add(w, z, z, z, m, n)
+    m_add(w, z, z, z, m, n)
+    m_copy(w, o, x, n)
+    m_copy(w, o + n, y, n)
+    m_copy(w, o + 2 * n, z, n)
+}
+
+// Table `which` becomes 0, P, 2 P .. 15 P.
+fn e_table(w: [i64], which: i64, px: [i64], py: [i64], k: Mod) {
+    let n = k.n
+    let base = e_base(n)
+    let t = base + (18 + which * 48) * n
+    let mut i = 0
+    while i < 3 * n { w[t + i] = 0  i = i + 1 }
+    m_copy(w, t + n, base + 10 * n, n)
+    let p = t + 3 * n
+    m_load(w, p, px)
+    m_mul(w, p, p, base + 11 * n, k.m, n, k.inv)
+    m_load(w, p + n, py)
+    m_mul(w, p + n, p + n, base + 11 * n, k.m, n, k.inv)
+    m_copy(w, p + 2 * n, base + 10 * n, n)
+    i = 2
+    while i < 16 {
+        e_add(w, t + i * 3 * n, t + (i - 1) * 3 * n, p, k.m, n, k.inv)
+        i = i + 1
     }
-    let hh = m_mul(h, h, k)
-    let hhh = m_mul(h, hh, k)
-    let v = m_mul(u1, hh, k)
-    let x = m_sub(m_sub(m_mul(r, r, k), hhh, k), m_add(v, v, k), k)
-    let y = m_sub(m_mul(r, m_sub(v, x, k), k), m_mul(s1, hhh, k), k)
-    return Spot { x: x, y: y, z: m_mul(m_mul(a.z, b.z, k), h, k) }
+}
+
+// Copies entry `want` of a table to place 15, reading every entry alike.
+fn e_pick(w: [i64], which: i64, want: i64, n: i64) {
+    let base = e_base(n)
+    let t = base + (18 + which * 48) * n
+    let o = base + 15 * n
+    let mut i = 0
+    while i < 3 * n { w[o + i] = 0  i = i + 1 }
+    let mut e = 0
+    while e < 16 {
+        let mask = ((e ^ want) - 1) >> 63
+        let from = t + e * 3 * n
+        i = 0
+        while i < 3 * n { w[o + i] = w[o + i] | (w[from + i] & mask)  i = i + 1 }
+        e = e + 1
+    }
+}
+
+// The sum, at place 12, of k1 times table 0 and, when k2 is not empty, k2
+// times table 1. Scalars are big-endian bytes of the same length.
+fn e_walk(w: [i64], k1: [i64], k2: [i64], k: Mod) {
+    let n = k.n
+    let base = e_base(n)
+    let r = base + 12 * n
+    let pick = base + 15 * n
+    let mut i = 0
+    while i < 3 * n { w[r + i] = 0  i = i + 1 }
+    m_copy(w, r + n, base + 10 * n, n)
+    i = 0
+    while i < len(k1) * 2 {
+        let mut d = 0
+        while d < 4 { e_twice(w, r, r, k.m, n, k.inv)  d = d + 1 }
+        let shift = 4 - (i & 1) * 4
+        e_pick(w, 0, (k1[i / 2] >> shift) & 15, n)
+        e_add(w, r, r, pick, k.m, n, k.inv)
+        if len(k2) > 0 {
+            e_pick(w, 1, (k2[i / 2] >> shift) & 15, n)
+            e_add(w, r, r, pick, k.m, n, k.inv)
+        }
+        i = i + 1
+    }
+}
+
+// The plain x and y of the sum, or [] when it is the point at infinity.
+fn e_flat(w: [i64], c: Curve) -> [[i64]] {
+    let n = c.p.n
+    let base = e_base(n)
+    let r = base + 12 * n
+    let inv = base + 15 * n
+    let out = base + 16 * n
+    let one = base + 9 * n
+    let mut z = 0
+    let mut i = 0
+    while i < n { z = z | w[r + 2 * n + i]  i = i + 1 }
+    if z == 0 { return [] }
+    m_flip(w, inv, r + 2 * n, c.p)
+    m_mul(w, out, r, inv, c.p.m, n, c.p.inv)
+    m_mul(w, out, out, one, c.p.m, n, c.p.inv)
+    let x = m_save(w, out, n)
+    m_mul(w, out, r + n, inv, c.p.m, n, c.p.inv)
+    m_mul(w, out, out, one, c.p.m, n, c.p.inv)
+    return [x, m_save(w, out, n)]
+}
+
+// y^2 = x^3 - 3 x + b, both plain numbers below p.
+fn e_on_curve(c: Curve, px: [i64], py: [i64]) -> bool {
+    let n = c.p.n
+    let m = c.p.m
+    if not n_less(px, m) or not n_less(py, m) { return false }
+    let w = e_start(c, 0)
+    let base = e_base(n)
+    let x = base
+    let y = base + n
+    let l = base + 2 * n
+    let r = base + 3 * n
+    let rr = base + 11 * n
+    m_load(w, x, px)
+    m_mul(w, x, x, rr, m, n, c.p.inv)
+    m_load(w, y, py)
+    m_mul(w, y, y, rr, m, n, c.p.inv)
+    m_mul(w, l, y, y, m, n, c.p.inv)
+    m_mul(w, r, x, x, m, n, c.p.inv)
+    m_mul(w, r, r, x, m, n, c.p.inv)
+    m_sub(w, r, r, x, m, n)
+    m_sub(w, r, r, x, m, n)
+    m_sub(w, r, r, x, m, n)
+    m_add(w, r, r, base + 8 * n, m, n)
+    return n_same(m_save(w, l, n), m_save(w, r, n))
+}
+
+// A secret as a scalar: size bytes, brought below the group order.
+fn e_scalar(c: Curve, secret: [i64]) -> [i64] {
+    let n = c.q.n
+    let w = b_zero(2 * n + 2 + n)
+    let o = 2 * n + 2
+    m_load(w, o, n_read(b_cut(secret, 0, c.size), n))
+    m_fit(w, o, 0, c.q.m, n)
+    return n_bytes(m_save(w, o, n), c.size)
+}
+
+// The public point 04 x y for a secret of 32 (P-256) or 48 (P-384) bytes.
+@capabilities(compute)
+fn ec_public(bits: i64, secret: [i64]) -> [i64] {
+    let c = curve_new(bits)
+    let w = e_start(c, 1)
+    e_table(w, 0, c.gx, c.gy, c.p)
+    e_walk(w, e_scalar(c, secret), [], c.p)
+    let f = e_flat(w, c)
+    if len(f) != 2 { return [] }
+    return b_join(b_join([4], n_bytes(f[0], c.size)), n_bytes(f[1], c.size))
+}
+
+// The x coordinate shared with the other side's point, or [] when the point is
+// not an uncompressed point on the curve.
+@capabilities(compute)
+fn ec_shared(bits: i64, secret: [i64], point: [i64]) -> [i64] {
+    let c = curve_new(bits)
+    if len(point) != c.size * 2 + 1 or point[0] != 4 { return [] }
+    let px = n_read(b_cut(point, 1, 1 + c.size), c.p.n)
+    let py = n_read(b_cut(point, 1 + c.size, 1 + c.size * 2), c.p.n)
+    if not e_on_curve(c, px, py) { return [] }
+    let w = e_start(c, 1)
+    e_table(w, 0, px, py, c.p)
+    e_walk(w, e_scalar(c, secret), [], c.p)
+    let f = e_flat(w, c)
+    if len(f) != 2 { return [] }
+    return n_bytes(f[0], c.size)
 }
 
 // key: 4, x, y. r and s: plain bytes.
+@capabilities(compute)
 fn ecdsa_check(bits: i64, key: [i64], hash: [i64], rb: [i64], sb: [i64]) -> bool {
     let c = curve_new(bits)
-    let k = c.p
     let q = c.q
+    let n = q.n
     let r0 = b_lean(rb)
     let s0 = b_lean(sb)
     if len(key) != c.size * 2 + 1 or key[0] != 4 or len(r0) > c.size or len(s0) > c.size or len(r0) == 0 or len(s0) == 0 { return false }
-    let r = n_read(r0, q.n)
-    let s = n_read(s0, q.n)
+    let r = n_read(r0, n)
+    let s = n_read(s0, n)
     if n_zero(r) or n_zero(s) or not n_less(r, q.m) or not n_less(s, q.m) { return false }
-    let px = n_read(b_cut(key, 1, 1 + c.size), k.n)
-    let py = n_read(b_cut(key, 1 + c.size, 1 + c.size * 2), k.n)
-    if not n_less(px, k.m) or not n_less(py, k.m) { return false }
-    let x = m_in(px, k)
-    let y = m_in(py, k)
-    // the point has to be on the curve: y^2 = x^3 - 3x + b
-    let x3 = m_mul(m_mul(x, x, k), x, k)
-    let right = m_add(m_sub(x3, m_add(m_add(x, x, k), x, k), k), c.b, k)
-    if not n_same(m_mul(y, y, k), right) { return false }
-    let e = n_read(b_cut(hash, 0, c.size), q.n)
-    if not n_less(e, q.m) { n_take(e, q.m) }
-    let w = m_flip(m_in(s, q), q)
-    let u1 = m_mul(e, w, q)
-    let u2 = m_mul(r, w, q)
-    let one = b_zero(k.n)
-    one[0] = 1
-    let z1 = m_in(one, k)
-    let g = Spot { x: c.gx, y: c.gy, z: z1 }
-    let p = Spot { x: x, y: y, z: z1 }
-    let both = e_add(g, p, k)
-    let mut a = Spot { x: x, y: y, z: b_zero(k.n) }
-    let mut i = c.size * 8 - 1
-    while i >= 0 {
-        a = e_twice(a, k)
-        let b1 = (u1[i / 24] >> (i % 24)) & 1
-        let b2 = (u2[i / 24] >> (i % 24)) & 1
-        if b1 == 1 and b2 == 1 { a = e_add(a, both, k) }
-        elif b1 == 1 { a = e_add(a, g, k) }
-        elif b2 == 1 { a = e_add(a, p, k) }
-        i = i - 1
-    }
-    if n_zero(a.z) { return false }
-    let zi = m_flip(a.z, k)
-    let ax = m_out(m_mul(a.x, m_mul(zi, zi, k), k), k)
+    let px = n_read(b_cut(key, 1, 1 + c.size), c.p.n)
+    let py = n_read(b_cut(key, 1 + c.size, 1 + c.size * 2), c.p.n)
+    if not e_on_curve(c, px, py) { return false }
+    // u1 = e / s, u2 = r / s, mod the group order
+    let base = 2 * n + 2
+    let t = b_zero(base + 8 * n)
+    let e = base
+    let sm = base + n
+    let inv = base + 2 * n
+    let u = base + 3 * n
+    let one = base + 4 * n
+    let rr = base + 5 * n
+    m_load(t, rr, q.rr)
+    t[one] = 1
+    m_load(t, e, n_read(b_cut(hash, 0, c.size), n))
+    m_fit(t, e, 0, q.m, n)
+    m_load(t, sm, s)
+    m_mul(t, sm, sm, rr, q.m, n, q.inv)
+    m_flip(t, inv, sm, q)
+    // a plain number times a Montgomery one gives a plain one
+    m_mul(t, u, e, inv, q.m, n, q.inv)
+    let u1 = n_bytes(m_save(t, u, n), c.size)
+    m_load(t, u, r)
+    m_mul(t, u, u, inv, q.m, n, q.inv)
+    let u2 = n_bytes(m_save(t, u, n), c.size)
+    let w = e_start(c, 2)
+    e_table(w, 0, c.gx, c.gy, c.p)
+    e_table(w, 1, px, py, c.p)
+    e_walk(w, u1, u2, c.p)
+    let f = e_flat(w, c)
+    if len(f) != 2 { return false }
+    let ax = b_cut(f[0], 0, len(f[0]))
     if not n_less(ax, q.m) { n_take(ax, q.m) }
     return n_same(ax, r)
 }

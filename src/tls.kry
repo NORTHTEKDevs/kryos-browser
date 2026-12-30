@@ -1,36 +1,282 @@
-// TLS 1.3 (RFC 8446), client side: X25519 and ChaCha20-Poly1305 only.
+// TLS 1.3 (RFC 8446) and TLS 1.2 (RFC 5246, ECDHE and AEAD only), client side.
+// 1.3: AES-GCM and ChaCha20-Poly1305; X25519MLKEM768, X25519, P-256, P-384;
+// tickets (psk_dhe_ke, never early data). No CBC, no RSA key exchange, no
+// renegotiation. Records are worked on in raw memory.
+// The socket is Windows' own (ws2_32), so that every wait is cut into slices of
+// 200 ms and can be given up. Only looking up the name cannot be interrupted.
+use std::ffi::{open, sym, call0, call1, call2, call3, call4, read_i64, write_i64, read_i8, write_i8}
 use raw
 use hash
 use cipher
+use big
+use mlkem
 use cert
 
-struct Line { fd: i64, open: bool, rk: [i64], ri: [i64], rn: i64, wk: [i64], wi: [i64], wn: i64, hold: [i64], rs: [i64], ws: [i64], why: str, ended: bool }
+extern {
+    fn kryos_mem_copy(to: i64, from: i64, n: i64) -> i64
+}
+
+// What a server gave us for next time. Plain data: keep it per host.
+struct Session { host: str, port: i64, suite: i64, psk: [i64], ticket: [i64], add: i64, born: i64, life: i64, until: i64, subject: str, issuer: str }
+
+// Times in milliseconds. Give up when the number at address `stop` (raw memory,
+// 0 for none) equals `stop_id`; it is looked at at least every 200 ms.
+struct TlsLimits { connect: i64, handshake: i64, read: i64, stop: i64, stop_id: i64 }
+fn tls_limits() -> TlsLimits { return TlsLimits { connect: 10000, handshake: 30000, read: 20000, stop: 0, stop_id: 1 } }
+
+struct TlsInfo { version: str, cipher: str, group: str, subject: str, issuer: str }
+
+struct Line {
+    fd: i64, open: bool, why: str, ended: bool, over: bool, slow: bool, ready: bool,
+    version: i64, suite: i64, group: i64, resumed: bool, retried: bool, limit: i64,
+    rx: Aead, tx: Aead, riv: [i64], wiv: [i64], rn: i64, wn: i64, sealed: bool, hidden: bool,
+    rs: [i64], ws: [i64], res: [i64], host: str, port: i64, until: i64,
+    inb: i64, have: i64, at: i64, rec: i64, pa: i64, pz: i64, outb: i64,
+    hold: [i64], got: [Session],
+    calls: [i64], shake: i64, stop: i64, stop_id: i64, subject: str, issuer: str
+}
 struct Trust { roots: [Cert], banned: [Cert] }
+
+// The server's first answer.
+struct Hi { ok: bool, version: i64, suite: i64, random: [i64], retry: bool, group: i64, share: [i64], cookie: [i64], psk: bool, ems: bool, reneg: bool }
+
+let T_IN = 65536
+let T_REC = 18000
 
 fn t_two(v: i64) -> [i64] { return [(v >> 8) & 255, v & 255] }
 fn t_block(b: [i64]) -> [i64] { return b_join(t_two(len(b)), b) }
 fn t_extra(kind: i64, b: [i64]) -> [i64] { return b_join(t_two(kind), t_block(b)) }
-
-fn t_derive(key: [i64], label: str, data: [i64], size: i64) -> [i64] {
-    let l = b_text("tls13 " + label)
-    let info = b_join(b_join(push(t_two(size), len(l)), l), b_join([len(data)], data))
-    return hkdf_expand(key, info, size)
+fn t_app(a: [i64], b: [i64]) { let mut i = 0  while i < len(b) { push(a, b[i])  i = i + 1 } }
+fn t_message_of(kind: i64, body: [i64]) -> [i64] {
+    let n = len(body)
+    return b_join([kind, (n >> 16) & 255, (n >> 8) & 255, n & 255], body)
 }
 
-fn t_hello(host: str, random: [i64], id: [i64], public: [i64]) -> [i64] {
-    let h = b_text(host)
-    let mut e = t_extra(0, t_block(b_join([0], t_block(h))))
-    e = b_join(e, t_extra(10, [0, 2, 0, 29]))
-    // ECDSA P-256, P-384, RSA-PSS 256, 384, 512, and the older RSA for certificates only
-    e = b_join(e, t_extra(13, t_block([4, 3, 5, 3, 8, 4, 8, 5, 8, 6, 4, 1, 5, 1, 6, 1])))
-    e = b_join(e, t_extra(43, [2, 3, 4]))
-    e = b_join(e, t_extra(51, t_block(b_join([0, 29], t_block(public)))))
-    e = b_join(e, t_extra(16, t_block(b_join([8], b_text("http/1.1")))))
-    let mut b = b_join([3, 3], random)
-    b = b_join(b, b_join([32], id))
-    b = b_join(b, [0, 2, 19, 3, 1, 0])
-    b = b_join(b, t_block(e))
-    return b_join([1, 0], b_join(t_two(len(b)), b))
+// --- which suite means what --------------------------------------------------
+
+fn t_bits(suite: i64) -> i64 { return if suite == 0x1302 or suite == 0xC02C or suite == 0xC030 { 384 } else { 256 } }
+fn t_key_size(suite: i64) -> i64 { return if suite == 0x1301 or suite == 0xC02B or suite == 0xC02F { 16 } else { 32 } }
+fn t_is_aes(suite: i64) -> bool { return suite == 0x1301 or suite == 0x1302 or suite == 0xC02B or suite == 0xC02C or suite == 0xC02F or suite == 0xC030 }
+fn t_is_13(suite: i64) -> bool { return suite == 0x1301 or suite == 0x1302 or suite == 0x1303 }
+fn t_is_12(suite: i64) -> bool { return suite == 0xC02B or suite == 0xC02C or suite == 0xC02F or suite == 0xC030 or suite == 0xCCA8 or suite == 0xCCA9 }
+fn t_is_ecdsa(suite: i64) -> bool { return suite == 0xC02B or suite == 0xC02C or suite == 0xCCA9 }
+
+fn t_label(bits: i64, key: [i64], label: str, data: [i64], size: i64) -> [i64] {
+    let l = b_text("tls13 " + label)
+    let info = b_join(b_join(push(t_two(size), len(l)), l), b_join([len(data)], data))
+    return hkdf_grow(bits, key, info, size)
+}
+
+// --- life of a line ----------------------------------------------------------
+
+@capabilities(all)
+fn t_new(host: str, port: i64) -> [Line] {
+    return [Line { fd: -1, open: false, why: "", ended: false, over: false, slow: false, ready: false, version: 0, suite: 0, group: 0, resumed: false, retried: false, limit: 20000, rx: aead_none(), tx: aead_none(), riv: [], wiv: [], rn: 0, wn: 0, sealed: false, hidden: false, rs: [], ws: [], res: [], host: host, port: port, until: 0, inb: 0, have: 0, at: 0, rec: 0, pa: 0, pz: 0, outb: 0, hold: [], got: [], calls: [], shake: 30000, stop: 0, stop_id: 1, subject: "", issuer: "" }]
+}
+
+@capabilities(all)
+fn t_free(l: [Line]) {
+    if l[0].inb != 0 { free_bytes(l[0].inb, T_IN + 16)  l[0].inb = 0 }
+    if l[0].rec != 0 { free_bytes(l[0].rec, T_REC)  l[0].rec = 0 }
+    if l[0].outb != 0 { free_bytes(l[0].outb, T_REC)  l[0].outb = 0 }
+    l[0].have = 0
+    l[0].at = 0
+    l[0].pa = 0
+    l[0].pz = 0
+}
+
+// The line is finished; the first reason given stays.
+fn t_fail(l: [Line], why: str) -> i64 {
+    if len(l[0].why) == 0 { l[0].why = why }
+    l[0].over = true
+    return -1
+}
+
+// --- the socket --------------------------------------------------------------
+
+// Positions in Line.calls
+let W_SOCKET = 0
+let W_CONNECT = 1
+let W_POLL = 2
+let W_RECV = 3
+let W_SEND = 4
+let W_CLOSE = 5
+let W_IOCTL = 6
+let W_ERROR = 7
+
+@capabilities(all)
+fn tn_calls() -> [i64] {
+    let lib = open("ws2_32.dll")
+    // counted by Windows: harmless however often it is done
+    let data = alloc(512)
+    call2(sym(lib, "WSAStartup"), 514, data)
+    free_bytes(data, 512)
+    return [sym(lib, "socket"), sym(lib, "connect"), sym(lib, "WSAPoll"), sym(lib, "recv"), sym(lib, "send"), sym(lib, "closesocket"), sym(lib, "ioctlsocket"), sym(lib, "WSAGetLastError")]
+}
+// Windows returns a 32-bit int
+fn tn_int(v: i64) -> i64 {
+    let x = v & 4294967295
+    return if x >= 2147483648 { x - 4294967296 } else { x }
+}
+
+@capabilities(all)
+fn t_stopped(l: [Line]) -> bool { return l[0].stop != 0 and read_i64(l[0].stop) == l[0].stop_id }
+
+// Starts connecting to the 16-byte address at list position `at`; -1 when it
+// cannot even start.
+@capabilities(all)
+fn tn_start(f: [i64], addr: i64, at: i64, port: i64) -> i64 {
+    let a = addr + at * 16
+    let mut mapped = (read_i8(a + 10) & 255) == 255 and (read_i8(a + 11) & 255) == 255
+    let mut i = 0
+    while i < 10 { if read_i8(a + i) != 0 { mapped = false }  i = i + 1 }
+    let name = alloc(48)
+    i = 0
+    while i < 6 { write_i64(name + i * 8, 0)  i = i + 1 }
+    write_i8(name, if mapped { 2 } else { 23 })
+    write_i8(name + 2, port >> 8)
+    write_i8(name + 3, port & 255)
+    let mut size = 16
+    if mapped {
+        i = 0
+        while i < 4 { write_i8(name + 4 + i, read_i8(a + 12 + i))  i = i + 1 }
+    } else {
+        i = 0
+        while i < 16 { write_i8(name + 8 + i, read_i8(a + i))  i = i + 1 }
+        size = 28
+    }
+    let s = call3(f[W_SOCKET], if mapped { 2 } else { 23 }, 1, 6)
+    if s != -1 {
+        let on = alloc(8)
+        write_i64(on, 1)
+        // FIONBIO: never block
+        call3(f[W_IOCTL], s, 2147772030, on)
+        free_bytes(on, 8)
+        call3(f[W_CONNECT], s, name, size)
+    }
+    free_bytes(name, 48)
+    return s
+}
+
+// A connected socket, or -1. A second address is tried while the first is
+// still silent, so one dead address does not cost seconds.
+@capabilities(all)
+fn tn_connect(l: [Line], host: str, port: i64, limit: i64) -> i64 {
+    let f = l[0].calls
+    let addr = alloc(256)
+    let mut n = kryos_net_resolve(str_to_ptr(host), len(host), addr, 8)
+    if n > 8 { n = 8 }
+    let polls = alloc(128)
+    let socks: [i64] = []
+    let until = raw_ms() + limit
+    let mut next = 0
+    let mut due = raw_ms()
+    let mut won = -1
+    while won < 0 and not t_stopped(l) {
+        let now = raw_ms()
+        if now >= until { break }
+        if next < n and (now >= due or len(socks) == 0) {
+            let s = tn_start(f, addr, next, port)
+            if s != -1 { push(socks, s) }
+            next = next + 1
+            due = now + 250
+            continue
+        }
+        if len(socks) == 0 { break }
+        let mut i = 0
+        while i < len(socks) {
+            write_i64(polls + i * 16, socks[i])
+            write_i64(polls + i * 16 + 8, 16)
+            i = i + 1
+        }
+        let mut wait = min(200, until - now)
+        if next < n { wait = min(wait, max(1, due - now)) }
+        if tn_int(call3(f[W_POLL], polls, len(socks), wait)) < 0 { break }
+        i = len(socks) - 1
+        while i >= 0 and won < 0 {
+            let got = (read_i64(polls + i * 16 + 8) >> 16) & 65535
+            if (got & 7) != 0 {
+                // refused: forget it and go on to the next at once
+                call1(f[W_CLOSE], socks[i])
+                socks[i] = socks[len(socks) - 1]
+                pop(socks)
+                due = now
+            } elif (got & 16) != 0 {
+                won = socks[i]
+            }
+            i = i - 1
+        }
+    }
+    let mut i = 0
+    while i < len(socks) { if socks[i] != won { call1(f[W_CLOSE], socks[i]) }  i = i + 1 }
+    free_bytes(polls, 128)
+    free_bytes(addr, 256)
+    return won
+}
+
+// Waits until the socket can be read (or written): 1 yes, 0 time is up,
+// -1 given up by the caller.
+@capabilities(all)
+fn tn_wait(l: [Line], write: bool, until: i64) -> i64 {
+    let poll = alloc(16)
+    let mut out = 0
+    while true {
+        if t_stopped(l) { out = -1  break }
+        let left = until - raw_ms()
+        if left <= 0 { break }
+        write_i64(poll, l[0].fd)
+        write_i64(poll + 8, if write { 16 } else { 256 })
+        // an error on the socket also counts: the next call will report it
+        if tn_int(call3(l[0].calls[W_POLL], poll, 1, min(200, left))) != 0 { out = 1  break }
+    }
+    free_bytes(poll, 16)
+    return out
+}
+
+// Bytes read; 0 the other side closed; -1 broken; -2 nothing there now.
+@capabilities(all)
+fn tn_recv(l: [Line], p: i64, room: i64) -> i64 {
+    let got = tn_int(call4(l[0].calls[W_RECV], l[0].fd, p, room, 0))
+    if got >= 0 { return got }
+    return if tn_int(call0(l[0].calls[W_ERROR])) == 10035 { -2 } else { -1 }
+}
+
+@capabilities(all)
+fn tn_close(l: [Line]) {
+    if l[0].fd != -1 { call1(l[0].calls[W_CLOSE], l[0].fd) }
+    l[0].fd = -1
+}
+
+// --- bytes in ----------------------------------------------------------------
+
+// Makes `need` bytes available at `at`: 1 done, 0 not there yet, -1 the other
+// side is gone or the caller gave up. Waits until `until` when `wait` is set.
+@capabilities(all)
+fn t_fill(l: [Line], need: i64, until: i64, wait: bool) -> i64 {
+    while l[0].have - l[0].at < need {
+        if t_stopped(l) { return t_fail(l, "Stopped.") }
+        let buf = l[0].inb
+        if l[0].at > 0 and (l[0].at + need > T_IN or l[0].have == l[0].at) {
+            let left = l[0].have - l[0].at
+            let from = buf + l[0].at
+            // the destination is below the source, so copying upwards is safe
+            let mut i = 0
+            while i < left { write_i64(buf + i, read_i64(from + i))  i = i + 8 }
+            l[0].have = left
+            l[0].at = 0
+        }
+        let got = tn_recv(l, buf + l[0].have, T_IN - l[0].have)
+        if got == -2 {
+            if not wait { return 0 }
+            let ready = tn_wait(l, false, until)
+            if ready == 0 { return 0 }
+            if ready < 0 { return t_fail(l, "Stopped.") }
+            continue
+        }
+        if got <= 0 { return -1 }
+        l[0].have = l[0].have + got
+    }
+    return 1
 }
 
 fn t_nonce(iv: [i64], n: i64) -> [i64] {
@@ -39,249 +285,926 @@ fn t_nonce(iv: [i64], n: i64) -> [i64] {
     while i < 8 { o[11 - i] = o[11 - i] ^ ((n >> (i * 8)) & 255)  i = i + 1 }
     return o
 }
-
-fn t_fail(l: [Line], why: str) -> [i64] {
-    if len(l[0].why) == 0 { l[0].why = why }
-    return [-1]
+fn t_count(n: i64) -> [i64] {
+    let o: [i64] = []
+    let mut i = 7
+    while i >= 0 { push(o, (n >> (i * 8)) & 255)  i = i - 1 }
+    return o
 }
 
-// One record: [kind, bytes...]; [-1] when it is over, with the reason in `why`.
+// Reads one record and opens it. Gives its kind (20 to 23) with the plain bytes
+// at rec[pa .. pz], 0 when none has arrived, -1 when the line is finished.
 @capabilities(all)
-fn t_record(l: [Line]) -> [i64] {
-    let head = net_read(l[0].fd, 5, 20000)
-    if len(head) != 5 { return t_fail(l, "The connection was cut.") }
-    let n = (head[3] << 8) | head[4]
-    if n > 16640 or head[1] != 3 { return t_fail(l, "The site does not speak modern encryption.") }
-    let body = net_read(l[0].fd, n, 20000)
-    if len(body) != n { return t_fail(l, "The connection was cut.") }
-    if head[0] == 20 { return [20] }
-    if len(l[0].rk) == 0 { return b_join([head[0]], body) }
-    if head[0] != 23 { return t_fail(l, "The site sent something unencrypted.") }
-    let mut d = unseal(l[0].rk, t_nonce(l[0].ri, l[0].rn), head, body)
-    if len(d) == 0 { return t_fail(l, "The data was changed on its way.") }
+fn t_record(l: [Line], until: i64, wait: bool) -> i64 {
+    l[0].pa = 0
+    l[0].pz = 0
+    let mut got = t_fill(l, 5, until, wait)
+    if got == 0 { return 0 }
+    if got < 0 { return t_fail(l, "The connection was cut.") }
+    let h = l[0].inb + l[0].at
+    let kind = read_i8(h) & 255
+    let major = read_i8(h + 1) & 255
+    let minor = read_i8(h + 2) & 255
+    let n = ((read_i8(h + 3) & 255) << 8) | (read_i8(h + 4) & 255)
+    if kind < 20 or kind > 23 or major != 3 or n > 16640 { return t_fail(l, "The site does not speak modern encryption.") }
+    got = t_fill(l, 5 + n, until, wait)
+    if got == 0 { return 0 }
+    if got < 0 { return t_fail(l, "The connection was cut.") }
+    let rec = l[0].rec
+    kryos_mem_copy(rec, l[0].inb + l[0].at + 5, n)
+    l[0].at = l[0].at + 5 + n
+    if kind == 20 {
+        if l[0].ready or n != 1 or (read_i8(rec) & 255) != 1 { return t_fail(l, "The site broke the rules of the connection.") }
+        return 20
+    }
+    if not l[0].sealed {
+        if n == 0 or n > 16384 { return t_fail(l, "The site broke the rules of the connection.") }
+        l[0].pz = n
+        return kind
+    }
+    let changed = "The data was changed on its way."
+    if l[0].version == 772 {
+        // a server that gives up early may still say so in the open
+        if kind == 21 and not l[0].hidden and not l[0].ready and n == 2 { l[0].pz = n  return 21 }
+        if kind != 23 { return t_fail(l, "The site sent something unencrypted.") }
+        let got_n = aead_open_raw(l[0].rx, t_nonce(l[0].riv, l[0].rn), [23, major, minor, n >> 8, n & 255], rec, n)
+        if got_n < 0 { return t_fail(l, changed) }
+        l[0].rn = l[0].rn + 1
+        l[0].hidden = true
+        let mut z = got_n - 1
+        while z >= 0 { if read_i8(rec + z) != 0 { break }  z = z - 1 }
+        if z < 0 { return t_fail(l, "The site sent an empty message.") }
+        if z > 16384 { return t_fail(l, "The site sent too much at once.") }
+        l[0].pz = z
+        return read_i8(rec + z) & 255
+    }
+    let explicit = if t_is_aes(l[0].suite) { 8 } else { 0 }
+    let size = n - explicit - 16
+    if size < 0 or size > 16384 { return t_fail(l, changed) }
+    let mut nonce: [i64] = []
+    if explicit == 8 {
+        nonce = b_cut(l[0].riv, 0, 4)
+        let mut i = 0
+        while i < 8 { push(nonce, read_i8(rec + i) & 255)  i = i + 1 }
+    } else {
+        nonce = t_nonce(l[0].riv, l[0].rn)
+    }
+    let extra = b_join(t_count(l[0].rn), [kind, 3, 3, size >> 8, size & 255])
+    if aead_open_raw(l[0].rx, nonce, extra, rec + explicit, n - explicit) != size { return t_fail(l, changed) }
     l[0].rn = l[0].rn + 1
-    let mut z = len(d) - 2
-    while z >= 0 { if d[z] != 0 { break }  z = z - 1 }
-    if z < 0 { return t_fail(l, "The site sent an empty message.") }
-    return b_join([d[z]], b_cut(d, 0, z))
+    l[0].pa = explicit
+    l[0].pz = explicit + size
+    return kind
+}
+
+// --- bytes out ---------------------------------------------------------------
+
+@capabilities(all)
+fn t_push_out(l: [Line], p: i64, n: i64) -> bool {
+    let until = raw_ms() + l[0].limit
+    let mut at = 0
+    while at < n {
+        if l[0].fd == -1 or t_stopped(l) { return false }
+        let k = tn_int(call4(l[0].calls[W_SEND], l[0].fd, p + at, n - at, 0))
+        if k > 0 {
+            at = at + k
+        } else {
+            if tn_int(call0(l[0].calls[W_ERROR])) != 10035 { return false }
+            if tn_wait(l, true, until) != 1 { return false }
+        }
+    }
+    return true
+}
+
+// One record with d[from .. to], at most 16384 bytes.
+@capabilities(all)
+fn t_send(l: [Line], kind: i64, d: [i64], from: i64, to: i64) -> bool {
+    if l[0].outb == 0 { return false }
+    let n = to - from
+    // the header ends on an eight byte mark, so what follows is aligned
+    let head = l[0].outb + 3
+    let body = l[0].outb + 8
+    let protect = l[0].wn >= 0 and len(l[0].wiv) > 0
+    let mut size = n
+    let mut shown = kind
+    if not protect {
+        c_put(d, from, to, body)
+    } elif l[0].version == 772 {
+        c_put(d, from, to, body)
+        write_i8(body + n, kind)
+        size = n + 17
+        shown = 23
+        aead_seal_raw(l[0].tx, t_nonce(l[0].wiv, l[0].wn), [23, 3, 3, size >> 8, size & 255], body, n + 1, body)
+        l[0].wn = l[0].wn + 1
+    } else {
+        let explicit = if t_is_aes(l[0].suite) { 8 } else { 0 }
+        let mut nonce: [i64] = []
+        if explicit == 8 {
+            nonce = b_join(b_cut(l[0].wiv, 0, 4), t_count(l[0].wn))
+            c_put(t_count(l[0].wn), 0, 8, body)
+        } else {
+            nonce = t_nonce(l[0].wiv, l[0].wn)
+        }
+        c_put(d, from, to, body + explicit)
+        aead_seal_raw(l[0].tx, nonce, b_join(t_count(l[0].wn), [kind, 3, 3, n >> 8, n & 255]), body + explicit, n, body + explicit)
+        size = explicit + n + 16
+        l[0].wn = l[0].wn + 1
+    }
+    write_i8(head, shown)
+    write_i8(head + 1, 3)
+    // the very first hello says 3.1 for the benefit of old boxes on the way
+    write_i8(head + 2, if l[0].version == 0 and shown == 22 { 1 } else { 3 })
+    write_i8(head + 3, size >> 8)
+    write_i8(head + 4, size & 255)
+    return t_push_out(l, head, size + 5)
+}
+@capabilities(all)
+fn t_send_all(l: [Line], kind: i64, d: [i64]) -> bool {
+    let n = len(d)
+    let mut at = 0
+    while at < n {
+        let z = min(n, at + 16000)
+        if not t_send(l, kind, d, at, z) { return false }
+        at = z
+    }
+    return true
+}
+
+// --- handshake messages ------------------------------------------------------
+
+fn t_alert(code: i64) -> str {
+    if code == 40 or code == 70 or code == 71 { return "The site does not offer an encryption we speak." }
+    if code == 112 { return "The server does not know this site." }
+    if code == 116 { return "The site wants a personal certificate." }
+    return "The site refused the connection ({code})."
 }
 
 @capabilities(all)
-fn t_send(l: [Line], kind: i64, d: [i64]) -> bool {
-    if len(l[0].wk) == 0 { return net_write(l[0].fd, b_join(b_join([kind, 3, 1], t_two(len(d))), d)) }
-    let inner = push(b_cut(d, 0, len(d)), kind)
-    let head = b_join([23, 3, 3], t_two(len(inner) + 16))
-    let s = seal(l[0].wk, t_nonce(l[0].wi, l[0].wn), head, inner)
-    l[0].wn = l[0].wn + 1
-    return net_write(l[0].fd, b_join(head, s))
+fn t_take_hold(l: [Line]) {
+    let rec = l[0].rec
+    let mut i = l[0].pa
+    let z = l[0].pz
+    let hold = l[0].hold
+    while i < z { push(hold, read_i8(rec + i) & 255)  i = i + 1 }
+    l[0].hold = hold
+    l[0].pa = z
+}
+
+// A whole message from what has arrived, or [] when more is needed.
+fn t_cut_message(l: [Line]) -> [i64] {
+    let h = len(l[0].hold)
+    if h < 4 { return [] }
+    let n = 4 + ((l[0].hold[1] << 16) | (l[0].hold[2] << 8) | l[0].hold[3])
+    if n > 200000 { t_fail(l, "The site sent too much at once.")  return [] }
+    if h < n { return [] }
+    let m = b_cut(l[0].hold, 0, n)
+    l[0].hold = b_cut(l[0].hold, n, h)
+    return m
 }
 
 // The next handshake message with its 4-byte head, or [-1].
 @capabilities(all)
-fn t_message(l: [Line]) -> [i64] {
+fn t_message(l: [Line], until: i64) -> [i64] {
     let mut turns = 0
-    while turns < 200 {
-        let h = len(l[0].hold)
-        if h >= 4 {
-            let n = 4 + ((l[0].hold[1] << 16) | (l[0].hold[2] << 8) | l[0].hold[3])
-            if n > 200000 { return t_fail(l, "The site sent too much at once.") }
-            if h >= n {
-                let m = b_cut(l[0].hold, 0, n)
-                l[0].hold = b_cut(l[0].hold, n, h)
-                return m
-            }
+    while turns < 200 and not l[0].over {
+        let m = t_cut_message(l)
+        if len(m) > 0 { return m }
+        if l[0].over { break }
+        let r = t_record(l, until, true)
+        if r == 0 { t_fail(l, "The site took too long.") }
+        elif r == 21 {
+            t_fail(l, if l[0].pz - l[0].pa >= 2 { t_alert(read_i8(l[0].rec + l[0].pa + 1) & 255) } else { "The site refused the connection." })
         }
-        let r = t_record(l)
-        if r[0] == -1 { return r }
-        if r[0] == 21 { return t_fail(l, t_alert(r)) }
-        if r[0] == 22 { l[0].hold = b_join(l[0].hold, b_cut(r, 1, len(r))) }
-        elif r[0] != 20 { return t_fail(l, "The site broke the rules of the connection.") }
+        elif r == 22 and l[0].pz > l[0].pa { t_take_hold(l) }
+        elif r == 20 and l[0].version != 771 and len(l[0].hold) == 0 { }
+        elif r > 0 { t_fail(l, "The site broke the rules of the connection.") }
         turns = turns + 1
     }
-    return t_fail(l, "The site keeps talking without saying anything.")
+    t_fail(l, "The site keeps talking without saying anything.")
+    return [-1]
 }
 
-fn t_alert(r: [i64]) -> str {
-    if len(r) > 2 {
-        if r[2] == 40 or r[2] == 70 or r[2] == 71 { return "The site does not offer an encryption we speak yet." }
-        if r[2] == 112 { return "The server does not know this site." }
-        return "The site refused the connection ({r[2]})."
+// --- the hello ---------------------------------------------------------------
+
+// `shares` is a list of (group, key) entries ready for the wire. With a
+// session, the last 2 + 1 + hash bytes are the binder, still zero.
+fn t_hello(host: str, random: [i64], id: [i64], shares: [i64], cookie: [i64], offer: [Session], age: i64) -> [i64] {
+    let mut e: [i64] = []
+    if len(cert_address(host)) == 0 { t_app(e, t_extra(0, t_block(b_join([0], t_block(b_text(host)))))) }
+    t_app(e, t_extra(10, t_block([17, 236, 0, 29, 0, 23, 0, 24])))
+    t_app(e, t_extra(11, [1, 0]))
+    // ECDSA P-256, P-384, P-521, RSA-PSS 256, 384, 512, and the older RSA
+    t_app(e, t_extra(13, t_block([4, 3, 5, 3, 8, 4, 8, 5, 8, 6, 4, 1, 5, 1, 6, 1, 6, 3])))
+    t_app(e, t_extra(16, t_block(b_join([8], b_text("http/1.1")))))
+    t_app(e, t_extra(23, []))
+    t_app(e, t_extra(43, [4, 3, 4, 3, 3]))
+    t_app(e, t_extra(45, [1, 1]))
+    t_app(e, t_extra(51, t_block(shares)))
+    if len(cookie) > 0 { t_app(e, t_extra(44, t_block(cookie))) }
+    t_app(e, t_extra(65281, [0]))
+    let mut size = 0
+    if len(offer) == 1 {
+        let s = offer[0]
+        size = t_bits(s.suite) / 8
+        let who = b_join(t_block(s.ticket), [(age >> 24) & 255, (age >> 16) & 255, (age >> 8) & 255, age & 255])
+        t_app(e, t_extra(41, b_join(t_block(who), t_block(b_join([size], b_zero(size))))))
     }
-    return "The site refused the connection."
+    let mut b = b_join([3, 3], random)
+    t_app(b, b_join([32], id))
+    // ChaCha20 first, then AES-128, AES-256; the same order for 1.2
+    t_app(b, t_block([19, 3, 19, 1, 19, 2, 204, 169, 204, 168, 192, 43, 192, 47, 192, 44, 192, 48]))
+    t_app(b, [1, 0])
+    t_app(b, t_block(e))
+    return t_message_of(1, b)
 }
 
-fn t_keys(l: [Line], read: bool, secret: [i64]) {
+// Fills in the binder of a hello that offers a session. `before` is what the
+// handshake said before this hello.
+fn t_bind(hello: [i64], s: Session, before: [i64]) {
+    let bits = t_bits(s.suite)
+    let size = bits / 8
+    let early = hmac(bits, b_zero(size), s.psk)
+    let key = t_label(bits, early, "res binder", hash_of(bits, []), size)
+    let cut = len(hello) - size - 3
+    let said = b_join(before, b_cut(hello, 0, cut))
+    let mac = hmac(bits, t_label(bits, key, "finished", [], size), hash_of(bits, said))
+    let mut i = 0
+    while i < size { hello[len(hello) - size + i] = mac[i]  i = i + 1 }
+}
+
+@capabilities(compute)
+fn t_parse_hello(m: [i64], id: [i64]) -> Hi {
+    let mut r = Hi { ok: false, version: 0, suite: 0, random: [], retry: false, group: 0, share: [], cookie: [], psk: false, ems: false, reneg: false }
+    let n = len(m)
+    if n < 42 or m[0] != 2 or m[4] != 3 { return r }
+    r.version = 768 + m[5]
+    r.random = b_cut(m, 6, 38)
+    r.retry = b_same(r.random, [207, 33, 173, 116, 229, 154, 97, 17, 190, 29, 140, 2, 30, 101, 184, 145, 194, 162, 17, 22, 122, 187, 140, 94, 7, 158, 9, 226, 200, 168, 51, 156])
+    let sl = m[38]
+    if sl > 32 or 39 + sl + 3 > n { return r }
+    let sid = b_cut(m, 39, 39 + sl)
+    let mut p = 39 + sl
+    r.suite = (m[p] << 8) | m[p + 1]
+    if m[p + 2] != 0 { return r }
+    p = p + 3
+    let seen: [i64] = []
+    let mut other = false
+    let mut chosen = false
+    if p < n {
+        if p + 2 > n or p + 2 + ((m[p] << 8) | m[p + 1]) != n { return r }
+        p = p + 2
+    }
+    while p < n {
+        if p + 4 > n { return r }
+        let kind = (m[p] << 8) | m[p + 1]
+        let size = (m[p + 2] << 8) | m[p + 3]
+        let q = p + 4
+        if q + size > n { return r }
+        let mut i = 0
+        while i < len(seen) { if seen[i] == kind { return r }  i = i + 1 }
+        push(seen, kind)
+        if kind == 43 {
+            if size != 2 or m[q] != 3 or m[q + 1] != 4 { return r }
+            chosen = true
+        } elif kind == 51 {
+            if size < 2 { return r }
+            r.group = (m[q] << 8) | m[q + 1]
+            if size > 2 {
+                if size < 4 or 4 + ((m[q + 2] << 8) | m[q + 3]) != size { return r }
+                r.share = b_cut(m, q + 4, q + size)
+            }
+        } elif kind == 44 {
+            if size < 3 or 2 + ((m[q] << 8) | m[q + 1]) != size { return r }
+            r.cookie = b_cut(m, q + 2, q + size)
+        } elif kind == 41 {
+            if size != 2 or m[q] != 0 or m[q + 1] != 0 { return r }
+            r.psk = true
+        } elif kind == 23 {
+            if size != 0 { return r }
+            r.ems = true
+        } elif kind == 65281 {
+            if size != 1 or m[q] != 0 { return r }
+            r.reneg = true
+        } elif kind == 0 or kind == 11 or kind == 16 {
+            other = true
+            if kind == 16 and not b_same(b_cut(m, q, q + size), b_join([0, 9, 8], b_text("http/1.1"))) { return r }
+        } else {
+            return r
+        }
+        p = q + size
+    }
+    if chosen {
+        if r.version != 771 or not b_same(sid, id) or other or r.ems or r.reneg { return r }
+        r.version = 772
+    } else {
+        // a server that hands our made-up session back is not to be trusted
+        if r.retry or len(r.share) > 0 or r.psk or len(r.cookie) > 0 or r.group != 0 or b_same(sid, id) { return r }
+    }
+    r.ok = true
+    return r
+}
+
+@capabilities(compute)
+fn t_chain(m: [i64], from: i64, entries_have_extensions: bool) -> [Cert] {
+    let out: [Cert] = []
+    let n = len(m)
+    if from + 3 > n or from + 3 + ((m[from] << 16) | (m[from + 1] << 8) | m[from + 2]) != n { return out }
+    let mut p = from + 3
+    while p + 3 <= n {
+        let size = (m[p] << 16) | (m[p + 1] << 8) | m[p + 2]
+        p = p + 3
+        if size == 0 or p + size > n { return [] }
+        if len(out) < 10 { push(out, cert_read(b_cut(m, p, p + size))) }
+        p = p + size
+        if entries_have_extensions {
+            if p + 2 > n { return [] }
+            p = p + 2 + ((m[p] << 8) | m[p + 1])
+        }
+    }
+    if p != n { return [] }
+    return out
+}
+
+// Did the holder of the certificate's key sign `signed` with method `how`?
+// 1.3 does not allow the old RSA padding and ties each curve to its hash.
+fn t_signed(k: Cert, how: i64, signed: [i64], sig: [i64], old: bool) -> bool {
+    if k.kind == "p256" or k.kind == "p384" {
+        if how != 0x0403 and how != 0x0503 and how != 0x0603 { return false }
+        let bits = if how == 0x0403 { 256 } elif how == 0x0503 { 384 } else { 512 }
+        if not old and (how == 0x0603 or k.kind == "p256" and bits != 256 or k.kind == "p384" and bits != 384) { return false }
+        return key_check(k, "ec", bits, signed, sig)
+    }
+    if k.kind != "rsa" { return false }
+    if how == 0x0804 { return key_check(k, "pss", 256, signed, sig) }
+    if how == 0x0805 { return key_check(k, "pss", 384, signed, sig) }
+    if how == 0x0806 { return key_check(k, "pss", 512, signed, sig) }
+    if not old { return false }
+    if how == 0x0401 { return key_check(k, "rsa", 256, signed, sig) }
+    if how == 0x0501 { return key_check(k, "rsa", 384, signed, sig) }
+    if how == 0x0601 { return key_check(k, "rsa", 512, signed, sig) }
+    return false
+}
+
+fn t_keys13(l: [Line], read: bool, secret: [i64]) {
+    let bits = t_bits(l[0].suite)
+    let key = t_label(bits, secret, "key", [], t_key_size(l[0].suite))
+    let iv = t_label(bits, secret, "iv", [], 12)
+    let a = aead_new(t_is_aes(l[0].suite), key)
     if read {
-        l[0].rk = t_derive(secret, "key", [], 32)
-        l[0].ri = t_derive(secret, "iv", [], 12)
+        l[0].rx = a
+        l[0].riv = iv
         l[0].rn = 0
         l[0].rs = secret
+        l[0].sealed = true
     } else {
-        l[0].wk = t_derive(secret, "key", [], 32)
-        l[0].wi = t_derive(secret, "iv", [], 12)
+        l[0].tx = a
+        l[0].wiv = iv
         l[0].wn = 0
         l[0].ws = secret
     }
 }
 
-// The server's key share, or empty when its answer is not exactly what we asked for.
-fn t_answer(m: [i64], id: [i64]) -> [i64] {
-    let n = len(m)
-    if n < 76 or m[0] != 2 or m[38] != 32 or not b_same(b_cut(m, 39, 71), id) { return [] }
-    if m[71] != 19 or m[72] != 3 or m[73] != 0 { return [] }
-    let mut p = 76
-    let mut share: [i64] = []
-    let mut new = false
-    while p + 4 <= n {
-        let kind = (m[p] << 8) | m[p + 1]
-        let size = (m[p + 2] << 8) | m[p + 3]
-        if p + 4 + size > n { return [] }
-        if kind == 43 and size == 2 { new = m[p + 4] == 3 and m[p + 5] == 4 }
-        if kind == 51 and size == 36 { if m[p + 4] == 0 and m[p + 5] == 29 { share = b_cut(m, p + 8, p + 40) } }
-        p = p + 4 + size
+// --- the handshake -----------------------------------------------------------
+
+@capabilities(all)
+fn t_shake(l: [Line], trust: Trust, offer: [Session]) -> str {
+    let host = l[0].host
+    let until = raw_ms() + l[0].shake
+    // random, session id, two X25519 secrets, two ML-KEM seeds, one P-curve secret
+    let r = net_random(240)
+    if len(r) != 240 { return "Windows gave us no random numbers." }
+    let random = b_cut(r, 0, 32)
+    let id = b_cut(r, 32, 64)
+    let secret = b_cut(r, 64, 96)
+    let hybrid = b_cut(r, 96, 128)
+    let kem = mlkem_keys(b_cut(r, 128, 160), b_cut(r, 160, 192))
+    let curved = b_cut(r, 192, 240)
+    let mut shares = b_join(t_two(0x11EC), t_block(b_join(kem[0], x25519_public(hybrid))))
+    t_app(shares, b_join(t_two(29), t_block(x25519_public(secret))))
+    let mut age = 0
+    if len(offer) == 1 { age = ((net_time() - offer[0].born) * 1000 + offer[0].add) & 4294967295 }
+    let mut hello = t_hello(host, random, id, shares, [], offer, age)
+    if len(offer) == 1 { t_bind(hello, offer[0], []) }
+    if not t_send_all(l, 22, hello) { return "The connection was cut." }
+    let mut answer = t_message(l, until)
+    if answer[0] == -1 { return l[0].why }
+    let mut hi = t_parse_hello(answer, id)
+    let strange = "The site does not offer an encryption we speak."
+    if not hi.ok {
+        if len(answer) > 5 and answer[0] == 2 and (answer[4] != 3 or answer[5] < 3) { return "The site only offers encryption that is too old (TLS 1.1 or older)." }
+        return strange
     }
-    if not new { return [] }
-    return share
+    if hi.version == 771 {
+        // RFC 8446 4.1.3: a TLS 1.3 server marks its random when pushed down
+        let tail = b_cut(hi.random, 24, 32)
+        if b_same(tail, [68, 79, 87, 78, 71, 82, 68, 1]) or b_same(tail, [68, 79, 87, 78, 71, 82, 68, 0]) { return "Someone on the way tried to weaken the encryption." }
+        return t_old(l, trust, hi, answer, hello, random, until)
+    }
+    if hi.version != 772 { return "The site only offers encryption that is too old (TLS 1.1 or older)." }
+    if not t_is_13(hi.suite) or len(l[0].hold) != 0 { return strange }
+    l[0].version = 772
+    l[0].suite = hi.suite
+    let bits = t_bits(hi.suite)
+    let size = bits / 8
+    let mut said: [i64] = []
+    let mut offered = offer
+    let mut curve = 0
+    if hi.retry {
+        l[0].retried = true
+        let want = hi.group
+        if want == 29 or want == 0x11EC or want != 0 and want != 23 and want != 24 { return "The site broke the rules of the connection." }
+        if want == 0 and len(hi.cookie) == 0 { return "The site broke the rules of the connection." }
+        if want != 0 {
+            if len(hi.share) != 0 { return "The site broke the rules of the connection." }
+            curve = if want == 23 { 256 } else { 384 }
+            shares = b_join(t_two(want), t_block(ec_public(curve, curved)))
+        }
+        said = t_message_of(254, hash_of(bits, hello))
+        t_app(said, answer)
+        if len(offered) == 1 and t_bits(offered[0].suite) != bits { offered = [] }
+        hello = t_hello(host, random, id, shares, hi.cookie, offered, age)
+        if len(offered) == 1 { t_bind(hello, offered[0], said) }
+        l[0].version = 771
+        let sent = t_send(l, 20, [1], 0, 1)
+        l[0].version = 772
+        if not sent or not t_send_all(l, 22, hello) { return "The connection was cut." }
+        t_app(said, hello)
+        answer = t_message(l, until)
+        if answer[0] == -1 { return l[0].why }
+        let again = t_parse_hello(answer, id)
+        if not again.ok or again.retry or again.version != 772 or again.suite != hi.suite or want != 0 and again.group != want or len(l[0].hold) != 0 { return "The site broke the rules of the connection." }
+        hi = again
+    } else {
+        said = b_join(hello, [])
+    }
+    t_app(said, answer)
+    if len(hi.cookie) > 0 and not hi.retry { return "The site broke the rules of the connection." }
+    // the key both sides now share
+    let mut both: [i64] = []
+    l[0].group = hi.group
+    if curve > 0 {
+        if hi.group != (if curve == 256 { 23 } else { 24 }) { return "The site broke the rules of the connection." }
+        both = ec_shared(curve, curved, hi.share)
+    } elif hi.group == 29 and len(hi.share) == 32 {
+        both = x25519(secret, hi.share)
+        if b_same(both, b_zero(32)) { both = [] }
+    } elif hi.group == 0x11EC and len(hi.share) == 1120 {
+        let one = mlkem_decaps(kem[1], b_cut(hi.share, 0, 1088))
+        let two = x25519(hybrid, b_cut(hi.share, 1088, 1120))
+        if len(one) == 32 and not b_same(two, b_zero(32)) { both = b_join(one, two) }
+    }
+    if len(both) == 0 { return "The site sent a broken key." }
+    let mut psk = b_zero(size)
+    if hi.psk {
+        if len(offered) != 1 or t_bits(offered[0].suite) != bits { return "The site broke the rules of the connection." }
+        psk = offered[0].psk
+        l[0].resumed = true
+        l[0].until = offered[0].until
+        l[0].subject = offered[0].subject
+        l[0].issuer = offered[0].issuer
+    }
+    let nothing = hash_of(bits, [])
+    let early = hmac(bits, b_zero(size), psk)
+    let hs = hmac(bits, t_label(bits, early, "derived", nothing, size), both)
+    let at = hash_of(bits, said)
+    let cs = t_label(bits, hs, "c hs traffic", at, size)
+    let ss = t_label(bits, hs, "s hs traffic", at, size)
+    t_keys13(l, true, ss)
+    let m1 = t_message(l, until)
+    if m1[0] == -1 { return l[0].why }
+    if m1[0] != 8 { return "The site broke the rules of the connection." }
+    // protocol choice, when it makes one, must be the one we speak
+    let n1 = len(m1)
+    if n1 < 6 or ((m1[4] << 8) | m1[5]) != n1 - 6 { return "The site broke the rules of the connection." }
+    let mut p = 6
+    while p + 4 <= n1 {
+        let kind = (m1[p] << 8) | m1[p + 1]
+        let z = (m1[p + 2] << 8) | m1[p + 3]
+        if p + 4 + z > n1 or kind == 42 or kind == 51 or kind == 43 or kind == 41 { return "The site broke the rules of the connection." }
+        if kind == 16 and not b_same(b_cut(m1, p + 4, p + 4 + z), b_join([0, 9, 8], b_text("http/1.1"))) { return "The site wants a language we do not speak." }
+        p = p + 4 + z
+    }
+    if p != n1 { return "The site broke the rules of the connection." }
+    t_app(said, m1)
+    let mut asked: [i64] = []
+    if not hi.psk {
+        let mut m2 = t_message(l, until)
+        if m2[0] == -1 { return l[0].why }
+        if m2[0] == 13 {
+            if len(m2) < 5 or 5 + m2[4] > len(m2) { return "The site broke the rules of the connection." }
+            asked = b_cut(m2, 4, 5 + m2[4])
+            t_app(said, m2)
+            m2 = t_message(l, until)
+            if m2[0] == -1 { return l[0].why }
+        }
+        if m2[0] != 11 or len(m2) < 8 or m2[4] != 0 { return "The site broke the rules of the connection." }
+        t_app(said, m2)
+        let chain = t_chain(m2, 5, true)
+        let m3 = t_message(l, until)
+        if m3[0] == -1 { return l[0].why }
+        if m3[0] != 15 or len(m3) < 8 { return "The site did not prove who it is." }
+        let judged = cert_judge(host, chain, trust.roots, trust.banned, net_time())
+        if len(judged) > 0 { return judged }
+        // the server signs everything said so far with the key from its certificate
+        let mut pad: [i64] = []
+        while len(pad) < 64 { push(pad, 32) }
+        t_app(pad, b_text("TLS 1.3, server CertificateVerify"))
+        push(pad, 0)
+        t_app(pad, hash_of(bits, said))
+        let how = (m3[4] << 8) | m3[5]
+        let z = (m3[6] << 8) | m3[7]
+        if 8 + z != len(m3) or not t_signed(chain[0], how, pad, b_cut(m3, 8, 8 + z), false) { return "The site did not prove who it is." }
+        t_app(said, m3)
+        l[0].until = chain[0].to
+        l[0].subject = cert_dn(chain[0].subject)
+        l[0].issuer = cert_dn(chain[0].issuer)
+    }
+    let m4 = t_message(l, until)
+    if m4[0] == -1 { return l[0].why }
+    if m4[0] != 20 or not b_same(b_cut(m4, 4, len(m4)), hmac(bits, t_label(bits, ss, "finished", [], size), hash_of(bits, said))) { return "The connection was tampered with." }
+    if len(l[0].hold) != 0 { return "The site broke the rules of the connection." }
+    t_app(said, m4)
+    let done = hash_of(bits, said)
+    let main_key = hmac(bits, t_label(bits, hs, "derived", nothing, size), b_zero(size))
+    let cap = t_label(bits, main_key, "c ap traffic", done, size)
+    let sap = t_label(bits, main_key, "s ap traffic", done, size)
+    if not l[0].retried {
+        l[0].version = 771
+        let sent = t_send(l, 20, [1], 0, 1)
+        l[0].version = 772
+        if not sent { return "The connection was cut." }
+    }
+    t_keys13(l, false, cs)
+    if len(asked) > 0 {
+        // we have no certificate of our own: answer with an empty list
+        let empty = t_message_of(11, b_join(asked, [0, 0, 0]))
+        t_app(said, empty)
+        if not t_send_all(l, 22, empty) { return "The connection was cut." }
+    }
+    let fin = t_message_of(20, hmac(bits, t_label(bits, cs, "finished", [], size), hash_of(bits, said)))
+    if not t_send_all(l, 22, fin) { return "The connection was cut." }
+    t_app(said, fin)
+    l[0].res = t_label(bits, main_key, "res master", hash_of(bits, said), size)
+    t_keys13(l, false, cap)
+    t_keys13(l, true, sap)
+    return ""
 }
 
-fn t_chain(m: [i64]) -> [Cert] {
-    let mut out: [Cert] = []
-    let n = len(m)
-    if n < 8 { return out }
-    let mut p = 5 + m[4] + 3
-    while p + 3 <= n and len(out) < 10 {
-        let size = (m[p] << 16) | (m[p + 1] << 8) | m[p + 2]
-        p = p + 3
-        if p + size + 2 > n { return [] }
-        out = push(out, cert_read(b_cut(m, p, p + size)))
-        p = p + size
-        p = p + 2 + ((m[p] << 8) | m[p + 1])
+// TLS 1.2 from the server's hello on.
+@capabilities(all)
+fn t_old(l: [Line], trust: Trust, hi: Hi, answer: [i64], hello: [i64], random: [i64], until: i64) -> str {
+    let broke = "The site broke the rules of the connection."
+    if not t_is_12(hi.suite) { return "The site does not offer an encryption we speak." }
+    if not hi.reneg { return "The site uses an old, unsafe way of encrypting." }
+    l[0].version = 771
+    l[0].suite = hi.suite
+    let bits = t_bits(hi.suite)
+    let said = b_join(hello, answer)
+    let m1 = t_message(l, until)
+    if m1[0] == -1 { return l[0].why }
+    if m1[0] != 11 { return broke }
+    t_app(said, m1)
+    let chain = t_chain(m1, 4, false)
+    let m2 = t_message(l, until)
+    if m2[0] == -1 { return l[0].why }
+    if m2[0] != 12 or len(m2) < 12 or m2[4] != 3 { return broke }
+    t_app(said, m2)
+    let group = (m2[5] << 8) | m2[6]
+    let pl = m2[7]
+    if 8 + pl + 4 > len(m2) { return broke }
+    let point = b_cut(m2, 8, 8 + pl)
+    let how = (m2[8 + pl] << 8) | m2[9 + pl]
+    let sl = (m2[10 + pl] << 8) | m2[11 + pl]
+    if 12 + pl + sl != len(m2) { return broke }
+    let judged = cert_judge(l[0].host, chain, trust.roots, trust.banned, net_time())
+    if len(judged) > 0 { return judged }
+    let k = chain[0]
+    l[0].subject = cert_dn(k.subject)
+    l[0].issuer = cert_dn(k.issuer)
+    if t_is_ecdsa(hi.suite) != (k.kind != "rsa") { return "The site did not prove who it is." }
+    let signed = b_join(b_join(random, hi.random), b_cut(m2, 4, 8 + pl))
+    if not t_signed(k, how, signed, b_cut(m2, 12 + pl, len(m2)), true) { return "The site did not prove who it is." }
+    let mut m3 = t_message(l, until)
+    if m3[0] == -1 { return l[0].why }
+    let mut asked = false
+    if m3[0] == 13 {
+        asked = true
+        t_app(said, m3)
+        m3 = t_message(l, until)
+        if m3[0] == -1 { return l[0].why }
     }
-    return out
+    if m3[0] != 14 or len(m3) != 4 or len(l[0].hold) != 0 { return broke }
+    t_app(said, m3)
+    let r = net_random(48)
+    if len(r) != 48 { return "Windows gave us no random numbers." }
+    let mut mine: [i64] = []
+    let mut pre: [i64] = []
+    if group == 29 and len(point) == 32 {
+        mine = x25519_public(b_cut(r, 0, 32))
+        pre = x25519(b_cut(r, 0, 32), point)
+        if b_same(pre, b_zero(32)) { pre = [] }
+    } elif group == 23 or group == 24 {
+        let curve = if group == 23 { 256 } else { 384 }
+        mine = ec_public(curve, r)
+        pre = ec_shared(curve, r, point)
+    }
+    if len(pre) == 0 { return "The site sent a broken key." }
+    l[0].group = group
+    if asked {
+        let empty = t_message_of(11, [0, 0, 0])
+        t_app(said, empty)
+        if not t_send_all(l, 22, empty) { return "The connection was cut." }
+    }
+    let cke = t_message_of(16, b_join([len(mine)], mine))
+    t_app(said, cke)
+    if not t_send_all(l, 22, cke) { return "The connection was cut." }
+    let master = if hi.ems { tls_prf(bits, pre, "extended master secret", hash_of(bits, said), 48) } else { tls_prf(bits, pre, "master secret", b_join(random, hi.random), 48) }
+    let kl = t_key_size(hi.suite)
+    let il = if t_is_aes(hi.suite) { 4 } else { 12 }
+    let block = tls_prf(bits, master, "key expansion", b_join(hi.random, random), 2 * kl + 2 * il)
+    if not t_send(l, 20, [1], 0, 1) { return "The connection was cut." }
+    l[0].tx = aead_new(t_is_aes(hi.suite), b_cut(block, 0, kl))
+    l[0].wiv = b_cut(block, 2 * kl, 2 * kl + il)
+    l[0].wn = 0
+    let fin = t_message_of(20, tls_prf(bits, master, "client finished", hash_of(bits, said), 12))
+    t_app(said, fin)
+    if not t_send_all(l, 22, fin) { return "The connection was cut." }
+    let change = t_record(l, until, true)
+    if change == 0 { return "The site took too long." }
+    if change == 21 and l[0].pz - l[0].pa >= 2 { return t_alert(read_i8(l[0].rec + l[0].pa + 1) & 255) }
+    if change != 20 or len(l[0].hold) != 0 { return if len(l[0].why) > 0 { l[0].why } else { broke } }
+    l[0].rx = aead_new(t_is_aes(hi.suite), b_cut(block, kl, 2 * kl))
+    l[0].riv = b_cut(block, 2 * kl + il, 2 * kl + 2 * il)
+    l[0].rn = 0
+    l[0].sealed = true
+    let m4 = t_message(l, until)
+    if m4[0] == -1 { return l[0].why }
+    if m4[0] != 20 or not b_same(b_cut(m4, 4, len(m4)), tls_prf(bits, master, "server finished", hash_of(bits, said), 12)) { return "The connection was tampered with." }
+    if len(l[0].hold) != 0 { return broke }
+    return ""
+}
+
+// --- opening -----------------------------------------------------------------
+
+fn t_usable(s: Session, host: str, port: i64, now: i64) -> bool {
+    return s.host == host and s.port == port and now >= s.born - 60 and now < s.born + s.life and now <= s.until and t_is_13(s.suite)
 }
 
 @capabilities(all)
-fn tls_open(host: str, port: i64, trust: Trust) -> [Line] {
-    let l = [Line { fd: -1, open: false, rk: [], ri: [], rn: 0, wk: [], wi: [], wn: 0, hold: [], rs: [], ws: [], why: "", ended: false }]
-    l[0].fd = net_open(host, port)
-    if l[0].fd < 0 { t_fail(l, "The site cannot be reached.")  return l }
-    let why = t_shake(l, host, trust)
-    if len(why) > 0 {
-        t_fail(l, why)
-        net_close(l[0].fd)
+fn t_open(host: str, port: i64, trust: Trust, offer: [Session], lim: TlsLimits) -> [Line] {
+    let l = t_new(host, port)
+    l[0].calls = tn_calls()
+    l[0].stop = lim.stop
+    l[0].stop_id = lim.stop_id
+    l[0].shake = max(1, lim.handshake)
+    l[0].limit = max(1, lim.read)
+    l[0].fd = tn_connect(l, host, port, max(1, lim.connect))
+    if l[0].fd == -1 {
+        t_fail(l, if t_stopped(l) { "Stopped." } else { "The site cannot be reached." })
         return l
     }
+    l[0].inb = alloc(T_IN + 16)
+    l[0].rec = alloc(T_REC)
+    l[0].outb = alloc(T_REC)
+    let mut why = t_shake(l, trust, offer)
+    if len(why) == 0 and l[0].over { why = l[0].why }
+    if len(why) > 0 {
+        t_fail(l, why)
+        // say goodbye so the other side does not wait
+        if l[0].version > 0 { t_send(l, 21, [2, 40], 0, 2) }
+        tn_close(l)
+        t_free(l)
+        return l
+    }
+    l[0].ready = true
     l[0].open = true
     return l
 }
 
-@capabilities(all)
-fn t_shake(l: [Line], host: str, trust: Trust) -> str {
-    let r = net_random(96)
-    if len(r) != 96 { return "Windows gave us no random numbers." }
-    let secret = b_cut(r, 0, 32)
-    let id = b_cut(r, 64, 96)
-    let hello = t_hello(host, b_cut(r, 32, 64), id, x25519_public(secret))
-    if not t_send(l, 22, hello) { return "The connection was cut." }
-    let answer = t_message(l)
-    if answer[0] == -1 { return l[0].why }
-    let share = t_answer(answer, id)
-    if len(share) != 32 or len(l[0].hold) != 0 { return "The site does not offer an encryption we speak yet." }
-    let both = x25519(secret, share)
-    if b_same(both, b_zero(32)) { return "The site sent a broken key." }
-    let mut said = b_join(hello, answer)
-    let nothing = sha256([])
-    let early = hkdf_extract(b_zero(32), b_zero(32))
-    let hs = hkdf_extract(t_derive(early, "derived", nothing, 32), both)
-    let at = sha256(said)
-    let cs = t_derive(hs, "c hs traffic", at, 32)
-    let ss = t_derive(hs, "s hs traffic", at, 32)
-    t_keys(l, true, ss)
-    let m1 = t_message(l)
-    if m1[0] != 8 { return "The site broke the rules of the connection." }
-    said = b_join(said, m1)
-    let m2 = t_message(l)
-    if m2[0] == 13 { return "The site wants a personal certificate." }
-    if m2[0] != 11 { return "The site broke the rules of the connection." }
-    said = b_join(said, m2)
-    let chain = t_chain(m2)
-    let m3 = t_message(l)
-    if m3[0] != 15 or len(m3) < 8 { return "The site did not prove who it is." }
-    let judged = cert_judge(host, chain, trust.roots, trust.banned, net_time())
-    if len(judged) > 0 { return judged }
-    // the server signs everything said so far with the key from its certificate
-    let mut pad: [i64] = []
-    while len(pad) < 64 { pad = push(pad, 32) }
-    let signed = b_join(b_join(pad, push(b_text("TLS 1.3, server CertificateVerify"), 0)), sha256(said))
-    let how = (m3[4] << 8) | m3[5]
-    let size = (m3[6] << 8) | m3[7]
-    if 8 + size != len(m3) { return "The site did not prove who it is." }
-    let sig = b_cut(m3, 8, 8 + size)
-    let k = chain[0]
-    let mut fine = false
-    if how == 1027 and k.kind == "p256" { fine = key_check(k, "ec", 256, signed, sig) }
-    elif how == 1283 and k.kind == "p384" { fine = key_check(k, "ec", 384, signed, sig) }
-    elif how == 2052 { fine = key_check(k, "pss", 256, signed, sig) }
-    elif how == 2053 { fine = key_check(k, "pss", 384, signed, sig) }
-    elif how == 2054 { fine = key_check(k, "pss", 512, signed, sig) }
-    if not fine { return "The site did not prove who it is." }
-    said = b_join(said, m3)
-    let m4 = t_message(l)
-    if m4[0] != 20 or not b_same(b_cut(m4, 4, len(m4)), hmac256(t_derive(ss, "finished", [], 32), sha256(said))) { return "The connection was tampered with." }
-    if len(l[0].hold) != 0 { return "The site broke the rules of the connection." }
-    said = b_join(said, m4)
-    let done = sha256(said)
-    let main_key = hkdf_extract(t_derive(hs, "derived", nothing, 32), b_zero(32))
-    t_keys(l, false, cs)
-    let fin = hmac256(t_derive(cs, "finished", [], 32), done)
-    if not t_send(l, 22, b_join([20, 0, 0, 32], fin)) { return "The connection was cut." }
-    t_keys(l, false, t_derive(main_key, "c ap traffic", done, 32))
-    t_keys(l, true, t_derive(main_key, "s ap traffic", done, 32))
-    return ""
+fn t_name(host: str) -> str {
+    let h = to_lower(host)
+    return if ends_with(h, ".") { substr(h, 0, len(h) - 1) } else { h }
 }
 
 @capabilities(all)
-fn tls_write(l: [Line], d: [i64]) -> bool {
-    let mut at = 0
-    while at < len(d) {
-        if not t_send(l, 23, b_cut(d, at, at + 16000)) { return false }
-        at = at + 16000
+fn tls_open(host: str, port: i64, trust: Trust) -> [Line] { return t_open(t_name(host), port, trust, [], tls_limits()) }
+
+// Like tls_open, but uses up one kept session for this host when there is one.
+@capabilities(all)
+fn tls_open_with(host: str, port: i64, trust: Trust, store: [Session]) -> [Line] { return tls_open_limited(host, port, trust, store, tls_limits()) }
+
+// The same with the caller's time limits and stop flag. `store` may be empty.
+@capabilities(all)
+fn tls_open_limited(host: str, port: i64, trust: Trust, store: [Session], lim: TlsLimits) -> [Line] {
+    let name = t_name(host)
+    let now = net_time()
+    let offer: [Session] = []
+    let rest: [Session] = []
+    let mut i = len(store) - 1
+    while i >= 0 {
+        if len(offer) == 0 and t_usable(store[i], name, port, now) { push(offer, store[i]) } else { push(rest, store[i]) }
+        i = i - 1
     }
+    if len(offer) == 1 {
+        while len(store) > 0 { pop(store) }
+        i = len(rest) - 1
+        while i >= 0 { push(store, rest[i])  i = i - 1 }
+    }
+    return t_open(name, port, trust, offer, lim)
+}
+
+@capabilities(compute)
+fn tls_info(l: [Line]) -> TlsInfo {
+    let v = l[0].version
+    let c = l[0].suite
+    let g = l[0].group
+    let version = if v == 772 { "TLS 1.3" } elif v == 771 { "TLS 1.2" } else { "" }
+    let aead = if not t_is_aes(c) { "CHACHA20_POLY1305" } elif t_key_size(c) == 16 { "AES_128_GCM" } else { "AES_256_GCM" }
+    let sha = "_SHA{t_bits(c)}"
+    let mut cipher = ""
+    if t_is_13(c) { cipher = "TLS_" + aead + sha }
+    if t_is_12(c) { cipher = "TLS_ECDHE_" + (if t_is_ecdsa(c) { "ECDSA" } else { "RSA" }) + "_WITH_" + aead + sha }
+    let group = if g == 4588 { "X25519MLKEM768" } elif g == 29 { "X25519" } elif g == 23 { "P-256" } elif g == 24 { "P-384" } else { "" }
+    return TlsInfo { version: version, cipher: cipher, group: group, subject: l[0].subject, issuer: l[0].issuer }
+}
+
+// Moves the tickets this line has received into the caller's store (the newest
+// 64 are kept). Call it after reading.
+fn tls_keep(l: [Line], store: [Session]) {
+    let mut i = 0
+    while i < len(l[0].got) { push(store, l[0].got[i])  i = i + 1 }
+    l[0].got = []
+    if len(store) > 64 {
+        let rest: [Session] = []
+        i = len(store) - 64
+        while i < len(store) { push(rest, store[i])  i = i + 1 }
+        while len(store) > 0 { pop(store) }
+        i = 0
+        while i < len(rest) { push(store, rest[i])  i = i + 1 }
+    }
+}
+
+// --- after the handshake ------------------------------------------------------
+
+fn t_ticket(l: [Line], m: [i64]) -> bool {
+    let n = len(m)
+    if n < 17 { return false }
+    let life = (m[4] << 24) | (m[5] << 16) | (m[6] << 8) | m[7]
+    let add = (m[8] << 24) | (m[9] << 16) | (m[10] << 8) | m[11]
+    let nl = m[12]
+    if 13 + nl + 2 > n { return false }
+    let tl = (m[13 + nl] << 8) | m[14 + nl]
+    let p = 15 + nl
+    if tl == 0 or p + tl + 2 > n { return false }
+    if p + tl + 2 + ((m[p + tl] << 8) | m[p + tl + 1]) != n { return false }
+    // larger tickets would not fit in our hello
+    if life == 0 or tl > 8192 or len(l[0].got) >= 4 { return true }
+    let bits = t_bits(l[0].suite)
+    let psk = t_label(bits, l[0].res, "resumption", b_cut(m, 13, 13 + nl), bits / 8)
+    l[0].got = push(l[0].got, Session { host: l[0].host, port: l[0].port, suite: l[0].suite, psk: psk, ticket: b_cut(m, p, p + tl), add: add, born: time_now(), life: min(life, 604800), until: l[0].until, subject: l[0].subject, issuer: l[0].issuer })
     return true
 }
+
+// Messages that may come after the handshake.
+@capabilities(all)
+fn t_later(l: [Line]) -> i64 {
+    let broke = "The site broke the rules of the connection."
+    let mut turns = 0
+    while len(l[0].hold) >= 4 {
+        let m = t_cut_message(l)
+        if l[0].over { return -1 }
+        if len(m) == 0 { return 2 }
+        turns = turns + 1
+        if turns > 16 { return t_fail(l, broke) }
+        if l[0].version == 771 {
+            // a request to start over: answer "no" and carry on
+            if m[0] != 0 or len(m) != 4 { return t_fail(l, broke) }
+            t_send(l, 21, [1, 100], 0, 2)
+        } elif m[0] == 4 {
+            if not t_ticket(l, m) { return t_fail(l, broke) }
+        } elif m[0] == 24 and len(m) == 5 and m[4] <= 1 {
+            // new keys take effect right behind this message
+            if len(l[0].hold) != 0 { return t_fail(l, broke) }
+            let bits = t_bits(l[0].suite)
+            t_keys13(l, true, t_label(bits, l[0].rs, "traffic upd", [], bits / 8))
+            if m[4] == 1 {
+                if not t_send_all(l, 22, [24, 0, 0, 1, 0]) { return t_fail(l, "The connection was cut.") }
+                t_keys13(l, false, t_label(bits, l[0].ws, "traffic upd", [], bits / 8))
+            }
+        } else {
+            return t_fail(l, broke)
+        }
+    }
+    return 2
+}
+
+// Handles one record. 1: data waits at rec[pa .. pz]; 2: something else was
+// dealt with; 0: nothing has arrived; -1: finished.
+@capabilities(all)
+fn t_pump(l: [Line], until: i64, wait: bool) -> i64 {
+    if l[0].over or l[0].inb == 0 { return -1 }
+    let r = t_record(l, until, wait)
+    if r <= 0 { return r }
+    let broke = "The site broke the rules of the connection."
+    if r == 23 {
+        if len(l[0].hold) != 0 { return t_fail(l, broke) }
+        return if l[0].pz > l[0].pa { 1 } else { 2 }
+    }
+    if r == 22 and l[0].pz > l[0].pa {
+        if len(l[0].hold) > 100000 { return t_fail(l, "The site sent too much at once.") }
+        t_take_hold(l)
+        return t_later(l)
+    }
+    if r == 21 and l[0].pz - l[0].pa == 2 {
+        let level = read_i8(l[0].rec + l[0].pa) & 255
+        let code = read_i8(l[0].rec + l[0].pa + 1) & 255
+        l[0].pa = l[0].pz
+        if code == 0 {
+            l[0].ended = true
+            l[0].over = true
+            return -1
+        }
+        if code == 90 or l[0].version == 771 and level == 1 { return 2 }
+        return t_fail(l, t_alert(code))
+    }
+    l[0].pa = l[0].pz
+    return t_fail(l, broke)
+}
+
+// Waits for data. Gives how many bytes wait, 0 at a proper end, -1 when the
+// line was cut or broke the rules (see why), -2 when it took too long.
+@capabilities(all)
+fn t_next(l: [Line]) -> i64 {
+    let mut idle = 0
+    let until = raw_ms() + l[0].limit
+    l[0].slow = false
+    while l[0].pz <= l[0].pa {
+        let k = t_pump(l, until, true)
+        if k < 0 { return if l[0].ended { 0 } else { -1 } }
+        if k == 0 or idle > 200 {
+            l[0].slow = true
+            return -2
+        }
+        if k == 2 { idle = idle + 1 }
+    }
+    return l[0].pz - l[0].pa
+}
+
+// Up to `max` bytes into raw memory. Results as for t_next: the count, 0 at a
+// proper end, -1 cut or broken, -2 too slow (the line stays usable).
+@capabilities(all)
+fn tls_read_raw(l: [Line], at: i64, max: i64) -> i64 {
+    if max <= 0 { return 0 }
+    let n = t_next(l)
+    if n <= 0 { return n }
+    let take = min(n, max)
+    kryos_mem_copy(at, l[0].rec + l[0].pa, take)
+    l[0].pa = l[0].pa + take
+    return take
+}
+
+// How many bytes can be read without waiting; -1 when nothing more will come.
+@capabilities(all)
+fn tls_ready(l: [Line]) -> i64 {
+    let mut turns = 0
+    while l[0].pz <= l[0].pa and turns < 64 {
+        let k = t_pump(l, 0, false)
+        if k < 0 { return -1 }
+        if k == 0 { return 0 }
+        turns = turns + 1
+    }
+    return l[0].pz - l[0].pa
+}
+
+// The longest a read waits, in milliseconds.
+fn tls_limit(l: [Line], ms: i64) { l[0].limit = max(1, ms) }
 
 // The next piece of data. Empty at the end; `ended` says it was a proper goodbye.
 @capabilities(all)
 fn tls_read(l: [Line]) -> [i64] {
-    let mut turns = 0
-    while turns < 100 {
-        turns = turns + 1
-        let r = t_record(l)
-        if r[0] == -1 { return [] }
-        if r[0] == 23 { if len(r) > 1 { return b_cut(r, 1, len(r)) }  continue }
-        if r[0] == 21 {
-            l[0].ended = len(r) > 2 and r[2] == 0
-            return []
-        }
-        if r[0] == 22 {
-            l[0].hold = b_join(l[0].hold, b_cut(r, 1, len(r)))
-            while len(l[0].hold) >= 4 {
-                let m = t_message(l)
-                if m[0] == -1 { return [] }
-                if m[0] == 24 and len(m) == 5 {
-                    t_keys(l, true, t_derive(l[0].rs, "traffic upd", [], 32))
-                    if m[4] == 1 {
-                        t_send(l, 22, [24, 0, 0, 1, 0])
-                        t_keys(l, false, t_derive(l[0].ws, "traffic upd", [], 32))
-                    }
-                } elif m[0] != 4 { t_fail(l, "The site broke the rules of the connection.")  return [] }
-            }
-        } else { t_fail(l, "The site broke the rules of the connection.")  return [] }
+    let n = t_next(l)
+    if n <= 0 {
+        if n == -2 and len(l[0].why) == 0 { l[0].why = "The site took too long." }
+        return []
     }
-    return []
+    let p = l[0].rec + l[0].pa
+    let out = c_get(p, n)
+    l[0].pa = l[0].pz
+    return out
+}
+
+@capabilities(all)
+fn tls_write(l: [Line], d: [i64]) -> bool {
+    if not l[0].open or l[0].outb == 0 or l[0].over and not l[0].ended { return false }
+    return t_send_all(l, 23, d)
 }
 
 @capabilities(all)
 fn tls_close(l: [Line]) {
-    if l[0].open { t_send(l, 21, [1, 0])  net_close(l[0].fd)  l[0].open = false }
+    if not l[0].open { return }
+    t_send(l, 21, [1, 0], 0, 2)
+    tn_close(l)
+    t_free(l)
+    l[0].open = false
+    l[0].over = true
 }

@@ -1,0 +1,133 @@
+// What the HTTP layer relies on: TLS from spawned threads, time limits, giving
+// up, reading without waiting, and what tls_info says.
+//   api_main threads root portA portB
+//   api_main limits root silentPort quietPort talkPort
+use raw
+use hash
+use cert
+use tls
+use std::ffi::{read_i64, write_i64}
+
+@capabilities(all)
+fn trust_of(path: str) -> Trust {
+    let roots: [Cert] = [cert_read(raw_load(path))]
+    return Trust { roots: roots, banned: [] }
+}
+
+@capabilities(all)
+fn worker(name: str, port: i64, path: str, done: i64) {
+    let trust = trust_of(path)
+    let store: [Session] = []
+    let mut out = ""
+    let mut turn = 0
+    while turn < 3 {
+        let l = tls_open_with("127.0.0.1", port, trust, store)
+        if not l[0].open { out = out + "[NO " + l[0].why + "]" } else {
+            tls_write(l, b_text("GET / HTTP/1.1\r\n\r\n"))
+            let mut n = 0
+            while true { let d = tls_read(l)  if len(d) == 0 { break }  n = n + len(d) }
+            tls_keep(l, store)
+            let i = tls_info(l)
+            out = out + "[{n} {l[0].ended} {l[0].resumed} {i.version} {i.cipher} {i.group}]"
+            tls_close(l)
+        }
+        turn = turn + 1
+    }
+    println(name + " " + out)
+    send(done, 1)
+}
+
+@capabilities(all)
+fn stop_later(flag: i64, ms: i64) {
+    sleep(ms)
+    write_i64(flag, 7)
+}
+
+@capabilities(all)
+fn main() {
+    let a = args()
+    if a[1] == "threads" {
+        let one = chan()
+        let two = chan()
+        spawn worker("A", parse_int(a[3]), a[2], one)
+        spawn worker("B", parse_int(a[4]), a[2], two)
+        recv(one)
+        recv(two)
+        return
+    }
+    let trust = trust_of(a[2])
+    let silent = parse_int(a[3])
+    let quiet = parse_int(a[4])
+    let talk = parse_int(a[5])
+    let none_store: [Session] = []
+    let flag = alloc(8)
+    write_i64(flag, 0)
+
+    let mut lim = tls_limits()
+    lim.handshake = 700
+    let mut t = raw_ms()
+    let l1 = tls_open_limited("127.0.0.1", silent, trust, none_store, lim)
+    println("handshake-limit {raw_ms() - t} {l1[0].open} {l1[0].why}")
+
+    lim = tls_limits()
+    lim.stop = flag
+    lim.stop_id = 7
+    spawn stop_later(flag, 500)
+    t = raw_ms()
+    let l2 = tls_open_limited("127.0.0.1", silent, trust, none_store, lim)
+    println("handshake-stop {raw_ms() - t} {l2[0].open} {l2[0].why}")
+
+    write_i64(flag, 0)
+    lim.read = 600
+    let l3 = tls_open_limited("127.0.0.1", quiet, trust, none_store, lim)
+    t = raw_ms()
+    let ready = tls_ready(l3)
+    println("ready-empty {raw_ms() - t} {l3[0].open} {ready}")
+    t = raw_ms()
+    let buf = alloc(64)
+    let got = tls_read_raw(l3, buf, 64)
+    println("read-limit {raw_ms() - t} {got} {l3[0].over}")
+    // a slow line is still a line: the data comes after all
+    tls_limit(l3, 4000)
+    tls_write(l3, b_text("now"))
+    let got2 = tls_read_raw(l3, buf, 3)
+    let got3 = tls_read_raw(l3, buf, 64)
+    let got4 = tls_read_raw(l3, buf, 64)
+    println("after-limit {got2} {got3} {got4} {l3[0].ended}")
+    spawn stop_later(flag, 400)
+    let l4 = tls_open_limited("127.0.0.1", quiet, trust, none_store, lim)
+    tls_limit(l4, 30000)
+    t = raw_ms()
+    let d = tls_read(l4)
+    println("read-stop {raw_ms() - t} {len(d)} {l4[0].ended} {l4[0].why}")
+    tls_close(l4)
+    tls_close(l3)
+
+    lim = tls_limits()
+    lim.connect = 900
+    t = raw_ms()
+    let l5 = tls_open_limited("192.0.2.1", 443, trust, none_store, lim)
+    println("connect-limit {raw_ms() - t} {l5[0].open} {l5[0].why}")
+    write_i64(flag, 0)
+    lim.connect = 30000
+    lim.stop = flag
+    lim.stop_id = 7
+    spawn stop_later(flag, 400)
+    t = raw_ms()
+    let l6 = tls_open_limited("192.0.2.1", 443, trust, none_store, lim)
+    println("connect-stop {raw_ms() - t} {l6[0].open} {l6[0].why}")
+
+    let l7 = tls_open("127.0.0.1", talk, trust)
+    tls_write(l7, b_text("GET /"))
+    let mut waited = 0
+    while tls_ready(l7) == 0 and waited < 200 { sleep(10)  waited = waited + 1 }
+    let n = tls_ready(l7)
+    let first = tls_read(l7)
+    sleep(300)
+    let i = tls_info(l7)
+    println("ready-data {n} {len(first)} then {tls_ready(l7)} {l7[0].ended}")
+    println("info {i.version}|{i.cipher}|{i.group}|{i.subject}|{i.issuer}")
+    tls_close(l7)
+    let l8 = tls_open("::1", 1, trust)
+    println("refused {l8[0].open} {l8[0].why}")
+}

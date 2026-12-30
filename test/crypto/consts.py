@@ -15,7 +15,8 @@ def root(p,k,bits):  # fractional bits of the k-th root
         else: hi=m-1
     return lo&((1<<bits)-1)
 s64=lambda v: v-(1<<64) if v>>63 else v
-def arr(name,v): return f"let {name}: [i64] = [{', '.join(map(str,v))}]\n"
+# functions, not module-level lists: those are refused in code a thread can reach
+def arr(name,v): return f"fn {name}() -> [i64] {{ return [{', '.join(map(str,v))}] }}\n"
 P=primes(80)
 o="// Written by test/crypto/consts.py. Do not edit.\n"
 o+=arr("K256",[root(p,3,32) for p in P[:64]])+arr("H256",[root(p,2,32) for p in P[:8]])

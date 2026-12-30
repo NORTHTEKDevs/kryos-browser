@@ -1,0 +1,374 @@
+// SHA-3 and SHAKE (FIPS 202) and ML-KEM-768 (FIPS 203). Nothing here branches
+// or looks anything up by a secret value: reductions and the last comparison
+// are done with shifts and masks. (The matrix is drawn from a public seed.)
+use hash
+
+fn kec_rc() -> [i64] { return [1, 32898, -9223372036854742902, -9223372034707259392, 32907, 2147483649, -9223372034707259263, -9223372036854743031, 138, 136, 2147516425, 2147483658, 2147516555, -9223372036854775669, -9223372036854742903, -9223372036854743037, -9223372036854743038, -9223372036854775680, 32778, -9223372034707292150, -9223372034707259263, -9223372036854742912, 2147483649, -9223372034707259384] }
+fn kec_rot() -> [i64] { return [0, 1, 62, 28, 27, 36, 44, 6, 55, 20, 3, 10, 43, 25, 39, 41, 45, 15, 21, 8, 18, 2, 61, 56, 14] }
+fn kec_to() -> [i64] { return [0, 10, 20, 5, 15, 16, 1, 11, 21, 6, 7, 17, 2, 12, 22, 23, 8, 18, 3, 13, 14, 24, 9, 19, 4] }
+
+fn kec_turn(x: i64, n: i64) -> i64 {
+    if n == 0 { return x }
+    return (x << n) | (((x >> 1) & 9223372036854775807) >> (63 - n))
+}
+
+// k: round constants, rot: rotations, to: where each lane moves
+fn kec_mix(a: [i64], b: [i64], c: [i64], rc: [i64], rot: [i64], to: [i64]) {
+    let mut r = 0
+    while r < 24 {
+        let mut x = 0
+        while x < 5 { c[x] = a[x] ^ a[x + 5] ^ a[x + 10] ^ a[x + 15] ^ a[x + 20]  x = x + 1 }
+        x = 0
+        while x < 5 {
+            let d = c[(x + 4) % 5] ^ kec_turn(c[(x + 1) % 5], 1)
+            let mut y = x
+            while y < 25 { a[y] = a[y] ^ d  y = y + 5 }
+            x = x + 1
+        }
+        let mut i = 0
+        while i < 25 { b[to[i]] = kec_turn(a[i], rot[i])  i = i + 1 }
+        i = 0
+        while i < 25 {
+            let p = b[i]
+            let q = b[i + 1]
+            let s = b[i + 2]
+            let t = b[i + 3]
+            let u = b[i + 4]
+            a[i] = p ^ ((q ^ -1) & s)
+            a[i + 1] = q ^ ((s ^ -1) & t)
+            a[i + 2] = s ^ ((t ^ -1) & u)
+            a[i + 3] = t ^ ((u ^ -1) & p)
+            a[i + 4] = u ^ ((p ^ -1) & q)
+            i = i + 5
+        }
+        a[0] = a[0] ^ rc[r]
+        r = r + 1
+    }
+}
+
+// The sponge: rate in bytes, `end` is 6 for SHA-3 and 31 for SHAKE.
+@capabilities(compute)
+fn kec_sponge(rate: i64, end: i64, d: [i64], size: i64) -> [i64] {
+    let a = b_zero(25)
+    let b = b_zero(25)
+    let c = b_zero(5)
+    let rc = kec_rc()
+    let rot = kec_rot()
+    let to = kec_to()
+    let n = len(d)
+    let mut at = 0
+    let mut i = 0
+    while i < n {
+        a[at >> 3] = a[at >> 3] ^ (d[i] << ((at & 7) * 8))
+        at = at + 1
+        if at == rate { kec_mix(a, b, c, rc, rot, to)  at = 0 }
+        i = i + 1
+    }
+    a[at >> 3] = a[at >> 3] ^ (end << ((at & 7) * 8))
+    a[(rate - 1) >> 3] = a[(rate - 1) >> 3] ^ (128 << (((rate - 1) & 7) * 8))
+    kec_mix(a, b, c, rc, rot, to)
+    let out: [i64] = []
+    at = 0
+    while len(out) < size {
+        if at == rate { kec_mix(a, b, c, rc, rot, to)  at = 0 }
+        push(out, (a[at >> 3] >> ((at & 7) * 8)) & 255)
+        at = at + 1
+    }
+    return out
+}
+fn sha3_256(d: [i64]) -> [i64] { return kec_sponge(136, 6, d, 32) }
+fn sha3_512(d: [i64]) -> [i64] { return kec_sponge(72, 6, d, 64) }
+fn shake128(d: [i64], size: i64) -> [i64] { return kec_sponge(168, 31, d, size) }
+fn shake256(d: [i64], size: i64) -> [i64] { return kec_sponge(136, 31, d, size) }
+
+// --- ML-KEM-768: k = 3, eta = 2, du = 10, dv = 4 -----------------------------
+// A polynomial is 256 numbers below 3329.
+
+// x mod 3329 for 0 <= x < 2^26, without a division
+fn mk_red(x: i64) -> i64 {
+    let r = x - ((x * 20642678) >> 36) * 3329 - 3329
+    return r + (3329 & (r >> 63))
+}
+
+fn mk_zetas() -> [i64] {
+    let out: [i64] = []
+    let mut i = 0
+    while i < 256 {
+        // 17^bitrev7(i / 2), times 17 for the second half used by the products
+        let h = i % 128
+        let mut e = 0
+        let mut k = 0
+        while k < 7 { e = e | (((h >> k) & 1) << (6 - k))  k = k + 1 }
+        if i >= 128 { e = 2 * e + 1 }
+        let mut v = 1
+        k = 0
+        while k < e { v = (v * 17) % 3329  k = k + 1 }
+        push(out, v)
+        i = i + 1
+    }
+    return out
+}
+
+fn mk_ntt(f: [i64], z: [i64]) {
+    let mut i = 1
+    let mut half = 128
+    while half >= 2 {
+        let mut start = 0
+        while start < 256 {
+            let w = z[i]
+            i = i + 1
+            let mut j = start
+            while j < start + half {
+                let t = mk_red(w * f[j + half])
+                f[j + half] = mk_red(f[j] + 3329 - t)
+                f[j] = mk_red(f[j] + t)
+                j = j + 1
+            }
+            start = start + 2 * half
+        }
+        half = half / 2
+    }
+}
+
+fn mk_back(f: [i64], z: [i64]) {
+    let mut i = 127
+    let mut half = 2
+    while half <= 128 {
+        let mut start = 0
+        while start < 256 {
+            let w = z[i]
+            i = i - 1
+            let mut j = start
+            while j < start + half {
+                let t = f[j]
+                f[j] = mk_red(t + f[j + half])
+                f[j + half] = mk_red(w * (f[j + half] + 3329 - t))
+                j = j + 1
+            }
+            start = start + 2 * half
+        }
+        half = half * 2
+    }
+    let mut j = 0
+    while j < 256 { f[j] = mk_red(f[j] * 3303)  j = j + 1 }
+}
+
+// sum += a * b, all in the transformed form
+fn mk_mul(sum: [i64], a: [i64], b: [i64], z: [i64]) {
+    let mut i = 0
+    while i < 128 {
+        let g = z[128 + i]
+        let a0 = a[2 * i]
+        let a1 = a[2 * i + 1]
+        let b0 = b[2 * i]
+        let b1 = b[2 * i + 1]
+        sum[2 * i] = mk_red(sum[2 * i] + a0 * b0 + mk_red(a1 * b1) * g)
+        sum[2 * i + 1] = mk_red(sum[2 * i + 1] + a0 * b1 + a1 * b0)
+        i = i + 1
+    }
+}
+
+fn mk_add(a: [i64], b: [i64]) {
+    let mut i = 0
+    while i < 256 { a[i] = mk_red(a[i] + b[i])  i = i + 1 }
+}
+
+// The public matrix entry, drawn from the seed by throwing away too large values.
+fn mk_draw(rho: [i64], x: i64, y: i64) -> [i64] {
+    let seed = b_join(rho, [x, y])
+    let mut size = 672
+    while true {
+        let s = shake128(seed, size)
+        let out: [i64] = []
+        let mut i = 0
+        while i + 3 <= size and len(out) < 256 {
+            let d1 = s[i] | ((s[i + 1] & 15) << 8)
+            let d2 = (s[i + 1] >> 4) | (s[i + 2] << 4)
+            if d1 < 3329 { push(out, d1) }
+            if d2 < 3329 and len(out) < 256 { push(out, d2) }
+            i = i + 3
+        }
+        if len(out) == 256 { return out }
+        size = size + 168
+    }
+    return []
+}
+
+fn mk_noise(seed: [i64], nonce: i64) -> [i64] {
+    let s = shake256(b_join(seed, [nonce]), 128)
+    let out: [i64] = []
+    let mut i = 0
+    while i < 128 {
+        let mut k = 0
+        while k < 2 {
+            let v = s[i] >> (4 * k)
+            push(out, mk_red((v & 1) + ((v >> 1) & 1) + 3329 - ((v >> 2) & 1) - ((v >> 3) & 1)))
+            k = k + 1
+        }
+        i = i + 1
+    }
+    return out
+}
+
+// Appends the 256 values as d-bit fields.
+fn mk_pack(out: [i64], f: [i64], d: i64) {
+    let mut hold = 0
+    let mut bits = 0
+    let mut i = 0
+    while i < 256 {
+        hold = hold | (f[i] << bits)
+        bits = bits + d
+        while bits >= 8 { push(out, hold & 255)  hold = hold >> 8  bits = bits - 8 }
+        i = i + 1
+    }
+}
+fn mk_unpack(b: [i64], at: i64, d: i64) -> [i64] {
+    let out: [i64] = []
+    let mut hold = 0
+    let mut bits = 0
+    let mut p = at
+    let mut i = 0
+    while i < 256 {
+        while bits < d { hold = hold | (b[p] << bits)  p = p + 1  bits = bits + 8 }
+        push(out, hold & ((1 << d) - 1))
+        hold = hold >> d
+        bits = bits - d
+        i = i + 1
+    }
+    return out
+}
+
+// round(x * 2^d / 3329) mod 2^d, by multiplying so the time does not depend on x
+fn mk_squash(f: [i64], d: i64) -> [i64] {
+    let out: [i64] = []
+    let mul = if d == 10 { 1290167 } else { 80635 }
+    let shift = if d == 10 { 32 } else { 28 }
+    let mut i = 0
+    while i < 256 { push(out, ((((f[i] << d) + 1665) * mul) >> shift) & ((1 << d) - 1))  i = i + 1 }
+    return out
+}
+fn mk_stretch(f: [i64], d: i64) {
+    let mut i = 0
+    while i < 256 { f[i] = (f[i] * 3329 + (1 << (d - 1))) >> d  i = i + 1 }
+}
+
+fn mk_encrypt(ek: [i64], msg: [i64], coins: [i64], z: [i64]) -> [i64] {
+    let rho = b_cut(ek, 1152, 1184)
+    let y0 = mk_noise(coins, 0)
+    let y1 = mk_noise(coins, 1)
+    let y2 = mk_noise(coins, 2)
+    mk_ntt(y0, z)
+    mk_ntt(y1, z)
+    mk_ntt(y2, z)
+    let y: [[i64]] = [y0, y1, y2]
+    let out: [i64] = []
+    let mut i = 0
+    while i < 3 {
+        let sum = b_zero(256)
+        let mut j = 0
+        while j < 3 { mk_mul(sum, mk_draw(rho, i, j), y[j], z)  j = j + 1 }
+        mk_back(sum, z)
+        mk_add(sum, mk_noise(coins, 3 + i))
+        mk_pack(out, mk_squash(sum, 10), 10)
+        i = i + 1
+    }
+    let v = b_zero(256)
+    i = 0
+    while i < 3 { mk_mul(v, mk_unpack(ek, 384 * i, 12), y[i], z)  i = i + 1 }
+    mk_back(v, z)
+    mk_add(v, mk_noise(coins, 6))
+    let m = mk_unpack(msg, 0, 1)
+    mk_stretch(m, 1)
+    mk_add(v, m)
+    mk_pack(out, mk_squash(v, 4), 4)
+    return out
+}
+
+// [public key (1184 bytes), secret key (2400 bytes)] from two seeds of 32.
+@capabilities(compute)
+fn mlkem_keys(d: [i64], seed: [i64]) -> [[i64]] {
+    let z = mk_zetas()
+    let g = sha3_512(b_join(d, [3]))
+    let rho = b_cut(g, 0, 32)
+    let sigma = b_cut(g, 32, 64)
+    let s0 = mk_noise(sigma, 0)
+    let s1 = mk_noise(sigma, 1)
+    let s2 = mk_noise(sigma, 2)
+    mk_ntt(s0, z)
+    mk_ntt(s1, z)
+    mk_ntt(s2, z)
+    let s: [[i64]] = [s0, s1, s2]
+    let ek: [i64] = []
+    let mut i = 0
+    while i < 3 {
+        let e = mk_noise(sigma, 3 + i)
+        mk_ntt(e, z)
+        let mut j = 0
+        while j < 3 { mk_mul(e, mk_draw(rho, j, i), s[j], z)  j = j + 1 }
+        mk_pack(ek, e, 12)
+        i = i + 1
+    }
+    i = 0
+    while i < 32 { push(ek, rho[i])  i = i + 1 }
+    let dk: [i64] = []
+    i = 0
+    while i < 3 { mk_pack(dk, s[i], 12)  i = i + 1 }
+    let tail = b_join(b_join(ek, sha3_256(ek)), seed)
+    return [ek, b_join(dk, tail)]
+}
+
+// [ciphertext (1088), shared secret (32)] for a public key and 32 random
+// bytes; [] when the key is not a valid one.
+@capabilities(compute)
+fn mlkem_encaps(ek: [i64], m: [i64]) -> [[i64]] {
+    if len(ek) != 1184 or len(m) != 32 { return [] }
+    let mut i = 0
+    while i < 1152 {
+        if (ek[i] | ((ek[i + 1] & 15) << 8)) >= 3329 or ((ek[i + 1] >> 4) | (ek[i + 2] << 4)) >= 3329 { return [] }
+        i = i + 3
+    }
+    let g = sha3_512(b_join(m, sha3_256(ek)))
+    let c = mk_encrypt(ek, m, b_cut(g, 32, 64), mk_zetas())
+    return [c, b_cut(g, 0, 32)]
+}
+
+// The shared secret; a changed ciphertext gives an unrelated one. [] only when
+// the sizes are wrong or the secret key is damaged.
+@capabilities(compute)
+fn mlkem_decaps(dk: [i64], c: [i64]) -> [i64] {
+    if len(dk) != 2400 or len(c) != 1088 { return [] }
+    let ek = b_cut(dk, 1152, 2336)
+    let h = b_cut(dk, 2336, 2368)
+    if not b_same(sha3_256(ek), h) { return [] }
+    let z = mk_zetas()
+    let sum = b_zero(256)
+    let mut i = 0
+    while i < 3 {
+        let u = mk_unpack(c, 320 * i, 10)
+        mk_stretch(u, 10)
+        mk_ntt(u, z)
+        let s = mk_unpack(dk, 384 * i, 12)
+        let mut k = 0
+        while k < 256 { s[k] = mk_red(s[k])  k = k + 1 }
+        mk_mul(sum, s, u, z)
+        i = i + 1
+    }
+    mk_back(sum, z)
+    let v = mk_unpack(c, 960, 4)
+    mk_stretch(v, 4)
+    i = 0
+    while i < 256 { v[i] = mk_red(v[i] + 3329 - sum[i])  i = i + 1 }
+    let m: [i64] = []
+    mk_pack(m, mk_squash(v, 1), 1)
+    let g = sha3_512(b_join(m, h))
+    let other = shake256(b_join(b_cut(dk, 2368, 2400), c), 32)
+    let again = mk_encrypt(ek, m, b_cut(g, 32, 64), z)
+    let mut diff = 0
+    i = 0
+    while i < 1088 { diff = diff | (again[i] ^ c[i])  i = i + 1 }
+    let good = (diff - 1) >> 63
+    let out: [i64] = []
+    i = 0
+    while i < 32 { push(out, (g[i] & good) | (other[i] & (good ^ -1)))  i = i + 1 }
+    return out
+}

@@ -1,0 +1,428 @@
+// AES-128/256 and GHASH for GCM (FIPS 197, SP 800-38D). The method is the
+// 64-bit bitsliced one: four blocks at once in eight numbers, with only logic
+// operations, so neither the key nor the data ever picks a memory address or a
+// branch. GHASH multiplies with ordinary integer multiplication on spread bits.
+use std::ffi::{read_i64, write_i64, read_i8, write_i8}
+
+fn a_swap32(x: i64) -> i64 {
+    return ((x & 255) << 24) | ((x & 65280) << 8) | ((x >> 8) & 65280) | ((x >> 24) & 255)
+}
+fn a_swap64(x: i64) -> i64 {
+    let a = ((x & 0x00FF00FF00FF00FF) << 8) | ((x >> 8) & 0x00FF00FF00FF00FF)
+    let b = ((a & 0x0000FFFF0000FFFF) << 16) | ((a >> 16) & 0x0000FFFF0000FFFF)
+    return (b << 32) | ((b >> 32) & 4294967295)
+}
+
+// The S-box as a circuit (Boyar and Peralta), over eight bit planes.
+fn a_sbox(q: [i64]) {
+    let x0 = q[7]
+    let x1 = q[6]
+    let x2 = q[5]
+    let x3 = q[4]
+    let x4 = q[3]
+    let x5 = q[2]
+    let x6 = q[1]
+    let x7 = q[0]
+    let y14 = x3 ^ x5
+    let y13 = x0 ^ x6
+    let y9 = x0 ^ x3
+    let y8 = x0 ^ x5
+    let t0 = x1 ^ x2
+    let y1 = t0 ^ x7
+    let y4 = y1 ^ x3
+    let y12 = y13 ^ y14
+    let y2 = y1 ^ x0
+    let y5 = y1 ^ x6
+    let y3 = y5 ^ y8
+    let t1 = x4 ^ y12
+    let y15 = t1 ^ x5
+    let y20 = t1 ^ x1
+    let y6 = y15 ^ x7
+    let y10 = y15 ^ t0
+    let y11 = y20 ^ y9
+    let y7 = x7 ^ y11
+    let y17 = y10 ^ y11
+    let y19 = y10 ^ y8
+    let y16 = t0 ^ y11
+    let y21 = y13 ^ y16
+    let y18 = x0 ^ y16
+    let t2 = y12 & y15
+    let t3 = y3 & y6
+    let t4 = t3 ^ t2
+    let t5 = y4 & x7
+    let t6 = t5 ^ t2
+    let t7 = y13 & y16
+    let t8 = y5 & y1
+    let t9 = t8 ^ t7
+    let t10 = y2 & y7
+    let t11 = t10 ^ t7
+    let t12 = y9 & y11
+    let t13 = y14 & y17
+    let t14 = t13 ^ t12
+    let t15 = y8 & y10
+    let t16 = t15 ^ t12
+    let t17 = t4 ^ t14
+    let t18 = t6 ^ t16
+    let t19 = t9 ^ t14
+    let t20 = t11 ^ t16
+    let t21 = t17 ^ y20
+    let t22 = t18 ^ y19
+    let t23 = t19 ^ y21
+    let t24 = t20 ^ y18
+    let t25 = t21 ^ t22
+    let t26 = t21 & t23
+    let t27 = t24 ^ t26
+    let t28 = t25 & t27
+    let t29 = t28 ^ t22
+    let t30 = t23 ^ t24
+    let t31 = t22 ^ t26
+    let t32 = t31 & t30
+    let t33 = t32 ^ t24
+    let t34 = t23 ^ t33
+    let t35 = t27 ^ t33
+    let t36 = t24 & t35
+    let t37 = t36 ^ t34
+    let t38 = t27 ^ t36
+    let t39 = t29 & t38
+    let t40 = t25 ^ t39
+    let t41 = t40 ^ t37
+    let t42 = t29 ^ t33
+    let t43 = t29 ^ t40
+    let t44 = t33 ^ t37
+    let t45 = t42 ^ t41
+    let z0 = t44 & y15
+    let z1 = t37 & y6
+    let z2 = t33 & x7
+    let z3 = t43 & y16
+    let z4 = t40 & y1
+    let z5 = t29 & y7
+    let z6 = t42 & y11
+    let z7 = t45 & y17
+    let z8 = t41 & y10
+    let z9 = t44 & y12
+    let z10 = t37 & y3
+    let z11 = t33 & y4
+    let z12 = t43 & y13
+    let z13 = t40 & y5
+    let z14 = t29 & y2
+    let z15 = t42 & y9
+    let z16 = t45 & y14
+    let z17 = t41 & y8
+    let t46 = z15 ^ z16
+    let t47 = z10 ^ z11
+    let t48 = z5 ^ z13
+    let t49 = z9 ^ z10
+    let t50 = z2 ^ z12
+    let t51 = z2 ^ z5
+    let t52 = z7 ^ z8
+    let t53 = z0 ^ z3
+    let t54 = z6 ^ z7
+    let t55 = z16 ^ z17
+    let t56 = z12 ^ t48
+    let t57 = t50 ^ t53
+    let t58 = z4 ^ t46
+    let t59 = z3 ^ t54
+    let t60 = t46 ^ t57
+    let t61 = z14 ^ t57
+    let t62 = t52 ^ t58
+    let t63 = t49 ^ t58
+    let t64 = z4 ^ t59
+    let t65 = t61 ^ t62
+    let t66 = z1 ^ t63
+    let s0 = t59 ^ t63
+    let s6 = t56 ^ (t62 ^ -1)
+    let s7 = t48 ^ (t60 ^ -1)
+    let t67 = t64 ^ t65
+    let s3 = t53 ^ t66
+    let s4 = t51 ^ t66
+    let s5 = t47 ^ t65
+    let s1 = t64 ^ (s3 ^ -1)
+    let s2 = t55 ^ (t67 ^ -1)
+    q[7] = s0
+    q[6] = s1
+    q[5] = s2
+    q[4] = s3
+    q[3] = s4
+    q[2] = s5
+    q[1] = s6
+    q[0] = s7
+}
+
+fn a_pair(q: [i64], i: i64, j: i64, low: i64, s: i64) {
+    let a = q[i]
+    let b = q[j]
+    q[i] = (a & low) | ((b & low) << s)
+    q[j] = ((a >> s) & low) | (b & (low << s))
+}
+// Turns eight words of bytes into eight bit planes, and back.
+fn a_ortho(q: [i64]) {
+    a_pair(q, 0, 1, 0x5555555555555555, 1)
+    a_pair(q, 2, 3, 0x5555555555555555, 1)
+    a_pair(q, 4, 5, 0x5555555555555555, 1)
+    a_pair(q, 6, 7, 0x5555555555555555, 1)
+    a_pair(q, 0, 2, 0x3333333333333333, 2)
+    a_pair(q, 1, 3, 0x3333333333333333, 2)
+    a_pair(q, 4, 6, 0x3333333333333333, 2)
+    a_pair(q, 5, 7, 0x3333333333333333, 2)
+    a_pair(q, 0, 4, 0x0F0F0F0F0F0F0F0F, 4)
+    a_pair(q, 1, 5, 0x0F0F0F0F0F0F0F0F, 4)
+    a_pair(q, 2, 6, 0x0F0F0F0F0F0F0F0F, 4)
+    a_pair(q, 3, 7, 0x0F0F0F0F0F0F0F0F, 4)
+}
+fn a_spread(x: i64) -> i64 {
+    let a = (x | (x << 16)) & 0x0000FFFF0000FFFF
+    return (a | (a << 8)) & 0x00FF00FF00FF00FF
+}
+fn a_gather(x: i64) -> i64 {
+    let a = (x | (x >> 8)) & 0x0000FFFF0000FFFF
+    return (a | (a >> 16)) & 4294967295
+}
+// One block (four 32-bit words) into q[i] and q[i + 4].
+fn a_load(q: [i64], i: i64, w0: i64, w1: i64, w2: i64, w3: i64) {
+    q[i] = a_spread(w0) | (a_spread(w2) << 8)
+    q[i + 4] = a_spread(w1) | (a_spread(w3) << 8)
+}
+
+fn a_sub_word(x: i64) -> i64 {
+    let q: [i64] = [x, 0, 0, 0, 0, 0, 0, 0]
+    a_ortho(q)
+    a_sbox(q)
+    a_ortho(q)
+    return q[0] & 4294967295
+}
+
+// The round keys, already in bit planes: (rounds + 1) * 8 numbers.
+@capabilities(compute)
+fn aes_keys(key: [i64]) -> [i64] {
+    let nk = len(key) / 4
+    let nkf = (nk + 7) * 4
+    let w: [i64] = []
+    let mut i = 0
+    while i < nk {
+        push(w, key[i * 4] | (key[i * 4 + 1] << 8) | (key[i * 4 + 2] << 16) | (key[i * 4 + 3] << 24))
+        i = i + 1
+    }
+    let mut t = w[nk - 1]
+    let mut j = 0
+    let mut rcon = 1
+    i = nk
+    while i < nkf {
+        if j == 0 {
+            t = ((t << 24) | (t >> 8)) & 4294967295
+            t = a_sub_word(t) ^ rcon
+            rcon = (rcon << 1) ^ (27 * (rcon >> 7))
+            rcon = rcon & 255
+        } elif nk > 6 and j == 4 {
+            t = a_sub_word(t)
+        }
+        t = t ^ w[i - nk]
+        push(w, t)
+        j = j + 1
+        if j == nk { j = 0 }
+        i = i + 1
+    }
+    let out: [i64] = []
+    i = 0
+    while i < nkf {
+        let q: [i64] = [0, 0, 0, 0, 0, 0, 0, 0]
+        a_load(q, 0, w[i], w[i + 1], w[i + 2], w[i + 3])
+        q[1] = q[0]
+        q[2] = q[0]
+        q[3] = q[0]
+        q[5] = q[4]
+        q[6] = q[4]
+        q[7] = q[4]
+        a_ortho(q)
+        let mut k = 0
+        while k < 8 { push(out, q[k])  k = k + 1 }
+        i = i + 4
+    }
+    return out
+}
+
+fn a_rows(x: i64) -> i64 {
+    return (x & 65535) | ((x & 0x00000000FFF00000) >> 4) | ((x & 0x00000000000F0000) << 12) | ((x & 0x0000FF0000000000) >> 8) | ((x & 0x000000FF00000000) << 8) | ((x >> 12) & 0x000F000000000000) | ((x & 0x0FFF000000000000) << 4)
+}
+fn a_r16(x: i64) -> i64 { return ((x >> 16) & 0x0000FFFFFFFFFFFF) | (x << 48) }
+fn a_r32(x: i64) -> i64 { return (x << 32) | ((x >> 32) & 4294967295) }
+
+// Encrypts the four blocks in q.
+fn a_crypt(q: [i64], sk: [i64], rounds: i64) {
+    let mut i = 0
+    while i < 8 { q[i] = q[i] ^ sk[i]  i = i + 1 }
+    let mut r = 1
+    while r <= rounds {
+        a_sbox(q)
+        let q0 = a_rows(q[0])
+        let q1 = a_rows(q[1])
+        let q2 = a_rows(q[2])
+        let q3 = a_rows(q[3])
+        let q4 = a_rows(q[4])
+        let q5 = a_rows(q[5])
+        let q6 = a_rows(q[6])
+        let q7 = a_rows(q[7])
+        let k = r * 8
+        if r < rounds {
+            let r0 = a_r16(q0)
+            let r1 = a_r16(q1)
+            let r2 = a_r16(q2)
+            let r3 = a_r16(q3)
+            let r4 = a_r16(q4)
+            let r5 = a_r16(q5)
+            let r6 = a_r16(q6)
+            let r7 = a_r16(q7)
+            q[0] = q7 ^ r7 ^ r0 ^ a_r32(q0 ^ r0) ^ sk[k]
+            q[1] = q0 ^ r0 ^ q7 ^ r7 ^ r1 ^ a_r32(q1 ^ r1) ^ sk[k + 1]
+            q[2] = q1 ^ r1 ^ r2 ^ a_r32(q2 ^ r2) ^ sk[k + 2]
+            q[3] = q2 ^ r2 ^ q7 ^ r7 ^ r3 ^ a_r32(q3 ^ r3) ^ sk[k + 3]
+            q[4] = q3 ^ r3 ^ q7 ^ r7 ^ r4 ^ a_r32(q4 ^ r4) ^ sk[k + 4]
+            q[5] = q4 ^ r4 ^ r5 ^ a_r32(q5 ^ r5) ^ sk[k + 5]
+            q[6] = q5 ^ r5 ^ r6 ^ a_r32(q6 ^ r6) ^ sk[k + 6]
+            q[7] = q6 ^ r6 ^ r7 ^ a_r32(q7 ^ r7) ^ sk[k + 7]
+        } else {
+            q[0] = q0 ^ sk[k]
+            q[1] = q1 ^ sk[k + 1]
+            q[2] = q2 ^ sk[k + 2]
+            q[3] = q3 ^ sk[k + 3]
+            q[4] = q4 ^ sk[k + 4]
+            q[5] = q5 ^ sk[k + 5]
+            q[6] = q6 ^ sk[k + 6]
+            q[7] = q7 ^ sk[k + 7]
+        }
+        r = r + 1
+    }
+}
+
+// XORs the key stream of counters `count`.. into n bytes. `w` holds the three
+// nonce words; `tmp` is 64 bytes of scratch.
+@capabilities(ffi, compute)
+fn aes_ctr_raw(sk: [i64], w: [i64], count: i64, src: i64, dst: i64, n: i64, tmp: i64) {
+    let rounds = len(sk) / 8 - 1
+    let n0 = w[0]
+    let n1 = w[1]
+    let n2 = w[2]
+    let q: [i64] = [0, 0, 0, 0, 0, 0, 0, 0]
+    let mut at = 0
+    let mut c = count
+    while at < n {
+        let mut i = 0
+        while i < 4 { a_load(q, i, n0, n1, n2, a_swap32((c + i) & 4294967295))  i = i + 1 }
+        a_ortho(q)
+        a_crypt(q, sk, rounds)
+        a_ortho(q)
+        let whole = n - at >= 64
+        let out = if whole { dst + at } else { tmp }
+        i = 0
+        while i < 4 {
+            let a = q[i]
+            let b = q[i + 4]
+            let x0 = a_gather(a & 0x00FF00FF00FF00FF)
+            let x1 = a_gather(b & 0x00FF00FF00FF00FF)
+            let x2 = a_gather((a >> 8) & 0x00FF00FF00FF00FF)
+            let x3 = a_gather((b >> 8) & 0x00FF00FF00FF00FF)
+            let lo = x0 | (x1 << 32)
+            let hi = x2 | (x3 << 32)
+            if whole {
+                write_i64(out + i * 16, lo ^ read_i64(src + at + i * 16))
+                write_i64(out + i * 16 + 8, hi ^ read_i64(src + at + i * 16 + 8))
+            } else {
+                write_i64(out + i * 16, lo)
+                write_i64(out + i * 16 + 8, hi)
+            }
+            i = i + 1
+        }
+        if not whole {
+            i = 0
+            while at + i < n { write_i8(dst + at + i, (read_i8(src + at + i) ^ read_i8(tmp + i)) & 255)  i = i + 1 }
+        }
+        at = at + 64
+        c = c + 4
+    }
+}
+
+// --- GHASH -------------------------------------------------------------------
+
+fn a_bmul(x: i64, y: i64) -> i64 {
+    let m0 = 0x1111111111111111
+    let m1 = 0x2222222222222222
+    let m2 = 0x4444444444444444
+    let m3 = m0 << 3
+    let x0 = x & m0
+    let x1 = x & m1
+    let x2 = x & m2
+    let x3 = x & m3
+    let y0 = y & m0
+    let y1 = y & m1
+    let y2 = y & m2
+    let y3 = y & m3
+    let z0 = wrapping_mul(x0, y0) ^ wrapping_mul(x1, y3) ^ wrapping_mul(x2, y2) ^ wrapping_mul(x3, y1)
+    let z1 = wrapping_mul(x0, y1) ^ wrapping_mul(x1, y0) ^ wrapping_mul(x2, y3) ^ wrapping_mul(x3, y2)
+    let z2 = wrapping_mul(x0, y2) ^ wrapping_mul(x1, y1) ^ wrapping_mul(x2, y0) ^ wrapping_mul(x3, y3)
+    let z3 = wrapping_mul(x0, y3) ^ wrapping_mul(x1, y2) ^ wrapping_mul(x2, y1) ^ wrapping_mul(x3, y0)
+    return (z0 & m0) | (z1 & m1) | (z2 & m2) | (z3 & m3)
+}
+fn a_rev(x: i64) -> i64 {
+    let a = ((x & 0x5555555555555555) << 1) | ((x >> 1) & 0x5555555555555555)
+    let b = ((a & 0x3333333333333333) << 2) | ((a >> 2) & 0x3333333333333333)
+    let c = ((b & 0x0F0F0F0F0F0F0F0F) << 4) | ((b >> 4) & 0x0F0F0F0F0F0F0F0F)
+    return a_swap64(c)
+}
+fn a_shr(x: i64, n: i64) -> i64 { return (x >> n) & (9223372036854775807 >> (n - 1)) }
+
+// state: [y0, y1, h0, h1] with y1/h1 the first eight bytes, big-endian.
+@capabilities(ffi, compute)
+fn ghash_raw(state: [i64], src: i64, blocks: i64) {
+    let h0 = state[2]
+    let h1 = state[3]
+    let h0r = a_rev(h0)
+    let h1r = a_rev(h1)
+    let h2 = h0 ^ h1
+    let h2r = h0r ^ h1r
+    let mut y0 = state[0]
+    let mut y1 = state[1]
+    let mut i = 0
+    while i < blocks {
+        y1 = y1 ^ a_swap64(read_i64(src + i * 16))
+        y0 = y0 ^ a_swap64(read_i64(src + i * 16 + 8))
+        let y0r = a_rev(y0)
+        let y1r = a_rev(y1)
+        let z0 = a_bmul(y0, h0)
+        let z1 = a_bmul(y1, h1)
+        let z2 = a_bmul(y0 ^ y1, h2) ^ z0 ^ z1
+        let z0h = a_bmul(y0r, h0r)
+        let z1h = a_bmul(y1r, h1r)
+        let z2h = a_bmul(y0r ^ y1r, h2r) ^ z0h ^ z1h
+        let mut v0 = z0
+        let mut v1 = a_shr(a_rev(z0h), 1) ^ z2
+        let mut v2 = z1 ^ a_shr(a_rev(z2h), 1)
+        let mut v3 = a_shr(a_rev(z1h), 1)
+        v3 = (v3 << 1) | a_shr(v2, 63)
+        v2 = (v2 << 1) | a_shr(v1, 63)
+        v1 = (v1 << 1) | a_shr(v0, 63)
+        v0 = v0 << 1
+        v2 = v2 ^ v0 ^ a_shr(v0, 1) ^ a_shr(v0, 2) ^ a_shr(v0, 7)
+        v1 = v1 ^ (v0 << 63) ^ (v0 << 62) ^ (v0 << 57)
+        v3 = v3 ^ v1 ^ a_shr(v1, 1) ^ a_shr(v1, 2) ^ a_shr(v1, 7)
+        v2 = v2 ^ (v1 << 63) ^ (v1 << 62) ^ (v1 << 57)
+        y0 = v2
+        y1 = v3
+        i = i + 1
+    }
+    state[0] = y0
+    state[1] = y1
+}
+
+// The hash key: the encrypted zero block, as [h0, h1].
+fn aes_hkey(sk: [i64]) -> [i64] {
+    let q: [i64] = [0, 0, 0, 0, 0, 0, 0, 0]
+    a_ortho(q)
+    a_crypt(q, sk, len(sk) / 8 - 1)
+    a_ortho(q)
+    let a = q[0]
+    let b = q[4]
+    let x0 = a_gather(a & 0x00FF00FF00FF00FF)
+    let x1 = a_gather(b & 0x00FF00FF00FF00FF)
+    let x2 = a_gather((a >> 8) & 0x00FF00FF00FF00FF)
+    let x3 = a_gather((b >> 8) & 0x00FF00FF00FF00FF)
+    return [a_swap64(x2 | (x3 << 32)), a_swap64(x0 | (x1 << 32))]
+}
