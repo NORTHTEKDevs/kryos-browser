@@ -1,0 +1,1082 @@
+// %TypedArray% and the twelve typed arrays. The layout is described in jtyped.kry.
+use js
+use jsk
+use jval
+use jprop
+use jrun
+use jbase
+use jworld
+use jbig
+use jnum
+use jtyped
+use jtbuffer
+use std::bits::{f64_to_bits, f64_from_bits}
+
+// --- which one ---------------------------------------------------------------
+
+fn jt_ctor(h: [i64], kind: i64) -> i64 {
+    match kind {
+        1 => h[P_Int8Array], 2 => h[P_Uint8Array], 3 => h[P_Uint8ClampedArray], 4 => h[P_Int16Array],
+        5 => h[P_Uint16Array], 6 => h[P_Int32Array], 7 => h[P_Uint32Array], 8 => h[P_Float16Array],
+        9 => h[P_Float32Array], 10 => h[P_Float64Array], 11 => h[P_BigInt64Array], _ => h[P_BigUint64Array],
+    }
+}
+fn jt_istyped(h: [i64], v: i64) -> bool { return j_isobj(v) and ((h[(v >> 3) + 1] >> 3) & 255) == C_TYPED }
+fn jt_kindof(h: [i64], o: i64) -> i64 { return h[o + JTA_KIND] >> 3 }
+// this must be a typed array; gives its place
+fn jt_need(h: [i64], v: i64) -> i64 {
+    if not jt_istyped(h, v) { jr_type(h, "this is not a typed array.") }
+    return v >> 3
+}
+// its length, which must be inside its buffer
+fn jt_must(h: [i64], o: i64, name: str) -> i64 {
+    let n = jt_curlen(h, o)
+    if n < 0 { jr_type(h, "Cannot perform " + name + " on a detached ArrayBuffer") }
+    return n
+}
+// first data word of the view and the byte where its element 0 is (only when the length is not -1)
+fn jt_start(h: [i64], o: i64) -> i64 { return h[o + JTA_OFF] >> 3 }
+// a chance to stop or clean in long loops without script calls
+fn jt_tick(h: [i64], w: World, i: i64) {
+    if (i & 65535) != 65535 { return }
+    h[H_TICKS] = h[H_TICKS] - 1000
+    if h[H_TICKS] <= 0 { jr_pause(h, w) }
+}
+
+// --- making ------------------------------------------------------------------
+
+// A new array of n elements with a buffer of its own. proto must be held or built in.
+fn jt_alloc(h: [i64], kind: i64, proto: i64, n: i64) -> i64 {
+    let s = jt_shift(kind)
+    if n < 0 or n > (JT_MOST >> s) { jr_range(h, "Invalid typed array length: " + js_str(h, js_ofnum(h, j_numi(n)))) }
+    let d = jt_block(h, n << s, 0)
+    let buf = jt_bufobj(h, h[P_ArrayBufferPrototype], d, n << s, -1, 0)
+    return jt_taobj(h, proto, kind, buf, 0, n)
+}
+// Can elements of kind a be copied byte for byte into kind b?
+fn jt_samebits(a: i64, b: i64) -> bool {
+    if a == b { return true }
+    if jt_shift(a) != jt_shift(b) { return false }
+    if (a >= 8 and a <= 10) or (b >= 8 and b <= 10) { return false }
+    return not (b == 3 and a == 1)
+}
+// n elements from typed array a (from element i) into typed array b (from element k).
+// Both are inside their buffers and of the same content type.
+fn jt_move(h: [i64], a: i64, i: i64, b: i64, k: i64, n: i64) {
+    if n <= 0 { return }
+    let ka = jt_kindof(h, a)
+    let kb = jt_kindof(h, b)
+    let sa = jt_shift(ka)
+    let sb = jt_shift(kb)
+    let mut da = jt_data(h, a)
+    let db = jt_data(h, b)
+    let mut pa = jt_start(h, a) + (i << sa)
+    let pb = jt_start(h, b) + (k << sb)
+    if jt_samebits(ka, kb) { jt_copy(h, db, pb, da, pa, n << sa)  return }
+    if da == db {
+        // the source is read as it was before anything was written
+        let t = jt_block(h, n << sa, 0)
+        jt_copy(h, t, 0, da, pa, n << sa)
+        da = t
+        pa = 0
+    }
+    let mut j = 0
+    while j < n {
+        let v = jt_value_of(h, ka, jt_load(h, da, pa + (j << sa)))
+        jt_store(h, db, kb, pb + (j << sb), jt_bits_of(h, kb, v))
+        j = j + 1
+    }
+}
+// A plain list whose elements are all numbers, walked the usual way.
+fn jt_numbers(h: [i64], v: i64) -> bool {
+    if not ji_plain(h, v) { return false }
+    let o = v >> 3
+    let n = h[o + O_LEN] >> 3
+    let e = h[o + O_ELEMS] >> 3
+    if n > 0 and (e == 0 or n >= (h[e] >> 8)) { return false }
+    let mut i = 0
+    while i < n { if (h[e + 1 + i] >> 49) == 0 { return false }  i = i + 1 }
+    return true
+}
+// Everything an iterator gives, in a list block that stays held.
+fn jt_collect(h: [i64], w: World, v: i64, m: i64) -> i64 {
+    let slot = h[H_SP]
+    j_hold(h, UNDEF)
+    let mut l = jl_new(h, 16)
+    h[slot] = j_ref(l)
+    let p = h[H_SP]
+    j_hold(h, UNDEF)
+    j_hold(h, UNDEF)
+    j_hold(h, TRUE)
+    j_hold(h, v)
+    ji_from(h, w, p, v, m)
+    let mut count = 0
+    while ji_step(h, w, p) {
+        if count >= 16777216 { jr_range(h, "Invalid typed array length") }
+        l = jl_push(h, l, h[p + 3])
+        h[slot] = j_ref(l)
+        count = count + 1
+    }
+    h[H_SP] = p
+    return l
+}
+fn jt_construct(h: [i64], w: World, at: i64, kind: i64) -> i64 {
+    let newt = h[at - 2]
+    if newt == UNDEF { return jr_type(h, "Constructor " + jt_name(kind) + " requires 'new'") }
+    let a = h[at]
+    let usual = jt_ctorproto(h, kind)
+    if not j_isobj(a) {
+        let n = jt_index(h, w, a, "Invalid typed array length: " + jt_shown(h, a))
+        let proto = jr_protofrom(h, w, newt, usual)
+        j_hold(h, proto)
+        return jt_alloc(h, kind, proto, n)
+    }
+    let proto = jr_protofrom(h, w, newt, usual)
+    j_hold(h, proto)
+    let o = a >> 3
+    let class = (h[o + 1] >> 3) & 255
+    if class == C_TYPED {
+        let n = jt_must(h, o, "Construct")
+        let r = jt_alloc(h, kind, proto, n)
+        if (jt_kindof(h, o) >= 11) != (kind >= 11) { jr_type(h, "Cannot mix BigInt and other types, use explicit conversions") }
+        jt_move(h, o, 0, r >> 3, 0, n)
+        return r
+    }
+    if class == C_BUFFER { return jt_over(h, w, at, kind, proto) }
+    let m = jp_get(h, w, a, h[Y_iterator], a)
+    if m != UNDEF and m != NULL {
+        if not jr_callable(h, m) { jr_type(h, jr_show(h, m) + " is not a function") }
+        if m == h[P_ArrayValues] and jt_numbers(h, a) {
+            let n = h[o + O_LEN] >> 3
+            let r = jt_alloc(h, kind, proto, n)
+            if kind >= 11 and n > 0 { jt_convert(h, w, kind, h[(h[o + O_ELEMS] >> 3) + 1]) }
+            let e = h[o + O_ELEMS] >> 3
+            let d = jt_data(h, r >> 3)
+            let s = jt_shift(kind)
+            let mut i = 0
+            while i < n { jt_store(h, d, kind, i << s, jt_bits_of(h, kind, h[e + 1 + i]))  i = i + 1 }
+            return r
+        }
+        j_hold(h, m)
+        let l = jt_collect(h, w, a, m)
+        let n = jl_len(h, l)
+        let r = jt_alloc(h, kind, proto, n)
+        j_hold(h, r)
+        let sp = h[H_SP]
+        let mut i = 0
+        while i < n {
+            jt_write(h, w, r >> 3, i, h[l + 2 + i])
+            h[H_SP] = sp
+            jt_tick(h, w, i)
+            i = i + 1
+        }
+        return r
+    }
+    let n = jp_lengthof(h, w, a)
+    let r = jt_alloc(h, kind, proto, n)
+    j_hold(h, r)
+    let sp = h[H_SP]
+    let mut i = 0
+    while i < n {
+        let v = jp_geti(h, w, a, i)
+        j_hold(h, v)
+        jt_write(h, w, r >> 3, i, v)
+        h[H_SP] = sp
+        jt_tick(h, w, i)
+        i = i + 1
+    }
+    return r
+}
+// new X(buffer, byteOffset, length)
+fn jt_over(h: [i64], w: World, at: i64, kind: i64, proto: i64) -> i64 {
+    let a = h[at]
+    let b = a >> 3
+    let s = jt_shift(kind)
+    let size = 1 << s
+    let off = jt_index(h, w, h[at + 1], "Start offset " + jt_shown(h, h[at + 1]) + " is outside the bounds of the buffer")
+    if (off & (size - 1)) != 0 { jr_range(h, "start offset of " + jt_name(kind) + " should be a multiple of {size}") }
+    let fixed = (h[b + JAB_MAX] >> 3) < 0
+    let given = h[at + 2] != UNDEF
+    let mut n = 0
+    if given { n = jt_index(h, w, h[at + 2], "Invalid typed array length: " + jt_shown(h, h[at + 2])) }
+    jt_alive(h, b, "Construct")
+    let have = h[b + JAB_LEN] >> 3
+    if not given and not fixed {
+        if off > have { jr_range(h, "Start offset {off} is outside the bounds of the buffer") }
+        n = -1
+    } elif not given {
+        if (have & (size - 1)) != 0 { jr_range(h, "byte length of " + jt_name(kind) + " should be a multiple of {size}") }
+        if off > have { jr_range(h, "Start offset {off} is outside the bounds of the buffer") }
+        n = (have - off) >> s
+    } else {
+        if n > JT_MOSTMAX or off + (n << s) > have { jr_range(h, "Invalid typed array length: " + js_str(h, js_ofnum(h, j_numi(n)))) }
+    }
+    return jt_taobj(h, proto, kind, a, off, n)
+}
+
+//js class TypedArray/0 hide
+fn n_TypedArray(h: [i64], w: World, at: i64, n: i64) -> i64 { return jr_type(h, "Abstract class TypedArray not directly constructable") }
+//js class Int8Array/3 : TypedArray
+fn n_Int8Array(h: [i64], w: World, at: i64, n: i64) -> i64 { return jt_construct(h, w, at, 1) }
+//js class Uint8Array/3 : TypedArray
+fn n_Uint8Array(h: [i64], w: World, at: i64, n: i64) -> i64 { return jt_construct(h, w, at, 2) }
+//js class Uint8ClampedArray/3 : TypedArray
+fn n_Uint8ClampedArray(h: [i64], w: World, at: i64, n: i64) -> i64 { return jt_construct(h, w, at, 3) }
+//js class Int16Array/3 : TypedArray
+fn n_Int16Array(h: [i64], w: World, at: i64, n: i64) -> i64 { return jt_construct(h, w, at, 4) }
+//js class Uint16Array/3 : TypedArray
+fn n_Uint16Array(h: [i64], w: World, at: i64, n: i64) -> i64 { return jt_construct(h, w, at, 5) }
+//js class Int32Array/3 : TypedArray
+fn n_Int32Array(h: [i64], w: World, at: i64, n: i64) -> i64 { return jt_construct(h, w, at, 6) }
+//js class Uint32Array/3 : TypedArray
+fn n_Uint32Array(h: [i64], w: World, at: i64, n: i64) -> i64 { return jt_construct(h, w, at, 7) }
+//js class Float16Array/3 : TypedArray
+fn n_Float16Array(h: [i64], w: World, at: i64, n: i64) -> i64 { return jt_construct(h, w, at, 8) }
+//js class Float32Array/3 : TypedArray
+fn n_Float32Array(h: [i64], w: World, at: i64, n: i64) -> i64 { return jt_construct(h, w, at, 9) }
+//js class Float64Array/3 : TypedArray
+fn n_Float64Array(h: [i64], w: World, at: i64, n: i64) -> i64 { return jt_construct(h, w, at, 10) }
+//js class BigInt64Array/3 : TypedArray
+fn n_BigInt64Array(h: [i64], w: World, at: i64, n: i64) -> i64 { return jt_construct(h, w, at, 11) }
+//js class BigUint64Array/3 : TypedArray
+fn n_BigUint64Array(h: [i64], w: World, at: i64, n: i64) -> i64 { return jt_construct(h, w, at, 12) }
+
+//js setup
+fn jt_setup(h: [i64], w: World) {
+    let mut kind = 1
+    while kind <= 12 {
+        let size = j_int(1 << jt_shift(kind))
+        jt_value(h, jt_ctor(h, kind), h[K_BYTES_PER_ELEMENT], size, 0)
+        jt_value(h, jt_ctorproto(h, kind), h[K_BYTES_PER_ELEMENT], size, 0)
+        kind = kind + 1
+    }
+    // %TypedArray%.prototype.toString is Array.prototype.toString itself
+    let a = h[P_ArrayPrototype] >> 3
+    let q = sh_find(h, h[a + 2] >> 3, h[K_toString])
+    if q >= 0 { jt_value(h, h[P_TypedArrayPrototype], h[K_toString], jo_slot(h, a, q >> 4), A_W | A_C) }
+}
+
+// A new array made by C with n elements, at least.
+fn jt_create(h: [i64], w: World, c: i64, n: i64) -> i64 {
+    let r = jc_new1(h, w, c, j_numi(n))
+    j_hold(h, r)
+    let o = jt_need(h, r)
+    if jt_must(h, o, "Construct") < n { jr_type(h, "Derived TypedArray constructor created an array which was too small") }
+    return r
+}
+fn jt_content(h: [i64], r: i64, kind: i64) { if (jt_kindof(h, r >> 3) >= 11) != (kind >= 11) { jr_type(h, "Content type of the new typed array is different") } }
+// TypedArraySpeciesCreate with one number
+fn jt_likewise(h: [i64], w: World, o: i64, n: i64) -> i64 {
+    let kind = jt_kindof(h, o)
+    let c = jr_species(h, w, o * 8 + 1, jt_ctor(h, kind))
+    j_hold(h, c)
+    let r = jt_create(h, w, c, n)
+    jt_content(h, r, kind)
+    return r
+}
+
+//js get TypedArray[@@species]
+fn n_jt_species(h: [i64], w: World, at: i64, n: i64) -> i64 { return h[at - 5] }
+//js TypedArray.from/1
+fn n_TypedArray_from(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let c = h[at - 5]
+    if not jr_isctor(h, c) { return jr_type(h, jr_show(h, c) + " is not a constructor") }
+    let src = h[at]
+    let f = h[at + 1]
+    let this = h[at + 2]
+    if f != UNDEF and not jr_callable(h, f) { return jr_type(h, jr_show(h, f) + " is not a function") }
+    let m = jp_getv(h, w, src, h[Y_iterator])
+    let mut l = 0
+    let mut from = 0
+    let mut count = 0
+    if m != UNDEF and m != NULL {
+        if not jr_callable(h, m) { jr_type(h, jr_show(h, m) + " is not a function") }
+        j_hold(h, m)
+        l = jt_collect(h, w, src, m)
+        count = jl_len(h, l)
+    } else {
+        from = jb_obj(h, src)
+        count = jp_lengthof(h, w, from)
+    }
+    let r = jt_create(h, w, c, count)
+    let sp = h[H_SP]
+    let mut i = 0
+    while i < count {
+        let mut v = if l != 0 { h[l + 2 + i] } else { jp_geti(h, w, from, i) }
+        j_hold(h, v)
+        if f != UNDEF {
+            v = jc_call2(h, w, f, this, v, j_numi(i))
+            j_hold(h, v)
+        }
+        jt_write(h, w, r >> 3, i, v)
+        h[H_SP] = sp
+        jt_tick(h, w, i)
+        i = i + 1
+    }
+    return r
+}
+//js TypedArray.of/0
+fn n_TypedArray_of(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let c = h[at - 5]
+    if not jr_isctor(h, c) { return jr_type(h, jr_show(h, c) + " is not a constructor") }
+    let r = jt_create(h, w, c, n)
+    let mut i = 0
+    while i < n { jt_write(h, w, r >> 3, i, h[at + i])  i = i + 1 }
+    return r
+}
+
+// --- reading the fields ------------------------------------------------------
+
+//js get TypedArray.prototype.buffer
+fn n_jt_buffer(h: [i64], w: World, at: i64, n: i64) -> i64 { let o = jt_need(h, h[at - 5])  return h[o + JTA_BUF] }
+//js get TypedArray.prototype.length
+fn n_jt_length(h: [i64], w: World, at: i64, n: i64) -> i64 { let o = jt_need(h, h[at - 5])  return j_numi(jt_len(h, o)) }
+//js get TypedArray.prototype.byteLength
+fn n_jt_bytelength(h: [i64], w: World, at: i64, n: i64) -> i64 { let o = jt_need(h, h[at - 5])  return j_numi(jt_len(h, o) << jt_shift(jt_kindof(h, o))) }
+//js get TypedArray.prototype.byteOffset
+fn n_jt_byteoffset(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let o = jt_need(h, h[at - 5])
+    if jt_curlen(h, o) < 0 { return JZERO }
+    return j_numi(jt_start(h, o))
+}
+//js get TypedArray.prototype[@@toStringTag]
+fn n_jt_tagname(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let v = h[at - 5]
+    if not jt_istyped(h, v) { return UNDEF }
+    return js_atomof(h, jt_name(jt_kindof(h, v >> 3)))
+}
+//js TypedArray.prototype.values/0 #0 as TypedArrayValues
+//js TypedArray.prototype.keys/0 #1
+//js TypedArray.prototype.entries/0 #2
+//js alias TypedArray.prototype[@@iterator] = TypedArray.prototype.values
+fn n_jt_iter(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let v = h[at - 5]
+    let o = jt_need(h, v)
+    jt_must(h, o, "%TypedArray%.prototype.values")
+    return ja_iter(h, v, h[(h[at - 6] >> 3) + NX_A] >> 3)
+}
+//js TypedArray.prototype.at/1
+fn n_jt_at(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let o = jt_need(h, h[at - 5])
+    let count = jt_must(h, o, "%TypedArray%.prototype.at")
+    let mut k = jr_whole(h, w, h[at])
+    if k < 0 { k = count + k }
+    if k < 0 or k >= count { return UNDEF }
+    return jt_read(h, o, k)
+}
+
+// --- walking with a function -------------------------------------------------
+
+//js TypedArray.prototype.every/1 #0
+//js TypedArray.prototype.some/1 #1
+//js TypedArray.prototype.forEach/1 #2
+//js TypedArray.prototype.find/1 #3
+//js TypedArray.prototype.findIndex/1 #4
+//js TypedArray.prototype.findLast/1 #5
+//js TypedArray.prototype.findLastIndex/1 #6
+fn n_jt_walk(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let k = h[(h[at - 6] >> 3) + NX_A] >> 3
+    let v = h[at - 5]
+    let o = jt_need(h, v)
+    let count = jt_must(h, o, "%TypedArray%.prototype.every")
+    let f = h[at]
+    if not jr_callable(h, f) { return jr_type(h, jr_show(h, f) + " is not a function") }
+    let this = h[at + 1]
+    let sp = h[H_SP]
+    let mut i = 0
+    while i < count {
+        let p = if k >= 5 { count - 1 - i } else { i }
+        let x = jt_read(h, o, p)
+        j_hold(h, x)
+        let r = jc_call3(h, w, f, this, x, j_numi(p), v)
+        if k == 0 { if not jr_bool(h, r) { return FALSE } }
+        elif k == 1 { if jr_bool(h, r) { return TRUE } }
+        elif k == 3 or k == 5 { if jr_bool(h, r) { return x } }
+        elif k == 4 or k == 6 { if jr_bool(h, r) { return j_numi(p) } }
+        h[H_SP] = sp
+        i = i + 1
+    }
+    if k == 0 { return TRUE }
+    if k == 1 { return FALSE }
+    if k == 4 or k == 6 { return j_int(-1) }
+    return UNDEF
+}
+//js TypedArray.prototype.reduce/1 #0
+//js TypedArray.prototype.reduceRight/1 #1
+fn n_jt_reduce(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let right = (h[(h[at - 6] >> 3) + NX_A] >> 3) == 1
+    let v = h[at - 5]
+    let o = jt_need(h, v)
+    let count = jt_must(h, o, "%TypedArray%.prototype.reduce")
+    let f = h[at]
+    if not jr_callable(h, f) { return jr_type(h, jr_show(h, f) + " is not a function") }
+    let mut i = 0
+    let mut acc = h[at + 1]
+    if n < 2 {
+        if count == 0 { return jr_type(h, "Reduce of empty array with no initial value") }
+        acc = jt_read(h, o, if right { count - 1 } else { 0 })
+        i = 1
+    }
+    let sp = h[H_SP]
+    while i < count {
+        let p = if right { count - 1 - i } else { i }
+        h[H_SP] = sp
+        j_hold(h, acc)
+        let x = jt_read(h, o, p)
+        j_hold(h, x)
+        acc = jc_call4(h, w, f, UNDEF, acc, x, j_numi(p), v)
+        i = i + 1
+    }
+    return acc
+}
+//js TypedArray.prototype.map/1
+fn n_jt_map(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let v = h[at - 5]
+    let o = jt_need(h, v)
+    let count = jt_must(h, o, "%TypedArray%.prototype.map")
+    let f = h[at]
+    if not jr_callable(h, f) { return jr_type(h, jr_show(h, f) + " is not a function") }
+    let this = h[at + 1]
+    let r = jt_likewise(h, w, o, count)
+    let sp = h[H_SP]
+    let mut i = 0
+    while i < count {
+        let x = jt_read(h, o, i)
+        j_hold(h, x)
+        let y = jc_call3(h, w, f, this, x, j_numi(i), v)
+        j_hold(h, y)
+        jt_write(h, w, r >> 3, i, y)
+        h[H_SP] = sp
+        i = i + 1
+    }
+    return r
+}
+//js TypedArray.prototype.filter/1
+fn n_jt_filter(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let v = h[at - 5]
+    let o = jt_need(h, v)
+    let count = jt_must(h, o, "%TypedArray%.prototype.filter")
+    let f = h[at]
+    if not jr_callable(h, f) { return jr_type(h, jr_show(h, f) + " is not a function") }
+    let this = h[at + 1]
+    let slot = h[H_SP]
+    j_hold(h, UNDEF)
+    let mut l = jl_new(h, 16)
+    h[slot] = j_ref(l)
+    let sp = h[H_SP]
+    let mut i = 0
+    while i < count {
+        let x = jt_read(h, o, i)
+        j_hold(h, x)
+        let keep = jc_call3(h, w, f, this, x, j_numi(i), v)
+        if jr_bool(h, keep) { l = jl_push(h, l, x)  h[slot] = j_ref(l) }
+        h[H_SP] = sp
+        i = i + 1
+    }
+    let got = jl_len(h, l)
+    let r = jt_likewise(h, w, o, got)
+    let sp2 = h[H_SP]
+    i = 0
+    while i < got {
+        jt_write(h, w, r >> 3, i, h[l + 2 + i])
+        h[H_SP] = sp2
+        i = i + 1
+    }
+    return r
+}
+
+// --- searching ---------------------------------------------------------------
+
+// The number at byte p of a view of a kind that holds numbers.
+fn jt_numat(h: [i64], d: i64, kind: i64, p: i64) -> f64 {
+    let bits = jt_load(h, d, p)
+    match kind {
+        1 => { return ((bits << 56) >> 56) as f64 }
+        2 => { return (bits & 255) as f64 }
+        3 => { return (bits & 255) as f64 }
+        4 => { return ((bits << 48) >> 48) as f64 }
+        5 => { return (bits & 65535) as f64 }
+        6 => { return ((bits << 32) >> 32) as f64 }
+        7 => { return (bits & 4294967295) as f64 }
+        8 => { return jt_from16(bits & 65535) }
+        9 => { return jt_from32(bits & 4294967295) }
+        _ => { return f64_from_bits(bits) }
+    }
+    return 0.0
+}
+// First position from i (step 1 or -1, stopping before end) holding the value x, or -1.
+// nan: a searched NaN is found (includes).
+fn jt_find(h: [i64], w: World, o: i64, x: i64, i: i64, end: i64, step: i64, nan: bool) -> i64 {
+    let kind = jt_kindof(h, o)
+    let d = jt_data(h, o)
+    let s = jt_shift(kind)
+    let base = jt_start(h, o)
+    let mut k = i
+    if kind >= 11 {
+        if not j_isbig(x) { return -1 }
+        let bits = bi_to_i64(h, x)
+        let back = if kind == 11 { bi_of_i64(h, bits) } else { bi_of_u64(h, bits) }
+        if big_order(h, back, x) != 0 { return -1 }
+        while k != end { if h[d + ((base + (k << 3)) >> 3)] == bits { return k }  k = k + step  jt_tick(h, w, k) }
+        return -1
+    }
+    if not j_isnum(x) { return -1 }
+    let f = j_f64(x)
+    if f != f {
+        if not nan or kind < 8 { return -1 }
+        while k != end { let g = jt_numat(h, d, kind, base + (k << s))  if g != g { return k }  k = k + step  jt_tick(h, w, k) }
+        return -1
+    }
+    while k != end {
+        if jt_numat(h, d, kind, base + (k << s)) == f { return k }
+        k = k + step
+        jt_tick(h, w, k)
+    }
+    return -1
+}
+//js TypedArray.prototype.indexOf/1
+fn n_jt_indexOf(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let o = jt_need(h, h[at - 5])
+    let count = jt_must(h, o, "%TypedArray%.prototype.indexOf")
+    if count == 0 { return j_int(-1) }
+    let mut k = jr_whole(h, w, h[at + 1])
+    if k >= count { return j_int(-1) }
+    if k < 0 { k = max(0, count + k) }
+    let now = min(count, jt_len(h, o))
+    if k >= now { return j_int(-1) }
+    return j_numi(jt_find(h, w, o, h[at], k, now, 1, false))
+}
+//js TypedArray.prototype.lastIndexOf/1
+fn n_jt_lastIndexOf(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let o = jt_need(h, h[at - 5])
+    let count = jt_must(h, o, "%TypedArray%.prototype.lastIndexOf")
+    if count == 0 { return j_int(-1) }
+    let mut k = if n > 1 { jr_whole(h, w, h[at + 1]) } else { count - 1 }
+    if k >= 0 { k = min(k, count - 1) } else { k = count + k }
+    k = min(k, jt_len(h, o) - 1)
+    if k < 0 { return j_int(-1) }
+    return j_numi(jt_find(h, w, o, h[at], k, -1, -1, false))
+}
+//js TypedArray.prototype.includes/1
+fn n_jt_includes(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let o = jt_need(h, h[at - 5])
+    let count = jt_must(h, o, "%TypedArray%.prototype.includes")
+    if count == 0 { return FALSE }
+    let mut k = jr_whole(h, w, h[at + 1])
+    if k >= count { return FALSE }
+    if k < 0 { k = max(0, count + k) }
+    let now = min(count, jt_len(h, o))
+    // positions that went away read as undefined
+    if h[at] == UNDEF { return j_bool(max(k, now) < count) }
+    if k >= now { return FALSE }
+    return j_bool(jt_find(h, w, o, h[at], k, now, 1, true) >= 0)
+}
+
+// --- joining -----------------------------------------------------------------
+
+fn jt_addtext(h: [i64], out: [i64], v: i64) {
+    let f = js_flat(h, v)
+    let n = js_len(h, v)
+    if len(out) + n > 33554432 { jr_range(h, "Invalid string length") }
+    let mut i = 0
+    while i < n { push(out, js_get(h, f, i))  i = i + 1 }
+}
+//js TypedArray.prototype.join/1
+fn n_jt_join(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let o = jt_need(h, h[at - 5])
+    let count = jt_must(h, o, "%TypedArray%.prototype.join")
+    let sep = if h[at] == UNDEF { js_letter(h, 44) } else { jr_str(h, w, h[at]) }
+    j_hold(h, sep)
+    let out: [i64] = []
+    let sp = h[H_SP]
+    let mut i = 0
+    while i < count {
+        if i > 0 { jt_addtext(h, out, sep) }
+        let x = jt_read(h, o, i)
+        if x != UNDEF {
+            j_hold(h, x)
+            let t = jr_str(h, w, x)
+            jt_addtext(h, out, t)
+        }
+        h[H_SP] = sp
+        jt_tick(h, w, i)
+        i = i + 1
+    }
+    return js_from(h, out, 0, len(out))
+}
+//js TypedArray.prototype.toLocaleString/0
+fn n_jt_toLocaleString(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let o = jt_need(h, h[at - 5])
+    let count = jt_must(h, o, "%TypedArray%.prototype.toLocaleString")
+    let out: [i64] = []
+    let sp = h[H_SP]
+    let mut i = 0
+    while i < count {
+        if i > 0 { push(out, 44) }
+        let x = jt_read(h, o, i)
+        if x != UNDEF {
+            j_hold(h, x)
+            let f = jp_getv(h, w, x, h[K_toLocaleString])
+            if not jr_callable(h, f) { jr_type(h, jr_show(h, f) + " is not a function") }
+            let r = jc_call0(h, w, f, x)
+            j_hold(h, r)
+            let t = jr_str(h, w, r)
+            jt_addtext(h, out, t)
+        }
+        h[H_SP] = sp
+        jt_tick(h, w, i)
+        i = i + 1
+    }
+    return js_from(h, out, 0, len(out))
+}
+
+// --- moving elements ---------------------------------------------------------
+
+// Elements a to z (bytes pa .. pz of d) all set to the same bits.
+fn jt_fillbits(h: [i64], d: i64, kind: i64, pa: i64, pz: i64, bits: i64) {
+    let s = jt_shift(kind)
+    let size = 1 << s
+    let mut pat = bits
+    if s == 0 { pat = (bits & 255) * 72340172838076673 } elif s == 1 { pat = (bits & 65535) * 281479271743489 } elif s == 2 { pat = (bits & 4294967295) | (bits << 32) }
+    let mut p = pa
+    while p < pz and (p & 7) != 0 { jt_store(h, d, kind, p, bits)  p = p + size }
+    while p + 8 <= pz { h[d + (p >> 3)] = pat  p = p + 8 }
+    while p < pz { jt_store(h, d, kind, p, bits)  p = p + size }
+}
+//js TypedArray.prototype.fill/1
+fn n_jt_fill(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let v = h[at - 5]
+    let o = jt_need(h, v)
+    let count = jt_must(h, o, "%TypedArray%.prototype.fill")
+    let kind = jt_kindof(h, o)
+    let num = jt_convert(h, w, kind, h[at])
+    j_hold(h, num)
+    let first = jr_within(h, w, h[at + 1], count, 0)
+    let mut last = jr_within(h, w, h[at + 2], count, count)
+    let now = jt_must(h, o, "%TypedArray%.prototype.fill")
+    last = min(last, now)
+    if first >= last { return v }
+    let s = jt_shift(kind)
+    let base = jt_start(h, o)
+    let bits = jt_bits_of(h, kind, num)
+    jt_fillbits(h, jt_data(h, o), kind, base + (first << s), base + (last << s), bits)
+    return v
+}
+//js TypedArray.prototype.reverse/0
+fn n_jt_reverse(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let v = h[at - 5]
+    let o = jt_need(h, v)
+    let count = jt_must(h, o, "%TypedArray%.prototype.reverse")
+    jt_flip(h, w, o, count)
+    return v
+}
+fn jt_flip(h: [i64], w: World, o: i64, count: i64) {
+    if count < 2 { return }
+    let kind = jt_kindof(h, o)
+    let s = jt_shift(kind)
+    let d = jt_data(h, o)
+    let base = jt_start(h, o)
+    let mut i = 0
+    let mut k = count - 1
+    while i < k {
+        let a = jt_load(h, d, base + (i << s))
+        let b = jt_load(h, d, base + (k << s))
+        jt_store(h, d, kind, base + (i << s), b)
+        jt_store(h, d, kind, base + (k << s), a)
+        i = i + 1
+        k = k - 1
+        jt_tick(h, w, i)
+    }
+}
+// A new array of the same kind, with the usual prototype.
+fn jt_same(h: [i64], kind: i64, n: i64) -> i64 {
+    let r = jt_alloc(h, kind, jt_ctorproto(h, kind), n)
+    j_hold(h, r)
+    return r
+}
+//js TypedArray.prototype.toReversed/0
+fn n_jt_toReversed(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let o = jt_need(h, h[at - 5])
+    let count = jt_must(h, o, "%TypedArray%.prototype.toReversed")
+    let r = jt_same(h, jt_kindof(h, o), count)
+    jt_move(h, o, 0, r >> 3, 0, count)
+    jt_flip(h, w, r >> 3, count)
+    return r
+}
+//js TypedArray.prototype.with/2
+fn n_jt_with(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let o = jt_need(h, h[at - 5])
+    let count = jt_must(h, o, "%TypedArray%.prototype.with")
+    let kind = jt_kindof(h, o)
+    let rel = jr_whole(h, w, h[at])
+    let k = if rel >= 0 { rel } else { count + rel }
+    let num = jt_convert(h, w, kind, h[at + 1])
+    j_hold(h, num)
+    if k < 0 or k >= jt_len(h, o) { return jr_range(h, "Invalid typed array index") }
+    let r = jt_same(h, kind, count)
+    let now = min(count, jt_len(h, o))
+    jt_move(h, o, 0, r >> 3, 0, now)
+    // what went away reads as undefined, which a list of big numbers cannot take
+    if now < count {
+        if kind >= 11 { jt_tobigint(h, w, UNDEF) }
+        let mut i = now
+        while i < count { jt_poke(h, r >> 3, i, JNAN)  i = i + 1 }
+    }
+    jt_poke(h, r >> 3, k, num)
+    return r
+}
+//js TypedArray.prototype.copyWithin/2
+fn n_jt_copyWithin(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let v = h[at - 5]
+    let o = jt_need(h, v)
+    let count = jt_must(h, o, "%TypedArray%.prototype.copyWithin")
+    let to = jr_within(h, w, h[at], count, 0)
+    let from = jr_within(h, w, h[at + 1], count, 0)
+    let last = jr_within(h, w, h[at + 2], count, count)
+    let mut m = min(last - from, count - to)
+    if m <= 0 { return v }
+    let now = jt_must(h, o, "%TypedArray%.prototype.copyWithin")
+    m = min(m, min(now - from, now - to))
+    if m <= 0 { return v }
+    let s = jt_shift(jt_kindof(h, o))
+    let d = jt_data(h, o)
+    let base = jt_start(h, o)
+    jt_copy(h, d, base + (to << s), d, base + (from << s), m << s)
+    return v
+}
+//js TypedArray.prototype.slice/2
+fn n_jt_slice(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let o = jt_need(h, h[at - 5])
+    let count = jt_must(h, o, "%TypedArray%.prototype.slice")
+    let first = jr_within(h, w, h[at], count, 0)
+    let mut last = jr_within(h, w, h[at + 1], count, count)
+    let mut m = max(0, last - first)
+    let r = jt_likewise(h, w, o, m)
+    if m == 0 { return r }
+    let now = jt_must(h, o, "%TypedArray%.prototype.slice")
+    last = min(last, now)
+    m = max(0, last - first)
+    let a = r >> 3
+    let ka = jt_kindof(h, o)
+    let kb = jt_kindof(h, a)
+    if m == 0 { return r }
+    if ka == kb {
+        let s = jt_shift(ka)
+        let ds = jt_data(h, o)
+        let dt = jt_data(h, a)
+        let ps = jt_start(h, o) + (first << s)
+        let pt = jt_start(h, a)
+        let bytes = m << s
+        // byte after byte from the front, as the standard says, when the species gave the same memory
+        if ds == dt and pt > ps and pt < ps + bytes {
+            let mut i = 0
+            while i < bytes { jt_putbyte(h, dt, pt + i, jt_getbyte(h, ds, ps + i))  i = i + 1 }
+        } else { jt_copy(h, dt, pt, ds, ps, bytes) }
+        return r
+    }
+    let mut i = 0
+    while i < m {
+        let x = jt_read(h, o, first + i)
+        jt_poke(h, a, i, x)
+        i = i + 1
+        jt_tick(h, w, i)
+    }
+    return r
+}
+//js TypedArray.prototype.subarray/2
+fn n_jt_subarray(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let v = h[at - 5]
+    let o = jt_need(h, v)
+    let buf = h[o + JTA_BUF]
+    let count = jt_len(h, o)
+    let kind = jt_kindof(h, o)
+    let s = jt_shift(kind)
+    let off = jt_start(h, o)
+    let auto = (h[o + JTA_LEN] >> 3) < 0
+    let first = jr_within(h, w, h[at], count, 0)
+    let last = if h[at + 1] == UNDEF { count } else { jr_within(h, w, h[at + 1], count, count) }
+    let one = auto and h[at + 1] == UNDEF
+    let usual = jt_ctor(h, kind)
+    let c = jr_species(h, w, v, usual)
+    j_hold(h, c)
+    let begin = j_numi(off + (first << s))
+    let l = jl_new(h, 3)
+    j_hold(h, j_ref(l))
+    jl_push(h, l, buf)
+    jl_push(h, l, begin)
+    if not one { jl_push(h, l, j_numi(max(0, last - first))) }
+    let r = jc_new(h, w, c, l, c)
+    j_hold(h, r)
+    let a = jt_need(h, r)
+    jt_must(h, a, "Construct")
+    jt_content(h, r, kind)
+    return r
+}
+//js TypedArray.prototype.set/1
+fn n_jt_set(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let o = jt_need(h, h[at - 5])
+    let off = jr_whole(h, w, h[at + 1])
+    if off < 0 { return jr_range(h, "offset is out of bounds") }
+    let count = jt_must(h, o, "%TypedArray%.prototype.set")
+    let src = h[at]
+    let kind = jt_kindof(h, o)
+    if jt_istyped(h, src) {
+        let a = src >> 3
+        let m = jt_must(h, a, "%TypedArray%.prototype.set")
+        if off > count or m > count - off { return jr_range(h, "offset is out of bounds") }
+        if (jt_kindof(h, a) >= 11) != (kind >= 11) { return jr_type(h, "Cannot mix BigInt and other types, use explicit conversions") }
+        jt_move(h, a, 0, o, off, m)
+        return UNDEF
+    }
+    let from = jb_obj(h, src)
+    let m = jp_lengthof(h, w, from)
+    if off > count or m > count - off { return jr_range(h, "offset is out of bounds") }
+    if kind < 11 and jt_numbers(h, from) and jt_curlen(h, o) >= off + m {
+        let e = h[(from >> 3) + O_ELEMS] >> 3
+        let d = jt_data(h, o)
+        let s = jt_shift(kind)
+        let base = jt_start(h, o) + (off << s)
+        let mut i = 0
+        while i < m { jt_store(h, d, kind, base + (i << s), jt_bits_of(h, kind, h[e + 1 + i]))  i = i + 1 }
+        return UNDEF
+    }
+    let sp = h[H_SP]
+    let mut i = 0
+    while i < m {
+        let x = jp_geti(h, w, from, i)
+        j_hold(h, x)
+        jt_write(h, w, o, off + i, x)
+        h[H_SP] = sp
+        jt_tick(h, w, i)
+        i = i + 1
+    }
+    return UNDEF
+}
+
+// --- sorting -----------------------------------------------------------------
+
+// A signed number whose order is the order of the elements.
+fn jt_key_of(h: [i64], d: i64, kind: i64, p: i64) -> i64 {
+    let bits = jt_load(h, d, p)
+    match kind {
+        1 => { return (bits << 56) >> 56 }
+        2 => { return bits & 255 }
+        3 => { return bits & 255 }
+        4 => { return (bits << 48) >> 48 }
+        5 => { return bits & 65535 }
+        6 => { return (bits << 32) >> 32 }
+        7 => { return bits & 4294967295 }
+        11 => { return bits }
+        12 => { return bits ^ (1 << 63) }
+        _ => {
+            let f = jt_numat(h, d, kind, p)
+            let b = if f != f { 9221120237041090560 } else { f64_to_bits(f) }
+            return if b < 0 { b ^ 9223372036854775807 } else { b }
+        }
+    }
+    return 0
+}
+fn jt_unkey(h: [i64], d: i64, kind: i64, p: i64, k: i64) {
+    if kind == 12 { jt_store(h, d, kind, p, k ^ (1 << 63))  return }
+    if kind < 8 or kind == 11 { jt_store(h, d, kind, p, k)  return }
+    let b = if k < 0 { k ^ 9223372036854775807 } else { k }
+    if kind == 10 { jt_store(h, d, kind, p, b)  return }
+    let f = f64_from_bits(b)
+    jt_store(h, d, kind, p, if kind == 9 { jt_to32(f) } else { jt_to16(f) })
+}
+fn jt_radix(a: [i64]) {
+    let n = len(a)
+    if n < 2 { return }
+    if n <= 48 {
+        let mut i = 1
+        while i < n {
+            let x = a[i]
+            let mut k = i - 1
+            while k >= 0 and a[k] > x { a[k + 1] = a[k]  k = k - 1 }
+            a[k + 1] = x
+            i = i + 1
+        }
+        return
+    }
+    let b: [i64] = []
+    let c: [i64] = []
+    let mut i = 0
+    while i < n { push(b, 0)  a[i] = a[i] ^ (1 << 63)  i = i + 1 }
+    i = 0
+    while i < 256 { push(c, 0)  i = i + 1 }
+    let mut s = 0
+    let mut here = true
+    while s < 64 {
+        i = 0
+        while i < 256 { c[i] = 0  i = i + 1 }
+        i = 0
+        if here { while i < n { let q = (a[i] >> s) & 255  c[q] = c[q] + 1  i = i + 1 } } else { while i < n { let q = (b[i] >> s) & 255  c[q] = c[q] + 1  i = i + 1 } }
+        let first = if here { (a[0] >> s) & 255 } else { (b[0] >> s) & 255 }
+        if c[first] != n {
+            let mut sum = 0
+            i = 0
+            while i < 256 { let t = c[i]  c[i] = sum  sum = sum + t  i = i + 1 }
+            if here { jt_scatter(a, b, c, s) } else { jt_scatter(b, a, c, s) }
+            here = not here
+        }
+        s = s + 8
+    }
+    i = 0
+    if here { while i < n { a[i] = a[i] ^ (1 << 63)  i = i + 1 } } else { while i < n { a[i] = b[i] ^ (1 << 63)  i = i + 1 } }
+}
+fn jt_scatter(a: [i64], b: [i64], c: [i64], s: i64) {
+    let n = len(a)
+    let mut i = 0
+    while i < n {
+        let x = a[i]
+        let q = (x >> s) & 255
+        b[c[q]] = x
+        c[q] = c[q] + 1
+        i = i + 1
+    }
+}
+// Heapsort in the buffer itself, for arrays too large for a second copy.
+fn jt_sink(h: [i64], d: i64, kind: i64, base: i64, i: i64, n: i64) {
+    let s = jt_shift(kind)
+    let x = jt_key_of(h, d, kind, base + (i << s))
+    let mut at = i
+    while at * 2 + 1 < n {
+        let mut c = at * 2 + 1
+        let mut y = jt_key_of(h, d, kind, base + (c << s))
+        if c + 1 < n {
+            let z = jt_key_of(h, d, kind, base + ((c + 1) << s))
+            if z > y { c = c + 1  y = z }
+        }
+        if y <= x { break }
+        jt_unkey(h, d, kind, base + (at << s), y)
+        at = c
+    }
+    jt_unkey(h, d, kind, base + (at << s), x)
+}
+// The order without a comparison function: numbers, -0 before +0, NaN last.
+fn jt_sortplain(h: [i64], w: World, o: i64, count: i64) {
+    if count < 2 { return }
+    let kind = jt_kindof(h, o)
+    let s = jt_shift(kind)
+    let d = jt_data(h, o)
+    let base = jt_start(h, o)
+    if s == 0 or (s == 1 and kind != 8 and count > 2000) {
+        // count how often each value occurs
+        let low = if kind == 1 { -128 } elif kind == 4 { -32768 } else { 0 }
+        let many: [i64] = []
+        let mut i = 0
+        while i < (1 << (8 << s)) { push(many, 0)  i = i + 1 }
+        i = 0
+        while i < count { let q = jt_key_of(h, d, kind, base + (i << s)) - low  many[q] = many[q] + 1  i = i + 1 }
+        let mut p = base
+        i = 0
+        while i < len(many) {
+            let k = many[i]
+            if k > 0 { jt_fillbits(h, d, kind, p, p + (k << s), i + low)  p = p + (k << s) }
+            i = i + 1
+        }
+        return
+    }
+    if count <= 4194304 {
+        let a: [i64] = []
+        let mut i = 0
+        while i < count { push(a, jt_key_of(h, d, kind, base + (i << s)))  i = i + 1 }
+        jt_radix(a)
+        i = 0
+        while i < count { jt_unkey(h, d, kind, base + (i << s), a[i])  i = i + 1 }
+        return
+    }
+    let mut i = count / 2 - 1
+    while i >= 0 { jt_sink(h, d, kind, base, i, count)  i = i - 1  jt_tick(h, w, i & 4611686018427387903) }
+    i = count - 1
+    while i > 0 {
+        let a = jt_load(h, d, base)
+        let b = jt_load(h, d, base + (i << s))
+        jt_store(h, d, kind, base, b)
+        jt_store(h, d, kind, base + (i << s), a)
+        jt_sink(h, d, kind, base, 0, i)
+        i = i - 1
+        jt_tick(h, w, i)
+    }
+}
+// Merge sort with a comparison function; gives the list block with the result (held).
+fn jt_sortwith(h: [i64], w: World, o: i64, count: i64, f: i64) -> i64 {
+    if count > 4194304 { jr_range(h, "Array buffer allocation failed") }
+    let mut a = jl_new(h, count)
+    j_hold(h, j_ref(a))
+    let mut b = jl_new(h, count)
+    j_hold(h, j_ref(b))
+    let mut i = 0
+    while i < count {
+        let x = jt_read(h, o, i)
+        h[a + 2 + i] = x
+        h[b + 2 + i] = x
+        i = i + 1
+    }
+    h[a + 1] = count * 8
+    h[b + 1] = count * 8
+    let sp = h[H_SP]
+    let mut width = 1
+    while width < count {
+        let mut low = 0
+        while low < count {
+            let mid = min(low + width, count)
+            let high = min(low + 2 * width, count)
+            let mut p = low
+            let mut q = mid
+            let mut k = low
+            while p < mid and q < high {
+                let x = h[a + 2 + p]
+                let y = h[a + 2 + q]
+                let r = jc_call2(h, w, f, UNDEF, x, y)
+                let c = if (r >> 49) != 0 { j_f64(r) } else { jr_f64(h, w, r) }
+                h[H_SP] = sp
+                if c > 0.0 { h[b + 2 + k] = y  q = q + 1 } else { h[b + 2 + k] = x  p = p + 1 }
+                k = k + 1
+            }
+            // every value is in a or b all the time, so nothing is cleaned away
+            while p < mid { h[b + 2 + k] = h[a + 2 + p]  p = p + 1  k = k + 1 }
+            while q < high { h[b + 2 + k] = h[a + 2 + q]  q = q + 1  k = k + 1 }
+            low = high
+        }
+        let t = a
+        a = b
+        b = t
+        width = width * 2
+        if width < count {
+            i = 0
+            while i < count { h[b + 2 + i] = h[a + 2 + i]  i = i + 1 }
+        }
+    }
+    return a
+}
+//js TypedArray.prototype.sort/1
+fn n_jt_sort(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let v = h[at - 5]
+    let f = h[at]
+    if f != UNDEF and not jr_callable(h, f) { return jr_type(h, "The comparison function must be either a function or undefined: " + jr_show(h, f)) }
+    let o = jt_need(h, v)
+    let count = jt_must(h, o, "%TypedArray%.prototype.sort")
+    if f == UNDEF { jt_sortplain(h, w, o, count)  return v }
+    let l = jt_sortwith(h, w, o, count, f)
+    let mut i = 0
+    while i < count { jt_poke(h, o, i, h[l + 2 + i])  i = i + 1 }
+    return v
+}
+//js TypedArray.prototype.toSorted/1
+fn n_jt_toSorted(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let f = h[at]
+    if f != UNDEF and not jr_callable(h, f) { return jr_type(h, "The comparison function must be either a function or undefined: " + jr_show(h, f)) }
+    let o = jt_need(h, h[at - 5])
+    let count = jt_must(h, o, "%TypedArray%.prototype.toSorted")
+    let r = jt_same(h, jt_kindof(h, o), count)
+    if f == UNDEF {
+        jt_move(h, o, 0, r >> 3, 0, count)
+        jt_sortplain(h, w, r >> 3, count)
+        return r
+    }
+    let l = jt_sortwith(h, w, o, count, f)
+    let mut i = 0
+    while i < count { jt_poke(h, r >> 3, i, h[l + 2 + i])  i = i + 1 }
+    return r
+}

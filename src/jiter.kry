@@ -1,0 +1,466 @@
+// The script language: Iterator, Iterator.from, Iterator.concat and the helpers of
+// Iterator.prototype. The objects are of class C_KITER (jcoll.kry); own fields:
+//   wrap:    kind, iterator, next
+//   helper:  kind, iterator, next, function or number left, counter, state,
+//            inner iterator, inner next
+//   concat:  the same, with the list of (item, method) in place of the function
+use js
+use jsk
+use jval
+use jprop
+use jrun
+use jbase
+use jnum
+use jcoll
+use jworld
+use jgc
+
+let JIT_WRAP = 16
+let JIT_MAP = 32
+let JIT_FILTER = 33
+let JIT_TAKE = 34
+let JIT_DROP = 35
+let JIT_FLAT = 36
+let JIT_CONCAT = 37
+
+let JIT_KIND = 6
+let JIT_IT = 7
+let JIT_NEXT = 8
+let JIT_ARG = 9
+let JIT_COUNT = 10
+let JIT_STATE = 11      // 0 not started, 1 suspended, 2 running, 3 over (all * 8)
+let JIT_INNER = 12
+let JIT_INNERNEXT = 13
+
+// --- one step, one close ------------------------------------------------------
+
+// The `next` of an iterator, read once. A number would not be callable either way.
+fn jit_nextof(h: [i64], w: World, it: i64) -> i64 { return jp_get(h, w, it, h[K_next], it) }
+// Calls next and checks the answer, which is held for the caller.
+fn jit_answer(h: [i64], w: World, it: i64, next: i64) -> i64 {
+    if not jr_callable(h, next) { jr_type(h, jr_show(h, next) + " is not a function") }
+    let r = jc_call0(h, w, next, it)
+    if not j_isobj(r) { jr_type(h, "Iterator result " + jr_show(h, r) + " is not an object") }
+    j_hold(h, r)
+    return r
+}
+fn jit_isdone(h: [i64], w: World, r: i64) -> bool {
+    if h[(r >> 3) + 2] == h[H_RESSHAPE] { let d = h[(h[(r >> 3) + 3] >> 3) + 2]  if d == TRUE { return true }  if d == FALSE { return false } }
+    return jr_bool(h, jp_get(h, w, r, h[K_done], r))
+}
+// The next value; h[H_DONE] is 8 when there is none. The caller holds what it keeps.
+fn jit_value(h: [i64], w: World, it: i64, next: i64) -> i64 {
+    let sp = h[H_SP]
+    let r = jit_answer(h, w, it, next)
+    if jit_isdone(h, w, r) { h[H_SP] = sp  h[H_DONE] = 8  return UNDEF }
+    let v = if h[(r >> 3) + 2] == h[H_RESSHAPE] { h[(h[(r >> 3) + 3] >> 3) + 1] } else { jp_get(h, w, r, h[K_value], r) }
+    h[H_SP] = sp
+    h[H_DONE] = 0
+    return v
+}
+fn jit_close(h: [i64], w: World, it: i64) {
+    let m = jp_method(h, w, it, h[K_return])
+    if m == UNDEF { return }
+    let r = jc_call0(h, w, m, it)
+    if not j_isobj(r) { jr_type(h, jr_show(h, r) + " is not an object") }
+}
+// Because of an error: what return() does or throws does not matter.
+fn jit_quiet(h: [i64], w: World, it: i64) {
+    let e = h[H_EXC]
+    let sp = h[H_SP]
+    j_hold(h, e)
+    try { jit_close(h, w, it) } catch x { if x != "js" and x != "stack" { throw x } }
+    h[H_SP] = sp
+    h[H_EXC] = e
+}
+// An error while the values of `it` were being worked on: close it and throw on.
+fn jit_fail(h: [i64], w: World, it: i64, e: str) { if e == "js" { jit_quiet(h, w, it) }  throw e }
+
+// this of the methods of Iterator.prototype
+fn jit_self(h: [i64], at: i64, name: str) -> i64 {
+    let o = h[at - 5]
+    if not j_isobj(o) { jr_type(h, "Iterator.prototype." + name + " called on non-object") }
+    return o
+}
+// A bad argument closes the iterator before it is told.
+fn jit_needfn(h: [i64], w: World, o: i64, f: i64) {
+    if jr_callable(h, f) { return }
+    try { jr_type(h, jr_show(h, f) + " is not a function") } catch e { jit_fail(h, w, o, e) }
+}
+// How many, for take and drop: a whole number >= 0, very large ones stand for all.
+fn jit_howmany(h: [i64], w: World, o: i64, v: i64) -> i64 {
+    let mut n = 0
+    try {
+        let f = jr_f64(h, w, v)
+        if f != f { jr_range(h, jr_show(h, v) + " must be positive") }
+        if f <= -1.0 { jr_range(h, js_str(h, js_ofnum(h, j_num(f))) + " must be positive") }
+        n = if f >= 1000000000000000000.0 { 1000000000000000000 } else { f as i64 }
+    } catch e { jit_fail(h, w, o, e) }
+    return n
+}
+
+// --- objects ------------------------------------------------------------------
+
+fn jit_make(h: [i64], proto: i64, kind: i64, it: i64, next: i64, arg: i64) -> i64 {
+    let o = jo_make(h, C_KITER, sh_root(h, proto), 8, 2)
+    h[o + JIT_KIND] = kind * 8
+    h[o + JIT_IT] = it
+    h[o + JIT_NEXT] = next
+    h[o + JIT_ARG] = arg
+    h[o + JIT_INNER] = UNDEF
+    h[o + JIT_INNERNEXT] = UNDEF
+    return o * 8 + 1
+}
+
+//js class Iterator/0 noproto
+fn n_Iterator(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let t = h[at - 2]
+    if t == UNDEF { return jr_type(h, "Constructor Iterator requires 'new'") }
+    if t == h[at - 6] { return jr_type(h, "Abstract class Iterator not directly constructable") }
+    return jo_new(h, jr_protofrom(h, w, t, h[P_IteratorPrototype])) * 8 + 1
+}
+//js setup
+fn jit_setup(h: [i64], w: World) {
+    jo_add(h, h[P_Iterator] >> 3, h[K_prototype], h[P_IteratorPrototype], 0)
+}
+//js get IteratorPrototype.constructor
+fn n_Iterator_constructor(h: [i64], w: World, at: i64, n: i64) -> i64 { return h[P_Iterator] }
+//js set IteratorPrototype.constructor
+fn n_Iterator_setconstructor(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    jit_override(h, w, at, h[K_constructor], "constructor")
+    return UNDEF
+}
+//js get IteratorPrototype[@@toStringTag]
+fn n_Iterator_tag(h: [i64], w: World, at: i64, n: i64) -> i64 { return js_text(h, "Iterator") }
+//js set IteratorPrototype[@@toStringTag]
+fn n_Iterator_settag(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    jit_override(h, w, at, h[Y_toStringTag], "Symbol(Symbol.toStringTag)")
+    return UNDEF
+}
+// An assignment through the prototype makes an own property of the object.
+fn jit_override(h: [i64], w: World, at: i64, key: i64, name: str) {
+    let o = h[at - 5]
+    if not j_isobj(o) { jr_type(h, "Iterator setter called on non-object") }
+    if o == h[P_IteratorPrototype] { jr_type(h, "Cannot assign to read only property '" + name + "' of object '[object Object]'") }
+    if jp_own(h, w, o >> 3, key) { jp_setv(h, w, o, key, h[at]) } else { jp_putorfail(h, w, o, key, h[at]) }
+}
+
+// GetIteratorFlattenable: the iterator of an object, or the object as an iterator.
+fn jit_flat(h: [i64], w: World, v: i64, texts: bool, what: str) -> i64 {
+    if not j_isobj(v) { if not texts or not j_isstr(v) { jr_type(h, what) } }
+    let m = jp_method(h, w, v, h[Y_iterator])
+    if m == UNDEF {
+        if not j_isobj(v) { jr_type(h, what) }
+        return v
+    }
+    let it = jc_call0(h, w, m, v)
+    if not j_isobj(it) { jr_type(h, "Result of the Symbol.iterator method is not an object") }
+    return it
+}
+
+//js proto WrapForValidIteratorPrototype : IteratorPrototype
+//js Iterator.from/1
+fn n_Iterator_from(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let it = jit_flat(h, w, h[at], true, "Iterator.from called on non-object")
+    j_hold(h, it)
+    let next = jit_nextof(h, w, it)
+    j_hold(h, next)
+    if jr_ordinstance(h, w, it, h[P_Iterator]) { return it }
+    return jit_make(h, h[P_WrapForValidIteratorPrototype], JIT_WRAP, it, next, UNDEF)
+}
+fn jit_wrapped(h: [i64], at: i64, name: str) -> i64 {
+    let o = jcl_this(h, at, C_KITER, name)
+    if h[o + JIT_KIND] != JIT_WRAP * 8 { jr_type(h, "Method " + name + " called on incompatible receiver " + jr_show(h, h[at - 5])) }
+    return o
+}
+//js WrapForValidIteratorPrototype.next/0
+fn n_Wrap_next(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let o = jit_wrapped(h, at, "WrapForValidIteratorPrototype.next")
+    let next = h[o + JIT_NEXT]
+    if not jr_callable(h, next) { return jr_type(h, jr_show(h, next) + " is not a function") }
+    return jc_call0(h, w, next, h[o + JIT_IT])
+}
+//js WrapForValidIteratorPrototype.return/0
+fn n_Wrap_return(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let o = jit_wrapped(h, at, "WrapForValidIteratorPrototype.return")
+    let it = h[o + JIT_IT]
+    let m = jp_method(h, w, it, h[K_return])
+    if m == UNDEF { return ji_result(h, UNDEF, true) }
+    return jc_call0(h, w, m, it)
+}
+
+// --- the helpers ---------------------------------------------------------------
+
+//js proto IteratorHelperPrototype : IteratorPrototype "Iterator Helper"
+
+fn jit_helper(h: [i64], w: World, at: i64, kind: i64, arg: i64) -> i64 {
+    let o = h[at - 5]
+    let next = jit_nextof(h, w, o)
+    j_hold(h, next)
+    return jit_make(h, h[P_IteratorHelperPrototype], kind, o, next, arg)
+}
+//js Iterator.prototype.map/1
+fn n_Iterator_map(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    jit_needfn(h, w, jit_self(h, at, "map"), h[at])
+    return jit_helper(h, w, at, JIT_MAP, h[at])
+}
+//js Iterator.prototype.filter/1
+fn n_Iterator_filter(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    jit_needfn(h, w, jit_self(h, at, "filter"), h[at])
+    return jit_helper(h, w, at, JIT_FILTER, h[at])
+}
+//js Iterator.prototype.flatMap/1
+fn n_Iterator_flatMap(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    jit_needfn(h, w, jit_self(h, at, "flatMap"), h[at])
+    return jit_helper(h, w, at, JIT_FLAT, h[at])
+}
+//js Iterator.prototype.take/1
+fn n_Iterator_take(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let k = jit_howmany(h, w, jit_self(h, at, "take"), h[at])
+    // the number is kept without its kind, so the cleaner passes it by
+    return jit_helper(h, w, at, JIT_TAKE, k * 8)
+}
+//js Iterator.prototype.drop/1
+fn n_Iterator_drop(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let k = jit_howmany(h, w, jit_self(h, at, "drop"), h[at])
+    return jit_helper(h, w, at, JIT_DROP, k * 8)
+}
+//js Iterator.concat/0
+fn n_Iterator_concat(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    if n > 100000 { throw "stack" }
+    let l = jl_new(h, n * 2)
+    j_hold(h, j_ref(l))
+    let mut i = 0
+    while i < n {
+        let item = h[at + i]
+        if not j_isobj(item) { return jr_type(h, "Iterator.concat called on non-object") }
+        let m = jp_method(h, w, item, h[Y_iterator])
+        if m == UNDEF { return jr_type(h, jr_show(h, item) + " is not iterable") }
+        h[l + 2 + i * 2] = item
+        h[l + 3 + i * 2] = m
+        i = i + 1
+        h[l + 1] = i * 16
+    }
+    return jit_make(h, h[P_IteratorHelperPrototype], JIT_CONCAT, UNDEF, UNDEF, j_ref(l))
+}
+
+// What fn(value, counter) answers; an error closes the iterator underneath.
+fn jit_apply(h: [i64], w: World, o: i64, v: i64) -> i64 {
+    let count = h[o + JIT_COUNT] >> 3
+    h[o + JIT_COUNT] = (count + 1) * 8
+    let mut r = UNDEF
+    try { r = jc_call2(h, w, h[o + JIT_ARG], UNDEF, v, j_numi(count)) } catch e { jit_fail(h, w, h[o + JIT_IT], e) }
+    return r
+}
+fn jit_under(h: [i64], w: World, o: i64) -> i64 { return jit_value(h, w, h[o + JIT_IT], h[o + JIT_NEXT]) }
+fn jit_tick(h: [i64], w: World) {
+    h[H_TICKS] = h[H_TICKS] - 1
+    if h[H_TICKS] <= 0 { jr_pause(h, w) }
+}
+
+// Runs a helper up to its next value; h[H_DONE] is 8 when it has no more.
+fn jit_produce(h: [i64], w: World, o: i64) -> i64 {
+    let kind = h[o + JIT_KIND] >> 3
+    let sp = h[H_SP]
+    if kind == JIT_MAP {
+        let v = jit_under(h, w, o)
+        if h[H_DONE] == 8 { return UNDEF }
+        j_hold(h, v)
+        let r = jit_apply(h, w, o, v)
+        h[H_DONE] = 0
+        return r
+    }
+    if kind == JIT_FILTER {
+        while true {
+            h[H_SP] = sp
+            jit_tick(h, w)
+            let v = jit_under(h, w, o)
+            if h[H_DONE] == 8 { return UNDEF }
+            j_hold(h, v)
+            if jr_bool(h, jit_apply(h, w, o, v)) { h[H_DONE] = 0  return v }
+        }
+    }
+    if kind == JIT_TAKE {
+        let left = h[o + JIT_ARG] >> 3
+        if left == 0 {
+            jit_close(h, w, h[o + JIT_IT])
+            h[H_DONE] = 8
+            return UNDEF
+        }
+        if left < 1000000000000000000 { h[o + JIT_ARG] = (left - 1) * 8 }
+        return jit_under(h, w, o)
+    }
+    if kind == JIT_DROP {
+        while h[o + JIT_ARG] > 0 {
+            jit_tick(h, w)
+            if h[o + JIT_ARG] < 1000000000000000000 { h[o + JIT_ARG] = h[o + JIT_ARG] - 8 }
+            // a value that is dropped is not looked at
+            let r = jit_answer(h, w, h[o + JIT_IT], h[o + JIT_NEXT])
+            if jit_isdone(h, w, r) { h[H_DONE] = 8  return UNDEF }
+            h[H_SP] = sp
+        }
+        return jit_under(h, w, o)
+    }
+    if kind == JIT_FLAT {
+        while true {
+            h[H_SP] = sp
+            jit_tick(h, w)
+            if h[o + JIT_INNER] == UNDEF {
+                let v = jit_under(h, w, o)
+                if h[H_DONE] == 8 { return UNDEF }
+                j_hold(h, v)
+                let r = jit_apply(h, w, o, v)
+                j_hold(h, r)
+                try {
+                    let inner = jit_flat(h, w, r, false, "Iterator.prototype.flatMap: the mapper must give an object")
+                    j_hold(h, inner)
+                    h[o + JIT_INNERNEXT] = jit_nextof(h, w, inner)
+                    h[o + JIT_INNER] = inner
+                } catch e { jit_fail(h, w, h[o + JIT_IT], e) }
+                continue
+            }
+            let mut v = UNDEF
+            try { v = jit_value(h, w, h[o + JIT_INNER], h[o + JIT_INNERNEXT]) } catch e { jit_fail(h, w, h[o + JIT_IT], e) }
+            if h[H_DONE] == 8 { h[o + JIT_INNER] = UNDEF  h[o + JIT_INNERNEXT] = UNDEF  continue }
+            return v
+        }
+    }
+    // concat: the items one after the other
+    let l = h[o + JIT_ARG] >> 3
+    while true {
+        h[H_SP] = sp
+        jit_tick(h, w)
+        if h[o + JIT_IT] == UNDEF {
+            let i = h[o + JIT_COUNT] >> 3
+            if i * 2 >= jl_len(h, l) { h[H_DONE] = 8  return UNDEF }
+            h[o + JIT_COUNT] = (i + 1) * 8
+            let it = jc_call0(h, w, h[l + 3 + i * 2], h[l + 2 + i * 2])
+            if not j_isobj(it) { jr_type(h, "Result of the Symbol.iterator method is not an object") }
+            j_hold(h, it)
+            h[o + JIT_NEXT] = jit_nextof(h, w, it)
+            h[o + JIT_IT] = it
+            continue
+        }
+        let v = jit_under(h, w, o)
+        if h[H_DONE] == 8 { h[o + JIT_IT] = UNDEF  h[o + JIT_NEXT] = UNDEF  continue }
+        return v
+    }
+    return UNDEF
+}
+fn jit_this(h: [i64], at: i64, name: str) -> i64 {
+    let o = jcl_this(h, at, C_KITER, name)
+    if h[o + JIT_KIND] < JIT_MAP * 8 { jr_type(h, "Method " + name + " called on incompatible receiver " + jr_show(h, h[at - 5])) }
+    if h[o + JIT_STATE] == 16 { jr_type(h, "Generator is already running") }
+    return o
+}
+// Nothing of a finished helper is kept alive.
+fn jit_over(h: [i64], o: i64) {
+    h[o + JIT_STATE] = 24
+    h[o + JIT_IT] = UNDEF
+    h[o + JIT_NEXT] = UNDEF
+    h[o + JIT_ARG] = 0
+    h[o + JIT_INNER] = UNDEF
+    h[o + JIT_INNERNEXT] = UNDEF
+}
+//js IteratorHelperPrototype.next/0
+fn n_Helper_next(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let o = jit_this(h, at, "Iterator Helper.prototype.next")
+    if h[o + JIT_STATE] == 24 { return ji_result(h, UNDEF, true) }
+    h[o + JIT_STATE] = 16
+    // helpers over helpers call each other
+    h[H_DEPTH] = h[H_DEPTH] + 1
+    let mut v = UNDEF
+    try {
+        if h[H_DEPTH] > 2500 { throw "stack" }
+        v = jit_produce(h, w, o)
+    } catch e {
+        h[H_DEPTH] = h[H_DEPTH] - 1
+        jit_over(h, o)
+        throw e
+    }
+    h[H_DEPTH] = h[H_DEPTH] - 1
+    if h[H_DONE] == 8 { jit_over(h, o)  return ji_result(h, UNDEF, true) }
+    h[o + JIT_STATE] = 8
+    j_hold(h, v)
+    return ji_result(h, v, false)
+}
+//js IteratorHelperPrototype.return/0
+fn n_Helper_return(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let o = jit_this(h, at, "Iterator Helper.prototype.return")
+    let state = h[o + JIT_STATE]
+    if state == 24 { return ji_result(h, UNDEF, true) }
+    let it = h[o + JIT_IT]
+    let inner = h[o + JIT_INNER]
+    j_hold(h, it)
+    j_hold(h, inner)
+    // before the first value there is no running body: it is over at once
+    h[o + JIT_STATE] = if state == 0 { 24 } else { 16 }
+    h[H_DEPTH] = h[H_DEPTH] + 1
+    try {
+        if h[H_DEPTH] > 2500 { throw "stack" }
+        if inner != UNDEF {
+            try { jit_close(h, w, inner) } catch e { jit_fail(h, w, it, e) }
+        }
+        if it != UNDEF { jit_close(h, w, it) }
+    } catch e {
+        h[H_DEPTH] = h[H_DEPTH] - 1
+        jit_over(h, o)
+        throw e
+    }
+    h[H_DEPTH] = h[H_DEPTH] - 1
+    jit_over(h, o)
+    return ji_result(h, UNDEF, true)
+}
+
+// --- the ones that run to the end ---------------------------------------------
+
+// what: 0 reduce 1 toArray 2 forEach 3 some 4 every 5 find
+//js Iterator.prototype.reduce/1 #0
+//js Iterator.prototype.toArray/0 #1
+//js Iterator.prototype.forEach/1 #2
+//js Iterator.prototype.some/1 #3
+//js Iterator.prototype.every/1 #4
+//js Iterator.prototype.find/1 #5
+fn n_Iterator_run(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let what = h[(h[at - 6] >> 3) + NX_A] >> 3
+    let name = if what == 0 { "reduce" } elif what == 1 { "toArray" } elif what == 2 { "forEach" } elif what == 3 { "some" } elif what == 4 { "every" } else { "find" }
+    let o = jit_self(h, at, name)
+    let f = h[at]
+    if what != 1 { jit_needfn(h, w, o, f) }
+    let next = jit_nextof(h, w, o)
+    j_hold(h, next)
+    let mut acc = h[at + 1]
+    let mut count = 0
+    if what == 0 and n < 2 {
+        acc = jit_value(h, w, o, next)
+        if h[H_DONE] == 8 { return jr_type(h, "Reduce of a done iterator with no initial value") }
+        count = 1
+    }
+    let mut list = 0
+    if what == 1 { list = ja_new(h, 4)  j_hold(h, list * 8 + 1) }
+    // the value so far has a place of its own among the held
+    let s = h[H_SP]
+    j_hold(h, acc)
+    while true {
+        h[H_SP] = s + 1
+        jit_tick(h, w)
+        let v = jit_value(h, w, o, next)
+        if h[H_DONE] == 8 { break }
+        j_hold(h, v)
+        if what == 1 { ja_push(h, list, v)  continue }
+        let mut r = UNDEF
+        try {
+            if what == 0 { r = jc_call3(h, w, f, UNDEF, h[s], v, j_numi(count)) } else { r = jc_call2(h, w, f, UNDEF, v, j_numi(count)) }
+        } catch e { jit_fail(h, w, o, e) }
+        count = count + 1
+        if what == 0 { h[s] = r }
+        if what == 3 { if jr_bool(h, r) { jit_close(h, w, o)  return TRUE } }
+        if what == 4 { if not jr_bool(h, r) { jit_close(h, w, o)  return FALSE } }
+        if what == 5 { if jr_bool(h, r) { jit_close(h, w, o)  return v } }
+    }
+    if what == 0 { return h[s] }
+    if what == 1 { return list * 8 + 1 }
+    if what == 3 { return FALSE }
+    if what == 4 { return TRUE }
+    return UNDEF
+}
