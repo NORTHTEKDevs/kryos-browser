@@ -29,6 +29,8 @@ Read this before writing any code here. Everything below was measured or hit in 
 - `a[f()]` reads `a` before `f` runs. If `f` grows `a`, call it first. The same goes for `f(h, g(h))` where `g` writes `h`, and for
   `h[g(h) + k]`: the outer use can see the list as it was before. Put the inner result into a `let` first. `tools/copies.py` finds these.
 - `let n = NETS[i]` is a whole copy; what is written to `n` is lost. Write `NETS[i].x = 1`.
+- Never return a list you were given: `return w` copies all of it. With the page state (`w: [[i64]]`) that is the memory of the whole page;
+  one such line in the dates made DuckDuckGo stand still. Return nothing, the caller has the list already.
 - A list or map in a top-level `let` keeps its contents between calls: `let VX: [[La]] = []` with `push(VX, ..)` is how state that belongs
   to a whole process is kept.
 - Top-level `let mut` globals cost 100 ns per access. Do not use them. Top-level `let NAME = 5` constants are free.
@@ -43,8 +45,13 @@ Read this before writing any code here. Everything below was measured or hit in 
 | map lookup | 30, string key 35 and more |
 | `push` | 10 |
 - Every list element is 8 bytes, also `[u8]`. An empty small list costs about 350 bytes: never one list per small thing. Use one long list with offsets.
-- Text (`str`) is UTF-8, immutable. `byte_at(s, i)` counts letters. With our runtime a loop over a text is linear (it remembers the last
-  place), jumping about in a long text is not. For real work turn text into a list of numbers once.
+- Text (`str`) is UTF-8, immutable. `byte_at(s, i)` counts LETTERS and gives the code point (-1 past the end), while `len`, `substr` and
+  `index_of` count BYTES. The two agree for ASCII only, so a loop `while i < len(s)` with `byte_at` goes wrong with the first umlaut.
+  For text outside ASCII use `js_codes(s)` (code points) or `js_bytesof(s)` (bytes, at the places `substr` cuts), both in `src/js.kry`.
+  With our runtime a loop over a text is linear (it remembers the last place), jumping about in a long text is not. For real work turn
+  text into a list of numbers once.
+- Fast building of text under `compute`: `buf_new`, `buf_write_byte`, `buf_write_str`, `buf_str`, `buf_free` (8 ns per letter, joining
+  single letters 100).
 - Map keys that are numbers should differ in more than their top half with an old runtime: keys that were equal in the low bits all fell
   into one place and made the map as slow as a list. Our runtime mixes the upper half in.
 - Never build long text by `out = out + x` in a loop over thousands: collect parts and `join`.

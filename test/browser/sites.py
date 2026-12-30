@@ -8,6 +8,8 @@ shots = "--shots" in args; args = [a for a in args if a != "--shots"]
 sites = []
 for l in (root / "spec/sites.txt").read_text(encoding="utf-8").splitlines():
     if l.strip() and l[0] != "#": c = [x.strip() for x in l.split(" | ")]; sites.append((*c[:3], c[3] if len(c) > 3 else ""))
+for a in args:
+    if a not in {s[0] for s in sites}: print(f"FAILED {a}: there is no such site"); sys.exit(1)
 if args: sites = [s for s in sites if s[0] in args]
 out = root / "out/sites"; out.mkdir(parents=True, exist_ok=True)
 work = pathlib.Path(tempfile.mkdtemp(prefix="kb-sites-")); prog = work / "browser.exe"; shutil.copy(exe, prog)
@@ -39,5 +41,5 @@ with cf.ThreadPoolExecutor(int(os.environ.get("JOBS", 2))) as ex:
     for name, why, idle, busy, errors in ex.map(one, sites):
         bad += bool(why); print(("FAIL " if why else "ok   ") + f"{name:16} {idle:5.1f} s{' busy' if busy else ''}{f', {errors} script errors' if errors else ''}" + ("  " + "; ".join(why) if why else ""), flush=True)
 if shots:
-    for f in out.glob("*.bmp"): subprocess.run([sys.executable, str(root / "tools/bmp2png.py"), str(f)])
+    for f in [f for f in out.glob("*.bmp") if f.stem in {s[0] for s in sites} or f.stem[:-2] in {s[0] for s in sites}]: subprocess.run([sys.executable, str(root / "tools/bmp2png.py"), str(f)], stdout=subprocess.DEVNULL)
 print("ALL GOOD" if not bad else f"{bad} of {len(sites)} FAILED"); shutil.rmtree(work, ignore_errors=True); sys.stdout.flush(); os._exit(bool(bad))
