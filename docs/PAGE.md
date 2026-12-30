@@ -117,11 +117,26 @@ row, with a kind in front.
   **a new QM_ kind does nothing for them until it is written there.**
 - A page asks for a file with `bl_ask(h, w, LD_X, url, whom, a, b, bits)`; the answer comes to `bl_answer`, and from
   there to `bm_answer` with the same `whom, a, b`.
-- `PG_` places hold what belongs to a window (0-79, 100-131) or to all windows of the process (80-99).
+- `PG_` places hold what belongs to a window (0-79, 100-143) or to all windows of the process (80-99). `tools/slots.py` tells when a place
+  or a message number is used twice.
 - Values cross processes as words: `bk_away` (with buffers and ports that are handed over in front) and `bk_come`.
   A port whose other end is elsewhere has a number for its wire, 56 random bits; the browser process only knows which
   page has which end (`HWIRES`).
 - A worker is `kind` 3 in `HP`, a frame elsewhere kind 2, the bar 1, a page 0.
+
+## Things that take part in several files
+
+- **Windows opened by scripts** (`bw_open`, `bw_popup` in `bwin`; `hf_popup`, `hf_window`, `hf_coop` in `hframe`): the new tab is a process of its own.
+  The opener holds a remote window object with a number, the new page knows its opener as -3. Only `postMessage`, `closed`, `close`, `focus` and, on the
+  same site, the address are there; no access to the other document. `Cross-Origin-Opener-Policy` cuts the tie.
+- **window.name** is told to the browser (`QM_NAME`) and given to the next page of the same site in that tab.
+- **Fullscreen**: `QM_FULLSCREEN` asks, `ho_unfull` ends it, Escape is taken by the browser before the page sees it.
+- **Moving pictures** (`ptfilm`): the painter keeps a film for each picture with several frames, `fq_due` says when the next one is due and only places
+  that show it are painted again.
+- **Drag and drop** (`bdnd`): inside a page everything stays in the page process. Files from outside: `PM_DROP` tells names and types only; when the page
+  takes them (`QM_DROPPED` 1) it gets the files, otherwise the browser opens them.
+- **Modules** (`bmod`): `jm_want` asks for what is missing, the task `BT_MODULES` goes on when all of it is there.
+- A second window in the same process gets its own copy of all built-in objects; `PROTOS` (written by `tools/names.py`) is how many there are.
 
 ## Finding faults
 
@@ -129,4 +144,6 @@ row, with a kind in front.
 - `sh tools/trywhere.sh NAME`: the same, and prints the call stack of whatever stops, in any process.
 - `--log 15`: every step that takes 15 ms or longer, and counters. `--log 1000000`: after every picture the layout and
   the picture are made again from nothing and compared ("layout WRONG", "proof WRONG").
-- `tools/stacks.py`: where the time goes. `tools/copies.py`, `tools/lists.py`: hidden copies of lists.
+- `python tools/where.py -watch`: names for the addresses in a crash message. `tools/pair.py FILE.html`: the same page in Edge and here, side by side.
+  `tools/edgeshot.py NAME`: the picture Edge makes of a site from `spec/sites.txt`.
+- `tools/stacks.py MAP SECONDS EXE ...`: where the time goes, for every process. `tools/copies.py`, `tools/lists.py`: hidden copies of lists.
