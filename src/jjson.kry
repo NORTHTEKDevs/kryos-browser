@@ -1,0 +1,869 @@
+// JSON. Reading walks the letters of the text once and builds objects through
+// the usual forms; writing fills a list of letters. Neither recurses over plain
+// data further than a fixed depth.
+use js
+use jsk
+use jval
+use jprop
+use jrun
+use jbase
+use jworld
+use jnum
+
+//js object JSON "JSON"
+
+//js setup
+fn jj_setup(h: [i64], w: World) {
+    // a symbol scripts cannot see marks the objects of JSON.rawJSON
+    let y = jy_new(h, UNDEF)
+    h[(y >> 3) + 3] = 8
+    h[P_JSONRawMark] = y
+}
+
+// --- reading -------------------------------------------------------------------
+
+fn jj_space(c: i64) -> bool { return c == 32 or c == 10 or c == 9 or c == 13 }
+fn jj_skip(h: [i64], f: i64, i: i64, n: i64) -> i64 {
+    let mut j = i
+    while j < n {
+        let c = js_get(h, f, j)
+        if c > 32 or not jj_space(c) { break }
+        j = j + 1
+    }
+    return j
+}
+
+fn jj_where(h: [i64], f: i64, at: i64) -> str { return " in JSON at position " + jj_line(h, f, at) }
+fn jj_line(h: [i64], f: i64, at: i64) -> str {
+    let mut line = 1
+    let mut start = 0
+    let mut i = 0
+    while i < at {
+        let c = js_get(h, f, i)
+        if c == 10 or (c == 13 and not (i + 1 < at and js_get(h, f, i + 1) == 10)) { line = line + 1  start = i + 1 }
+        i = i + 1
+    }
+    return "{at} (line {line} column {at - start + 1})"
+}
+fn jj_fail(h: [i64], f: i64, at: i64, what: str) { jr_err(h, E_SYNTAX, what + jj_where(h, f, at)) }
+fn jj_fail_at(h: [i64], f: i64, at: i64, what: str) { jr_err(h, E_SYNTAX, what + " " + jj_line(h, f, at)) }
+// Something that cannot stand at this place.
+fn jj_bad(h: [i64], s: i64, at: i64) {
+    let n = js_len(h, s)
+    if at >= n { jr_err(h, E_SYNTAX, "Unexpected end of JSON input") }
+    let f = js_flat(h, s)
+    let c = js_get(h, f, at)
+    if (c >= 48 and c <= 57) or c == 45 { jj_fail(h, f, at, "Unexpected number") }
+    if c == 34 { jj_fail(h, f, at, "Unexpected string") }
+    let whole = if n <= 15 { js_str(h, s) } else { "" }
+    if whole == "[object Object]" or whole == "undefined" or whole == "NaN" or whole == "Infinity" {
+        jr_err(h, E_SYNTAX, "\"" + whole + "\" is not valid JSON")
+    }
+    let mut quoted = ""
+    if n <= 20 { quoted = "\"" + js_str(h, s) + "\"" }
+    elif at < 10 { quoted = "\"" + js_str(h, js_part(h, s, 0, at + 10)) + "\"..." }
+    elif at >= n - 10 { quoted = "...\"" + js_str(h, js_part(h, s, at - 10, n)) + "\"" }
+    else { quoted = "...\"" + js_str(h, js_part(h, s, at - 10, at + 10)) + "\"..." }
+    let token = js_str(h, js_part(h, s, at, at + 1))
+    jr_err(h, E_SYNTAX, "Unexpected token '" + token + "', " + quoted + " is not valid JSON")
+}
+
+fn jj_hex(c: i64) -> i64 {
+    if c >= 48 and c <= 57 { return c - 48 }
+    if c >= 65 and c <= 70 { return c - 55 }
+    if c >= 97 and c <= 102 { return c - 87 }
+    return -1
+}
+
+// A text with escapes, from the letter after the quote. end[0]: after the closing quote.
+fn jj_escaped(h: [i64], f: i64, a: i64, n: i64, end: [i64]) -> i64 {
+    let out: [i64] = []
+    let mut i = a
+    while true {
+        if i >= n { jj_fail(h, f, n, "Unterminated string") }
+        let c = js_get(h, f, i)
+        if c == 34 { break }
+        if c < 32 { jj_fail(h, f, i, "Bad control character in string literal") }
+        if c != 92 { push(out, c)  i = i + 1  continue }
+        i = i + 1
+        if i >= n { jr_err(h, E_SYNTAX, "Unexpected end of JSON input") }
+        let e = js_get(h, f, i)
+        i = i + 1
+        if e == 117 {
+            let mut v = 0
+            let mut k = 0
+            while k < 4 {
+                let d = if i < n { jj_hex(js_get(h, f, i)) } else { -1 }
+                if d < 0 { jj_fail(h, f, i, "Bad Unicode escape") }
+                v = v * 16 + d
+                i = i + 1
+                k = k + 1
+            }
+            push(out, v)
+        }
+        elif e == 34 or e == 92 or e == 47 { push(out, e) }
+        elif e == 98 { push(out, 8) }
+        elif e == 102 { push(out, 12) }
+        elif e == 110 { push(out, 10) }
+        elif e == 114 { push(out, 13) }
+        elif e == 116 { push(out, 9) }
+        else { jj_fail(h, f, i - 1, "Bad escaped character") }
+    }
+    end[0] = i + 1
+    return js_from(h, out, 0, len(out))
+}
+// The text that starts after the quote at a, as a value or as a property key.
+fn jj_text(h: [i64], f: i64, a: i64, n: i64, end: [i64], key: bool) -> i64 {
+    let mut i = a
+    while true {
+        if i >= n { jj_fail(h, f, n, "Unterminated string") }
+        let c = js_get(h, f, i)
+        if c == 34 { break }
+        if c == 92 {
+            let v = jj_escaped(h, f, a, n, end)
+            return if key { jk_str(h, v) } else { v }
+        }
+        if c < 32 { jj_fail(h, f, i, "Bad control character in string literal") }
+        i = i + 1
+    }
+    end[0] = i + 1
+    if key {
+        if i > a {
+            let c = js_get(h, f, a)
+            // may be a list position
+            if c >= 48 and c <= 57 { return jk_str(h, js_part(h, f * 8 + 2, a, i)) }
+        }
+        return js_atom_at(h, f, a, i)
+    }
+    if i == a { return h[H_BASE] }
+    if i == a + 1 { return js_letter(h, js_get(h, f, a)) }
+    // a part of the whole is not the whole, also when it is all but the quotes
+    return js_part(h, f * 8 + 2, a, i)
+}
+
+fn jj_digit(h: [i64], f: i64, i: i64, n: i64) -> bool {
+    if i >= n { return false }
+    let c = js_get(h, f, i)
+    return c >= 48 and c <= 57
+}
+fn jj_number(h: [i64], f: i64, a: i64, n: i64, end: [i64]) -> i64 {
+    let mut i = a
+    let neg = js_get(h, f, i) == 45
+    if neg {
+        i = i + 1
+        if not jj_digit(h, f, i, n) { jj_fail(h, f, i, "No number after minus sign") }
+    }
+    let first = i
+    let mut m = 0
+    let mut c = js_get(h, f, i)
+    if c == 48 {
+        i = i + 1
+        if jj_digit(h, f, i, n) { jj_fail(h, f, i, "Unexpected number") }
+    } else {
+        while i < n {
+            c = js_get(h, f, i) - 48
+            if c < 0 or c > 9 { break }
+            if i - first < 15 { m = m * 10 + c }
+            i = i + 1
+        }
+    }
+    let whole = i - first
+    let mut plain = true
+    if i < n and js_get(h, f, i) == 46 {
+        plain = false
+        i = i + 1
+        if not jj_digit(h, f, i, n) { jj_fail(h, f, i, "Unterminated fractional number") }
+        while jj_digit(h, f, i, n) { i = i + 1 }
+    }
+    if i < n and (js_get(h, f, i) | 32) == 101 {
+        plain = false
+        i = i + 1
+        if i < n and (js_get(h, f, i) == 43 or js_get(h, f, i) == 45) { i = i + 1 }
+        if not jj_digit(h, f, i, n) { jj_fail(h, f, i, "Exponent part is missing a number") }
+        while jj_digit(h, f, i, n) { i = i + 1 }
+    }
+    end[0] = i
+    if plain and whole <= 15 {
+        if neg { if m == 0 { return j_num(-0.0) }  return j_numi(0 - m) }
+        return j_numi(m)
+    }
+    let stop: [i64] = [0]
+    let x = jn_decimal(h, f, first, i, stop)
+    return j_num(if neg { -x } else { x })
+}
+
+// The object for the keys and values vals[from..], in that order.
+fn jj_object(h: [i64], w: World, vals: [i64], from: i64) -> i64 {
+    let count = (len(vals) - from) >> 1
+    let shape = h[H_OBJSHAPE] >> 3
+    let o = jo_make(h, C_OBJECT, shape, 0, if count == 0 { 4 } else { count })
+    let mut i = from
+    let end = len(vals)
+    while i < end {
+        let k = vals[i]
+        let v = vals[i + 1]
+        i = i + 2
+        if (k >> 49) == -1 { jp_put(h, w, o * 8 + 1, k, v)  continue }
+        let q = sh_find(h, h[o + O_SHAPE] >> 3, k)
+        if q >= 0 { h[(h[o + O_SLOTS] >> 3) + 1 + (q >> 4)] = v } else { jo_add(h, o, k, v, A_ALL) }
+    }
+    return o * 8 + 1
+}
+fn jj_array(h: [i64], vals: [i64], from: i64) -> i64 {
+    let n = len(vals) - from
+    if n > 67000000 { jr_range(h, "Invalid array length") }
+    let o = ja_new(h, n)
+    if n > 0 {
+        let e = h[o + O_ELEMS] >> 3
+        let mut i = 0
+        while i < n { h[e + 1 + i] = vals[from + i]  i = i + 1 }
+        h[o + O_LEN] = n * 8
+    }
+    return o * 8 + 1
+}
+
+// What a reviver needs to know about a value as it was read:
+// a list [value, source text or UNDEF, then records, or key and record pairs].
+fn jj_record(h: [i64], v: i64, source: i64, recs: [i64], from: i64, vals: [i64], at: i64, pairs: bool) -> i64 {
+    let n = len(recs) - from
+    let l = jl_new(h, n + 2)
+    h[l + 2] = v
+    h[l + 3] = source
+    let mut i = 0
+    while i < n {
+        // for objects the places of the keys hold the keys themselves
+        h[l + 4 + i] = if pairs and (i & 1) == 0 { vals[at + i] } else { recs[from + i] }
+        i = i + 1
+    }
+    h[l + 1] = (n + 2) * 8
+    return j_ref(l)
+}
+
+// rec: a list to leave the record of the whole in, or empty when nobody asks.
+fn jj_parse(h: [i64], w: World, s: i64, rec: [i64]) -> i64 {
+    let f = js_flat(h, s)
+    let n = js_len(h, s)
+    let keep = len(rec) > 0
+    let vals: [i64] = []
+    let recs: [i64] = []
+    // where each open container starts in vals, times 2, plus 1 for an object
+    let marks: [i64] = []
+    let end: [i64] = [0]
+    let mut i = 0
+    while true {
+        i = jj_skip(h, f, i, n)
+        if i >= n { jr_err(h, E_SYNTAX, "Unexpected end of JSON input") }
+        let c = js_get(h, f, i)
+        let start = i
+        let mut v = 0
+        let mut container = false
+        let mut r = 0
+        if c == 34 {
+            v = jj_text(h, f, i + 1, n, end, false)
+            i = end[0]
+        } elif c == 123 {
+            i = jj_skip(h, f, i + 1, n)
+            if i < n and js_get(h, f, i) == 125 {
+                i = i + 1
+                v = jj_object(h, w, vals, len(vals))
+                container = true
+                if keep { r = jj_record(h, v, UNDEF, recs, len(recs), vals, len(vals), true) }
+            } else {
+                if len(marks) >= 4000000 { jr_range(h, "Maximum call stack size exceeded") }
+                push(marks, len(vals) * 2 + 1)
+                if i >= n or js_get(h, f, i) != 34 { jj_fail(h, f, i, "Expected property name or '}'") }
+                push(vals, jj_text(h, f, i + 1, n, end, true))
+                if keep { push(recs, UNDEF) }
+                i = jj_skip(h, f, end[0], n)
+                if i >= n or js_get(h, f, i) != 58 { jj_fail(h, f, i, "Expected ':' after property name") }
+                i = i + 1
+                continue
+            }
+        } elif c == 91 {
+            i = jj_skip(h, f, i + 1, n)
+            if i < n and js_get(h, f, i) == 93 {
+                i = i + 1
+                v = jj_array(h, vals, len(vals))
+                container = true
+                if keep { r = jj_record(h, v, UNDEF, recs, len(recs), vals, len(vals), false) }
+            } else {
+                if len(marks) >= 4000000 { jr_range(h, "Maximum call stack size exceeded") }
+                push(marks, len(vals) * 2)
+                continue
+            }
+        } elif c == 45 or (c >= 48 and c <= 57) {
+            v = jj_number(h, f, i, n, end)
+            i = end[0]
+        } else {
+            let word = if c == 116 { "true" } elif c == 102 { "false" } elif c == 110 { "null" } else { "" }
+            if len(word) == 0 { jj_bad(h, s, i) }
+            let m = len(word)
+            let mut k = 1
+            while k < m {
+                if i + k >= n or js_get(h, f, i + k) != byte_at(word, k) { jj_bad(h, s, i + k) }
+                k = k + 1
+            }
+            i = i + m
+            v = if c == 116 { TRUE } elif c == 102 { FALSE } else { NULL }
+        }
+        if keep and not container {
+            let src = js_part(h, f * 8 + 2, start, i)
+            r = jj_record(h, v, src, recs, len(recs), vals, 0, false)
+        }
+        // the value is complete: put it where it belongs and close what ends here
+        while true {
+            if len(marks) == 0 {
+                i = jj_skip(h, f, i, n)
+                if i < n { jj_fail_at(h, f, i, "Unexpected non-whitespace character after JSON at position") }
+                if keep { rec[0] = r }
+                return v
+            }
+            let m = marks[len(marks) - 1]
+            let object = (m & 1) != 0
+            let from = m >> 1
+            push(vals, v)
+            if keep { push(recs, r) }
+            i = jj_skip(h, f, i, n)
+            let d = if i < n { js_get(h, f, i) } else { -1 }
+            if d == 44 {
+                i = i + 1
+                if object {
+                    i = jj_skip(h, f, i, n)
+                    if i >= n or js_get(h, f, i) != 34 { jj_fail(h, f, i, "Expected double-quoted property name") }
+                    push(vals, jj_text(h, f, i + 1, n, end, true))
+                    if keep { push(recs, UNDEF) }
+                    i = jj_skip(h, f, end[0], n)
+                    if i >= n or js_get(h, f, i) != 58 { jj_fail(h, f, i, "Expected ':' after property name") }
+                    i = i + 1
+                }
+                break
+            }
+            if object {
+                if d != 125 { jj_fail(h, f, i, "Expected ',' or '}' after property value") }
+                v = jj_object(h, w, vals, from)
+            } else {
+                // a list that just stops is told apart from one that goes on wrongly
+                if d != 93 { jj_fail(h, f, i, "Expected ',' or ']' after array element") }
+                v = jj_array(h, vals, from)
+            }
+            i = i + 1
+            if keep {
+                // records line up with vals from the same place
+                r = jj_record(h, v, UNDEF, recs, from, vals, from, object)
+            }
+            while len(vals) > from { pop(vals) }
+            if keep { while len(recs) > from { pop(recs) } }
+            pop(marks)
+        }
+    }
+    return UNDEF
+}
+
+// One step of the walk a reviver does over the result.
+fn jj_revive(h: [i64], w: World, fun: i64, holder: i64, key: i64, rec: i64, depth: i64) -> i64 {
+    if depth > 3000 { jr_range(h, "Maximum call stack size exceeded") }
+    let val = jp_get(h, w, holder, key, holder)
+    j_hold(h, val)
+    let context = jo_new(h, h[P_ObjectPrototype]) * 8 + 1
+    j_hold(h, context)
+    let mut r = if rec == 0 { 0 } else { rec >> 3 }
+    // what changed since it was read is told nothing about
+    if r != 0 { if not jr_same(h, h[r + 2], val, false) { r = 0 } }
+    if not j_isobj(val) {
+        if r != 0 { if h[r + 3] != UNDEF { jp_put(h, w, context, h[K_source], h[r + 3]) } }
+    } else {
+        let o = val >> 3
+        let kids = if r == 0 { 0 } else { (h[r + 1] >> 3) - 2 }
+        if jr_isarray(h, val) {
+            let count = jp_lengthof(h, w, val)
+            let mut i = 0
+            while i < count {
+                let sp = h[H_SP]
+                let k = jk_of(h, i)
+                j_hold(h, k)
+                let child = if i < kids { h[r + 4 + i] } else { 0 }
+                let nv = jj_revive(h, w, fun, val, k, child, depth + 1)
+                if nv == UNDEF { jp_delete(h, w, o, k) } else { j_hold(h, nv)  jp_put(h, w, val, k, nv) }
+                h[H_SP] = sp
+                i = i + 1
+                h[H_TICKS] = h[H_TICKS] - 1
+                if h[H_TICKS] <= 0 { jr_pause(h, w) }
+            }
+        } else {
+            let l = jp_keys(h, w, o, 5)
+            j_hold(h, j_ref(l))
+            let count = jl_len(h, l)
+            // where each key was read, when there are many
+            let found: map<i64, i64> = {}
+            let mut j = 0
+            while j + 1 < kids { found[h[r + 4 + j]] = h[r + 5 + j]  j = j + 2 }
+            let mut i = 0
+            while i < count {
+                let sp = h[H_SP]
+                let k = h[l + 2 + i]
+                let child = if kids > 0 and contains(found, k) { found[k] } else { 0 }
+                let nv = jj_revive(h, w, fun, val, k, child, depth + 1)
+                if nv == UNDEF { jp_delete(h, w, o, k) } else { j_hold(h, nv)  jp_put(h, w, val, k, nv) }
+                h[H_SP] = sp
+                i = i + 1
+            }
+        }
+    }
+    let name = jk_value(h, key)
+    j_hold(h, name)
+    return jc_call3(h, w, fun, holder, name, val, context)
+}
+
+//js JSON.parse/2
+fn n_JSON_parse(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let s = jr_str(h, w, h[at])
+    j_hold(h, s)
+    let fun = h[at + 1]
+    let rec: [i64] = []
+    let reviving = jr_callable(h, fun)
+    if reviving { push(rec, 0) }
+    let v = jj_parse(h, w, s, rec)
+    if not reviving { return v }
+    j_hold(h, v)
+    j_hold(h, rec[0])
+    let root = jo_new(h, h[P_ObjectPrototype]) * 8 + 1
+    j_hold(h, root)
+    jp_put(h, w, root, h[H_BASE], v)
+    return jj_revive(h, w, fun, root, h[H_BASE], rec[0], 0)
+}
+
+//js JSON.rawJSON/1
+fn n_JSON_rawJSON(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let s = jr_str(h, w, h[at])
+    j_hold(h, s)
+    let z = js_len(h, s)
+    if z == 0 { jr_err(h, E_SYNTAX, "Invalid value for JSON.rawJSON") }
+    let a = js_charat(h, s, 0)
+    let b = js_charat(h, s, z - 1)
+    if a == 9 or a == 10 or a == 13 or a == 32 or b == 9 or b == 10 or b == 13 or b == 32 or a == 123 or a == 91 {
+        jr_err(h, E_SYNTAX, "Invalid value for JSON.rawJSON")
+    }
+    let nothing: [i64] = []
+    let v = jj_parse(h, w, s, nothing)
+    let o = jo_new(h, NULL)
+    jo_add(h, o, h[K_rawJSON], s, A_ALL)
+    jo_add(h, o, h[P_JSONRawMark], TRUE, 0)
+    j_hold(h, o * 8 + 1)
+    jp_seal(h, w, o, 2)
+    return o * 8 + 1
+}
+fn jj_israw(h: [i64], v: i64) -> bool {
+    if not j_isobj(v) { return false }
+    let o = v >> 3
+    if ((h[o + 1] >> 3) & 255) != C_OBJECT or jo_proto(h, o) != NULL { return false }
+    return sh_find(h, h[o + O_SHAPE] >> 3, h[P_JSONRawMark]) >= 0
+}
+//js JSON.isRawJSON/1
+fn n_JSON_isRawJSON(h: [i64], w: World, at: i64, n: i64) -> i64 { return j_bool(jj_israw(h, h[at])) }
+
+// --- writing -------------------------------------------------------------------
+
+let JJ_MOST = 67108864      // letters of one result
+
+fn jj_toolong(h: [i64], out: [i64]) { if len(out) > JJ_MOST { jr_range(h, "Invalid string length") } }
+
+fn jj_uhex(out: [i64], c: i64) {
+    push(out, 92)
+    push(out, 117)
+    let mut k = 12
+    while k >= 0 {
+        let d = (c >> k) & 15
+        push(out, if d < 10 { 48 + d } else { 87 + d })
+        k = k - 4
+    }
+}
+// A text in quotes.
+fn jj_quote(h: [i64], v: i64, out: [i64]) {
+    let f = js_flat(h, v)
+    let n = js_len(h, v)
+    if n > JJ_MOST { jr_range(h, "Invalid string length") }
+    push(out, 34)
+    let mut i = 0
+    while i < n {
+        let c = js_get(h, f, i)
+        i = i + 1
+        if c >= 32 and c != 34 and c != 92 and c < 55296 { push(out, c)  continue }
+        if c >= 57344 { push(out, c)  continue }
+        if c == 34 or c == 92 { push(out, 92)  push(out, c) }
+        elif c >= 55296 {
+            let d = if i < n { js_get(h, f, i) } else { 0 }
+            if c < 56320 and d >= 56320 and d < 57344 { push(out, c)  push(out, d)  i = i + 1 }
+            else { jj_uhex(out, c) }
+        }
+        elif c == 8 { push(out, 92)  push(out, 98) }
+        elif c == 9 { push(out, 92)  push(out, 116) }
+        elif c == 10 { push(out, 92)  push(out, 110) }
+        elif c == 12 { push(out, 92)  push(out, 102) }
+        elif c == 13 { push(out, 92)  push(out, 114) }
+        else { jj_uhex(out, c) }
+    }
+    push(out, 34)
+}
+fn jj_word(out: [i64], s: str) {
+    let n = len(s)
+    let mut i = 0
+    while i < n { push(out, byte_at(s, i))  i = i + 1 }
+}
+fn jj_num(v: i64, out: [i64]) {
+    if (v >> 49) == -1 {
+        let mut x = (v << 32) >> 32
+        if x < 0 { push(out, 45)  x = 0 - x }
+        if x < 10 { push(out, 48 + x)  return }
+        let mut p = 10
+        while p * 10 <= x { p = p * 10 }
+        while p > 0 { push(out, 48 + (x / p) % 10)  p = p / 10 }
+        return
+    }
+    let x = j_f64(v)
+    if not jn_finite(x) { jj_word(out, "null") } else { jn_dec(x, out) }
+}
+fn jj_indent(out: [i64], gap: [i64], depth: i64) {
+    push(out, 10)
+    let n = len(gap)
+    let mut d = 0
+    while d < depth {
+        let mut i = 0
+        while i < n { push(out, gap[i])  i = i + 1 }
+        d = d + 1
+    }
+}
+fn jj_key(h: [i64], k: i64, out: [i64]) {
+    if (k >> 49) == -1 {
+        push(out, 34)
+        jj_num(k, out)
+        push(out, 34)
+        return
+    }
+    jj_quote(h, k, out)
+}
+
+// The quick way for data that no script has a hand in: false as soon as anything
+// could run one, and the caller starts over the long way.
+fn jj_fast(h: [i64], v: i64, out: [i64], gap: [i64], depth: i64) -> bool {
+    if (v >> 49) != 0 { jj_num(v, out)  return true }
+    let kind = v & 7
+    if kind == 2 { jj_quote(h, v, out)  return true }
+    if v == NULL { jj_word(out, "null")  return true }
+    if v == TRUE { jj_word(out, "true")  return true }
+    if v == FALSE { jj_word(out, "false")  return true }
+    if kind != 1 or depth > 1000 { return false }
+    let o = v >> 3
+    let cf = h[o + 1] >> 3
+    let class = cf & 255
+    if (cf & (F_ODD | F_SPARSE | F_CALL | F_HIDDEN)) != 0 { return false }
+    let s = h[o + O_SHAPE] >> 3
+    let proto = h[s + S_PROTO]
+    if sh_find(h, s, h[K_toJSON]) >= 0 { return false }
+    if proto == NULL and sh_find(h, s, h[P_JSONRawMark]) >= 0 { return false }
+    if len(out) > JJ_MOST { jr_range(h, "Invalid string length") }
+    if class == C_ARRAY {
+        if proto != h[P_ArrayPrototype] { return false }
+        let n = h[o + O_LEN] >> 3
+        let e = h[o + O_ELEMS] >> 3
+        if n > 0 and (e == 0 or n + 1 > (h[e] >> 8)) { return false }
+        push(out, 91)
+        let mut i = 0
+        while i < n {
+            let x = h[e + 1 + i]
+            if x == 0 { return false }
+            if i > 0 { push(out, 44) }
+            if len(gap) > 0 { jj_indent(out, gap, depth + 1) }
+            if x == UNDEF or (x & -562949953421305) == 3 { jj_word(out, "null") }
+            elif not jj_fast(h, x, out, gap, depth + 1) { return false }
+            if len(out) > JJ_MOST { jr_range(h, "Invalid string length") }
+            i = i + 1
+        }
+        if len(gap) > 0 and n > 0 { jj_indent(out, gap, depth) }
+        push(out, 93)
+        return true
+    }
+    if class != C_OBJECT { return false }
+    if proto != h[P_ObjectPrototype] and proto != NULL { return false }
+    // list positions come first: leave those to the long way
+    let e = h[o + O_ELEMS] >> 3
+    if e != 0 {
+        let room = (h[e] >> 8) - 1
+        let mut i = 0
+        while i < room { if h[e + 1 + i] != 0 { return false }  i = i + 1 }
+    }
+    let count = h[s + S_COUNT] >> 3
+    let p = (h[(h[s + S_DESC] >> 3) + D_PAIRS] >> 3) + 1
+    let slots = (h[o + O_SLOTS] >> 3) + 1
+    push(out, 123)
+    let mut first = true
+    let mut i = 0
+    while i < count {
+        let k = h[p + i * 2]
+        let a = h[p + i * 2 + 1] >> 3
+        let x = h[slots + i]
+        i = i + 1
+        if k == 0 or (k >> 49) != 0 or (k & 7) == 3 or (a & A_E) == 0 { continue }
+        if (a & A_ACC) != 0 or x == 0 { return false }
+        if x == UNDEF or (x & -562949953421305) == 3 { continue }
+        if j_isobj(x) { if ((h[(x >> 3) + 1] >> 3) & F_CALL) != 0 {
+            // a function is left out, unless it says how it wants to be written
+            return false
+        } }
+        if not first { push(out, 44) }
+        first = false
+        if len(gap) > 0 { jj_indent(out, gap, depth + 1) }
+        jj_quote(h, k, out)
+        push(out, 58)
+        if len(gap) > 0 { push(out, 32) }
+        if not jj_fast(h, x, out, gap, depth + 1) { return false }
+        if len(out) > JJ_MOST { jr_range(h, "Invalid string length") }
+    }
+    if len(gap) > 0 and not first { jj_indent(out, gap, depth) }
+    push(out, 125)
+    return true
+}
+
+// The long way. s: the objects being written, the keys to them, the replacer
+// function and the list of the only keys wanted (a list block or 0).
+struct JJState { gap: [i64], open: [i64], keys: [i64], fun: i64, only: i64 }
+
+fn jj_cycle(h: [i64], w: World, st: [JJState], from: i64, key: i64) {
+    let open = st[0].open
+    let keys = st[0].keys
+    let mut msg = "Converting circular structure to JSON\n    --> starting at object with constructor " + jj_ctor(h, w, open[from])
+    let mut i = from + 1
+    while i < len(open) {
+        msg = msg + "\n    |     " + jj_link(h, keys[i]) + " -> object with constructor " + jj_ctor(h, w, open[i])
+        i = i + 1
+        if i > from + 3 and i < len(open) - 2 { msg = msg + "\n    |     ..."  i = len(open) - 1 }
+    }
+    msg = msg + "\n    --- " + jj_link(h, key) + " closes the circle"
+    jr_type(h, msg)
+}
+fn jj_link(h: [i64], k: i64) -> str {
+    if (k >> 49) == -1 { return "index {j_toint(k)}" }
+    return "property '" + js_str(h, k) + "'"
+}
+fn jj_ctor(h: [i64], w: World, v: i64) -> str {
+    let o = v >> 3
+    if ((h[o + 1] >> 3) & 255) == C_PROXY { return "'Object'" }
+    let proto = jo_proto(h, o)
+    if not j_isobj(proto) { return "<anonymous>" }
+    let p = proto >> 3
+    let q = sh_find(h, h[p + O_SHAPE] >> 3, h[K_constructor])
+    if q < 0 or (q & A_ACC) != 0 { return "'Object'" }
+    let c = jo_slot(h, p, q >> 4)
+    if not j_isobj(c) { return "'Object'" }
+    let n = sh_find(h, h[(c >> 3) + O_SHAPE] >> 3, h[K_name])
+    if n < 0 or (n & A_ACC) != 0 { return "<anonymous>" }
+    let name = jo_slot(h, c >> 3, n >> 4)
+    if not j_isstr(name) { return "<anonymous>" }
+    if js_len(h, name) == 0 { return "<anonymous>" }
+    return "'" + js_str(h, name) + "'"
+}
+
+// What is written for a value found under this key: toJSON and the replacer have
+// their say, wrappers are unwrapped. The result is held.
+fn jj_prepare(h: [i64], w: World, st: [JJState], holder: i64, key: i64, val: i64) -> i64 {
+    let mut v = val
+    j_hold(h, v)
+    let mut name = 0
+    if j_isobj(v) or j_isbig(v) {
+        let m = jp_getv(h, w, v, h[K_toJSON])
+        if jr_callable(h, m) {
+            name = jk_value(h, key)
+            j_hold(h, name)
+            v = jc_call1(h, w, m, v, name)
+            j_hold(h, v)
+        }
+    }
+    let fun = st[0].fun
+    if fun != 0 {
+        if name == 0 { name = jk_value(h, key)  j_hold(h, name) }
+        v = jc_call2(h, w, fun, holder, name, v)
+        j_hold(h, v)
+    }
+    if j_isobj(v) {
+        let class = (h[(v >> 3) + 1] >> 3) & 255
+        if class == C_NUMBER { v = jr_num(h, w, v)  j_hold(h, v) }
+        elif class == C_STRING { v = jr_str(h, w, v)  j_hold(h, v) }
+        elif class == C_BOOLEAN or class == C_BIGINT { v = h[(v >> 3) + O_X]  j_hold(h, v) }
+    }
+    return v
+}
+fn jj_writes(h: [i64], v: i64) -> bool {
+    if v == UNDEF or (v & -562949953421305) == 3 { return false }
+    if j_isobj(v) { return ((h[(v >> 3) + 1] >> 3) & F_CALL) == 0 }
+    return true
+}
+// v is prepared and writes something.
+fn jj_write(h: [i64], w: World, st: [JJState], out: [i64], key: i64, v: i64) {
+    if (v >> 49) != 0 { jj_num(v, out)  return }
+    if j_isstr(v) { jj_quote(h, v, out)  return }
+    if v == NULL { jj_word(out, "null")  return }
+    if v == TRUE { jj_word(out, "true")  return }
+    if v == FALSE { jj_word(out, "false")  return }
+    if j_isbig(v) { jr_type(h, "Do not know how to serialize a BigInt") }
+    if jj_israw(h, v) {
+        let q = sh_find(h, h[(v >> 3) + O_SHAPE] >> 3, h[K_rawJSON])
+        let s = jo_slot(h, v >> 3, q >> 4)
+        let f = js_flat(h, s)
+        let n = js_len(h, s)
+        let mut i = 0
+        while i < n { push(out, js_get(h, f, i))  i = i + 1 }
+        return
+    }
+    let open = st[0].open
+    let depth = len(open)
+    let mut i = 0
+    while i < depth {
+        if open[i] == v { jj_cycle(h, w, st, i, key) }
+        i = i + 1
+    }
+    if depth >= 3000 { jr_range(h, "Maximum call stack size exceeded") }
+    push(st[0].open, v)
+    push(st[0].keys, key)
+    let gap = st[0].gap
+    let inner = len(gap) > 0
+    if jr_isarray(h, v) {
+        let n = jp_lengthof(h, w, v)
+        push(out, 91)
+        let mut k = 0
+        while k < n {
+            let sp = h[H_SP]
+            if k > 0 { push(out, 44) }
+            if inner { jj_indent(out, gap, depth + 1) }
+            let at = jk_of(h, k)
+            j_hold(h, at)
+            let got = jp_geti(h, w, v, k)
+            let x = jj_prepare(h, w, st, v, at, got)
+            if jj_writes(h, x) { jj_write(h, w, st, out, at, x) } else { jj_word(out, "null") }
+            h[H_SP] = sp
+            jj_toolong(h, out)
+            h[H_TICKS] = h[H_TICKS] - 1
+            if h[H_TICKS] <= 0 { jr_pause(h, w) }
+            k = k + 1
+        }
+        if inner and n > 0 { jj_indent(out, gap, depth) }
+        push(out, 93)
+    } else {
+        let l = if st[0].only != 0 { st[0].only } else { jp_keys(h, w, v >> 3, 5) }
+        j_hold(h, j_ref(l))
+        let n = jl_len(h, l)
+        push(out, 123)
+        let mut first = true
+        let mut k = 0
+        while k < n {
+            let sp = h[H_SP]
+            let name = h[l + 2 + k]
+            k = k + 1
+            let got = jp_get(h, w, v, name, v)
+            let x = jj_prepare(h, w, st, v, name, got)
+            if jj_writes(h, x) {
+                if not first { push(out, 44) }
+                first = false
+                if inner { jj_indent(out, gap, depth + 1) }
+                jj_key(h, name, out)
+                push(out, 58)
+                if inner { push(out, 32) }
+                jj_write(h, w, st, out, name, x)
+            }
+            h[H_SP] = sp
+            jj_toolong(h, out)
+            h[H_TICKS] = h[H_TICKS] - 1
+            if h[H_TICKS] <= 0 { jr_pause(h, w) }
+        }
+        if inner and not first { jj_indent(out, gap, depth) }
+        push(out, 125)
+    }
+    pop(st[0].open)
+    pop(st[0].keys)
+}
+
+// The keys named by a replacer list, without doubles.
+fn jj_only(h: [i64], w: World, list: i64) -> i64 {
+    let n = jp_lengthof(h, w, list)
+    let mut l = jl_new(h, 8)
+    j_hold(h, j_ref(l))
+    let seen: map<i64, i64> = {}
+    let mut i = 0
+    while i < n {
+        let sp = h[H_SP]
+        let v = jp_geti(h, w, list, i)
+        j_hold(h, v)
+        let mut item = UNDEF
+        if j_isstr(v) { item = v }
+        elif (v >> 49) != 0 { item = jr_str(h, w, v) }
+        elif j_isobj(v) {
+            let class = (h[(v >> 3) + 1] >> 3) & 255
+            if class == C_STRING or class == C_NUMBER { item = jr_str(h, w, v) }
+        }
+        h[H_SP] = sp
+        if item != UNDEF {
+            let k = jk_str(h, item)
+            if not contains(seen, k) {
+                seen[k] = 1
+                let m = jl_push(h, l, k)
+                if m != l { l = m  j_hold(h, j_ref(l)) }
+            }
+        }
+        i = i + 1
+        h[H_TICKS] = h[H_TICKS] - 1
+        if h[H_TICKS] <= 0 { jr_pause(h, w) }
+    }
+    return l
+}
+
+//js JSON.stringify/3
+fn n_JSON_stringify(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let value = h[at]
+    let replacer = h[at + 1]
+    let mut fun = 0
+    let mut only = 0
+    if j_isobj(replacer) {
+        if jr_callable(h, replacer) { fun = replacer }
+        elif jr_isarray(h, replacer) { only = jj_only(h, w, replacer) }
+    }
+    let gap: [i64] = []
+    let mut space = h[at + 2]
+    if j_isobj(space) {
+        let class = (h[(space >> 3) + 1] >> 3) & 255
+        if class == C_NUMBER { space = jr_num(h, w, space) }
+        elif class == C_STRING { space = jr_str(h, w, space)  j_hold(h, space) }
+    }
+    if (space >> 49) != 0 {
+        let k = min(10, jr_whole(h, w, space))
+        let mut i = 0
+        while i < k { push(gap, 32)  i = i + 1 }
+    } elif j_isstr(space) {
+        let k = min(10, js_len(h, space))
+        let mut i = 0
+        while i < k { push(gap, js_charat(h, space, i))  i = i + 1 }
+    }
+    if fun == 0 and only == 0 and jj_clean(h) {
+        let out: [i64] = []
+        if value == UNDEF or (value & -562949953421305) == 3 { return UNDEF }
+        if jj_fast(h, value, out, gap, 0) { return js_from(h, out, 0, len(out)) }
+    }
+    let st: [JJState] = [JJState { gap: gap, open: [], keys: [], fun: fun, only: only }]
+    let mut root = UNDEF
+    if fun != 0 {
+        root = jo_new(h, h[P_ObjectPrototype]) * 8 + 1
+        j_hold(h, root)
+        jp_put(h, w, root, h[H_BASE], value)
+    }
+    let v = jj_prepare(h, w, st, root, h[H_BASE], value)
+    if not jj_writes(h, v) { return UNDEF }
+    let out: [i64] = []
+    jj_write(h, w, st, out, h[H_BASE], v)
+    jj_toolong(h, out)
+    return js_from(h, out, 0, len(out))
+}
+// No toJSON on the two prototypes plain data has.
+fn jj_clean(h: [i64]) -> bool {
+    let a = h[P_ArrayPrototype] >> 3
+    let o = h[P_ObjectPrototype] >> 3
+    if sh_find(h, h[a + O_SHAPE] >> 3, h[K_toJSON]) >= 0 { return false }
+    if sh_find(h, h[o + O_SHAPE] >> 3, h[K_toJSON]) >= 0 { return false }
+    return jo_proto(h, a) == h[P_ObjectPrototype]
+}
