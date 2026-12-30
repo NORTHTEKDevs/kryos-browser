@@ -114,6 +114,10 @@ def norm(s):
 
 
 def ours(exe, work, cases, edge):
+    return ours_of(exe, work, cases, edge, line, "dyn.txt")
+
+
+def ours_of(exe, work, cases, edge, line, file):
     lines = []
     for name, html, steps in cases:
         lines.append("CASE %s" % name)
@@ -121,7 +125,7 @@ def ours(exe, work, cases, edge):
         lines.append("END")
         lines += [line(s) for s in steps]
         lines.append(".")
-    f = work / "dyn.txt"
+    f = work / file
     f.write_text("\n".join(lines) + "\n", encoding="utf8", newline="\n")
     r = subprocess.run([str(exe), "dyn", str(f)], capture_output=True, encoding="utf8", errors="replace", timeout=120)
     got, case = {}, None

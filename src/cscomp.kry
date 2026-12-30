@@ -33,6 +33,7 @@ let ER_INLINE = 10       // inline declarations read from the attribute
 let ER_IHASH = 11
 let ER_BASE = 12         // style without running animations, 0 when none runs
 let ER_PSEUDO = 13       // styles of pseudo elements, PE_ 1..12
+let ER_FROM = 26         // the style it took its inherited values from
 let ER_SIZE = 28
 let ER_M = 20823
 
@@ -65,6 +66,43 @@ fn cw_new() -> Cw {
     let state: map<i64, i64> = {}
     let pending: map<i64, i64> = {}
     return Cw { cx: cx, st: st, tk: [], mm: [], order: [], win: win, seen: seen, ids: [0, 0, 0], bloom: bloom, parts: parts, cache: cache, cust: cust, names: [], state: state, pm: [], pending: pending }
+}
+
+// a shadow tree: its root, its sheets' index (shared with others that have the
+// same sheets), and what was there when it was last looked at
+let TR_ROOT = 0
+let TR_SHARED = 1
+let TR_KEY = 2
+let TR_KIDH = 3
+let TR_EXPORT = 4
+let TR_SIZE = 6
+let SX_IX = 0
+let SX_REFS = 1
+let SX_KEY = 2
+let SX_N = 3
+let SX_SEEN = 4          // a mark while the indexes are gone through
+let SX_SHEETS = 5        // per sheet: number, version
+
+// the index of the sheets of a shadow tree, 0 when it has none
+fn ce_treeix(y: [i64], tree: i64) -> i64 {
+    if tree == 0 { return 0 }
+    let rec = ch_get(y, y[cs_root(y) + R_TREES], tree)
+    if rec == 0 or y[rec + TR_SHARED] == 0 { return 0 }
+    return y[y[rec + TR_SHARED] + SX_IX]
+}
+// @keyframes by name: the tree of the element, then its own shadow tree (:host)
+fn ce_keyframes(h: [i64], y: [i64], e: i64, name: i64) -> i64 {
+    let root = cs_root(y)
+    if h[CT_SHADOWS] == 0 { return ch_get(y, y[root + R_KEYF], name) }
+    // as Edge does: an element of a shadow tree knows the names of that tree only
+    let tree = sel_treeof(h, e)
+    if tree != 0 {
+        let ix = ce_treeix(y, tree)
+        if ix != 0 and y[ix + IX_KEYF] != 0 { let got = ch_get(y, y[ix + IX_KEYF], name)  if got != 0 { return got } }
+    } else { let got = ch_get(y, y[root + R_KEYF], name)  if got != 0 { return got } }
+    let ix = ce_treeix(y, sel_shadowof(h, e))
+    if ix != 0 and y[ix + IX_KEYF] != 0 { return ch_get(y, y[ix + IX_KEYF], name) }
+    return 0
 }
 
 fn ce_rec(h: [i64], y: [i64], e: i64) -> i64 {
@@ -162,51 +200,85 @@ fn ce_scoped(h: [i64], y: [i64], e: i64, s: i64, scope: i64) -> i64 {
     }
     return -1
 }
+// ::slotted and ::part reach out of their tree: the rule is about another
+// element than the one at hand.
+fn ce_outside(h: [i64], y: [i64], e: i64, s: i64, kind: i64) -> bool {
+    let root = cs_root(y)
+    if (kind & SK_SLOTTED) != 0 {
+        let slot = y[root + R_SLOT]
+        if slot == 0 { return false }
+        let host = y[root + R_HOST]
+        y[root + R_HOST] = 0
+        let fits = sm_list(h, y, e, y[s + SL_ARG], 0) >= 0
+        y[root + R_HOST] = host
+        return fits and sm_match(h, y, slot, s, 0)
+    }
+    let outer = y[root + R_PARTH]
+    if outer == 0 { return false }
+    let v = y[s + SL_ARG]
+    let have = y[root + R_PARTV]
+    let states = y[v]
+    let mut i = 0
+    while i < y[v + 1] {
+        let name = y[v + 2 + states + i]
+        let mut k = 0
+        while k < cv_len(y, have) and cv_at(y, have, k) != name { k = k + 1 }
+        if k >= cv_len(y, have) { return false }
+        i = i + 1
+    }
+    i = 0
+    while i < states { if not sm_state(h, y, e, y[v + 2 + i], 0, 0) { return false }  i = i + 1 }
+    return sm_match(h, y, outer, s, 0)
+}
 fn ce_try(h: [i64], y: [i64], cx: [i64], mm: [i64], pm: [i64], e: i64, en: i64, s: i64) {
     let c = y[en + EN_CONT]
     let mut near = -1
     let mut scoped = false
-    let mut r = c
-    while r != 0 and not scoped {
-        if y[r + RL_TYPE] == RT_SCOPE { scoped = true  near = ce_scoped(h, y, e, s, r) }
-        r = y[r + RL_PARENT]
+    let kind = y[s + SL_KIND]
+    if (kind & (SK_SLOTTED | SK_PART)) != 0 { if not ce_outside(h, y, e, s, kind) { return } }
+    else {
+        let mut r = c
+        while r != 0 and not scoped {
+            if y[r + RL_TYPE] == RT_SCOPE { scoped = true  near = ce_scoped(h, y, e, s, r) }
+            r = y[r + RL_PARENT]
+        }
+        if scoped { if near < 0 { return } }
+        elif not sm_match(h, y, e, s, 0) { return }
     }
-    if scoped { if near < 0 { return } }
-    elif not sm_match(h, y, e, s, 0) { return }
     if c != 0 and not ce_container(h, y, cx, e, c) { return }
     let pe = y[s + SL_PE]
-        let rule = y[en + EN_RULE]
+    let rule = y[en + EN_RULE]
     let d = y[rule + RL_DECLS]
     if d == 0 { return }
-    let ix = y[cs_root(y) + R_INDEX]
     let level = y[en + EN_LEVEL]
     // between equal specificity the nearer scope root wins, before the order
     let order = if scoped { (1000 - min(near, 999)) * 4294967296 + y[en + EN_ORDER] } else { y[en + EN_ORDER] }
-    if pe == 0 { ce_record4(mm, y, level, ix, s, order, d, rule, pe) } else { ce_record4(pm, y, level, ix, s, order, d, rule, pe) }
+    if pe == 0 { ce_record4(mm, y, level, s, order, d, rule, pe) } else { ce_record4(pm, y, level, s, order, d, rule, pe) }
 }
-fn ce_record4(out: [i64], y: [i64], level: i64, ix: i64, s: i64, order: i64, d: i64, rule: i64, pe: i64) {
-    push(out, level * 16777216 + y[s + SL_SPEC])
+// The cascade, lowest first: browser, user, presentation attributes, the page's
+// rules, animations, the page's !important, the user's, the browser's. Among
+// the page's rules the tree counts before layers: normal declarations of an
+// outer tree win, !important ones of an inner tree.
+fn ce_record4(out: [i64], y: [i64], level: i64, s: i64, order: i64, d: i64, rule: i64, pe: i64) {
+    let depth = y[cs_root(y) + R_CTX]
+    let normal = if level < 10 { level } else { (64 - depth) * 4096 + level }
+    push(out, normal * 16777216 + y[s + SL_SPEC])
     push(out, order)
     push(out, d)
     push(out, pe)
     if y[rule + RL_EXTRA] == 1 {
-        push(out, ce_important(y, level, ix) * 16777216 + y[s + SL_SPEC])
+        push(out, ce_important(y, level, depth) * 16777216 + y[s + SL_SPEC])
         push(out, order)
         push(out, 0 - d)
         push(out, pe)
     }
 }
 // the level of the !important declarations of a rule at a level
-fn ce_important(y: [i64], level: i64, ix: i64) -> i64 {
-    let layers = y[ix + IX_LAYERS]
-    if level == 0 { return 3000 }
-    if level == 1 { return 2000 }
-    if level >= 10 and level <= 10 + layers + 1 {
-        let rank = level - 10
-        if rank >= layers { return 1000 }
-        return 1000 + layers - rank
-    }
-    return 1000
+fn ce_important(y: [i64], level: i64, depth: i64) -> i64 {
+    if level == 0 { return 3000000 }
+    if level == 1 { return 2000000 }
+    let layers = y[cs_root(y) + R_LAYERS]
+    return 1000000 + depth * 4096 + max(0, layers - (level - 10))
 }
 fn ce_chain(h: [i64], y: [i64], cx: [i64], bloom: [i64], mm: [i64], pm: [i64], e: i64, head: i64) {
     let mut en = head
@@ -223,20 +295,108 @@ fn ce_chain(h: [i64], y: [i64], cx: [i64], bloom: [i64], mm: [i64], pm: [i64], e
     }
     if tried != 0 { let root = cs_root(y)  y[root + R_MATCHES] = y[root + R_MATCHES] + tried }
 }
-fn ce_collect(h: [i64], y: [i64], w: Cw, e: i64) {
-    ce_empty(w.mm)
-    ce_empty(w.pm)
-    let ix = y[cs_root(y) + R_INDEX]
-    // lists, not w: a function handed the whole record pays for a new one on every call
-    if h[e + DN_ID] != 0 { ce_chain(h, y, w.cx, w.bloom, w.mm, w.pm, e, ch_get(y, y[ix + IX_ID], h[e + DN_ID])) }
+// the rules of one index that are filed under what the element is
+fn ce_index(h: [i64], y: [i64], cx: [i64], bloom: [i64], mm: [i64], pm: [i64], e: i64, ix: i64, depth: i64) {
+    if ix == 0 { return }
+    let root = cs_root(y)
+    y[root + R_CTX] = depth
+    y[root + R_LAYERS] = y[ix + IX_LAYERS]
+    if h[e + DN_ID] != 0 { ce_chain(h, y, cx, bloom, mm, pm, e, ch_get(y, y[ix + IX_ID], h[e + DN_ID])) }
     let l = h[e + DN_CLASS] >> 3
     if l != 0 {
         let end = l + 2 + (h[l + 1] >> 3)
         let mut i = l + 2
-        while i < end { ce_chain(h, y, w.cx, w.bloom, w.mm, w.pm, e, ch_get(y, y[ix + IX_CLASS], h[i]))  i = i + 1 }
+        while i < end { ce_chain(h, y, cx, bloom, mm, pm, e, ch_get(y, y[ix + IX_CLASS], h[i]))  i = i + 1 }
     }
-    ce_chain(h, y, w.cx, w.bloom, w.mm, w.pm, e, ch_get(y, y[ix + IX_TAG], h[e + DN_NAME]))
-    ce_chain(h, y, w.cx, w.bloom, w.mm, w.pm, e, y[ix + IX_ANY])
+    ce_chain(h, y, cx, bloom, mm, pm, e, ch_get(y, y[ix + IX_TAG], h[e + DN_NAME]))
+    ce_chain(h, y, cx, bloom, mm, pm, e, y[ix + IX_ANY])
+}
+// one of the chains that are not filed by name (which: IX_HOSTR, IX_SLOTR, IX_PARTR)
+fn ce_special(h: [i64], y: [i64], cx: [i64], bloom: [i64], mm: [i64], pm: [i64], e: i64, ix: i64, depth: i64, which: i64) {
+    if ix == 0 or y[ix + which] == 0 { return }
+    let root = cs_root(y)
+    y[root + R_CTX] = depth
+    y[root + R_LAYERS] = y[ix + IX_LAYERS]
+    ce_chain(h, y, cx, bloom, mm, pm, e, y[ix + which])
+}
+// Rules of other trees than the element's own: :host, ::slotted, ::part.
+fn ce_crossing(h: [i64], y: [i64], cx: [i64], bloom: [i64], mm: [i64], pm: [i64], e: i64, tree: i64, depth: i64) {
+    let root = cs_root(y)
+    let shadow = sel_shadowof(h, e)
+    if shadow != 0 {
+        y[root + R_HOST] = e
+        ce_special(h, y, cx, bloom, mm, pm, e, ce_treeix(y, shadow), depth + 1, IX_HOSTR)
+    }
+    let mut slot = sel_slotof(h, e)
+    let mut k = 1
+    while slot != 0 and k < 32 {
+        let t = sel_treeof(h, slot)
+        if t != 0 {
+            y[root + R_HOST] = h[t + 17] >> 3
+            y[root + R_SLOT] = slot
+            ce_special(h, y, cx, bloom, mm, pm, e, ce_treeix(y, t), depth + k, IX_SLOTR)
+        }
+        slot = sel_slotof(h, slot)
+        k = k + 1
+    }
+    y[root + R_SLOT] = 0
+    if tree == 0 { return }
+    let attr = sm_attrs(h, e, "part")
+    if attr == 0 { return }
+    let mut names: [i64] = []
+    sel_words(h, attr, names)
+    if len(names) == 0 { return }
+    let mut host = h[tree + 17] >> 3
+    // :host::part(x) styles the parts of the tree it is written in
+    ce_partnames(y, names)
+    y[root + R_PARTH] = host
+    y[root + R_HOST] = host
+    ce_special(h, y, cx, bloom, mm, pm, e, ce_treeix(y, tree), depth, IX_PARTR)
+    let mut t = sel_treeof(h, host)
+    let mut d = depth - 1
+    let mut n = 0
+    while n < 32 {
+        ce_partnames(y, names)
+        y[root + R_PARTH] = host
+        y[root + R_HOST] = if t == 0 { 0 } else { h[t + 17] >> 3 }
+        ce_special(h, y, cx, bloom, mm, pm, e, if t == 0 { y[root + R_INDEX] } else { ce_treeix(y, t) }, d, IX_PARTR)
+        if t == 0 { break }
+        let out: [i64] = []
+        sel_export(h, host, names, out)
+        if len(out) == 0 { break }
+        names = out
+        host = h[t + 17] >> 3
+        t = sel_treeof(h, host)
+        d = d - 1
+        n = n + 1
+    }
+    y[root + R_PARTH] = 0
+}
+fn ce_partnames(y: [i64], names: [i64]) {
+    let v = y[cs_root(y) + R_PARTV]
+    y[v] = 0
+    let mut i = 0
+    while i < len(names) { cv_push(y, v, names[i])  i = i + 1 }
+}
+fn ce_collect(h: [i64], y: [i64], w: Cw, e: i64) {
+    ce_empty(w.mm)
+    ce_empty(w.pm)
+    let root = cs_root(y)
+    let tree = sel_treeof(h, e)
+    let mut depth = 0
+    y[root + R_HOST] = 0
+    // lists, not w: a function handed the whole record pays for a new one on every call
+    if tree == 0 { ce_index(h, y, w.cx, w.bloom, w.mm, w.pm, e, y[root + R_INDEX], 0) }
+    else {
+        let mut t = tree
+        while t != 0 and depth < 60 { depth = depth + 1  t = sel_treeof(h, h[t + 17] >> 3) }
+        ce_index(h, y, w.cx, w.bloom, w.mm, w.pm, e, y[root + R_UAIX], depth)
+        y[root + R_HOST] = h[tree + 17] >> 3
+        ce_index(h, y, w.cx, w.bloom, w.mm, w.pm, e, ce_treeix(y, tree), depth)
+    }
+    y[root + R_EDEPTH] = depth
+    if h[CT_SHADOWS] != 0 { ce_crossing(h, y, w.cx, w.bloom, w.mm, w.pm, e, tree, depth) }
+    y[root + R_HOST] = 0
     ce_sort(w.mm)
 }
 // records of 4 words, by the first two
@@ -641,7 +801,7 @@ fn ce_apply(h: [i64], y: [i64], w: Cw, id: i64, ps: i64, wm: i64, dir: i64) {
         if (flags & DF_WIDE) != 0 {
             let code = (flags >> 8) & 255
             if code == WK_REVERT or code == WK_LAYER {
-                let limit = if code == WK_LAYER { level } elif level >= 3000 { 0 } elif level >= 2000 { 1 } elif level >= 1000 { 2 } elif level >= 2 { 2 } else { level }
+                let limit = if code == WK_LAYER { level } elif level >= 3000000 { 0 } elif level >= 2000000 { 1 } elif level >= 2 { 2 } else { level }
                 let f = ce_below(y, w.mm, id, limit, wm, dir)
                 if f != 0 { en = f / 4096  level = f % 4096  continue }
             }
@@ -1050,7 +1210,7 @@ fn cs_parse_inline(h: [i64], y: [i64], v: i64) -> i64 {
     }
     return cr_declblock(y, dl)
 }
-fn ce_addblock(y: [i64], m: [i64], level: i64, order: i64, block: i64, ix: i64, pe: i64) {
+fn ce_addblock(y: [i64], m: [i64], level: i64, strong: i64, order: i64, block: i64, pe: i64) {
     if block == 0 { return }
     push(m, level * 16777216)
     push(m, order)
@@ -1059,7 +1219,7 @@ fn ce_addblock(y: [i64], m: [i64], level: i64, order: i64, block: i64, ix: i64, 
     let mut i = 0
     while i < y[block] {
         if (y[block + 2 + i * 4] & DF_IMPORTANT) != 0 {
-            push(m, ce_important(y, level, ix) * 16777216)
+            push(m, strong * 16777216)
             push(m, order)
             push(m, 0 - block)
             push(m, pe)
@@ -1079,13 +1239,13 @@ fn ce_element(h: [i64], y: [i64], w: Cw, e: i64, ps: i64, store: bool) -> i64 {
     ce_collect(h, y, w, e)
     let inline = ce_inline(h, y, w, e)
     let hints = cs_hints(h, y, e)
-    let layers = y[ix + IX_LAYERS]
+    let depth = y[root + R_EDEPTH]
     // a keyframe's declarations, when the style of a frame is wanted
     let frame = w.ids[2]
     if hints != 0 or inline != 0 or frame != 0 {
-        ce_addblock(y, w.mm, 2, 0, hints, ix, 0)
-        ce_addblock(y, w.mm, 11 + layers, 2000000000, inline, ix, 0)
-        ce_addblock(y, w.mm, 12 + layers, 2000000001, frame, ix, 0)
+        ce_addblock(y, w.mm, 2, 2, 0, hints, 0)
+        ce_addblock(y, w.mm, (64 - depth) * 4096 + 4000, 1000000 + depth * 4096 + 4000, 2000000000, inline, 0)
+        ce_addblock(y, w.mm, 900000, 900000, 2000000001, frame, 0)
         ce_sort(w.mm)
     }
     // the same declarations under the same parent give the same style
@@ -1137,9 +1297,39 @@ fn ce_pseudos(h: [i64], y: [i64], w: Cw, e: i64, s: i64, quirks: bool) {
 
 // what of the sheets' watched compounds the element matches
 fn ce_sig(h: [i64], y: [i64], e: i64, group: i64) -> i64 {
-    let ix = y[cs_root(y) + R_INDEX]
-    let base = ix + IX_WATCH + group * 4
+    let root = cs_root(y)
+    let ix = y[root + R_INDEX]
+    if h[CT_SHADOWS] == 0 { return ce_sigix(h, y, e, ix, group, 0) }
+    let tree = sel_treeof(h, e)
     let mut sig = 0
+    y[root + R_HOST] = 0
+    if tree == 0 { sig = ce_sigix(h, y, e, ix, group, 0) }
+    else {
+        sig = ce_sigix(h, y, e, y[root + R_UAIX], group, 0)
+        y[root + R_HOST] = h[tree + 17] >> 3
+        sig = ce_sigix(h, y, e, ce_treeix(y, tree), group, sig)
+    }
+    let shadow = sel_shadowof(h, e)
+    if shadow != 0 {
+        y[root + R_HOST] = e
+        sig = ce_sigix(h, y, e, ce_treeix(y, shadow), group, sig)
+    }
+    y[root + R_HOST] = 0
+    if group == 0 {
+        let v = y[root + R_CTXW]
+        let mut i = 0
+        while i < cv_len(y, v) {
+            let list = cv_at(y, v, i)
+            if sm_list(h, y, e, list, 0) >= 0 { sig = wrapping_add(sig, cm_mix(1469598103, list)) }
+            i = i + 1
+        }
+    }
+    return sig
+}
+fn ce_sigix(h: [i64], y: [i64], e: i64, ix: i64, group: i64, from: i64) -> i64 {
+    if ix == 0 { return from }
+    let base = ix + IX_WATCH + group * 4
+    let mut sig = from
     if h[e + DN_ID] != 0 { sig = ce_sigchain(h, y, e, ch_get(y, y[base], h[e + DN_ID]), sig) }
     let l = h[e + DN_CLASS] >> 3
     if l != 0 {
