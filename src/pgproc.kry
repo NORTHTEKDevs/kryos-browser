@@ -1,0 +1,810 @@
+// The program inside a locked page process: takes what the browser sends, runs the page, paints it
+// into shared memory. One process, one page. Prefix pg_. Messages: PM_ to the page, HM_ from it.
+use raw
+use prc
+use js
+use jsk
+use jval
+use jworld
+use jrun
+use jbase
+use dom
+use url
+use bload
+use bpage
+use bweb
+use bwin
+use bhtml
+use bframe
+use bclone
+use bfetch
+use bform
+use bview
+use bobs
+use bmouse
+use bedit
+use bcmd
+use bkey
+use bwatch
+use bfont
+use bwait
+use font
+use paint
+use ptrun
+use la
+use laquery
+use lagen
+use style
+use jzone
+use jdateobj
+use jgc
+use bevent
+use btab
+use field
+use jdate
+use jprop
+
+// To the page. Words, then the texts (each: length, UTF-16 units), then the bytes.
+let PM_START = 1       // see pg_start
+let PM_LOADED = 2      // number, status; type, charset, address; the bytes: answer to QM_LOAD
+let PM_HEAD = 3        // number, status, bits (bl_head); status in words, address, header lines
+let PM_DATA = 4        // number, state (bl_data); the bytes
+let PM_SIZE = 5        // width, height in device px, scale * 1000, handle of the picture memory
+let PM_MOUSE = 6       // kind, x, y (1/64 px), button, buttons, mods, count
+let PM_WHEEL = 7       // x, y, dx, dy, mods, smooth
+let PM_KEY = 8         // kind, key code, scan code, mods, number of the key press; text
+let PM_TEXT = 9        // text
+let PM_COMPOSE = 10    // caret, phase; text
+let PM_TABIN = 11      // way
+let PM_FLAGS = 12      // WN_FLAGS
+let PM_PASTE = 13      // plain, how many; kind and data of each
+let PM_PICKED = 14     // line, final; value
+let PM_SHOWN = 15      // number of the picture that is on the screen now
+let PM_COMMAND = 16    // copy cut paste undo ... as text
+let PM_COOKIES = 17    // the cookies scripts may see
+let PM_STORED = 18     // another page of this origin changed localStorage: what; name, value
+let PM_ANSWER = 19     // of a dialog: 1 yes 0 no; text
+let PM_FONT = 20       // number, handle, size: a font file of Windows
+let PM_FIND = 21       // way (0 as typed, 1 next, -1 before), bits (1 letter case counts, 2 whole words); text, empty: the end of it
+let PM_SCROLL = 22     // way in px (1/64): x, y; how 0 by, 1 to
+let PM_MOVED = 23      // the history went to another entry of this page: place, count, words of its state ...; address
+let PM_POSTED = 24     // from page, words ...; origin
+let PM_CAST = 25       // length of the name, name, words
+let PM_FRAGMENT = 26   // go to this place of the page: text address
+
+// From the page
+let HM_QUEUE = 1       // what stands in w[WQ]: QM_ kind, count, words ...
+let HM_READY = 2       // 1 it is locked, 0 not
+let HM_PICTURE = 3     // number, x, y, w, h that changed (device px), page width, height (1/64 px), scrolled x, y, canvas colour, ms it took
+let HM_FONT = 4        // number; text: the file in the folder of fonts
+let HM_FOUND = 5       // how many places, which one
+let HM_KEYBACK = 6     // number of the key press nobody wanted
+let HM_PASTE = 7       // the page wants what is on the clipboard: 1 as plain text
+let HM_CARET = 8       // where the caret is, for the input of other languages: x, y, height (1/64 px of the window)
+let HM_ENDED = 9       // text: why it stops
+
+let PW: [Wire] = []
+let PS: [i64] = []
+let PX: [i64] = []         // the picture as numbers 0xRRGGBB
+let PLATER: [i64] = []     // messages that came while something else was waited for
+let PFONTS: map<i64, i64> = {}   // fonts asked for: 1, came: 2
+let PMARKS: [i64] = []     // find: node, from, to of each place
+let PS_MAP = 0             // where the picture memory is, 0 none
+let PS_W = 1
+let PS_H = 2
+let PS_SEQ = 3
+let PS_BUSY = 4            // the browser has not shown the last picture yet
+let PS_LAST = 5            // when the last frame began, ms
+let PS_SX = 6              // how far the page was scrolled in the last picture, device px
+let PS_SY = 7
+let PS_FULL = 8            // 1: paint all of it
+let PS_LIVE = 9            // 1: there is a page
+let PS_CX = 10             // caret as painted: x, y, w, h (device px), h 0: none
+let PS_CY = 11
+let PS_CW = 12
+let PS_CH = 13
+let PS_ON = 14             // the caret shows (blinking)
+let PS_BLINK = 15          // when that changes, ms
+let PS_SELA = 16           // what was picked in the last picture: node, place, node, place
+let PS_SELB = 17
+let PS_SELC = 18
+let PS_SELD = 19
+let PS_WANTX = 20          // where to scroll when there is enough page (going back), -1: nowhere
+let PS_WANTY = 21
+let PS_FOUND = 22          // which place of PMARKS is the one
+let PS_SCALE = 23          // of the last picture
+let PS_TIME = 24           // ms the last picture took
+let PS_VERSION = 25        // PG_LAID of the last picture
+let PS_PAGE = 26           // 1: the network part of the page is complete
+let PS_CARETX = 27         // what the browser was told about the caret
+let PS_CARETY = 28
+let PS_SIZE = 32
+
+@capabilities(all)
+fn pg_main(a: [str]) {
+    // --page <memory> <our event> <event of the browser> <folder of the program> [open]
+    let map = parse_int(a[2])
+    push(PW, wr_new(pr_view(map), parse_int(a[4]), parse_int(a[3]), true)[0])
+    while len(PS) < PS_SIZE { push(PS, 0) }
+    PS[PS_WANTX] = -1
+    PS[PS_WANTY] = -1
+    let dict = raw_load(a[5] + "/res/brotli.bin")
+    for x in dict { push(VDICT, x) }
+    let zone = jz_local()
+    fo_system()
+    bv_likely("times new roman")
+    let h = j_new_heap(100000000)
+    let w = world_new()
+    push(w[WN], 1000000000)
+    let open_ = len(a) > 6 and a[6] == "open"
+    let ok = if open_ { true } else { pr_lock() }
+    wr_say(PW, HM_READY, [if ok { 1 } else { 0 }])
+    if not ok { wr_flush(PW)  exit(3) }
+    while PS[PS_LIVE] == 0 {
+        let m = pg_next()
+        if m == 0 { wr_wait(PW, -1)  continue }
+        if ms_kind(m) == PM_START { pg_start(h, w, m, zone) } else { pg_do(h, w, m) }
+        ms_free(m)
+    }
+    try { pg_loop(h, w) } catch e {
+        let u: [i64] = []
+        ms_puttext(u, "{e}")
+        wr_say(PW, HM_ENDED, u)
+        wr_flush(PW)
+        exit(4)
+    }
+}
+fn pg_next() -> i64 {
+    if len(PLATER) > 0 {
+        let m = PLATER[0]
+        let mut i = 1
+        while i < len(PLATER) { PLATER[i - 1] = PLATER[i]  i = i + 1 }
+        pop(PLATER)
+        return m
+    }
+    return wr_next(PW)
+}
+// Everything the page wants to tell goes to the browser in one message.
+@capabilities(all)
+fn pg_say(w: World) {
+    if len(w[WQ]) == 0 { return }
+    wr_send(PW, ms_new(HM_QUEUE, w[WQ], 0, 0))
+    w[WQ] = []
+}
+
+// --- the start ---------------------------------------------------------------
+
+// words: 0 width 1 height (CSS px) 2 scale 3 flags 4 entries of the history 5 which 6 7 size of the screen
+// 8 cores 9 10 size of the picture 11 its memory 12 13 where to scroll (-1) 14 words of the state of the history entry, they;
+// texts: address, type, charset, referrer, cookies; then how many pairs localStorage has, they, the same for sessionStorage
+@capabilities(all)
+fn pg_start(h: [i64], w: World, m: i64, zone: JZone) {
+    let n = w[WN]
+    while len(w[WN]) < WN_SIZE { push(w[WN], 0) }
+    w[WN][WN_WIDTH] = ms_at(m, 0)
+    w[WN][WN_HEIGHT] = ms_at(m, 1)
+    w[WN][WN_SCALE] = ms_at(m, 2)
+    let st = ms_at(m, 14)
+    let at = [15 + st]
+    let address = ms_text(m, at)
+    let type_ = ms_text(m, at)
+    let charset = ms_text(m, at)
+    let referrer = ms_text(m, at)
+    let cookies = ms_text(m, at)
+    bl_world(h, w, address)
+    dt_setzone(w, zone)
+    w[WN][WN_FLAGS] = ms_at(m, 3)
+    w[WN][WN_HISTLEN] = ms_at(m, 4)
+    w[WN][WN_HISTAT] = ms_at(m, 5)
+    w[WN][WN_SCREENW] = ms_at(m, 6)
+    w[WN][WN_SCREENH] = ms_at(m, 7)
+    w[WN][WN_CORES] = ms_at(m, 8)
+    w[WN][WN_LINE] = 1
+    if referrer != "" { bl_put(h, PG_REFERRER, js_text(h, referrer)) }
+    if cookies != "" { bl_put(h, PG_COOKIE, js_text(h, cookies)) }
+    let mut k = 1
+    while k <= 2 {
+        let mut c = ms_at(m, at[0])
+        at[0] = at[0] + 1
+        while c > 0 and at[0] < ms_count(m) { let name = ms_text(m, at)  let v = ms_text(m, at)  bw_storefill(h, w, k, name, v)  c = c - 1 }
+        k = k + 1
+    }
+    if st > 0 {
+        let u: [i64] = []
+        let mut i = 0
+        while i < st { push(u, ms_at(m, 15 + i))  i = i + 1 }
+        bl_put(h, PG_STATE, bk_read(h, w, u))
+    }
+    pg_memory(ms_at(m, 9), ms_at(m, 10), ms_at(m, 11))
+    PS[PS_WANTX] = ms_at(m, 12)
+    PS[PS_WANTY] = ms_at(m, 13)
+    let bytes = ms_bytes(m)
+    fo_scan(bytes)
+    pg_fonts(true)
+    bl_page(h, w, type_, charset, bytes)
+    PS[PS_LIVE] = 1
+    PS[PS_FULL] = 1
+}
+// The shared memory of the picture: w * h * 4 bytes, rows from the top.
+@capabilities(all)
+fn pg_memory(wide: i64, high: i64, map: i64) {
+    if PS[PS_MAP] != 0 { call1x("UnmapViewOfFile", PS[PS_MAP]) }
+    PS[PS_MAP] = if map == 0 or wide <= 0 or high <= 0 or wide * high > 16777216 { 0 } else { pr_view(map) }
+    if map != 0 { wn_close(map) }
+    PS[PS_W] = wide
+    PS[PS_H] = high
+    PS[PS_BUSY] = 0
+    PS[PS_FULL] = 1
+    PS[PS_CH] = 0
+    if PS[PS_MAP] != 0 { while len(PX) < wide * high { push(PX, 0) } }
+}
+@capabilities(all)
+fn call1x(name: str, a: i64) -> i64 { return raw_calln(wn_k(name), [a]) }
+
+// Asks the browser for the fonts somebody needs. all: waits until they are here.
+@capabilities(all)
+fn pg_fonts(all: bool) {
+    let mut no = fo_next()
+    let mut asked = 0
+    while no >= 0 {
+        if not contains(PFONTS, no) {
+            PFONTS[no] = 1
+            let u: [i64] = [no]
+            ms_puttext(u, split(fo_file(no), "|")[0])
+            wr_say(PW, HM_FONT, u)
+            asked = asked + 1
+        }
+        no = fo_next()
+    }
+    let end = raw_ms() + 3000
+    while all and asked > 0 and raw_ms() < end {
+        let m = wr_next(PW)
+        if m == 0 { wr_wait(PW, 100)  continue }
+        if ms_kind(m) == PM_FONT { pg_fontcame(m)  ms_free(m)  asked = asked - 1 } else { push(PLATER, m) }
+    }
+}
+@capabilities(all)
+fn pg_fontcame(m: i64) {
+    let no = ms_at(m, 0)
+    let size = ms_at(m, 2)
+    let mut bytes: [i64] = []
+    if ms_at(m, 1) != 0 and size > 0 {
+        let p = raw_calln(wn_k("MapViewOfFile"), [ms_at(m, 1), 4, 0, 0, 0])
+        if p != 0 { bytes = wn_bytes(p, size)  call1x("UnmapViewOfFile", p) }
+        wn_close(ms_at(m, 1))
+    }
+    PFONTS[no] = 2
+    fo_came(no, font_face(bytes, parse_int(split(fo_file(no), "|")[1])))
+    PS[PS_FULL] = 1
+}
+
+// --- what comes in -----------------------------------------------------------
+
+@capabilities(all)
+fn pg_do(h: [i64], w: World, m: i64) {
+    let k = ms_kind(m)
+    if k == PM_FONT { pg_fontcame(m)  return }
+    if k == PM_SIZE and PS[PS_LIVE] == 0 { return }
+    if PS[PS_LIVE] == 0 { return }
+    match k {
+        2 => {
+            let at = [2]
+            let type_ = ms_text(m, at)
+            let charset = ms_text(m, at)
+            let url = ms_text(m, at)
+            let b = ms_bytes(m)
+            if starts_with(type_, "text/") { fo_scan(b)  pg_fonts(true) }
+            bl_answer(h, w, ms_at(m, 0), ms_at(m, 1), type_, charset, url, b)
+        }
+        3 => {
+            let at = [3]
+            let text = ms_text(m, at)
+            let url = ms_text(m, at)
+            let lines = ms_text(m, at)
+            bl_head(h, w, ms_at(m, 0), ms_at(m, 1), text, url, ms_at(m, 2), if lines == "" { [] } else { split(lines, "\n") })
+        }
+        4 => { bl_data(h, w, ms_at(m, 0), ms_bytes(m), ms_at(m, 1)) }
+        5 => {
+            pg_memory(ms_at(m, 0), ms_at(m, 1), ms_at(m, 3))
+            let s = ms_at(m, 2)
+            w[WN][WN_SCALE] = s
+            w[WN][WN_WIDTH] = max(1, ms_at(m, 0) * 1000 / s)
+            w[WN][WN_HEIGHT] = max(1, ms_at(m, 1) * 1000 / s)
+            bl_put(h, PG_SHOWN, 8)
+        }
+        6 => { mo_mouse(h, w, ms_at(m, 0), ms_at(m, 1), ms_at(m, 2), ms_at(m, 3), ms_at(m, 4), ms_at(m, 5), ms_at(m, 6))  if ms_at(m, 0) == 1 { pg_blink() } }
+        7 => { PS[PS_WANTY] = -1  mo_wheel(h, w, ms_at(m, 0), ms_at(m, 1), ms_at(m, 2), ms_at(m, 3), ms_at(m, 4), ms_at(m, 5) == 1) }
+        8 => {
+            pg_blink()
+            let r = ky_key(h, w, ms_at(m, 0), ms_at(m, 1), ms_at(m, 2), ms_at(m, 3), ms_text(m, [5]))
+            if r == 0 { wr_say(PW, HM_KEYBACK, [ms_at(m, 4)]) } elif r >= 2 { wr_say(PW, HM_PASTE, [if r == 3 { 1 } else { 0 }]) }
+        }
+        9 => { pg_blink()  ky_text(h, w, ms_text(m, [0])) }
+        10 => { pg_blink()  ky_compose(h, w, ms_text(m, [2]), ms_at(m, 0), ms_at(m, 1)) }
+        11 => { let r = ky_tabin(h, w, ms_at(m, 0)) }
+        12 => {
+            let f = ms_at(m, 0)
+            let old = w[WN][WN_FLAGS]
+            // hidden, dark and calm are only numbers; the focus is more
+            w[WN][WN_FLAGS] = f & ~2 | old & 2
+            if ((old ^ f) & 2) != 0 { ky_active(h, w, (f & 2) == 0) }
+            if ((old ^ f) & 1) != 0 { be_fire(h, w, h[H_DOC] >> 3, js_atomof(h, "visibilitychange"), true, false) }
+            PS[PS_FULL] = 1
+            pg_blink()
+        }
+        13 => {
+            let kinds: [str] = []
+            let data: [str] = []
+            let at = [2]
+            let mut i = 0
+            while i < ms_at(m, 1) { push(kinds, ms_text(m, at))  push(data, ms_text(m, at))  i = i + 1 }
+            let none_: [i64] = []
+            ed_paste(h, w, kinds, data, none_, ms_at(m, 0) == 1)
+        }
+        14 => { mo_picked(h, w, ms_at(m, 0), ms_text(m, [2]), ms_at(m, 1) == 1) }
+        15 => { if ms_at(m, 0) == PS[PS_SEQ] { PS[PS_BUSY] = 0 } }
+        16 => { pg_command(h, w, ms_text(m, [0])) }
+        17 => { bl_put(h, PG_COOKIE, js_text(h, ms_text(m, [0]))) }
+        18 => { let at = [1]  let name = ms_text(m, at)  pg_stored(h, w, ms_at(m, 0), name, ms_text(m, at)) }
+        21 => { pg_find(h, w, ms_text(m, [2]), ms_at(m, 0), ms_at(m, 1)) }
+        22 => {
+            let to = ms_at(m, 2) == 1
+            let ok = bv_put(h, w, 0, (if to { 0 } else { w[WN][WN_SCROLLX] }) + ms_at(m, 0), (if to { 0 } else { w[WN][WN_SCROLLY] }) + ms_at(m, 1))
+        }
+        23 => {
+            let u: [i64] = []
+            let mut i = 0
+            while i < ms_at(m, 2) { push(u, ms_at(m, 3 + i))  i = i + 1 }
+            bw_moved(h, w, ms_text(m, [3 + ms_at(m, 2)]), u, ms_at(m, 0), ms_at(m, 1))
+        }
+        24 => {
+            let u: [i64] = []
+            let mut i = 0
+            while i < ms_at(m, 1) { push(u, ms_at(m, 2 + i))  i = i + 1 }
+            bw_posted(h, w, u, ms_text(m, [2 + ms_at(m, 1)]), ms_at(m, 0))
+        }
+        26 => { bw_fragment(h, w, js_text(h, ms_text(m, [0])), 0) }
+        _ => {}
+    }
+}
+fn pg_blink() { PS[PS_ON] = 1  PS[PS_BLINK] = raw_ms() + 530 }
+// Commands of the browser's menus.
+@capabilities(all)
+fn pg_command(h: [i64], w: World, s: str) {
+    pg_blink()
+    w[WN][WN_LASTACT] = raw_ms()
+    if s == "copy" { let r = ed_copy(h, w, false)  return }
+    if s == "cut" { let r = ed_copy(h, w, true)  return }
+    if s == "paste" or s == "pasteplain" { wr_say(PW, HM_PASTE, [if s == "paste" { 0 } else { 1 }])  return }
+    if s == "undo" or s == "redo" { let r = ed_undo(h, w, s == "redo")  return }
+    if s == "selectall" { ek_all(h, w)  return }
+    if s == "delete" { let r = ek_run(h, w, ek_id("delete"), "", true)  return }
+}
+// Another page of this origin wrote to localStorage: 1 set, 2 gone, 3 all gone.
+@capabilities(all)
+fn pg_stored(h: [i64], w: World, what: i64, name: str, v: str) {
+    let o = bw_store(h, 1)
+    let sp = h[H_SP]
+    let n = js_text(h, name)
+    j_hold(h, n)
+    let t = js_text(h, v)
+    j_hold(h, t)
+    let old = if what == 3 { 0 } else { bw_storeget(h, o, jk_str(h, n)) }
+    j_hold(h, old)
+    let before = len(w[WQ])
+    if what == 1 { bw_storeput(h, w, o, n, t, true) }
+    elif what == 2 { bw_storedel(h, w, o, n) }
+    else {
+        let k = js_atomof(h, "clear")
+        let f = jp_get(h, w, o * 8 + 1, k, o * 8 + 1)
+        let r = jc_call0(h, w, f, o * 8 + 1)
+    }
+    // what the page itself would tell about it, the browser knows already
+    while len(w[WQ]) > before { pop(w[WQ]) }
+    if be_wanted(h, h[K_storage]) {
+        let e = be_new(h, w, IF_StorageEvent, h[K_storage], false, false)
+        h[e + EF_StorageEvent_key] = if what == 3 { NULL } else { n }
+        h[e + EF_StorageEvent_oldValue] = if old == 0 { NULL } else { old }
+        h[e + EF_StorageEvent_newValue] = if what == 1 { t } else { NULL }
+        h[e + EF_StorageEvent_url] = h[(h[H_DOC] >> 3) + DN_URL]
+        h[e + EF_StorageEvent_storageArea] = o * 8 + 1
+        be_send(h, w, e, h[H_GLOBAL] >> 3)
+        be_rest(h, w)
+    }
+    h[H_SP] = sp
+}
+
+// --- the loop ----------------------------------------------------------------
+
+@capabilities(all)
+fn pg_loop(h: [i64], w: World) {
+    let mut active = true
+    while not PW[0].bad {
+        let mut m = pg_next()
+        while m != 0 {
+            pg_do(h, w, m)
+            ms_free(m)
+            active = true
+            m = pg_next()
+        }
+        let hidden = (w[WN][WN_FLAGS] & 1) != 0
+        let mut wait = bl_turn(h, w, 10)
+        if wait == 0 { active = true }
+        if len(VWANT) > 0 { pg_fonts(false) }
+        pg_say(w)
+        let now = raw_ms()
+        if PS[PS_ON] != 0 or PS[PS_CH] != 0 { if now >= PS[PS_BLINK] { PS[PS_ON] = 1 - PS[PS_ON]  PS[PS_BLINK] = now + 530  active = true } }
+        let restless = not hidden and pg_restless(h, w)
+        if (active or restless or PS[PS_FULL] == 1) and not hidden {
+            let gone = now - PS[PS_LAST]
+            // a picture nobody took within a second is lost
+            if PS[PS_BUSY] == 1 and gone < 1000 { wait = pg_least(wait, 1000 - gone) }
+            elif gone < 15 { wait = pg_least(wait, 15 - gone) }
+            else {
+                PS[PS_LAST] = now
+                active = false
+                pg_frame(h, w)
+                pg_say(w)
+                if len(VWANT) > 0 { pg_fonts(false) }
+                wait = if pg_restless(h, w) { pg_least(wait, 15) } else { wait }
+            }
+        } elif hidden and active { active = false  bv_flush(h, w)  pg_say(w) }
+        if PS[PS_CH] != 0 { wait = pg_least(wait, PS[PS_BLINK] - now) }
+        if wait != 0 and len(PLATER) == 0 { wr_wait(PW, wait)  if wait > 0 { active = true } }
+    }
+}
+fn pg_least(a: i64, b: i64) -> i64 { return if a < 0 { max(0, b) } else { max(0, min(a, b)) } }
+// Does something move by itself?
+fn pg_restless(h: [i64], w: World) -> bool { return bl_waiting(h, w) - bl_count(h, PG_LOADS) > 0 }
+
+@capabilities(all)
+fn pg_frame(h: [i64], w: World) {
+    let must = bv_frame(h, w)
+    if PS[PS_WANTY] >= 0 {
+        let ok = bv_put(h, w, 0, PS[PS_WANTX], PS[PS_WANTY])
+        if w[WN][WN_SCROLLY] == PS[PS_WANTY] { PS[PS_WANTX] = -1  PS[PS_WANTY] = -1 }
+    }
+    if PS[PS_MAP] != 0 and len(w[bv_b(h)]) > 0 { pg_paint(h, w, must) }
+}
+
+// --- painting ----------------------------------------------------------------
+
+@capabilities(all)
+fn pg_paint(h: [i64], w: World, must: bool) {
+    let from = raw_ms()
+    let i = bv_no(h, w)
+    bv_pt(i)
+    let y = h[373] >> 3
+    let b = bv_b(h)
+    let pw = PS[PS_W]
+    let ph = PS[PS_H]
+    let k = w[WN][WN_SCALE] as f64 / 1000.0
+    let mut full = PS[PS_FULL] == 1 or PS[PS_SCALE] != w[WN][WN_SCALE]
+    let s = pg_picked(h, w)
+    if s[0] != PS[PS_SELA] or s[1] != PS[PS_SELB] or s[2] != PS[PS_SELC] or s[3] != PS[PS_SELD] {
+        PS[PS_SELA] = s[0]
+        PS[PS_SELB] = s[1]
+        PS[PS_SELC] = s[2]
+        PS[PS_SELD] = s[3]
+        pt_selection(VP[i], s[0], s[1], s[2], s[3])
+        full = true
+    }
+    let canvas = VP[i][0].v[0]
+    if must or full { pt_build(h, w, w[y], w[b], VX[i], VP[i], h[H_DOC] >> 3) }
+    if VP[i][0].v[0] != canvas { full = true }
+    let sx = pg_floor(w[WN][WN_SCROLLX] as f64 * k / 64.0 + 0.5)
+    let sy = pg_floor(w[WN][WN_SCROLLY] as f64 * k / 64.0 + 0.5)
+    let dx = sx - PS[PS_SX]
+    let dy = sy - PS[PS_SY]
+    let rects: [i64] = []
+    if must and not full {
+        let d: [i64] = []
+        pt_dirty(VP[i], d)
+        if len(d) == 4 { pg_add(rects, pg_floor(d[0] as f64 * k / 64.0) - sx - 1, pg_floor(d[1] as f64 * k / 64.0) - sy - 1, pg_floor((d[0] + d[2]) as f64 * k / 64.0) - sx + 2, pg_floor((d[1] + d[3]) as f64 * k / 64.0) - sy + 2) }
+        elif dx == 0 and dy == 0 { full = true }    // a picture arrived, a canvas was drawn on
+    }
+    if dx != 0 or dy != 0 {
+        if dx != 0 or dy >= ph or 0 - dy >= ph { full = true }
+        elif not full {
+            pg_shift(dy)
+            // what was dirty before is where it was, only the strip and what stays put are new
+            if dy > 0 { pg_add(rects, 0, ph - dy, pw, ph) } else { pg_add(rects, 0, 0, pw, 0 - dy) }
+            pg_add(rects, pw - pg_floor(16.0 * k) - 1, 0, pw, ph)
+            let f: [i64] = []
+            pt_fixed(VP[i], f)
+            let mut q = 0
+            while q + 3 < len(f) {
+                let x0 = pg_floor(f[q] as f64 * k / 64.0) - 1
+                let y0 = pg_floor(f[q + 1] as f64 * k / 64.0) - 1
+                let x1 = pg_floor((f[q] + f[q + 2]) as f64 * k / 64.0) + 2
+                let y1 = pg_floor((f[q + 1] + f[q + 3]) as f64 * k / 64.0) + 2
+                pg_add(rects, x0, min(y0, y0 - dy), x1, max(y1, y1 - dy))
+                q = q + 4
+            }
+            if PS[PS_CH] != 0 { PS[PS_CY] = PS[PS_CY] - dy }
+        }
+    }
+    // the caret: gone from where it was, drawn where it is
+    let c = pg_caret(h, w, k, sx, sy)
+    let same = c[0] == PS[PS_CX] and c[1] == PS[PS_CY] and c[2] == PS[PS_CW] and c[3] == PS[PS_CH]
+    if not same and PS[PS_CH] != 0 { pg_add(rects, PS[PS_CX], PS[PS_CY], PS[PS_CX] + PS[PS_CW], PS[PS_CY] + PS[PS_CH]) }
+    if full { while len(rects) > 0 { pop(rects) }  push(rects, 0)  push(rects, 0)  push(rects, pw)  push(rects, ph) }
+    if len(rects) == 0 and same { return }
+    let mut x0 = pw
+    let mut y0 = ph
+    let mut x1 = 0
+    let mut y1 = 0
+    let mut q = 0
+    while q < len(rects) {
+        let ax = rects[q]
+        let ay = rects[q + 1]
+        let bx = rects[q + 2]
+        let by = rects[q + 3]
+        q = q + 4
+        pt_draw(h, w, w[y], w[b], VX[i], VF[0], VP[i], PX, pw, ph, k, w[WN][WN_SCROLLX], w[WN][WN_SCROLLY], ax, ay, bx - ax, by - ay)
+        pg_copy(ax, ay, bx, by)
+        x0 = min(x0, ax)
+        y0 = min(y0, ay)
+        x1 = max(x1, bx)
+        y1 = max(y1, by)
+    }
+    PS[PS_CX] = c[0]
+    PS[PS_CY] = c[1]
+    PS[PS_CW] = c[2]
+    PS[PS_CH] = c[3]
+    if c[3] != 0 {
+        pg_fill(c[0], c[1], c[2], c[3], c[4])
+        x0 = min(x0, c[0])
+        y0 = min(y0, c[1])
+        x1 = max(x1, c[0] + c[2])
+        y1 = max(y1, c[1] + c[3])
+    }
+    if dy != 0 and not full { x0 = 0  y0 = 0  x1 = pw  y1 = ph }
+    PS[PS_SX] = sx
+    PS[PS_SY] = sy
+    PS[PS_FULL] = 0
+    PS[PS_SCALE] = w[WN][WN_SCALE]
+    PS[PS_SEQ] = PS[PS_SEQ] + 1
+    PS[PS_BUSY] = 1
+    PS[PS_TIME] = raw_ms() - from
+    let size: [i64] = []
+    la_page(w[b], VX[i], size)
+    wr_say(PW, HM_PICTURE, [PS[PS_SEQ], x0, y0, x1 - x0, y1 - y0, if len(size) == 4 { size[2] } else { 0 }, if len(size) == 4 { size[3] } else { 0 }, w[WN][WN_SCROLLX], w[WN][WN_SCROLLY], VP[i][0].v[0], PS[PS_TIME]])
+    let nx = pt_next(VP[i])
+    if nx >= 0 { bl_put(h, PG_SHOWN, 8) }
+}
+fn pg_floor(x: f64) -> i64 { let n = x as i64  return if n as f64 > x { n - 1 } else { n } }
+// One more rectangle, cut to the window; joined with one it overlaps.
+fn pg_add(r: [i64], x0: i64, y0: i64, x1: i64, y1: i64) {
+    let a = max(0, x0)
+    let b = max(0, y0)
+    let c = min(PS[PS_W], x1)
+    let d = min(PS[PS_H], y1)
+    if c <= a or d <= b { return }
+    let mut i = 0
+    while i < len(r) {
+        if a < r[i + 2] and c > r[i] and b < r[i + 3] and d > r[i + 1] {
+            r[i] = min(r[i], a)
+            r[i + 1] = min(r[i + 1], b)
+            r[i + 2] = max(r[i + 2], c)
+            r[i + 3] = max(r[i + 3], d)
+            return
+        }
+        i = i + 4
+    }
+    push(r, a)
+    push(r, b)
+    push(r, c)
+    push(r, d)
+}
+// Moves what is in the picture memory up by dy rows (down when it is less than 0).
+@capabilities(all)
+fn pg_shift(dy: i64) {
+    let row = PS[PS_W] * 4
+    let p = PS[PS_MAP]
+    if dy > 0 { wn_copy(p, p + dy * row, (PS[PS_H] - dy) * row) } else { wn_copy(p - dy * row, p, (PS[PS_H] + dy) * row) }
+}
+@capabilities(all)
+fn pg_copy(x0: i64, y0: i64, x1: i64, y1: i64) {
+    let wide = PS[PS_W]
+    let p = PS[PS_MAP]
+    let mut y = y0
+    while y < y1 {
+        let mut i = y * wide + x0
+        let end = y * wide + x1
+        let mut o = p + i * 4
+        while i + 1 < end { raw_put8(o, PX[i] & 16777215 | (PX[i + 1] & 16777215) << 32)  i = i + 2  o = o + 8 }
+        if i < end { raw_put4(o, PX[i] & 16777215) }
+        y = y + 1
+    }
+}
+@capabilities(all)
+fn pg_fill(x0: i64, y0: i64, w: i64, hh: i64, c: i64) {
+    let mut y = max(0, y0)
+    while y < min(PS[PS_H], y0 + hh) {
+        let mut x = max(0, x0)
+        while x < min(PS[PS_W], x0 + w) { raw_put4(PS[PS_MAP] + (y * PS[PS_W] + x) * 4, c)  x = x + 1 }
+        y = y + 1
+    }
+}
+// What is picked, as two places in text: node, letter, node, letter. All 0: nothing.
+fn pg_picked(h: [i64], w: World) -> [i64] {
+    let e = bl_pg(h, PG_FOCUS) >> 3
+    if e != 0 { if ed_isfield(h, e) {
+        let a = bf_sel(h, e, FM_FROM)
+        let z = bf_sel(h, e, FM_TO)
+        return if a == z { [0, 0, 0, 0] } else { [e, min(a, z), e, max(a, z)] }
+    } }
+    let s = ed_span(h)
+    if len(s) != 4 { return [0, 0, 0, 0] }
+    if s[0] == s[2] and s[1] == s[3] { return [0, 0, 0, 0] }
+    // a place between nodes becomes the start of the next text, or the end of the one before
+    let top = h[H_DOC] >> 3
+    let a = [s[0], s[1]]
+    if not dm_istext(h, a[0]) {
+        let c = br_child(h, a[0], a[1])
+        let mut n = if c != 0 { c } else { dm_over(h, a[0], top) }
+        while n != 0 and not dm_istext(h, n) { n = dm_walk(h, n, top) }
+        if n == 0 { return [0, 0, 0, 0] }
+        a[0] = n
+        a[1] = 0
+    }
+    let z = [s[2], s[3]]
+    if not dm_istext(h, z[0]) {
+        let c = br_child(h, z[0], z[1])
+        let stop = if c != 0 { c } else { dm_over(h, z[0], top) }
+        let mut n = a[0]
+        let mut last = 0
+        let mut guard = 0
+        while n != 0 and n != stop and guard < 1000000 { if dm_istext(h, n) { last = n }  n = dm_walk(h, n, top)  guard = guard + 1 }
+        if last == 0 { return [0, 0, 0, 0] }
+        z[0] = last
+        z[1] = js_len(h, h[last + DN_DATA])
+    }
+    return [a[0], a[1], z[0], z[1]]
+}
+// The caret in device px of the window: x, y, w, h, colour; h 0: there is none.
+@capabilities(all)
+fn pg_caret(h: [i64], w: World, k: f64, sx: i64, sy: i64) -> [i64] {
+    let none_ = [0, 0, 0, 0, 0]
+    if (w[WN][WN_FLAGS] & 3) != 0 { return none_ }
+    let t = ed_target(h)
+    if t == 0 { return none_ }
+    let r: [i64] = []
+    if ed_isfield(h, t) {
+        if bf_sel(h, t, FM_FROM) != bf_sel(h, t, FM_TO) { return none_ }
+        let q: [i64] = []
+        if not la_caret(h, w[h[373] >> 3], w[bv_b(h)], VX[bv_no(h, w)], t, bf_sel(h, t, FM_TO), q) { return none_ }
+        push(r, q[0])
+        push(r, q[1])
+        push(r, q[3])
+    } else {
+        let s = ed_sel(h)
+        if len(s) != 4 { return none_ }
+        if s[0] != s[2] or s[1] != s[3] { return none_ }
+        if not ed_rect(h, w, s[2], s[3], r) { return none_ }
+    }
+    if len(r) < 3 { return none_ }
+    // the browser puts the window of other languages' input there
+    let cx = r[0] - w[WN][WN_SCROLLX]
+    let cy = r[1] - w[WN][WN_SCROLLY]
+    if cx != PS[PS_CARETX] or cy != PS[PS_CARETY] { PS[PS_CARETX] = cx  PS[PS_CARETY] = cy  wr_say(PW, HM_CARET, [cx, cy, r[2]]) }
+    let x = pg_floor(r[0] as f64 * k / 64.0) - sx
+    let y = pg_floor(r[1] as f64 * k / 64.0) - sy
+    let hh = max(2, pg_floor(r[2] as f64 * k / 64.0 + 0.5))
+    if PS[PS_BLINK] == 0 { pg_blink() }
+    if PS[PS_ON] == 0 or y + hh < 0 or y > PS[PS_H] { return none_ }
+    let st = h[t + DN_STYLE] >> 3
+    let mut c = 0
+    if st != 0 { c = w[h[373] >> 3][st + SP_caret_color]  if (c >> 24 & 255) == 0 { c = w[h[373] >> 3][st + SP_color] } }
+    return [x, y, max(1, pg_floor(k)), hh, c & 16777215]
+}
+
+// --- finding text in the page ------------------------------------------------
+
+@capabilities(all)
+fn pg_find(h: [i64], w: World, text: str, way: i64, bits: i64) {
+    let i = bv_no(h, w)
+    bv_pt(i)
+    PS[PS_FULL] = 1
+    if way == 0 or text == "" {
+        while len(PMARKS) > 0 { pop(PMARKS) }
+        PS[PS_FOUND] = 0
+        if text != "" { bv_flush(h, w)  pg_search(h, w, text, bits) }
+        pt_marks(VP[i], PMARKS)
+        // the first one at or below what is seen now
+        if len(PMARKS) > 0 {
+            let mut k = 0
+            let r: [i64] = []
+            while k * 3 < len(PMARKS) {
+                let r: [i64] = []
+                if ed_rect(h, w, PMARKS[k * 3], PMARKS[k * 3 + 1], r) { if r[1] >= w[WN][WN_SCROLLY] { break } }
+                k = k + 1
+            }
+            PS[PS_FOUND] = if k * 3 < len(PMARKS) { k } else { 0 }
+        }
+    } else {
+        let n = len(PMARKS) / 3
+        if n > 0 { PS[PS_FOUND] = (PS[PS_FOUND] + way + n) % n }
+    }
+    let n = len(PMARKS) / 3
+    if n > 0 {
+        let k = PS[PS_FOUND] * 3
+        ed_pick(h, w, PMARKS[k], PMARKS[k + 1], PMARKS[k], PMARKS[k + 2])
+        let e = dm_parent(h, PMARKS[k])
+        let r: [i64] = []
+        if e != 0 { bv_reveal(h, w, e, V_nearest, V_nearest, 0) }
+        if ed_rect(h, w, PMARKS[k], PMARKS[k + 1], r) {
+            let top = w[WN][WN_SCROLLY]
+            if r[1] < top + 1280 or r[1] + r[2] > top + w[WN][WN_HEIGHT] * 64 - 1280 { let ok = bv_put(h, w, 0, w[WN][WN_SCROLLX], r[1] - w[WN][WN_HEIGHT] * 21) }
+        }
+    }
+    wr_say(PW, HM_FOUND, [n, if n == 0 { 0 } else { PS[PS_FOUND] + 1 }])
+}
+// Fills PMARKS. Text is looked for block by block, blanks count as one, across elements.
+fn pg_search(h: [i64], w: World, text: str, bits: i64) {
+    let want: [i64] = []
+    for c in wn_units(if (bits & 1) != 0 { text } else { to_lower(text) }) { push(want, c) }
+    if len(want) == 0 { return }
+    let top = h[(h[H_DOC] >> 3) + DN_ROOT] >> 3
+    if top == 0 { return }
+    let u: [i64] = []       // letters of the block so far
+    let at: [i64] = []      // of each: node, place
+    let mut block = 0
+    let mut n = dm_walk(h, top, top)
+    while n != 0 {
+        if len(PMARKS) > 30000 { break }
+        if dm_istext(h, n) {
+            let p = dm_parent(h, n)
+            if h[n + DN_BOX] != 0 and p != 0 {
+                let b = ed_blockin(h, w, n, 0)
+                if b != block { pg_match(u, at, want)  block = b  while len(u) > 0 { pop(u) }  while len(at) > 0 { pop(at) } }
+                let s = h[n + DN_DATA]
+                let f = js_flat(h, s)
+                let size = js_len(h, s)
+                let mut i = 0
+                while i < size {
+                    let mut c = js_get(h, f, i)
+                    if dm_blank(c) or c == 160 { c = 32 } elif (bits & 1) == 0 { c = pg_lower(c) }
+                    if c != 32 or len(u) == 0 or u[max(0, len(u) - 1)] != 32 { push(u, c)  push(at, n)  push(at, i) }
+                    i = i + 1
+                }
+            }
+        }
+        n = dm_walk(h, n, top)
+    }
+    pg_match(u, at, want)
+}
+fn pg_lower(c: i64) -> i64 {
+    if c >= 65 and c <= 90 { return c + 32 }
+    if c < 192 { return c }
+    if c >= 192 and c <= 222 and c != 215 { return c + 32 }
+    if c >= 1040 and c <= 1071 { return c + 32 }
+    if c >= 913 and c <= 937 { return c + 32 }
+    if c >= 55296 and c < 57344 { return c }
+    let t = to_lower(char_from(c))
+    let q = wn_units(t)
+    return if len(q) == 1 { q[0] } else { c }
+}
+fn pg_match(u: [i64], at: [i64], want: [i64]) {
+    let n = len(u)
+    let k = len(want)
+    let mut i = 0
+    while i + k <= n {
+        if u[i] != want[0] { i = i + 1  continue }
+        let mut j = 1
+        while j < k { if u[i + j] != want[j] { break }  j = j + 1 }
+        if j < k { i = i + 1  continue }
+        // a place can go over several nodes: a mark for each
+        let mut a = i
+        while a < i + k {
+            let mut z = a
+            while z + 1 < i + k and at[(z + 1) * 2] == at[a * 2] { z = z + 1 }
+            push(PMARKS, at[a * 2])
+            push(PMARKS, at[a * 2 + 1])
+            push(PMARKS, at[z * 2 + 1] + 1)
+            a = z + 1
+        }
+        i = i + k
+    }
+}
