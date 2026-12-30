@@ -1,0 +1,767 @@
+// The script language, part 5: properties. The rules of the standard for every
+// kind of object; the quick ways for plain cases are in jrun.kry.
+use js
+use jsk
+use jval
+use jworld
+use jrun
+use jhost
+use jgen
+use jproxy
+use jtyped
+use jmod
+use jtab
+
+// A list position held by a key, or -1.
+fn jk_index(k: i64) -> i64 { if (k >> 49) == -1 { return (k << 32) >> 32 }  return -1 }
+
+// --- elements among the properties -------------------------------------------
+
+// From now on this object keeps its elements among its properties, where each can
+// have its own attributes.
+fn je_sparse(h: [i64], o: i64) {
+    if ((h[o + 1] >> 3) & F_SPARSE) != 0 { return }
+    jo_setflag(h, o, F_SPARSE)
+    let e = h[o + O_ELEMS] >> 3
+    sh_own(h, o)
+    if e == 0 { return }
+    h[o + O_ELEMS] = 0
+    let n = (h[e] >> 8) - 1
+    let mut i = 0
+    while i < n { if h[e + 1 + i] != 0 { jo_add(h, o, j_int(i), h[e + 1 + i], A_ALL) }  i = i + 1 }
+}
+fn jo_touched(h: [i64], o: i64) { if (h[o + 1] & 32768) != 0 { h[H_EPOCH] = h[H_EPOCH] + 1 }  if o * 8 + 1 == h[H_GLOBAL] { h[H_GLOBALGEN] = h[H_GLOBALGEN] + 1 } }
+
+// --- own properties ----------------------------------------------------------
+// Fills in h[H_DV], h[H_DG], h[H_DS], h[H_DA]. Accessors have A_ACC in the attributes.
+
+fn jp_found(h: [i64], v: i64, attrs: i64) -> bool {
+    h[H_DA] = attrs * 8
+    if (attrs & A_ACC) != 0 {
+        h[H_DV] = UNDEF
+        h[H_DG] = h[(v >> 3) + 1]
+        h[H_DS] = h[(v >> 3) + 2]
+        return true
+    }
+    h[H_DV] = v
+    return true
+}
+fn jp_own(h: [i64], w: World, o: i64, key: i64) -> bool {
+    let cf = h[o + 1] >> 3
+    if (cf & F_ODD) != 0 {
+        let r = jp_oddown(h, w, o, key, cf & 255)
+        if r == 1 { return true }
+        if r == 2 { return false }
+    }
+    if (key >> 49) == -1 {
+        let i = (key << 32) >> 32
+        let e = h[o + 4] >> 3
+        if e != 0 and i + 1 < (h[e] >> 8) {
+            let v = h[e + 1 + i]
+            if v != 0 { return jp_found(h, v, A_ALL) }
+        }
+        if (cf & F_SPARSE) == 0 { return false }
+    } elif (cf & 255) == C_ARRAY and key == h[K_length] { return jp_found(h, j_numi(h[o + 5] >> 3), if (cf & F_LENFIXED) != 0 { 0 } else { A_W }) }
+    let q = sh_find(h, h[o + 2] >> 3, key)
+    if q < 0 { return false }
+    let mut v = jo_slot(h, o, q >> 4)
+    if v == 0 { v = jp_lazy(h, w, o, key, q >> 4) }
+    return jp_found(h, v, q & 15)
+}
+// A slot that is filled in when somebody looks for the first time.
+fn jp_lazy(h: [i64], w: World, o: i64, key: i64, slot: i64) -> i64 {
+    let mut v = UNDEF
+    if key == h[K_prototype] { v = jr_makeproto(h, o) } elif key == h[K_stack] { v = jr_stacktext(h, w, o) }
+    h[(h[o + O_SLOTS] >> 3) + 1 + slot] = v
+    return v
+}
+// Kinds with their own ideas. 0: look among the ordinary ones, 1: found, 2: there is none.
+fn jp_oddown(h: [i64], w: World, o: i64, key: i64, class: i64) -> i64 {
+    let i = jk_index(key)
+    if class == C_STRING {
+        let s = h[o + O_X]
+        if i >= 0 { if i < js_len(h, s) { jp_found(h, js_letter(h, js_get(h, js_flat(h, s), i)), A_E)  return 1 } } elif key == h[K_length] { jp_found(h, j_int(js_len(h, s)), 0)  return 1 }
+        return 0
+    }
+    if class == C_ARGS {
+        if i >= 0 {
+            let p = ja_mapped(h, o, i)
+            if p != 0 { if jp_plainown(h, o, key) { h[H_DV] = h[p]  return 1 } }
+        }
+        return 0
+    }
+    if class == C_TYPED {
+        if i >= 0 or jt_numeric(h, w, key) {
+            let v = if i >= 0 { jt_read(h, o, i) } else { UNDEF }
+            if v == UNDEF { return 2 }
+            jp_found(h, v, A_ALL)
+            return 1
+        }
+        return 0
+    }
+    if class == C_PROXY { if jx_own(h, w, o, key) { return 1 }  return 2 }
+    if class == C_MODULE {
+        if j_issym(key) { return 0 }
+        let v = jm_read(h, o, key)
+        if v == UNDEF and h[H_DONE] == 8 { return 2 }
+        jp_found(h, v, A_W | A_E)
+        return 1
+    }
+    return jh_own(h, w, o, key, class)
+}
+fn jp_plainown(h: [i64], o: i64, key: i64) -> bool {
+    let i = jk_index(key)
+    if i >= 0 { let v = je_get(h, o, i)  if v != 0 { return jp_found(h, v, A_ALL) } }
+    if i >= 0 and ((h[o + 1] >> 3) & F_SPARSE) == 0 { return false }
+    let q = sh_find(h, h[o + 2] >> 3, key)
+    if q < 0 { return false }
+    return jp_found(h, jo_slot(h, o, q >> 4), q & 15)
+}
+// Where a tied argument lives, or 0. Fields: O_X the env block, O_X + 1 list of places.
+fn ja_mapped(h: [i64], o: i64, i: i64) -> i64 {
+    let l = h[o + O_X + 1] >> 3
+    if l == 0 { return 0 }
+    if i < 0 or i >= jl_len(h, l) { return 0 }
+    let p = j_toint(h[l + 2 + i])
+    if p < 0 { return 0 }
+    return (h[o + O_X] >> 3) + 3 + p
+}
+
+fn jp_proto(h: [i64], w: World, o: i64) -> i64 {
+    if ((h[o + 1] >> 3) & 255) == C_PROXY { return jx_getproto(h, w, o) }
+    return h[(h[o + 2] >> 3) + S_PROTO]
+}
+
+// --- get ---------------------------------------------------------------------
+
+fn jp_get(h: [i64], w: World, ov: i64, key: i64, self: i64) -> i64 {
+    let mut o = ov >> 3
+    let int = (key >> 49) == -1
+    let mut deep = 0
+    while true {
+        let cf = h[o + 1] >> 3
+        if (cf & F_ODD) != 0 {
+            let class = cf & 255
+            if class == C_PROXY { return jx_get(h, w, o, key, self) }
+            let r = jp_oddown(h, w, o, key, class)
+            if r == 1 { return jp_value(h, w, self) }
+            if r == 2 { if class == C_TYPED { return UNDEF }  return jp_getup(h, w, o, key, self) }
+        }
+        if int {
+            let i = (key << 32) >> 32
+            let e = h[o + 4] >> 3
+            if e != 0 and i + 1 < (h[e] >> 8) { let v = h[e + 1 + i]  if v != 0 { return v } }
+        } elif (cf & 255) == C_ARRAY and key == h[K_length] { return j_numi(h[o + 5] >> 3) }
+        if not int or (cf & F_SPARSE) != 0 {
+            let q = sh_find(h, h[o + 2] >> 3, key)
+            if q >= 0 {
+                let mut v = h[(h[o + 3] >> 3) + 1 + (q >> 4)]
+                if v == 0 { v = jp_lazy(h, w, o, key, q >> 4) }
+                if (q & A_ACC) == 0 { return v }
+                let g = h[(v >> 3) + 1]
+                if g == UNDEF { return UNDEF }
+                return jc_call0(h, w, g, self)
+            }
+        }
+        let p = h[(h[o + 2] >> 3) + S_PROTO]
+        if not j_isobj(p) { return UNDEF }
+        o = p >> 3
+        deep = deep + 1
+        if deep > 100000 { return UNDEF }
+    }
+    return UNDEF
+}
+fn jp_getup(h: [i64], w: World, o: i64, key: i64, self: i64) -> i64 {
+    let p = jp_proto(h, w, o)
+    if not j_isobj(p) { return UNDEF }
+    return jp_get(h, w, p, key, self)
+}
+// The value of the property just looked up.
+fn jp_value(h: [i64], w: World, self: i64) -> i64 {
+    if (h[H_DA] & 64) == 0 { return h[H_DV] }
+    let g = h[H_DG]
+    if g == UNDEF { return UNDEF }
+    return jc_call0(h, w, g, self)
+}
+// Of any value, not only of objects.
+fn jp_getv(h: [i64], w: World, v: i64, key: i64) -> i64 {
+    if j_isobj(v) { return jp_get(h, w, v, key, v) }
+    if j_isstr(v) {
+        let i = jk_index(key)
+        if i >= 0 { if i < js_len(h, v) { return js_letter(h, js_get(h, js_flat(h, v), i)) } } elif key == h[K_length] { return j_int(js_len(h, v)) }
+    }
+    let p = jr_protoof(h, v)
+    if p == 0 { return jr_type(h, "Cannot read properties of " + (if v == NULL { "null" } else { "undefined" }) + " (reading '" + jr_showkey(h, key) + "')") }
+    return jp_get(h, w, p, key, v)
+}
+fn jp_getk(h: [i64], w: World, o: i64, key: i64) -> i64 { return jp_getv(h, w, o, key) }
+fn jp_geti(h: [i64], w: World, o: i64, i: i64) -> i64 {
+    if i < 2147483647 {
+        let e = h[(o >> 3) + 4] >> 3
+        if e != 0 and i + 1 < (h[e] >> 8) and (h[(o >> 3) + 1] & 16384) == 0 { let v = h[e + 1 + i]  if v != 0 { return v } }
+    }
+    return jp_get(h, w, o, jk_of(h, i), o)
+}
+// A method, or UNDEF. Anything that is not callable is an error.
+fn jp_method(h: [i64], w: World, v: i64, key: i64) -> i64 {
+    let m = jp_getv(h, w, v, key)
+    if m == UNDEF or m == NULL { return UNDEF }
+    if not jr_callable(h, m) { return jr_type(h, jr_show(h, m) + " is not a function") }
+    return m
+}
+fn jp_lengthof(h: [i64], w: World, o: i64) -> i64 {
+    if ((h[(o >> 3) + 1] >> 3) & 255) == C_ARRAY { return h[(o >> 3) + 5] >> 3 }
+    return jr_length(h, w, jp_get(h, w, o, h[K_length], o))
+}
+fn jp_has(h: [i64], w: World, ov: i64, key: i64) -> bool {
+    let mut o = ov >> 3
+    while true {
+        let class = (h[o + 1] >> 3) & 255
+        if class == C_PROXY { return jx_has(h, w, o, key) }
+        if jp_own(h, w, o, key) { return true }
+        if class == C_TYPED and (jk_index(key) >= 0 or jt_numeric(h, w, key)) { return false }
+        let p = h[(h[o + 2] >> 3) + S_PROTO]
+        if not j_isobj(p) { return false }
+        o = p >> 3
+    }
+    return false
+}
+
+// --- set ---------------------------------------------------------------------
+
+// false when it was refused; the caller decides whether that is an error.
+fn jp_set(h: [i64], w: World, ov: i64, key: i64, v: i64, self: i64) -> bool {
+    let mut o = ov >> 3
+    let i = jk_index(key)
+    while true {
+        let cf = h[o + 1] >> 3
+        let class = cf & 255
+        if (cf & F_ODD) != 0 {
+            if class == C_PROXY { return jx_set(h, w, o, key, v, self) }
+            if class == C_TYPED and (i >= 0 or jt_numeric(h, w, key)) {
+                if self == o * 8 + 1 { jt_write(h, w, o, i, v)  return true }
+                if i < 0 or i >= jt_len(h, o) { return true }
+            }
+            if class == C_MODULE { return false }
+            if self == o * 8 + 1 { let r = jh_set(h, w, o, key, v, class)  if r != 0 { return r == 1 } }
+            if jp_own(h, w, o, key) { return jp_setfound(h, w, o, key, v, self) }
+        } elif i >= 0 {
+            let e = h[o + 4] >> 3
+            if e != 0 and i + 1 < (h[e] >> 8) {
+                if h[e + 1 + i] != 0 {
+                    if self == o * 8 + 1 { h[e + 1 + i] = v  return true }
+                    return jp_setown(h, w, key, v, self)
+                }
+            }
+            if (cf & F_SPARSE) != 0 { if jp_own(h, w, o, key) { return jp_setfound(h, w, o, key, v, self) } }
+        } elif class == C_ARRAY and key == h[K_length] {
+            if self != o * 8 + 1 { h[H_DA] = if (cf & F_LENFIXED) != 0 { 0 } else { 8 }  if h[H_DA] == 0 { return false }  return jp_setown(h, w, key, v, self) }
+            return ja_setlength(h, w, o, v, true)
+        } else {
+            let q = sh_find(h, h[o + 2] >> 3, key)
+            if q >= 0 {
+                if (q & A_ACC) != 0 {
+                    let s = h[(jo_slot(h, o, q >> 4) >> 3) + 2]
+                    if s == UNDEF { return false }
+                    jc_call1(h, w, s, self, v)
+                    return true
+                }
+                if (q & A_W) == 0 { return false }
+                if self == o * 8 + 1 { h[(h[o + 3] >> 3) + 1 + (q >> 4)] = v  return true }
+                return jp_setown(h, w, key, v, self)
+            }
+        }
+        let p = h[(h[o + 2] >> 3) + S_PROTO]
+        if not j_isobj(p) { break }
+        o = p >> 3
+    }
+    return jp_setown(h, w, key, v, self)
+}
+fn jp_setfound(h: [i64], w: World, o: i64, key: i64, v: i64, self: i64) -> bool {
+    let at = h[H_DA] >> 3
+    if (at & A_ACC) != 0 {
+        let s = h[H_DS]
+        if s == UNDEF { return false }
+        jc_call1(h, w, s, self, v)
+        return true
+    }
+    if (at & A_W) == 0 { return false }
+    return jp_setown(h, w, key, v, self)
+}
+// The end of a set: change the value the receiver has, or give it a new property.
+fn jp_setown(h: [i64], w: World, key: i64, v: i64, self: i64) -> bool {
+    if not j_isobj(self) { return false }
+    let o = self >> 3
+    let cf = h[o + 1] >> 3
+    if (cf & F_ODD) != 0 or jk_index(key) < 0 or (cf & F_SPARSE) != 0 {
+        if jp_own(h, w, o, key) {
+            let at = h[H_DA] >> 3
+            if (at & A_ACC) != 0 or (at & A_W) == 0 { return false }
+            return jp_define(h, w, o, key, 16, v, 0, 0)
+        }
+    } else {
+        // plain element
+        let i = jk_index(key)
+        let e = h[o + 4] >> 3
+        if e != 0 and i + 1 < (h[e] >> 8) { if h[e + 1 + i] != 0 { h[e + 1 + i] = v  return true } }
+    }
+    return jp_define(h, w, o, key, 23, v, 0, A_ALL)
+}
+fn jp_setv(h: [i64], w: World, o: i64, key: i64, v: i64) { if not jp_set(h, w, o, key, v, o) { jr_type(h, "Cannot assign to read only property '" + jr_showkey(h, key) + "' of object") } }
+
+// --- define ------------------------------------------------------------------
+// mask: which parts are given: A_W A_E A_C, 16 value, 32 getter, 64 setter.
+// For accessors v is the getter and s the setter. on: the attributes themselves.
+
+fn jp_define(h: [i64], w: World, o: i64, key: i64, mask: i64, v: i64, s: i64, on: i64) -> bool {
+    let cf = h[o + 1] >> 3
+    let class = cf & 255
+    let i = jk_index(key)
+    if (cf & F_ODD) != 0 {
+        if class == C_PROXY { return jx_define(h, w, o, key, mask, v, s, on) }
+        if class == C_TYPED and (i >= 0 or jt_numeric(h, w, key)) {
+            if i < 0 or i >= jt_len(h, o) or (mask & 96) != 0 or (mask & ~on & 7) != 0 { return false }
+            if (mask & 16) != 0 { jt_write(h, w, o, i, v) }
+            return true
+        }
+        if class == C_STRING or class == C_MODULE {
+            if jp_oddown(h, w, o, key, class) == 1 { return jp_allowed(h, mask, v, s, on) }
+            if class == C_MODULE and not j_issym(key) { return false }
+        }
+        if class == C_ARGS and i >= 0 { return ja_definearg(h, w, o, key, i, mask, v, s, on) }
+        if class >= C_HOST { let r = jh_define(h, w, o, key, mask, v, class)  if r != 0 { return r == 1 } }
+    }
+    if class == C_ARRAY {
+        if key == h[K_length] { return ja_definelength(h, w, o, mask, v, on) }
+        if i >= 0 and i >= (h[o + 5] >> 3) {
+            if (cf & F_LENFIXED) != 0 or (cf & F_FIXED) != 0 { return false }
+            if not jp_plain(h, w, o, key, i, mask, v, s, on) { return false }
+            h[o + 5] = (i + 1) * 8
+            return true
+        }
+    }
+    return jp_plain(h, w, o, key, i, mask, v, s, on)
+}
+fn jp_plain(h: [i64], w: World, o: i64, key: i64, i: i64, mask: i64, v: i64, s: i64, on: i64) -> bool {
+    let cf = h[o + 1] >> 3
+    if i >= 0 and (cf & F_SPARSE) == 0 {
+        let have = je_get(h, o, i)
+        if have == 0 and (cf & F_FIXED) != 0 { return false }
+        // stays a plain element when nothing is taken away from it
+        let full = (mask & 96) == 0 and (if have == 0 { (on & mask & 7) == 7 } else { (mask & ~on & 7) == 0 })
+        if full {
+            if have == 0 { if not je_grow(h, o, i + 1) { je_sparse(h, o)  jo_add(h, o, key, if (mask & 16) != 0 { v } else { UNDEF }, A_ALL)  return true } }
+            if (mask & 16) != 0 or have == 0 { h[(h[o + 4] >> 3) + 1 + i] = if (mask & 16) != 0 { v } else { UNDEF } }
+            if (cf & F_PROTO) != 0 { h[H_ODDINDEX] = 8 }
+            return true
+        }
+        je_sparse(h, o)
+    }
+    let q = sh_find(h, h[o + 2] >> 3, key)
+    if q < 0 {
+        if (cf & F_FIXED) != 0 { return false }
+        if i >= 0 and (cf & F_PROTO) != 0 { h[H_ODDINDEX] = 8 }
+        if (mask & 96) != 0 { jo_add(h, o, key, jo_pair(h, if (mask & 32) != 0 { v } else { UNDEF }, if (mask & 64) != 0 { s } else { UNDEF }), (on & mask & 6) | A_ACC) } else { jo_add(h, o, key, if (mask & 16) != 0 { v } else { UNDEF }, on & mask & 7) }
+        return true
+    }
+    let at = q & 15
+    let place = q >> 4
+    let old = jo_slot(h, o, place)
+    if old == 0 { jp_lazy(h, w, o, key, place) }
+    jp_found(h, jo_slot(h, o, place), at)
+    if not jp_allowed(h, mask, v, s, on) { return false }
+    // the new attributes
+    let mut now = (at & ~(mask & 7)) | (on & mask & 7)
+    let mut put = jo_slot(h, o, place)
+    if (mask & 96) != 0 {
+        let g = if (mask & 32) != 0 { v } elif (at & A_ACC) != 0 { h[H_DG] } else { UNDEF }
+        let t = if (mask & 64) != 0 { s } elif (at & A_ACC) != 0 { h[H_DS] } else { UNDEF }
+        put = jo_pair(h, g, t)
+        now = (now & 6) | A_ACC
+    } elif (mask & 17) != 0 {
+        if (at & A_ACC) != 0 { put = UNDEF  now = (now & 6) | (on & mask & 1) }
+        if (mask & 16) != 0 { put = v }
+    }
+    if now != at { jo_attrs(h, o, place, now) }
+    h[(h[o + O_SLOTS] >> 3) + 1 + place] = put
+    if now != at or (now & A_ACC) != 0 { jo_touched(h, o) }
+    return true
+}
+// May a property that is described in h[H_D..] be changed like this?
+fn jp_allowed(h: [i64], mask: i64, v: i64, s: i64, on: i64) -> bool {
+    let at = h[H_DA] >> 3
+    if (at & A_C) != 0 { return true }
+    if (mask & on & A_C) != 0 { return false }
+    if (mask & A_E) != 0 and (on & A_E) != (at & A_E) { return false }
+    if (at & A_ACC) != 0 {
+        if (mask & 17) != 0 { return false }
+        if (mask & 32) != 0 and v != h[H_DG] { return false }
+        if (mask & 64) != 0 and s != h[H_DS] { return false }
+        return true
+    }
+    if (mask & 96) != 0 { return false }
+    if (at & A_W) != 0 { return true }
+    if (mask & on & A_W) != 0 { return false }
+    if (mask & 16) != 0 and not jr_same(h, v, h[H_DV], false) { return false }
+    return true
+}
+fn jo_attrs(h: [i64], o: i64, place: i64, attrs: i64) {
+    let s = sh_own(h, o)
+    h[(h[(h[s + S_DESC] >> 3) + D_PAIRS] >> 3) + 2 + place * 2] = attrs * 8
+}
+// Ordinary data property, whatever was there before.
+fn jp_put(h: [i64], w: World, o: i64, key: i64, v: i64) -> bool { return jp_define(h, w, o >> 3, key, 23, v, 0, A_ALL) }
+fn jp_putorfail(h: [i64], w: World, o: i64, key: i64, v: i64) { if not jp_put(h, w, o, key, v) { jr_type(h, "Cannot redefine property: " + jr_showkey(h, key)) } }
+
+fn ja_definearg(h: [i64], w: World, o: i64, key: i64, i: i64, mask: i64, v: i64, s: i64, on: i64) -> bool {
+    let p = ja_mapped(h, o, i)
+    if p == 0 { return jp_plain(h, w, o, key, i, mask, v, s, on) }
+    let mut m = mask
+    let mut nv = v
+    if (mask & 112) == 0 and (mask & 1) != 0 and (on & 1) == 0 { m = m | 16  nv = h[p] }
+    // the hidden copy must be up to date before it is judged
+    if je_get(h, o, i) != 0 { h[(h[o + 4] >> 3) + 1 + i] = h[p] } else { let q = sh_find(h, h[o + 2] >> 3, key)  if q >= 0 { h[(h[o + 3] >> 3) + 1 + (q >> 4)] = h[p] } }
+    if not jp_plain(h, w, o, key, i, m, nv, s, on) { return false }
+    let l = h[o + O_X + 1] >> 3
+    if (mask & 96) != 0 { h[l + 2 + i] = j_int(-1) } else {
+        if (mask & 16) != 0 { h[p] = v }
+        if (mask & 1) != 0 and (on & 1) == 0 { h[l + 2 + i] = j_int(-1) }
+    }
+    return true
+}
+
+// --- arrays ------------------------------------------------------------------
+
+fn ja_setlength(h: [i64], w: World, o: i64, v: i64, check: bool) -> bool {
+    let n = jr_f64(h, w, v)
+    let m = jr_f64(h, w, v)
+    if n != m or n < 0.0 or n > 4294967295.0 or (n as i64) as f64 != n { jr_range(h, "Invalid array length") }
+    let cf = h[o + 1] >> 3
+    if (cf & F_LENFIXED) != 0 { return (n as i64) == (h[o + 5] >> 3) and not check }
+    return ja_cut(h, o, n as i64)
+}
+// Shortens or lengthens. false when an element refused to go.
+fn ja_cut(h: [i64], o: i64, n: i64) -> bool {
+    let old = h[o + 5] >> 3
+    let mut end = n
+    if n < old {
+        if ((h[o + 1] >> 3) & F_SPARSE) != 0 {
+            let s = sh_own(h, o)
+            let count = h[s + S_COUNT] >> 3
+            let p = (h[(h[s + S_DESC] >> 3) + D_PAIRS] >> 3) + 1
+            let mut i = 0
+            while i < count {
+                let k = jk_index(h[p + i * 2])
+                if k >= n and h[p + i * 2] != 0 and (h[p + i * 2 + 1] & 32) == 0 { end = max(end, k + 1) }
+                i = i + 1
+            }
+            i = 0
+            while i < count {
+                let k = jk_index(h[p + i * 2])
+                if k >= end and h[p + i * 2] != 0 { jo_drop(h, o, i) }
+                i = i + 1
+            }
+            jo_tidy(h, o)
+        } else {
+            let e = h[o + 4] >> 3
+            if e != 0 {
+                let room = (h[e] >> 8) - 1
+                if n == 0 { h[o + 4] = 0 } else { let mut i = n  while i < min(old, room) { h[e + 1 + i] = 0  i = i + 1 } }
+            }
+        }
+    }
+    h[o + 5] = end * 8
+    return end == n
+}
+fn ja_definelength(h: [i64], w: World, o: i64, mask: i64, v: i64, on: i64) -> bool {
+    if (mask & 16) == 0 {
+        if (mask & 96) != 0 or (mask & on & 6) != 0 { return false }
+        if (mask & 1) != 0 { if (on & 1) == 0 { jo_setflag(h, o, F_LENFIXED) } elif ((h[o + 1] >> 3) & F_LENFIXED) != 0 { return false } }
+        return true
+    }
+    let n = jr_f64(h, w, v)
+    let m = jr_f64(h, w, v)
+    if n != m or n < 0.0 or n > 4294967295.0 or (n as i64) as f64 != n { jr_range(h, "Invalid array length") }
+    if (mask & 96) != 0 or (mask & on & 6) != 0 { return false }
+    let fixed = ((h[o + 1] >> 3) & F_LENFIXED) != 0
+    if fixed and (mask & on & 1) != 0 { return false }
+    if fixed { return (n as i64) == (h[o + 5] >> 3) }
+    let ok = ja_cut(h, o, n as i64)
+    if (mask & 1) != 0 and (on & 1) == 0 { jo_setflag(h, o, F_LENFIXED) }
+    return ok
+}
+
+// --- delete ------------------------------------------------------------------
+
+// Leaves a gap; jo_tidy closes the gaps when there are many.
+fn jo_drop(h: [i64], o: i64, place: i64) {
+    let s = sh_own(h, o)
+    let p = h[(h[s + S_DESC] >> 3) + D_PAIRS] >> 3
+    h[p + 1 + place * 2] = 0
+    h[(h[o + O_SLOTS] >> 3) + 1 + place] = 0
+    h[s + S_KIDN] = h[s + S_KIDN] + 8
+}
+fn jo_tidy(h: [i64], o: i64) {
+    let s = sh_own(h, o)
+    let gone = h[s + S_KIDN] >> 3
+    let count = h[s + S_COUNT] >> 3
+    if gone < 8 or gone * 2 < count { return }
+    let d = h[s + S_DESC] >> 3
+    let p = h[d + D_PAIRS] >> 3
+    let q = h[o + O_SLOTS] >> 3
+    let mut i = 0
+    let mut k = 0
+    while i < count {
+        if h[p + 1 + i * 2] != 0 {
+            h[p + 1 + k * 2] = h[p + 1 + i * 2]
+            h[p + 2 + k * 2] = h[p + 2 + i * 2]
+            h[q + 1 + k] = h[q + 1 + i]
+            k = k + 1
+        }
+        i = i + 1
+    }
+    i = k
+    while i < count { h[p + 1 + i * 2] = 0  h[p + 2 + i * 2] = 0  h[q + 1 + i] = 0  i = i + 1 }
+    h[s + S_COUNT] = k * 8
+    h[s + S_KIDN] = 0
+    h[d + D_USED] = k * 8
+    h[d + D_HASH] = 0
+}
+fn jp_delete(h: [i64], w: World, o: i64, key: i64) -> bool {
+    let cf = h[o + 1] >> 3
+    let class = cf & 255
+    let i = jk_index(key)
+    if (cf & F_ODD) != 0 {
+        if class == C_PROXY { return jx_delete(h, w, o, key) }
+        if class == C_TYPED and (i >= 0 or jt_numeric(h, w, key)) { return i < 0 or i >= jt_len(h, o) }
+        if class == C_STRING or class == C_MODULE { let r = jp_oddown(h, w, o, key, class)  if r == 1 { return false }  if r == 2 { return true } }
+        if class >= C_HOST { let r = jh_delete(h, w, o, key, class)  if r != 0 { return r == 1 } }
+        if class == C_ARGS and i >= 0 and ja_mapped(h, o, i) != 0 {
+            if not jp_plaindelete(h, o, key) { return false }
+            h[(h[o + O_X + 1] >> 3) + 2 + i] = j_int(-1)
+            return true
+        }
+    }
+    if class == C_ARRAY and key == h[K_length] { return false }
+    return jp_plaindelete(h, o, key)
+}
+fn jp_plaindelete(h: [i64], o: i64, key: i64) -> bool {
+    let i = jk_index(key)
+    if i >= 0 and ((h[o + 1] >> 3) & F_SPARSE) == 0 {
+        if je_get(h, o, i) != 0 { h[(h[o + 4] >> 3) + 1 + i] = 0 }
+        return true
+    }
+    let q = sh_find(h, h[o + 2] >> 3, key)
+    if q < 0 { return true }
+    if (q & A_C) == 0 { return false }
+    jo_drop(h, o, q >> 4)
+    jo_tidy(h, o)
+    jo_touched(h, o)
+    return true
+}
+
+// --- all keys ----------------------------------------------------------------
+
+// List block of the own keys in the order of the standard. what: 1 texts, 2 symbols,
+// 4 only those that can be listed.
+fn jp_keys(h: [i64], w: World, o: i64, what: i64) -> i64 {
+    let cf = h[o + 1] >> 3
+    let class = cf & 255
+    let mut l = 0
+    if class == C_PROXY { l = jx_keys(h, w, o) } else {
+        l = jl_new(h, 8 + jo_count(h, o) + je_room(h, o))
+        if (cf & F_ODD) != 0 {
+            let mut n = 0
+            if class == C_STRING { n = js_len(h, h[o + O_X]) }
+            if class == C_TYPED { n = jt_len(h, o) }
+            let mut i = 0
+            if (what & 1) != 0 { while i < n { l = jl_push(h, l, j_int(i))  i = i + 1 } }
+            if class == C_MODULE and (what & 1) != 0 { l = jm_keys(h, o, l) }
+            if class >= C_HOST and (what & 1) != 0 { l = jh_keys(h, w, o, l, class) }
+        }
+        if (what & 1) != 0 {
+            let e = h[o + 4] >> 3
+            let n = je_room(h, o)
+            let mut i = 0
+            while i < n { if h[e + 1 + i] != 0 { l = jl_push(h, l, j_int(i)) }  i = i + 1 }
+        }
+        let s = h[o + 2] >> 3
+        let count = h[s + S_COUNT] >> 3
+        let p = (h[(h[s + S_DESC] >> 3) + D_PAIRS] >> 3) + 1
+        let quiet = (what & 4) != 0
+        if (cf & F_SPARSE) != 0 and (what & 1) != 0 {
+            let u: [i64] = []
+            let mut i = 0
+            while i < count { let k = h[p + i * 2]  if (k >> 49) == -1 and j_toint(k) >= 0 and not (quiet and (h[p + i * 2 + 1] & 16) == 0) { push(u, j_toint(k)) }  i = i + 1 }
+            jl_sort(u)
+            i = 0
+            while i < len(u) { l = jl_push(h, l, j_int(u[i]))  i = i + 1 }
+        }
+        if (what & 1) != 0 and class == C_ARRAY and not quiet { l = jl_push(h, l, h[K_length]) }
+        if (what & 1) != 0 and class == C_STRING and not quiet { l = jl_push(h, l, h[K_length]) }
+        let mut turn = 1
+        while turn <= 2 {
+            if (what & turn) != 0 {
+                let mut i = 0
+                while i < count {
+                    let k = h[p + i * 2]
+                    if k != 0 and (k >> 49) == 0 and ((k & 7) == 3) == (turn == 2) and not (turn == 2 and h[(k >> 3) + 3] != 0) and not (quiet and (h[p + i * 2 + 1] & 16) == 0) { l = jl_push(h, l, k) }
+                    i = i + 1
+                }
+            }
+            turn = turn + 1
+        }
+        return l
+    }
+    // a proxy: ask for every key whether it counts
+    let m = jl_new(h, jl_len(h, l) + 2)
+    j_hold(h, l * 8 + 5)
+    j_hold(h, m * 8 + 5)
+    let mut i = 0
+    let mut n = 0
+    while i < jl_len(h, l) {
+        let k = h[l + 2 + i]
+        let y = j_issym(k)
+        if (what & (if y { 2 } else { 1 })) != 0 {
+            let mut good = true
+            if (what & 4) != 0 { good = jp_own(h, w, o, k)  if good { good = (h[H_DA] & 16) != 0 } }
+            if good { h[m + 2 + n] = k  n = n + 1  h[m + 1] = n * 8 }
+        }
+        i = i + 1
+    }
+    return m
+}
+fn jl_sort(u: [i64]) {
+    // heap sort: no bad cases
+    let n = len(u)
+    let mut i = n / 2 - 1
+    while i >= 0 { jl_sift(u, i, n)  i = i - 1 }
+    i = n - 1
+    while i > 0 { let t = u[0]  u[0] = u[i]  u[i] = t  jl_sift(u, 0, i)  i = i - 1 }
+}
+fn jl_sift(u: [i64], from: i64, n: i64) {
+    let mut i = from
+    let x = u[i]
+    while true {
+        let mut c = i * 2 + 1
+        if c >= n { break }
+        if c + 1 < n { if u[c + 1] > u[c] { c = c + 1 } }
+        if u[c] <= x { break }
+        u[i] = u[c]
+        i = c
+    }
+    u[i] = x
+}
+
+// --- the object as a whole ---------------------------------------------------
+
+fn jp_setproto(h: [i64], w: World, o: i64, p: i64) -> bool {
+    if ((h[o + 1] >> 3) & 255) == C_PROXY { return jx_setproto(h, w, o, p) }
+    let s = h[o + 2] >> 3
+    if h[s + S_PROTO] == p { return true }
+    if ((h[o + 1] >> 3) & F_FIXED) != 0 or o * 8 + 1 == h[P_ObjectPrototype] or ((h[o + 1] >> 3) & 255) == C_MODULE { return false }
+    if jh_fixedproto(h, o) { return false }
+    let mut q = p
+    while j_isobj(q) {
+        if q >> 3 == o { return false }
+        if ((h[(q >> 3) + 1] >> 3) & 255) == C_PROXY { break }
+        q = jo_proto(h, q >> 3)
+    }
+    if j_isobj(p) { jo_setflag(h, p >> 3, F_PROTO) }
+    if (h[s + S_COUNT] >> 3) == 0 and (h[s + S_FLAGS] & 8) == 0 { h[o + 2] = j_ref(sh_root(h, p)) } else { h[sh_own(h, o) + S_PROTO] = p }
+    jo_touched(h, o)
+    return true
+}
+fn jp_isopen(h: [i64], w: World, o: i64) -> bool {
+    if ((h[o + 1] >> 3) & 255) == C_PROXY { return jx_isopen(h, w, o) }
+    return ((h[o + 1] >> 3) & F_FIXED) == 0
+}
+fn jp_shut(h: [i64], w: World, o: i64) -> bool {
+    if ((h[o + 1] >> 3) & 255) == C_PROXY { return jx_shut(h, w, o) }
+    if ((h[o + 1] >> 3) & 255) == C_TYPED { if jt_moves(h, o) { return false } }
+    // forms with a change remembered by code must not be used any more
+    sh_own(h, o)
+    jo_setflag(h, o, F_FIXED)
+    return true
+}
+// 1 sealed, 2 frozen
+fn jp_seal(h: [i64], w: World, o: i64, how: i64) -> bool {
+    if not jp_shut(h, w, o) { return false }
+    let class = (h[o + 1] >> 3) & 255
+    let l = jp_keys(h, w, o, 3)
+    j_hold(h, l * 8 + 5)
+    let n = jl_len(h, l)
+    let mut i = 0
+    while i < n {
+        let k = h[l + 2 + i]
+        let mut mask = A_C
+        let mut go = true
+        if how == 2 { go = jp_own(h, w, o, k)  if go and (h[H_DA] & 64) == 0 { mask = A_C | A_W } }
+        if go { if not jp_define(h, w, o, k, mask, 0, 0, 0) { return jr_type(h, "Cannot redefine property: " + jr_showkey(h, k)) != 0 } }
+        i = i + 1
+    }
+    return true
+}
+fn jp_issealed(h: [i64], w: World, o: i64, how: i64) -> bool {
+    if jp_isopen(h, w, o) { return false }
+    let l = jp_keys(h, w, o, 3)
+    j_hold(h, l * 8 + 5)
+    let n = jl_len(h, l)
+    let mut i = 0
+    while i < n {
+        if jp_own(h, w, o, h[l + 2 + i]) {
+            let at = h[H_DA] >> 3
+            if (at & A_C) != 0 { return false }
+            if how == 2 and (at & A_ACC) == 0 and (at & A_W) != 0 { return false }
+        }
+        i = i + 1
+    }
+    return true
+}
+
+// { value: ..., writable: ... } from h[H_D..], and back.
+fn jp_fromdesc(h: [i64], w: World) -> i64 {
+    let at = h[H_DA] >> 3
+    let v = h[H_DV]
+    let g = h[H_DG]
+    let s = h[H_DS]
+    let r = jo_new(h, h[P_ObjectPrototype])
+    if (at & A_ACC) != 0 { jo_add(h, r, h[K_get], g, 7)  jo_add(h, r, h[K_set], s, 7) } else { jo_add(h, r, h[K_value], v, 7)  jo_add(h, r, h[K_writable], j_bool((at & 1) != 0), 7) }
+    jo_add(h, r, h[K_enumerable], j_bool((at & 2) != 0), 7)
+    jo_add(h, r, h[K_configurable], j_bool((at & 4) != 0), 7)
+    return r * 8 + 1
+}
+// Gives the mask; value or getter in h[H_DV], setter in h[H_DS], attributes in h[H_DA].
+fn jp_todesc(h: [i64], w: World, d: i64) -> i64 {
+    if not j_isobj(d) { return jr_type(h, "Property description must be an object: " + jr_show(h, d)) }
+    let mut mask = 0
+    let mut on = 0
+    let mut v = UNDEF
+    let mut s = UNDEF
+    let sp = h[H_SP]
+    if jp_has(h, w, d, h[K_enumerable]) { mask = mask | A_E  if jr_bool(h, jp_get(h, w, d, h[K_enumerable], d)) { on = on | A_E } }
+    if jp_has(h, w, d, h[K_configurable]) { mask = mask | A_C  if jr_bool(h, jp_get(h, w, d, h[K_configurable], d)) { on = on | A_C } }
+    if jp_has(h, w, d, h[K_value]) { mask = mask | 16  v = jp_get(h, w, d, h[K_value], d)  j_hold(h, v) }
+    if jp_has(h, w, d, h[K_writable]) { mask = mask | A_W  if jr_bool(h, jp_get(h, w, d, h[K_writable], d)) { on = on | A_W } }
+    if jp_has(h, w, d, h[K_get]) {
+        let g = jp_get(h, w, d, h[K_get], d)
+        j_hold(h, g)
+        if g != UNDEF and not jr_callable(h, g) { return jr_type(h, "Getter must be a function: " + jr_show(h, g)) }
+        if (mask & 17) != 0 { return jr_type(h, "Invalid property descriptor. Cannot both specify accessors and a value or writable attribute") }
+        mask = mask | 32
+        v = g
+    }
+    if jp_has(h, w, d, h[K_set]) {
+        s = jp_get(h, w, d, h[K_set], d)
+        j_hold(h, s)
+        if s != UNDEF and not jr_callable(h, s) { return jr_type(h, "Setter must be a function: " + jr_show(h, s)) }
+        if (mask & 17) != 0 { return jr_type(h, "Invalid property descriptor. Cannot both specify accessors and a value or writable attribute") }
+        mask = mask | 64
+    }
+    // the caller must hold these two before it runs anything else
+    h[H_DV] = v
+    h[H_DS] = s
+    h[H_DA] = on * 8
+    h[H_SP] = sp
+    return mask
+}

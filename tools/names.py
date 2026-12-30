@@ -2,12 +2,15 @@
 # that the script engine mentions. Run by kb.sh, changes the file only when needed.
 import pathlib, re, sys
 src = pathlib.Path(sys.argv[1] if len(sys.argv) > 1 else ".") / "src"
-text = "\n".join(p.read_text(encoding="utf8") for p in sorted(src.glob("*.kry")) if p.name != "jsk.kry")
-names = sorted(set(re.findall(r"\bK_([A-Za-z0-9_$]+)\b", text)))
-protos = sorted(set(re.findall(r"\bP_([A-Za-z0-9_]+)\b", text)))
+files = [p for p in sorted(src.glob("*.kry")) if p.name not in ("jsk.kry", "jtab.kry")]
+text = "\n".join(p.read_text(encoding="utf8") for p in files)
+from natives import table
+nat = table(text)
+names = sorted(set(re.findall(r"\bK_([A-Za-z0-9_$]+)\b", text)) | nat.keys)
+protos = sorted(set(re.findall(r"\bP_([A-Za-z0-9_]+)\b", text)) | nat.protos)
 tags = sorted(set(re.findall(r"\bTAG_([A-Za-z0-9_]+)\b", text)))
 vals = sorted(set(re.findall(r"\bV_([a-z0-9][A-Za-z0-9_]*)\b", text)))
-syms = sorted(set(re.findall(r"\bY_([A-Za-z]+)\b", text)))
+syms = sorted(set(re.findall(r"\bY_([A-Za-z]+)\b", text)) | nat.syms)
 at = 330; out = ["// Made by tools/names.py from the names used in the other files. Do not edit.", "use js", ""]
 for n in protos: out.append(f"let P_{n} = {at}"); at += 1
 for n in syms: out.append(f"let Y_{n} = {at}"); at += 1
@@ -38,5 +41,8 @@ if "fn dm_document" in text:
         if n not in words: out.append(f'    js_wordlist(h, {1000 + i}, "{dash(n)}")')
     out.append("}")
 out += ["fn jk_some(h: [i64], from: i64, s: str) -> i64 {", '    let w = split(s, " ")', "    let mut i = 0", '    while i < len(w) { h[from + i] = js_atomof(h, if w[i] == "use_strict" { "use strict" } else { w[i] })  i = i + 1 }', "    return from + i", "}", ""]
-new = "\n".join(out); p = src / "jsk.kry"
-if not p.exists() or p.read_text(encoding="utf8") != new: p.write_text(new, encoding="utf8", newline="\n")
+def put(name, new):
+    p = src / name
+    if not p.exists() or p.read_text(encoding="utf8") != new: p.write_text(new, encoding="utf8", newline="\n")
+put("jsk.kry", "\n".join(out))
+if nat.ids: put("jtab.kry", nat.code([p.stem for p in files if re.search(r"^//js ", p.read_text(encoding="utf8"), re.M)]))

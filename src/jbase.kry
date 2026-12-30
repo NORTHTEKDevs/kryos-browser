@@ -1,0 +1,1186 @@
+// The script language, part 10: the built-in objects everything else rests on:
+// Object, Function, Error, Symbol, Boolean, iterators, Promise, Reflect.
+// The lines starting with //js make the table of functions, see tools/natives.py.
+use js
+use jsk
+use jparse
+use jcode
+use jval
+use jprop
+use jrun
+use jgen
+use jproxy
+use jworld
+use jtab
+use jhost
+use jtyped
+use jlex
+
+// --- installation ------------------------------------------------------------
+
+fn jt_global(h: [i64], key: i64, v: i64) { jp_plain(h, world_none(), h[H_GLOBAL] >> 3, h[key], -1, 23, v, 0, 5) }
+fn world_none() -> World { return world_new() }
+fn jt_proto(h: [i64], place: i64, parent: i64) {
+    if h[place] != 0 { return }
+    let up = if parent == 0 { NULL } else { h[parent] }
+    if place == P_ArrayPrototype {
+        let o = jo_make(h, C_ARRAY, sh_root(h, up), 0, 48)
+        h[place] = o * 8 + 1
+        h[H_ARRSHAPE] = j_ref(sh_root(h, h[place]))
+        return
+    }
+    if place == P_StringPrototype { h[place] = jr_wrap(h, C_STRING, up, h[H_BASE])  return }
+    if place == P_NumberPrototype { h[place] = jr_wrap(h, C_NUMBER, up, JZERO)  return }
+    if place == P_BooleanPrototype { h[place] = jr_wrap(h, C_BOOLEAN, up, FALSE)  return }
+    h[place] = jo_make(h, C_OBJECT, sh_root(h, up), 0, 12) * 8 + 1
+}
+fn jt_class(h: [i64], place: i64, id: i64, length: i64, name: i64, parent: i64, proto: i64, shown: bool) {
+    let f = jr_native(h, id, h[name], length, true)
+    if h[parent] != h[P_FunctionPrototype] {
+        h[f + 2] = j_ref(sh_root(h, h[parent]))
+        jo_add(h, f, h[K_length], j_int(length), A_C)
+        jo_add(h, f, h[K_name], h[name], A_C)
+    }
+    h[place] = f * 8 + 1
+    if proto != 0 {
+        jo_add(h, f, h[K_prototype], h[proto], 0)
+        jo_add(h, h[proto] >> 3, h[K_constructor], f * 8 + 1, A_W | A_C)
+    }
+    if shown { jt_global(h, name, f * 8 + 1) }
+}
+fn jt_key(h: [i64], key: i64, pre: str) -> i64 {
+    let n = if j_issym(key) { js_join(h, js_join(h, js_letter(h, 91), h[(key >> 3) + 1]), js_letter(h, 93)) } else { key }
+    if len(pre) == 0 { return n }
+    return js_join(h, js_text(h, pre), n)
+}
+fn jt_put(h: [i64], own: i64, key: i64, v: i64, at: i64) {
+    let o = own >> 3
+    if sh_find(h, h[o + 2] >> 3, key) < 0 { jo_add(h, o, key, v, at) } else { throw "twice: " + jr_showkey(h, key) }
+}
+fn jt_fn(h: [i64], own: i64, key: i64, id: i64, length: i64, k: i64, at: i64) {
+    let f = jr_native(h, id, jt_key(h, key, ""), length, false)
+    h[f + NX_A] = k * 8
+    h[H_TMP] = f * 8 + 1
+    jt_put(h, own, key, f * 8 + 1, at)
+}
+fn jt_pair(h: [i64], own: i64, key: i64, g: i64, gk: i64, s: i64, sk: i64) {
+    let mut a = UNDEF
+    let mut b = UNDEF
+    if s >= 0 { let f = jr_native(h, s, jt_key(h, key, "set "), 1, false)  h[f + NX_A] = sk * 8  b = f * 8 + 1 }
+    if g >= 0 { let f = jr_native(h, g, jt_key(h, key, "get "), 0, false)  h[f + NX_A] = gk * 8  a = f * 8 + 1 }
+    h[H_TMP] = a
+    jt_put(h, own, key, jo_pair(h, a, b), A_C | A_ACC)
+}
+fn jt_alias(h: [i64], own: i64, key: i64, from: i64, k2: i64) {
+    let q = sh_find(h, h[(from >> 3) + 2] >> 3, k2)
+    jt_put(h, own, key, jo_slot(h, from >> 3, q >> 4), A_W | A_C)
+}
+fn jt_tag(h: [i64], own: i64, t: str) { jt_put(h, own, h[Y_toStringTag], js_text(h, t), A_C) }
+fn jt_value(h: [i64], own: i64, key: i64, v: i64, at: i64) { jt_put(h, own, key, v, at) }
+
+// Everything a page of scripts starts with. global: 0 or an object made before.
+fn jb_start(h: [i64], w: World, global: i64) {
+    push_state(w)
+    js_words(h)
+    jk_init(h)
+    jb_symbols(h)
+    let op = jo_make(h, C_OBJECT, sh_root(h, NULL), 0, 16)
+    h[P_ObjectPrototype] = op * 8 + 1
+    h[H_OBJSHAPE] = j_ref(sh_root(h, h[P_ObjectPrototype]))
+    let fp = jo_make(h, C_NATIVE | F_CALL, sh_root(h, h[P_ObjectPrototype]), 3, 12)
+    h[P_FunctionPrototype] = fp * 8 + 1
+    h[fp + NX_ID] = NATIVE_nothing * 8
+    jo_add(h, fp, h[K_length], JZERO, A_C)
+    jo_add(h, fp, h[K_name], h[H_BASE], A_C)
+    let t = jo_make(h, C_NATIVE, sh_root(h, h[P_FunctionPrototype]), 3, 2)
+    jo_add(h, t, h[K_length], JZERO, A_C)
+    jo_add(h, t, h[K_name], h[H_BASE], A_C)
+    h[H_NSHAPE] = h[t + 2]
+    let r = jo_new(h, h[P_ObjectPrototype])
+    jo_add(h, r, h[K_value], UNDEF, 7)
+    jo_add(h, r, h[K_done], FALSE, 7)
+    h[H_RESSHAPE] = h[r + 2]
+    h[H_GLEX] = j_ref(sh_new(h, sh_desc(h, 16), 0, NULL, 1))
+    h[H_GLEXV] = j_ref(jl_new(h, 16))
+    h[H_GLOBALGEN] = 1
+    h[H_EPOCH] = 1
+    h[H_TICKS] = 100000
+    let thrower = jr_native(h, NATIVE_thrower, h[H_BASE], 0, false)
+    jo_attrs(h, thrower, 0, 0)
+    jo_attrs(h, thrower, 1, 0)
+    jo_setflag(h, thrower, F_FIXED)
+    h[P_ThrowerPair] = jo_pair(h, thrower * 8 + 1, thrower * 8 + 1)
+    h[H_GLOBAL] = if global == 0 { jo_new(h, h[P_ObjectPrototype]) * 8 + 1 } else { global }
+    jt_install(h, w)
+    jr_fnforms(h)
+}
+// Lists for the translation of texts.
+fn push_state(w: World) {
+    let a = p_new()
+    let mut i = 0
+    while i < len(a) { push(w[WA], a[i])  i = i + 1 }
+    i = 0
+    while i < 64 { push(w[WT], 0)  i = i + 1 }
+}
+fn jb_symbols(h: [i64]) {
+    jb_symbol(h, Y_iterator, "iterator")
+    jb_symbol(h, Y_asyncIterator, "asyncIterator")
+    jb_symbol(h, Y_hasInstance, "hasInstance")
+    jb_symbol(h, Y_toPrimitive, "toPrimitive")
+    jb_symbol(h, Y_toStringTag, "toStringTag")
+    jb_symbol(h, Y_species, "species")
+    jb_symbol(h, Y_isConcatSpreadable, "isConcatSpreadable")
+    jb_symbol(h, Y_unscopables, "unscopables")
+    jb_symbol(h, Y_match, "match")
+    jb_symbol(h, Y_matchAll, "matchAll")
+    jb_symbol(h, Y_replace, "replace")
+    jb_symbol(h, Y_search, "search")
+    jb_symbol(h, Y_split, "split")
+}
+fn jb_symbol(h: [i64], place: i64, name: str) { h[place] = jy_new(h, js_text(h, "Symbol." + name)) }
+//js hidden nothing/0
+fn n_nothing(h: [i64], w: World, at: i64, n: i64) -> i64 { return UNDEF }
+//js hidden thrower/0
+fn n_thrower(h: [i64], w: World, at: i64, n: i64) -> i64 { return jr_type(h, "'caller', 'callee', and 'arguments' properties may not be accessed on strict mode functions or the arguments objects for calls to them") }
+
+//js setup
+fn jb_setup(h: [i64], w: World) {
+    let g = h[H_GLOBAL]
+    jt_value(h, g, h[K_globalThis], g, 5)
+    jt_value(h, g, h[K_undefined], UNDEF, 0)
+    jt_value(h, g, h[K_NaN], JNAN, 0)
+    jt_value(h, g, h[K_Infinity], j_num(1.0 / 0.0), 0)
+    let s = h[P_Symbol]
+    jt_value(h, s, h[K_iterator], h[Y_iterator], 0)
+    jt_value(h, s, h[K_asyncIterator], h[Y_asyncIterator], 0)
+    jt_value(h, s, h[K_hasInstance], h[Y_hasInstance], 0)
+    jt_value(h, s, h[K_toPrimitive], h[Y_toPrimitive], 0)
+    jt_value(h, s, h[K_toStringTag], h[Y_toStringTag], 0)
+    jt_value(h, s, h[K_species], h[Y_species], 0)
+    jt_value(h, s, h[K_isConcatSpreadable], h[Y_isConcatSpreadable], 0)
+    jt_value(h, s, h[K_unscopables], h[Y_unscopables], 0)
+    jt_value(h, s, h[K_match], h[Y_match], 0)
+    jt_value(h, s, h[K_matchAll], h[Y_matchAll], 0)
+    jt_value(h, s, h[K_replace], h[Y_replace], 0)
+    jt_value(h, s, h[K_search], h[Y_search], 0)
+    jt_value(h, s, h[K_split], h[Y_split], 0)
+    jb_errproto(h, P_ErrorPrototype, h[K_Error])
+    jb_errproto(h, P_TypeErrorPrototype, h[K_TypeError])
+    jb_errproto(h, P_RangeErrorPrototype, h[K_RangeError])
+    jb_errproto(h, P_SyntaxErrorPrototype, h[K_SyntaxError])
+    jb_errproto(h, P_ReferenceErrorPrototype, h[K_ReferenceError])
+    jb_errproto(h, P_EvalErrorPrototype, h[K_EvalError])
+    jb_errproto(h, P_URIErrorPrototype, h[K_URIError])
+    jb_errproto(h, P_AggregateErrorPrototype, h[K_AggregateError])
+    // the families of functions
+    jb_family(h, P_GeneratorFunctionPrototype, P_GeneratorPrototype)
+    jb_family(h, P_AsyncGeneratorFunctionPrototype, P_AsyncGeneratorPrototype)
+    jo_attrs(h, h[P_GeneratorFunctionPrototype] >> 3, 0, A_C)
+    jo_attrs(h, h[P_AsyncGeneratorFunctionPrototype] >> 3, 0, A_C)
+    jo_attrs(h, h[P_AsyncFunctionPrototype] >> 3, 0, A_C)
+    let f = h[P_FunctionPrototype] >> 3
+    let pair = h[P_ThrowerPair]
+    jo_add(h, f, h[K_caller], pair, A_C | A_ACC)
+    jo_add(h, f, h[K_arguments], pair, A_C | A_ACC)
+}
+fn jb_errproto(h: [i64], place: i64, name: i64) {
+    jt_value(h, h[place], h[K_name], name, 5)
+    jt_value(h, h[place], h[K_message], h[H_BASE], 5)
+}
+fn jb_family(h: [i64], f: i64, g: i64) {
+    jt_value(h, h[f], h[K_prototype], h[g], A_C)
+    jt_value(h, h[g], h[K_constructor], h[f], A_C)
+}
+
+//js proto IteratorPrototype : ObjectPrototype
+//js proto AsyncIteratorPrototype : ObjectPrototype
+//js proto GeneratorPrototype : IteratorPrototype "Generator"
+//js proto AsyncGeneratorPrototype : AsyncIteratorPrototype "AsyncGenerator"
+//js proto GeneratorFunctionPrototype : FunctionPrototype "GeneratorFunction"
+//js proto AsyncGeneratorFunctionPrototype : FunctionPrototype "AsyncGeneratorFunction"
+//js proto AsyncFunctionPrototype : FunctionPrototype "AsyncFunction"
+//js IteratorPrototype[@@iterator]/0
+//js AsyncIteratorPrototype[@@asyncIterator]/0
+fn n_self(h: [i64], w: World, at: i64, n: i64) -> i64 { return h[at - 5] }
+//js get Array[@@species]
+//js get Promise[@@species]
+fn n_species(h: [i64], w: World, at: i64, n: i64) -> i64 { return h[at - 5] }
+
+// --- Object ------------------------------------------------------------------
+
+fn jb_obj(h: [i64], v: i64) -> i64 { if j_isobj(v) { return v }  let o = jr_obj(h, v)  j_hold(h, o)  return o }
+
+//js class Object/1
+fn n_Object(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let t = h[at - 2]
+    if t != UNDEF and t != h[P_Object] { return jo_new(h, jr_protofrom(h, w, t, h[P_ObjectPrototype])) * 8 + 1 }
+    if h[at] == UNDEF or h[at] == NULL { return jo_new(h, h[P_ObjectPrototype]) * 8 + 1 }
+    return jr_obj(h, h[at])
+}
+//js Object.getPrototypeOf/1
+fn n_Object_getPrototypeOf(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    if h[at] == UNDEF or h[at] == NULL { return jr_type(h, "Cannot convert undefined or null to object") }
+    if not j_isobj(h[at]) { return jr_protoof(h, h[at]) }
+    return jp_proto(h, w, h[at] >> 3)
+}
+//js Object.setPrototypeOf/2
+fn n_Object_setPrototypeOf(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let o = h[at]
+    if o == UNDEF or o == NULL { return jr_type(h, "Object.setPrototypeOf called on null or undefined") }
+    if not j_isobj(h[at + 1]) and h[at + 1] != NULL { return jr_type(h, "Object prototype may only be an Object or null: " + jr_show(h, h[at + 1])) }
+    if not j_isobj(o) { return o }
+    jb_setproto(h, w, o, h[at + 1])
+    return o
+}
+fn jb_setproto(h: [i64], w: World, o: i64, p: i64) {
+    if jp_setproto(h, w, o >> 3, p) { return }
+    if ((h[(o >> 3) + 1] >> 3) & 255) == C_PROXY { jr_type(h, "'setPrototypeOf' on proxy: trap returned falsish") }
+    if o == h[P_ObjectPrototype] { jr_type(h, "Immutable prototype object 'Object.prototype' cannot have their prototype set") }
+    if not jp_isopen(h, w, o >> 3) { jr_type(h, jr_show(h, o) + " is not extensible") }
+    jr_type(h, "Cyclic __proto__ value")
+}
+//js Object.create/2
+fn n_Object_create(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    if not j_isobj(h[at]) and h[at] != NULL { return jr_type(h, "Object prototype may only be an Object or null: " + jr_show(h, h[at])) }
+    let o = jo_new(h, h[at]) * 8 + 1
+    if h[at + 1] != UNDEF { j_hold(h, o)  jb_defineall(h, w, o, h[at + 1]) }
+    return o
+}
+//js Object.defineProperty/3
+fn n_Object_defineProperty(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    if not j_isobj(h[at]) { return jr_type(h, "Object.defineProperty called on non-object") }
+    let k = jr_key(h, w, h[at + 1])
+    j_hold(h, k)
+    let mask = jp_todesc(h, w, h[at + 2])
+    jb_define(h, w, h[at], k, mask)
+    return h[at]
+}
+// Uses what jp_todesc left behind.
+fn jb_define(h: [i64], w: World, o: i64, k: i64, mask: i64) {
+    let v = h[H_DV]
+    let s = h[H_DS]
+    let on = h[H_DA] >> 3
+    j_hold(h, v)
+    j_hold(h, s)
+    if jp_define(h, w, o >> 3, k, mask, v, s, on) { return }
+    if ((h[(o >> 3) + 1] >> 3) & 255) == C_PROXY { jr_type(h, "'defineProperty' on proxy: trap returned falsish for property '" + jr_showkey(h, k) + "'") }
+    if not jp_own(h, w, o >> 3, k) { jr_type(h, "Cannot define property " + jr_showkey(h, k) + ", object is not extensible") }
+    jr_type(h, "Cannot redefine property: " + jr_showkey(h, k))
+}
+//js Object.defineProperties/2
+fn n_Object_defineProperties(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    if not j_isobj(h[at]) { return jr_type(h, "Object.defineProperties called on non-object") }
+    jb_defineall(h, w, h[at], h[at + 1])
+    return h[at]
+}
+fn jb_defineall(h: [i64], w: World, o: i64, from: i64) {
+    let p = jb_obj(h, from)
+    let l = jp_keys(h, w, p >> 3, 3)
+    j_hold(h, j_ref(l))
+    let n = jl_len(h, l)
+    // first all are read, then all are defined
+    let d = jl_new(h, n * 5)
+    j_hold(h, j_ref(d))
+    let mut c = 0
+    let mut i = 0
+    while i < n {
+        let k = h[l + 2 + i]
+        i = i + 1
+        if not jp_own(h, w, p >> 3, k) { continue }
+        if (h[H_DA] & 16) == 0 { continue }
+        let x = jp_get(h, w, p, k, p)
+        j_hold(h, x)
+        let mask = jp_todesc(h, w, x)
+        h[H_SP] = h[H_SP] - 1
+        h[d + 2 + c] = k
+        h[d + 3 + c] = mask * 8
+        h[d + 4 + c] = h[H_DV]
+        h[d + 5 + c] = h[H_DS]
+        h[d + 6 + c] = h[H_DA]
+        c = c + 5
+        h[d + 1] = c * 8
+    }
+    i = 0
+    while i < c {
+        h[H_DV] = h[d + 4 + i]
+        h[H_DS] = h[d + 5 + i]
+        h[H_DA] = h[d + 6 + i]
+        let sp = h[H_SP]
+        jb_define(h, w, o, h[d + 2 + i], h[d + 3 + i] >> 3)
+        h[H_SP] = sp
+        i = i + 5
+    }
+}
+//js Object.getOwnPropertyDescriptor/2
+fn n_Object_getOwnPropertyDescriptor(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let o = jb_obj(h, h[at])
+    let k = jr_key(h, w, h[at + 1])
+    j_hold(h, k)
+    if not jp_own(h, w, o >> 3, k) { return UNDEF }
+    return jp_fromdesc(h, w)
+}
+//js Object.getOwnPropertyDescriptors/1
+fn n_Object_getOwnPropertyDescriptors(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let o = jb_obj(h, h[at])
+    let l = jp_keys(h, w, o >> 3, 3)
+    j_hold(h, j_ref(l))
+    let r = jo_new(h, h[P_ObjectPrototype]) * 8 + 1
+    j_hold(h, r)
+    let mut i = 0
+    while i < jl_len(h, l) { if jp_own(h, w, o >> 3, h[l + 2 + i]) { jp_put(h, w, r, h[l + 2 + i], jp_fromdesc(h, w)) }  i = i + 1 }
+    return r
+}
+fn jb_keylist(h: [i64], w: World, o: i64, what: i64) -> i64 {
+    let l = jp_keys(h, w, o >> 3, what)
+    let n = jl_len(h, l)
+    let r = ja_new(h, n)
+    let mut i = 0
+    while i < n { ja_push(h, r, jk_value(h, h[l + 2 + i]))  i = i + 1 }
+    return r * 8 + 1
+}
+//js Object.getOwnPropertyNames/1 #1
+//js Object.getOwnPropertySymbols/1 #2
+//js Object.keys/1 #5
+fn n_Object_names(h: [i64], w: World, at: i64, n: i64) -> i64 { return jb_keylist(h, w, jb_obj(h, h[at]), h[(h[at - 6] >> 3) + NX_A] >> 3) }
+//js Object.values/1 #0
+//js Object.entries/1 #1
+fn n_Object_values(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let both = h[(h[at - 6] >> 3) + NX_A] != 0
+    let o = jb_obj(h, h[at])
+    let l = jp_keys(h, w, o >> 3, 1)
+    j_hold(h, j_ref(l))
+    let m = jl_len(h, l)
+    let r = ja_new(h, m)
+    j_hold(h, r * 8 + 1)
+    let mut i = 0
+    while i < m {
+        let k = h[l + 2 + i]
+        i = i + 1
+        if not jp_own(h, w, o >> 3, k) { continue }
+        if (h[H_DA] & 16) == 0 { continue }
+        let v = jp_get(h, w, o, k, o)
+        ja_push(h, r, if both { jb_two(h, jk_value(h, k), v) } else { v })
+    }
+    return r * 8 + 1
+}
+fn jb_two(h: [i64], a: i64, b: i64) -> i64 {
+    let r = ja_new(h, 2)
+    ja_push(h, r, a)
+    ja_push(h, r, b)
+    return r * 8 + 1
+}
+//js Object.assign/2
+fn n_Object_assign(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let o = jb_obj(h, h[at])
+    let mut a = 1
+    while a < n {
+        let s = h[at + a]
+        a = a + 1
+        if s == UNDEF or s == NULL { continue }
+        let sp = h[H_SP]
+        let from = jb_obj(h, s)
+        let l = jp_keys(h, w, from >> 3, 3)
+        j_hold(h, j_ref(l))
+        let m = jl_len(h, l)
+        let mut i = 0
+        while i < m {
+            let k = h[l + 2 + i]
+            i = i + 1
+            if not jp_own(h, w, from >> 3, k) { continue }
+            if (h[H_DA] & 16) == 0 { continue }
+            let v = jp_get(h, w, from, k, from)
+            jp_setv(h, w, o, k, v)
+        }
+        h[H_SP] = sp
+    }
+    return o
+}
+//js Object.freeze/1 #2
+//js Object.seal/1 #1
+fn n_Object_freeze(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    if j_isobj(h[at]) { if not jp_seal(h, w, h[at] >> 3, h[(h[at - 6] >> 3) + NX_A] >> 3) { return jr_type(h, "Cannot freeze or seal this object") } }
+    return h[at]
+}
+//js Object.preventExtensions/1
+fn n_Object_preventExtensions(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    if j_isobj(h[at]) { if not jp_shut(h, w, h[at] >> 3) { return jr_type(h, "Cannot prevent extensions") } }
+    return h[at]
+}
+//js Object.isFrozen/1 #2
+//js Object.isSealed/1 #1
+fn n_Object_isFrozen(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    if not j_isobj(h[at]) { return TRUE }
+    return j_bool(jp_issealed(h, w, h[at] >> 3, h[(h[at - 6] >> 3) + NX_A] >> 3))
+}
+//js Object.isExtensible/1
+fn n_Object_isExtensible(h: [i64], w: World, at: i64, n: i64) -> i64 { return j_bool(j_isobj(h[at]) and jp_isopen(h, w, h[at] >> 3)) }
+//js Object.is/2
+fn n_Object_is(h: [i64], w: World, at: i64, n: i64) -> i64 { return j_bool(jr_same(h, h[at], h[at + 1], false)) }
+//js Object.hasOwn/2
+fn n_Object_hasOwn(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let o = jb_obj(h, h[at])
+    return j_bool(jp_own(h, w, o >> 3, jr_key(h, w, h[at + 1])))
+}
+//js Object.fromEntries/1
+fn n_Object_fromEntries(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    if h[at] == UNDEF or h[at] == NULL { return jr_type(h, jr_show(h, h[at]) + " is not iterable") }
+    let r = jo_new(h, h[P_ObjectPrototype]) * 8 + 1
+    j_hold(h, r)
+    let p = ji_start(h, w, h[at])
+    while ji_step(h, w, p) {
+        try {
+            let x = h[p + 3]
+            if not j_isobj(x) { jr_type(h, "Iterator value " + jr_show(h, x) + " is not an entry object") }
+            let k = jp_geti(h, w, x, 0)
+            j_hold(h, k)
+            let v = jp_geti(h, w, x, 1)
+            j_hold(h, v)
+            jp_put(h, w, r, jr_key(h, w, k), v)
+        } catch e { ji_fail(h, w, p, e) }
+    }
+    return r
+}
+//js Object.groupBy/2
+fn n_Object_groupBy(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    if h[at] == UNDEF or h[at] == NULL { return jr_type(h, jr_show(h, h[at]) + " is not iterable") }
+    if not jr_callable(h, h[at + 1]) { return jr_type(h, jr_show(h, h[at + 1]) + " is not a function") }
+    let r = jo_new(h, NULL) * 8 + 1
+    j_hold(h, r)
+    let p = ji_start(h, w, h[at])
+    let mut i = 0
+    while ji_step(h, w, p) {
+        try {
+            let k = jr_key(h, w, jc_call2(h, w, h[at + 1], UNDEF, h[p + 3], j_numi(i)))
+            let q = if jp_own(h, w, r >> 3, k) { h[H_DV] } else { let l = ja_new(h, 4) * 8 + 1  jp_put(h, w, r, k, l)  l }
+            ja_push(h, q >> 3, h[p + 3])
+        } catch e { ji_fail(h, w, p, e) }
+        i = i + 1
+    }
+    return r
+}
+//js Object.prototype.hasOwnProperty/1
+fn n_hasOwnProperty(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let k = jr_key(h, w, h[at])
+    j_hold(h, k)
+    let o = jb_obj(h, h[at - 5])
+    return j_bool(jp_own(h, w, o >> 3, k))
+}
+//js Object.prototype.isPrototypeOf/1
+fn n_isPrototypeOf(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    if not j_isobj(h[at]) { return FALSE }
+    let o = jb_obj(h, h[at - 5])
+    let mut p = h[at]
+    while true {
+        p = jp_proto(h, w, p >> 3)
+        if not j_isobj(p) { return FALSE }
+        if p == o { return TRUE }
+        h[at] = p
+    }
+    return FALSE
+}
+//js Object.prototype.propertyIsEnumerable/1
+fn n_propertyIsEnumerable(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let k = jr_key(h, w, h[at])
+    j_hold(h, k)
+    let o = jb_obj(h, h[at - 5])
+    if not jp_own(h, w, o >> 3, k) { return FALSE }
+    return j_bool((h[H_DA] & 16) != 0)
+}
+//js Object.prototype.valueOf/0
+fn n_Object_valueOf(h: [i64], w: World, at: i64, n: i64) -> i64 { return jr_obj(h, h[at - 5]) }
+//js Object.prototype.toLocaleString/0
+fn n_Object_toLocaleString(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let f = jp_getv(h, w, h[at - 5], h[K_toString])
+    if not jr_callable(h, f) { return jr_type(h, jr_show(h, f) + " is not a function") }
+    return jc_call0(h, w, f, h[at - 5])
+}
+// Also through proxies.
+fn jr_isarray(h: [i64], v: i64) -> bool {
+    let mut x = v
+    while j_isobj(x) {
+        let class = (h[(x >> 3) + 1] >> 3) & 255
+        if class == C_ARRAY { return true }
+        if class != C_PROXY { return false }
+        x = h[(x >> 3) + O_X]
+        if x == NULL { jr_type(h, "Cannot perform 'IsArray' on a proxy that has been revoked") }
+    }
+    return false
+}
+//js Object.prototype.toString/0 as ObjectToString
+fn n_Object_toString(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let v = h[at - 5]
+    if v == UNDEF { return js_text(h, "[object Undefined]") }
+    if v == NULL { return js_text(h, "[object Null]") }
+    let o = jb_obj(h, v)
+    let cf = h[(o >> 3) + 1] >> 3
+    let class = cf & 255
+    let mut t = "Object"
+    if jr_isarray(h, o) { t = "Array" } elif (cf & F_CALL) != 0 { t = "Function" } elif class == C_ARGS { t = "Arguments" } elif class == C_ERROR { t = "Error" } elif class == C_BOOLEAN { t = "Boolean" } elif class == C_NUMBER { t = "Number" } elif class == C_STRING { t = "String" } elif class == C_DATE { t = "Date" } elif class == C_REGEXP { t = "RegExp" }
+    let g = jp_get(h, w, o, h[Y_toStringTag], o)
+    if j_isstr(g) { return js_join(h, js_join(h, js_text(h, "[object "), g), js_letter(h, 93)) }
+    return js_text(h, "[object " + t + "]")
+}
+//js get Object.prototype.__proto__
+fn n_getproto(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let v = h[at - 5]
+    if v == UNDEF or v == NULL { return jr_type(h, "Object.prototype.__proto__ called on null or undefined") }
+    if not j_isobj(v) { return jr_protoof(h, v) }
+    return jp_proto(h, w, v >> 3)
+}
+//js set Object.prototype.__proto__
+fn n_setproto(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let v = h[at - 5]
+    if v == UNDEF or v == NULL { return jr_type(h, "Object.prototype.__proto__ called on null or undefined") }
+    if not j_isobj(v) or (not j_isobj(h[at]) and h[at] != NULL) { return UNDEF }
+    jb_setproto(h, w, v, h[at])
+    return UNDEF
+}
+//js Object.prototype.__defineGetter__/2 #0
+//js Object.prototype.__defineSetter__/2 #1
+fn n_defineGetter(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let set = h[(h[at - 6] >> 3) + NX_A] != 0
+    let o = jb_obj(h, h[at - 5])
+    if not jr_callable(h, h[at + 1]) { return jr_type(h, "Object.prototype.__define" + (if set { "S" } else { "G" }) + "etter__: Expecting function") }
+    let k = jr_key(h, w, h[at])
+    if not (if set { jp_define(h, w, o >> 3, k, 70, 0, h[at + 1], 6) } else { jp_define(h, w, o >> 3, k, 38, h[at + 1], 0, 6) }) { jr_type(h, "Cannot redefine property: " + jr_showkey(h, k)) }
+    return UNDEF
+}
+//js Object.prototype.__lookupGetter__/1 #0
+//js Object.prototype.__lookupSetter__/1 #1
+fn n_lookupGetter(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let set = h[(h[at - 6] >> 3) + NX_A] != 0
+    let mut o = jb_obj(h, h[at - 5])
+    let k = jr_key(h, w, h[at])
+    j_hold(h, k)
+    while j_isobj(o) {
+        if jp_own(h, w, o >> 3, k) { if (h[H_DA] & 64) == 0 { return UNDEF }  return if set { h[H_DS] } else { h[H_DG] } }
+        o = jp_proto(h, w, o >> 3)
+        j_hold(h, o)
+    }
+    return UNDEF
+}
+
+// --- Function ----------------------------------------------------------------
+
+//js class Function/1
+fn n_Function(h: [i64], w: World, at: i64, n: i64) -> i64 { return jb_makefn(h, w, at, n, "function", h[P_FunctionPrototype]) }
+//js class GeneratorFunction/1 : Function noproto hide
+fn n_GeneratorFunction(h: [i64], w: World, at: i64, n: i64) -> i64 { return jb_makefn(h, w, at, n, "function*", h[P_GeneratorFunctionPrototype]) }
+//js class AsyncFunction/1 : Function noproto hide
+fn n_AsyncFunction(h: [i64], w: World, at: i64, n: i64) -> i64 { return jb_makefn(h, w, at, n, "async function", h[P_AsyncFunctionPrototype]) }
+//js class AsyncGeneratorFunction/1 : Function noproto hide
+fn n_AsyncGeneratorFunction(h: [i64], w: World, at: i64, n: i64) -> i64 { return jb_makefn(h, w, at, n, "async function*", h[P_AsyncGeneratorFunctionPrototype]) }
+//js setup
+fn jb_ctors(h: [i64], w: World) {
+    jb_ctor(h, P_GeneratorFunction, P_GeneratorFunctionPrototype)
+    jb_ctor(h, P_AsyncFunction, P_AsyncFunctionPrototype)
+    jb_ctor(h, P_AsyncGeneratorFunction, P_AsyncGeneratorFunctionPrototype)
+}
+fn jb_ctor(h: [i64], f: i64, p: i64) {
+    jo_add(h, h[f] >> 3, h[K_prototype], h[p], 0)
+    jo_add(h, h[p] >> 3, h[K_constructor], h[f], A_C)
+}
+fn jb_makefn(h: [i64], w: World, at: i64, n: i64, kind: str, proto: i64) -> i64 {
+    let mut params = h[H_BASE]
+    let mut i = 0
+    while i < n - 1 {
+        let s = jr_str(h, w, h[at + i])
+        params = if i == 0 { s } else { js_join(h, js_join(h, params, js_letter(h, 44)), s) }
+        j_hold(h, params)
+        i = i + 1
+    }
+    let body = if n > 0 { jr_str(h, w, h[at + n - 1]) } else { h[H_BASE] }
+    j_hold(h, body)
+    let head = js_join(h, js_text(h, "(" + kind + " anonymous("), js_join(h, params, js_text(h, "\n) \{\n")))
+    let tail = js_text(h, "\n\})")
+    // each part must be complete in itself
+    jb_whole(h, w, js_join(h, js_join(h, js_text(h, "(" + kind + " anonymous("), js_join(h, params, js_text(h, "\n) \{\n"))), tail))
+    jb_whole(h, w, js_join(h, js_join(h, js_text(h, "(" + kind + " anonymous(\n) \{\n"), body), tail))
+    let src = js_join(h, js_join(h, head, body), tail)
+    let t = jr_prepare(h, w, src, 0, false, 0, false, 0, UNDEF)
+    let f = jr_runtop(h, w, t, 0, h[H_GLOBAL], UNDEF)
+    let p = if h[at - 2] == UNDEF { proto } else { j_hold(h, f)  jr_protofrom(h, w, h[at - 2], proto) }
+    if p != proto { jp_setproto(h, w, f >> 3, p) }
+    return f
+}
+// Is this one function in brackets and nothing else?
+fn jb_whole(h: [i64], w: World, src: i64) {
+    let a = w[WA]
+    let mut b = 0
+    try { b = p_program(h, a, src, 0, false, 0, false) } catch e {
+        if e != "syntax" and e != "toobig" { throw e }
+        jr_err(h, 4, if e == "syntax" { js_str(h, h[H_TMP]) } else { "Function is nested too deeply" })
+    }
+    let s = a[b + 4]
+    let mut ok = s != 0
+    if ok { ok = a[s + 1] == 0 and p_kind(a, s) == N_EXPR }
+    if ok { ok = p_kind(a, a[s + 2]) == N_FUNC }
+    if ok { ok = a[a[s + 2] + 3] == js_len(h, src) - 1 }
+    if not ok { jr_err(h, 4, "Unexpected end of function") }
+}
+//js Function.prototype.call/1
+fn n_call(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    if not jr_callable(h, h[at - 5]) { return jr_type(h, "Function.prototype.call was called on " + jr_show(h, h[at - 5]) + ", which is not a function") }
+    return jc_apply(h, w, h[at - 5], h[at], at + 1, max(0, n - 1), UNDEF)
+}
+//js Function.prototype.apply/2
+fn n_apply(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    if not jr_callable(h, h[at - 5]) { return jr_type(h, "Function.prototype.apply was called on " + jr_show(h, h[at - 5]) + ", which is not a function") }
+    if h[at + 1] == UNDEF or h[at + 1] == NULL { return jc_call0(h, w, h[at - 5], h[at]) }
+    let l = jb_arglist(h, w, h[at + 1])
+    return jc_apply(h, w, h[at - 5], h[at], l + 2, jl_len(h, l), UNDEF)
+}
+// CreateListFromArrayLike: a list block, held.
+fn jb_arglist(h: [i64], w: World, v: i64) -> i64 {
+    if not j_isobj(v) { jr_type(h, "CreateListFromArrayLike called on non-object") }
+    let n = jp_lengthof(h, w, v)
+    if n > 400000 { throw "stack" }
+    let l = jl_new(h, n)
+    j_hold(h, j_ref(l))
+    let mut i = 0
+    while i < n { h[l + 2 + i] = jp_geti(h, w, v, i)  i = i + 1  h[l + 1] = i * 8 }
+    return l
+}
+//js Function.prototype.bind/1
+fn n_bind(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let t = h[at - 5]
+    if not jr_callable(h, t) { return jr_type(h, "Bind must be called on a function") }
+    let p = jp_proto(h, w, t >> 3)
+    j_hold(h, p)
+    let b = jo_make(h, C_BOUND | ((h[(t >> 3) + 1] >> 3) & (F_CALL | F_NEW)), sh_root(h, p), 3, 2)
+    j_hold(h, b * 8 + 1)
+    h[b + BX_TARGET] = t
+    h[b + BX_THIS] = h[at]
+    let l = jl_new(h, max(0, n - 1))
+    let mut i = 1
+    while i < n { h[l + 1 + i] = h[at + i]  i = i + 1 }
+    h[l + 1] = max(0, n - 1) * 8
+    h[b + BX_ARGS] = j_ref(l)
+    let mut length = JZERO
+    if jp_own(h, w, t >> 3, h[K_length]) {
+        let v = jp_get(h, w, t, h[K_length], t)
+        if j_isnum(v) {
+            let f = j_f64(v)
+            if f - f != 0.0 { length = if f > 0.0 { v } else { JZERO } } else { length = j_num(max(0.0, (jr_whole(h, w, v) as f64) - (max(0, n - 1) as f64))) }
+        }
+    }
+    let name = jp_get(h, w, t, h[K_name], t)
+    jo_add(h, b, h[K_length], length, A_C)
+    jo_add(h, b, h[K_name], js_join(h, js_text(h, "bound "), if j_isstr(name) { name } else { h[H_BASE] }), A_C)
+    return b * 8 + 1
+}
+//js Function.prototype.toString/0
+fn n_Function_toString(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let v = h[at - 5]
+    if not jr_callable(h, v) { return jr_type(h, "Function.prototype.toString requires that 'this' be a Function") }
+    let f = v >> 3
+    if ((h[f + 1] >> 3) & 255) == C_FUNCTION {
+        let t = h[f + FX_TPL] >> 3
+        if (h[t + TP_FROM] >> 3) >= 0 { return js_part(h, h[(h[t + TP_SCRIPT] >> 3) + SC_SRC], h[t + TP_FROM] >> 3, h[t + TP_END] >> 3) }
+    }
+    let q = sh_find(h, h[f + 2] >> 3, h[K_name])
+    let mut name = ""
+    if q >= 0 { if (q & A_ACC) == 0 and j_isstr(jo_slot(h, f, q >> 4)) { name = js_str(h, jo_slot(h, f, q >> 4)) } }
+    return js_text(h, "function " + name + "() \{ [native code] \}")
+}
+//js Function.prototype[@@hasInstance]/1 as FunctionHasInstance
+fn n_hasInstance(h: [i64], w: World, at: i64, n: i64) -> i64 { return j_bool(jr_ordinstance(h, w, h[at], h[at - 5])) }
+//js setup
+fn jb_fixinstance(h: [i64], w: World) { jo_attrs(h, h[P_FunctionPrototype] >> 3, sh_find(h, h[(h[P_FunctionPrototype] >> 3) + 2] >> 3, h[Y_hasInstance]) >> 4, 0) }
+//js eval/1 as eval
+fn n_eval(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    if not j_isstr(h[at]) { return h[at] }
+    let t = jr_prepare(h, w, h[at], 2, false, 0, false, 0, UNDEF)
+    j_hold(h, j_ref(t))
+    return jr_runtop(h, w, t, 0, h[H_GLOBAL], UNDEF)
+}
+
+// --- Boolean, Symbol ---------------------------------------------------------
+
+//js class Boolean/1
+fn n_Boolean(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let b = j_bool(jr_bool(h, h[at]))
+    if h[at - 2] == UNDEF { return b }
+    return jr_wrap(h, C_BOOLEAN, jr_protofrom(h, w, h[at - 2], h[P_BooleanPrototype]), b)
+}
+// The plain value in `this`, which is one or holds one.
+fn jb_plain(h: [i64], v: i64, class: i64, ok: bool, what: str) -> i64 {
+    if ok { return v }
+    if j_isobj(v) { if ((h[(v >> 3) + 1] >> 3) & 255) == class { return h[(v >> 3) + O_X] } }
+    return jr_type(h, what + " requires that 'this' be a " + split(what, ".")[0])
+}
+//js Boolean.prototype.toString/0
+fn n_Boolean_toString(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let v = h[at - 5]
+    return if jb_plain(h, v, C_BOOLEAN, v == TRUE or v == FALSE, "Boolean.prototype.toString") == TRUE { h[K_true] } else { h[K_false] }
+}
+//js Boolean.prototype.valueOf/0
+fn n_Boolean_valueOf(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let v = h[at - 5]
+    return jb_plain(h, v, C_BOOLEAN, v == TRUE or v == FALSE, "Boolean.prototype.valueOf")
+}
+//js class Symbol/0
+//js tag Symbol.prototype "Symbol"
+fn n_Symbol(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    if h[at - 2] != UNDEF { return jr_type(h, "Symbol is not a constructor") }
+    return jy_new(h, if h[at] == UNDEF { UNDEF } else { jr_str(h, w, h[at]) })
+}
+// The table of Symbol.for is an object whose keys are the texts.
+//js Symbol.for/1
+fn n_Symbol_for(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let k = js_atom(h, jr_str(h, w, h[at]))
+    if h[H_REGSYM] == 0 { h[H_REGSYM] = jo_new(h, NULL) * 8 + 1 }
+    let o = h[H_REGSYM] >> 3
+    let q = sh_find(h, h[o + 2] >> 3, k)
+    if q >= 0 { return jo_slot(h, o, q >> 4) }
+    let y = jy_new(h, k)
+    jo_add(h, o, k, y, 7)
+    return y
+}
+fn jy_known(h: [i64], y: i64) -> bool {
+    let d = h[(y >> 3) + 1]
+    if h[H_REGSYM] == 0 or d == UNDEF { return false }
+    let o = h[H_REGSYM] >> 3
+    let q = sh_find(h, h[o + 2] >> 3, js_atom(h, d))
+    return q >= 0 and jo_slot(h, o, q >> 4) == y
+}
+//js Symbol.keyFor/1
+fn n_Symbol_keyFor(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    if not j_issym(h[at]) { return jr_type(h, jr_show(h, h[at]) + " is not a symbol") }
+    return if jy_known(h, h[at]) { h[(h[at] >> 3) + 1] } else { UNDEF }
+}
+//js Symbol.prototype.toString/0
+fn n_Symbol_toString(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let y = jb_plain(h, h[at - 5], C_SYMBOL, j_issym(h[at - 5]), "Symbol.prototype.toString")
+    let d = h[(y >> 3) + 1]
+    return js_join(h, js_join(h, js_text(h, "Symbol("), if d == UNDEF { h[H_BASE] } else { d }), js_letter(h, 41))
+}
+//js Symbol.prototype.valueOf/0
+//js frozen Symbol.prototype[@@toPrimitive]/1
+fn n_Symbol_valueOf(h: [i64], w: World, at: i64, n: i64) -> i64 { return jb_plain(h, h[at - 5], C_SYMBOL, j_issym(h[at - 5]), "Symbol.prototype.valueOf") }
+//js get Symbol.prototype.description
+fn n_Symbol_description(h: [i64], w: World, at: i64, n: i64) -> i64 { return h[(jb_plain(h, h[at - 5], C_SYMBOL, j_issym(h[at - 5]), "Symbol.prototype.description") >> 3) + 1] }
+
+// --- Error -------------------------------------------------------------------
+
+//js class Error/1
+fn n_Error(h: [i64], w: World, at: i64, n: i64) -> i64 { return jb_error(h, w, at, h[P_ErrorPrototype], h[at], h[at + 1]) }
+//js class TypeError/1 : Error
+fn n_TypeError(h: [i64], w: World, at: i64, n: i64) -> i64 { return jb_error(h, w, at, h[P_TypeErrorPrototype], h[at], h[at + 1]) }
+//js class RangeError/1 : Error
+fn n_RangeError(h: [i64], w: World, at: i64, n: i64) -> i64 { return jb_error(h, w, at, h[P_RangeErrorPrototype], h[at], h[at + 1]) }
+//js class SyntaxError/1 : Error
+fn n_SyntaxError(h: [i64], w: World, at: i64, n: i64) -> i64 { return jb_error(h, w, at, h[P_SyntaxErrorPrototype], h[at], h[at + 1]) }
+//js class ReferenceError/1 : Error
+fn n_ReferenceError(h: [i64], w: World, at: i64, n: i64) -> i64 { return jb_error(h, w, at, h[P_ReferenceErrorPrototype], h[at], h[at + 1]) }
+//js class EvalError/1 : Error
+fn n_EvalError(h: [i64], w: World, at: i64, n: i64) -> i64 { return jb_error(h, w, at, h[P_EvalErrorPrototype], h[at], h[at + 1]) }
+//js class URIError/1 : Error
+fn n_URIError(h: [i64], w: World, at: i64, n: i64) -> i64 { return jb_error(h, w, at, h[P_URIErrorPrototype], h[at], h[at + 1]) }
+fn jb_error(h: [i64], w: World, at: i64, proto: i64, msg: i64, opt: i64) -> i64 {
+    let p = jr_protofrom(h, w, if h[at - 2] == UNDEF { UNDEF } else { h[at - 2] }, proto)
+    let mut m = UNDEF
+    if msg != UNDEF { m = jr_str(h, w, msg)  j_hold(h, m) }
+    let e = jr_error(h, p, m)
+    j_hold(h, e)
+    h[(e >> 3) + EX_STACK] = j_ref(jr_trace(h, h[H_FP], h[H_PC]))
+    if j_isobj(opt) { if jp_has(h, w, opt, h[K_cause]) { jo_add(h, e >> 3, h[K_cause], jp_get(h, w, opt, h[K_cause], opt), A_W | A_C) } }
+    return e
+}
+//js class AggregateError/2 : Error
+fn n_AggregateError(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let e = jb_error(h, w, at, h[P_AggregateErrorPrototype], h[at + 1], h[at + 2])
+    let l = ja_new(h, 4)
+    j_hold(h, l * 8 + 1)
+    ji_spread(h, w, l, h[at])
+    jo_add(h, e >> 3, h[K_errors], l * 8 + 1, A_W | A_C)
+    return e
+}
+//js Error.prototype.toString/0
+fn n_Error_toString(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    if not j_isobj(h[at - 5]) { return jr_type(h, "Error.prototype.toString requires that 'this' be a JSReceiver") }
+    return jr_errtext(h, w, h[at - 5])
+}
+//js Error.isError/1
+fn n_Error_isError(h: [i64], w: World, at: i64, n: i64) -> i64 { return j_bool(j_isobj(h[at]) and ((h[(h[at] >> 3) + 1] >> 3) & 255) == C_ERROR) }
+//js Error.captureStackTrace/2
+fn n_captureStackTrace(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    if not j_isobj(h[at]) { return jr_type(h, "Invalid object passed to captureStackTrace") }
+    let e = jr_error(h, h[P_ErrorPrototype], UNDEF) >> 3
+    j_hold(h, e * 8 + 1)
+    h[e + EX_STACK] = j_ref(jr_trace(h, h[H_FP], h[H_PC]))
+    let mut head = h[H_BASE]
+    try { head = jr_errtext(h, w, h[at]) } catch x { if x != "js" { throw x } }
+    let t = js_str(h, jr_stacktext(h, w, e))
+    let p = split(t, "\n")
+    let mut i = 1
+    let mut r = head
+    while i < len(p) { r = js_join(h, r, js_text(h, "\n" + p[i]))  i = i + 1 }
+    jp_define(h, w, h[at] >> 3, h[K_stack], 23, r, 0, 5)
+    return UNDEF
+}
+
+// --- Array iterators ---------------------------------------------------------
+// own fields: the list, position * 8, kind * 8 (0 values 1 keys 2 both)
+
+//js proto ArrayIteratorPrototype : IteratorPrototype "Array Iterator"
+//js class Array/1
+fn n_Array(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let p = if h[at - 2] == UNDEF or h[at - 2] == h[P_Array] { h[P_ArrayPrototype] } else { jr_protofrom(h, w, h[at - 2], h[P_ArrayPrototype]) }
+    let o = jo_make(h, C_ARRAY, sh_root(h, p), 0, 0)
+    if n == 1 and j_isnum(h[at]) {
+        let f = j_f64(h[at])
+        if f != f or f < 0.0 or f > 4294967295.0 or ((f as i64) as f64) != f { return jr_range(h, "Invalid array length") }
+        h[o + 5] = (f as i64) * 8
+        return o * 8 + 1
+    }
+    let mut i = 0
+    while i < n { ja_push(h, o, h[at + i])  i = i + 1 }
+    return o * 8 + 1
+}
+//js Array.prototype.values/0 #0 as ArrayValues
+//js Array.prototype.keys/0 #1
+//js Array.prototype.entries/0 #2
+//js alias Array.prototype[@@iterator] = Array.prototype.values
+fn n_Array_values(h: [i64], w: World, at: i64, n: i64) -> i64 { return ja_iter(h, jb_obj(h, h[at - 5]), h[(h[at - 6] >> 3) + NX_A] >> 3) }
+fn ja_iter(h: [i64], v: i64, kind: i64) -> i64 {
+    let o = jo_make(h, C_ITER, sh_root(h, h[P_ArrayIteratorPrototype]), 3, 0)
+    h[o + 6] = v
+    h[o + 8] = kind * 8
+    return o * 8 + 1
+}
+//js ArrayIteratorPrototype.next/0 as ArrayIteratorNext
+fn n_ArrayIterator_next(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let v = h[at - 5]
+    let mut ok = j_isobj(v)
+    if ok { ok = ((h[(v >> 3) + 1] >> 3) & 255) == C_ITER and h[(h[(v >> 3) + 2] >> 3) + S_PROTO] == h[P_ArrayIteratorPrototype] and (h[v >> 3] >> 8) >= 9 }
+    if not ok { return jr_type(h, "next method called on incompatible receiver " + jr_show(h, v)) }
+    let o = v >> 3
+    let a = h[o + 6]
+    if a == UNDEF { return ji_result(h, UNDEF, true) }
+    let i = h[o + 7] >> 3
+    let m = if ((h[(a >> 3) + 1] >> 3) & 255) == C_TYPED { jt_itlen(h, a >> 3) } else { jp_lengthof(h, w, a) }
+    if i >= m { h[o + 6] = UNDEF  return ji_result(h, UNDEF, true) }
+    h[o + 7] = (i + 1) * 8
+    let kind = h[o + 8] >> 3
+    if kind == 1 { return ji_result(h, j_numi(i), false) }
+    let x = jp_geti(h, w, a, i)
+    if kind == 0 { return ji_result(h, x, false) }
+    j_hold(h, x)
+    return ji_result(h, jb_two(h, j_numi(i), x), false)
+}
+//js Array.isArray/1
+fn n_Array_isArray(h: [i64], w: World, at: i64, n: i64) -> i64 { return j_bool(jr_isarray(h, h[at])) }
+
+// --- Reflect -----------------------------------------------------------------
+
+//js object Reflect "Reflect"
+//js Reflect.apply/3
+fn n_Reflect_apply(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    if not jr_callable(h, h[at]) { return jr_type(h, jr_show(h, h[at]) + " is not a function") }
+    let l = jb_arglist(h, w, h[at + 2])
+    return jc_apply(h, w, h[at], h[at + 1], l + 2, jl_len(h, l), UNDEF)
+}
+//js Reflect.construct/2
+fn n_Reflect_construct(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let t = if n > 2 { h[at + 2] } else { h[at] }
+    if not jr_isctor(h, h[at]) { return jr_type(h, jr_show(h, h[at]) + " is not a constructor") }
+    if not jr_isctor(h, t) { return jr_type(h, jr_show(h, t) + " is not a constructor") }
+    let l = jb_arglist(h, w, h[at + 1])
+    return jc_apply(h, w, h[at], UNDEF, l + 2, jl_len(h, l), t)
+}
+fn jb_needobj(h: [i64], v: i64, what: str) { if not j_isobj(v) { jr_type(h, "Reflect." + what + " called on non-object") } }
+//js Reflect.defineProperty/3
+fn n_Reflect_defineProperty(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    jb_needobj(h, h[at], "defineProperty")
+    let k = jr_key(h, w, h[at + 1])
+    j_hold(h, k)
+    let mask = jp_todesc(h, w, h[at + 2])
+    let v = h[H_DV]
+    let s = h[H_DS]
+    j_hold(h, v)
+    j_hold(h, s)
+    return j_bool(jp_define(h, w, h[at] >> 3, k, mask, v, s, h[H_DA] >> 3))
+}
+//js Reflect.deleteProperty/2
+fn n_Reflect_deleteProperty(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    jb_needobj(h, h[at], "deleteProperty")
+    return j_bool(jp_delete(h, w, h[at] >> 3, jr_key(h, w, h[at + 1])))
+}
+//js Reflect.get/2
+fn n_Reflect_get(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    jb_needobj(h, h[at], "get")
+    return jp_get(h, w, h[at], jr_key(h, w, h[at + 1]), if n > 2 { h[at + 2] } else { h[at] })
+}
+//js Reflect.set/3
+fn n_Reflect_set(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    jb_needobj(h, h[at], "set")
+    let k = jr_key(h, w, h[at + 1])
+    j_hold(h, k)
+    return j_bool(jp_set(h, w, h[at], k, h[at + 2], if n > 3 { h[at + 3] } else { h[at] }))
+}
+//js Reflect.getOwnPropertyDescriptor/2
+fn n_Reflect_getOwnPropertyDescriptor(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    jb_needobj(h, h[at], "getOwnPropertyDescriptor")
+    if not jp_own(h, w, h[at] >> 3, jr_key(h, w, h[at + 1])) { return UNDEF }
+    return jp_fromdesc(h, w)
+}
+//js Reflect.getPrototypeOf/1
+fn n_Reflect_getPrototypeOf(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    jb_needobj(h, h[at], "getPrototypeOf")
+    return jp_proto(h, w, h[at] >> 3)
+}
+//js Reflect.setPrototypeOf/2
+fn n_Reflect_setPrototypeOf(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    jb_needobj(h, h[at], "setPrototypeOf")
+    if not j_isobj(h[at + 1]) and h[at + 1] != NULL { return jr_type(h, "Object prototype may only be an Object or null: " + jr_show(h, h[at + 1])) }
+    return j_bool(jp_setproto(h, w, h[at] >> 3, h[at + 1]))
+}
+//js Reflect.has/2
+fn n_Reflect_has(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    jb_needobj(h, h[at], "has")
+    return j_bool(jp_has(h, w, h[at], jr_key(h, w, h[at + 1])))
+}
+//js Reflect.isExtensible/1
+fn n_Reflect_isExtensible(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    jb_needobj(h, h[at], "isExtensible")
+    return j_bool(jp_isopen(h, w, h[at] >> 3))
+}
+//js Reflect.preventExtensions/1
+fn n_Reflect_preventExtensions(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    jb_needobj(h, h[at], "preventExtensions")
+    return j_bool(jp_shut(h, w, h[at] >> 3))
+}
+//js Reflect.ownKeys/1
+fn n_Reflect_ownKeys(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    jb_needobj(h, h[at], "ownKeys")
+    return jb_keylist(h, w, h[at], 3)
+}
+
+// --- Promise -----------------------------------------------------------------
+
+//js class Promise/1
+//js tag Promise.prototype "Promise"
+fn n_Promise(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    if h[at - 2] == UNDEF { return jr_type(h, "Promise constructor cannot be invoked without 'new'") }
+    if not jr_callable(h, h[at]) { return jr_type(h, "Promise resolver " + jr_show(h, h[at]) + " is not a function") }
+    let p = jq_make(h, jr_protofrom(h, w, h[at - 2], h[P_PromisePrototype]))
+    j_hold(h, p * 8 + 1)
+    let f = jq_functions(h, p)
+    let y = h[f + 1]
+    let no = h[f + 2]
+    j_hold(h, y)
+    j_hold(h, no)
+    try { jc_call2(h, w, h[at], UNDEF, y, no) } catch e {
+        if e != "js" { jr_convert(h, e)  if h[H_STOPPED] != 0 { throw "stop" } }
+        let x = h[H_EXC]
+        h[H_EXC] = 0
+        jc_call1(h, w, no, UNDEF, x)
+    }
+    return p * 8 + 1
+}
+// SpeciesConstructor
+fn jr_species(h: [i64], w: World, o: i64, other: i64) -> i64 {
+    let c = jp_get(h, w, o, h[K_constructor], o)
+    if c == UNDEF { return other }
+    if not j_isobj(c) { jr_type(h, "The .constructor property is not an object") }
+    let s = jp_get(h, w, c, h[Y_species], c)
+    if s == UNDEF or s == NULL { return other }
+    if not jr_isctor(h, s) { jr_type(h, "object.constructor[Symbol.species] is not a constructor") }
+    return s
+}
+//js Promise.prototype.then/2 as PromiseThen
+fn n_Promise_then(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let v = h[at - 5]
+    if not jq_ispromise(h, v) { return jr_type(h, "Method Promise.prototype.then called on incompatible receiver " + jr_show(h, v)) }
+    let c = jr_species(h, w, v, h[P_Promise])
+    let cap = jq_newcap(h, w, c)
+    jq_wait(h, v >> 3, 0, cap, if jr_callable(h, h[at]) { h[at] } else { 0 }, if jr_callable(h, h[at + 1]) { h[at + 1] } else { 0 })
+    return h[(cap >> 3) + 1]
+}
+//js Promise.prototype.catch/1
+fn n_Promise_catch(h: [i64], w: World, at: i64, n: i64) -> i64 { return jq_callthen(h, w, h[at - 5], UNDEF, h[at]) }
+fn jq_callthen(h: [i64], w: World, p: i64, a: i64, b: i64) -> i64 {
+    let f = jp_getv(h, w, p, h[K_then])
+    if not jr_callable(h, f) { return jr_type(h, jr_show(h, f) + " is not a function") }
+    return jc_call2(h, w, f, p, a, b)
+}
+//js Promise.prototype.finally/1
+fn n_Promise_finally(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let p = h[at - 5]
+    if not j_isobj(p) { return jr_type(h, "Promise.prototype.finally called on a non-object") }
+    let c = jr_species(h, w, p, h[P_Promise])
+    if not jr_callable(h, h[at]) { return jq_callthen(h, w, p, h[at], h[at]) }
+    let a = jr_native(h, NATIVE_finallyyes, h[H_BASE], 1, false)
+    h[a + NX_A] = h[at]
+    h[a + NX_B] = c
+    j_hold(h, a * 8 + 1)
+    let b = jr_native(h, NATIVE_finallyno, h[H_BASE], 1, false)
+    h[b + NX_A] = h[at]
+    h[b + NX_B] = c
+    j_hold(h, b * 8 + 1)
+    return jq_callthen(h, w, p, a * 8 + 1, b * 8 + 1)
+}
+fn jb_finally(h: [i64], w: World, at: i64, id: i64) -> i64 {
+    let f = h[at - 6] >> 3
+    let r = jc_call0(h, w, h[f + NX_A], UNDEF)
+    j_hold(h, r)
+    let p = jq_resolved(h, w, h[f + NX_B], r)
+    j_hold(h, p)
+    let g = jr_native(h, id, h[H_BASE], 0, false)
+    h[g + NX_A] = h[at]
+    return jq_callthen(h, w, p, g * 8 + 1, UNDEF)
+}
+//js hidden finallyyes/1
+fn n_finallyyes(h: [i64], w: World, at: i64, n: i64) -> i64 { return jb_finally(h, w, at, NATIVE_givevalue) }
+//js hidden finallyno/1
+fn n_finallyno(h: [i64], w: World, at: i64, n: i64) -> i64 { return jb_finally(h, w, at, NATIVE_throwvalue) }
+//js hidden givevalue/0
+fn n_givevalue(h: [i64], w: World, at: i64, n: i64) -> i64 { return h[(h[at - 6] >> 3) + NX_A] }
+//js hidden throwvalue/0
+fn n_throwvalue(h: [i64], w: World, at: i64, n: i64) -> i64 { jr_throwv(h, h[(h[at - 6] >> 3) + NX_A])  return UNDEF }
+// PromiseResolve(c, v)
+fn jq_resolved(h: [i64], w: World, c: i64, v: i64) -> i64 {
+    if jq_ispromise(h, v) { if jp_get(h, w, v, h[K_constructor], v) == c { return v } }
+    let cap = jq_newcap(h, w, c)
+    j_hold(h, cap)
+    jq_capresolve(h, w, cap, v)
+    return h[(cap >> 3) + 1]
+}
+//js Promise.resolve/1 as PromiseResolve
+fn n_Promise_resolve(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    if not j_isobj(h[at - 5]) { return jr_type(h, "PromiseResolve called on non-object") }
+    return jq_resolved(h, w, h[at - 5], h[at])
+}
+//js Promise.reject/1
+fn n_Promise_reject(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    if not j_isobj(h[at - 5]) { return jr_type(h, "PromiseReject called on non-object") }
+    let cap = jq_newcap(h, w, h[at - 5])
+    j_hold(h, cap)
+    jq_capreject(h, w, cap, h[at])
+    return h[(cap >> 3) + 1]
+}
+//js Promise.withResolvers/0
+fn n_Promise_withResolvers(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let cap = jb_fullcap(h, w, h[at - 5]) >> 3
+    let r = jo_new(h, h[P_ObjectPrototype])
+    jo_add(h, r, h[K_promise], h[cap + 1], 7)
+    jo_add(h, r, h[K_resolve], h[cap + 2], 7)
+    jo_add(h, r, h[K_reject], h[cap + 3], 7)
+    return r * 8 + 1
+}
+// A capability with real functions.
+fn jb_fullcap(h: [i64], w: World, c: i64) -> i64 {
+    let cap = jq_newcap(h, w, c)
+    j_hold(h, cap)
+    let b = cap >> 3
+    if h[b + 2] == 0 { let f = jq_functions(h, h[b + 1] >> 3)  h[b + 2] = h[f + 1]  h[b + 3] = h[f + 2] }
+    return cap
+}
+//js Promise.try/1
+fn n_Promise_try(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    if not j_isobj(h[at - 5]) { return jr_type(h, "Promise.try called on non-object") }
+    let cap = jq_newcap(h, w, h[at - 5])
+    j_hold(h, cap)
+    let mut bad = false
+    let mut r = UNDEF
+    try { r = jc_apply(h, w, h[at], UNDEF, at + 1, max(0, n - 1), UNDEF) } catch e {
+        if e != "js" { throw e }
+        bad = true
+        r = h[H_EXC]
+        h[H_EXC] = 0
+    }
+    j_hold(h, r)
+    if bad { jq_capreject(h, w, cap, r) } else { jq_capresolve(h, w, cap, r) }
+    return h[(cap >> 3) + 1]
+}
+// all, allSettled, any, race share the walk. State block: [head, how many are open * 8, list of results, capability, kind * 8]
+//js Promise.all/1 #0
+//js Promise.allSettled/1 #1
+//js Promise.any/1 #2
+//js Promise.race/1 #3
+fn n_Promise_all(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let kind = h[(h[at - 6] >> 3) + NX_A] >> 3
+    let c = h[at - 5]
+    let cap = jb_fullcap(h, w, c)
+    let sp = h[H_SP]
+    try { jb_all(h, w, c, cap, kind, h[at]) } catch e {
+        if e != "js" { throw e }
+        h[H_SP] = sp
+        let x = h[H_EXC]
+        h[H_EXC] = 0
+        jc_call1(h, w, h[(cap >> 3) + 3], UNDEF, x)
+    }
+    return h[(cap >> 3) + 1]
+}
+fn jb_all(h: [i64], w: World, c: i64, cap: i64, kind: i64, v: i64) {
+    let res = jp_get(h, w, c, h[K_resolve], c)
+    if not jr_callable(h, res) { jr_type(h, "Promise resolve or reject function is not callable") }
+    j_hold(h, res)
+    let st = j_alloc(h, 5, T_VALS)
+    j_hold(h, j_ref(st))
+    h[st + 1] = 8
+    h[st + 2] = ja_new(h, 4) * 8 + 1
+    h[st + 3] = cap
+    h[st + 4] = kind * 8
+    let p = ji_start(h, w, v)
+    let mut i = 0
+    while ji_step(h, w, p) {
+        try {
+            let q = jc_call1(h, w, res, c, h[p + 3])
+            j_hold(h, q)
+            let mut a = h[(cap >> 3) + 2]
+            let mut b = h[(cap >> 3) + 3]
+            if kind != 3 {
+                ja_push(h, h[st + 2] >> 3, UNDEF)
+                let once = j_alloc(h, 2, T_VALS)
+                if kind != 2 { a = jb_part(h, st, once, i, 0)  j_hold(h, a) }
+                if kind != 0 { b = jb_part(h, st, once, i, 1)  j_hold(h, b) }
+                h[st + 1] = h[st + 1] + 8
+            }
+            jq_callthen(h, w, q, a, b)
+        } catch e { ji_fail(h, w, p, e) }
+        i = i + 1
+    }
+    if kind != 3 { jb_allcount(h, w, st) }
+}
+// One of the functions that wait: NX_A block [head, state, once, place * 8, refused * 8]
+fn jb_part(h: [i64], st: i64, once: i64, i: i64, bad: i64) -> i64 {
+    let b = j_alloc(h, 5, T_VALS)
+    h[b + 1] = j_ref(st)
+    h[b + 2] = j_ref(once)
+    h[b + 3] = i * 8
+    h[b + 4] = bad * 8
+    let f = jr_native(h, NATIVE_allpart, h[H_BASE], 1, false)
+    h[f + NX_A] = j_ref(b)
+    return f * 8 + 1
+}
+//js hidden allpart/1
+fn n_allpart(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let b = h[(h[at - 6] >> 3) + NX_A] >> 3
+    let once = h[b + 2] >> 3
+    if h[once + 1] != 0 { return UNDEF }
+    h[once + 1] = 8
+    let st = h[b + 1] >> 3
+    let mut v = h[at]
+    if h[st + 4] == 8 {
+        let bad = h[b + 4] != 0
+        let r = jo_new(h, h[P_ObjectPrototype])
+        jo_add(h, r, h[K_status], if bad { h[K_rejected] } else { h[K_fulfilled] }, 7)
+        jo_add(h, r, if bad { h[K_reason] } else { h[K_value] }, v, 7)
+        v = r * 8 + 1
+    }
+    h[(h[(h[st + 2] >> 3) + 4] >> 3) + 1 + (h[b + 3] >> 3)] = v
+    jb_allcount(h, w, st)
+    return UNDEF
+}
+fn jb_allcount(h: [i64], w: World, st: i64) {
+    h[st + 1] = h[st + 1] - 8
+    if h[st + 1] != 0 { return }
+    let cap = h[st + 3] >> 3
+    if h[st + 4] == 16 {
+        let e = jr_error(h, h[P_AggregateErrorPrototype], js_text(h, "All promises were rejected"))
+        jo_add(h, e >> 3, h[K_errors], h[st + 2], A_W | A_C)
+        jc_call1(h, w, h[cap + 3], UNDEF, e)
+    } else { jc_call1(h, w, h[cap + 2], UNDEF, h[st + 2]) }
+}

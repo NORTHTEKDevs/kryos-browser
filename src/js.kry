@@ -98,6 +98,8 @@ let C_ITER = 25
 let C_WEAKREF = 26
 let C_REVOKER = 27
 let C_ASYNCGEN = 28
+let C_MODULE = 29
+let C_FINREG = 30
 let C_HOST = 32      // and up: owned by the page (nodes, events, ...)
 
 let F_FIXED = 256        // no new properties
@@ -191,22 +193,42 @@ fn j_alloc(h: [i64], n: i64, sort: i64) -> i64 {
     return at
 }
 
-// The run is used up: close it, take the next one that is large enough, or grow.
+// The run is used up: close it and take a piece of the next one that is large enough, or
+// grow. Large blocks get their own place and leave the run alone.
 fn j_alloc_slow(h: [i64], n: i64, sort: i64) -> i64 {
-    let left = h[H_END] - h[H_CUR]
-    if left > 0 { h[h[H_CUR]] = left * 256 }
+    let large = n >= 2048
+    if not large {
+        let left = h[H_END] - h[H_CUR]
+        if left > 0 { h[h[H_CUR]] = left * 256 }
+        h[H_CUR] = 0
+        h[H_END] = 0
+    }
     let mut before = 0
     let mut run = h[H_RUNS]
     let mut tries = 0
-    while run != 0 and tries < 64 {
+    let most = if large { 4000 } else { 200 }
+    while run != 0 and tries < most {
         let size = h[run] >> 8
         if size >= n {
             let next = h[run + 1]
-            if before == 0 { h[H_RUNS] = next } else { h[before + 1] = next }
+            let take = if large { n } else { min(size, 32768) }
+            let rest = size - take
+            let mut after = next
+            if rest >= 8 {
+                after = run + take
+                h[after] = rest * 256
+                h[after + 1] = next
+            } elif rest > 0 { h[run + take] = rest * 256 }
+            if before == 0 { h[H_RUNS] = after } else { h[before + 1] = after }
             let mut i = run
-            while i < run + size { h[i] = 0  i = i + 1 }
+            while i < run + take { h[i] = 0  i = i + 1 }
+            if large {
+                h[4] = h[4] + n
+                h[run] = n * 256 + sort
+                return run
+            }
             h[H_CUR] = run
-            h[H_END] = run + size
+            h[H_END] = run + take
             return j_alloc(h, n, sort)
         }
         before = run
@@ -214,10 +236,18 @@ fn j_alloc_slow(h: [i64], n: i64, sort: i64) -> i64 {
         tries = tries + 1
     }
     let start = len(h)
-    let grow = max(n, max(262144, min(4194304, start / 4)))
+    let grow = max(if large { n + 8 } else { n }, max(262144, min(4194304, start / 4)))
     if start + grow > h[H_MOST] { throw "memory" }
     let mut i = 0
     while i < grow { push(h, 0)  i = i + 1 }
+    if large {
+        h[start + n] = (grow - n) * 256
+        h[start + n + 1] = h[H_RUNS]
+        h[H_RUNS] = start + n
+        h[4] = h[4] + n
+        h[start] = n * 256 + sort
+        return start
+    }
     h[H_CUR] = start
     h[H_END] = start + grow
     return j_alloc(h, n, sort)
@@ -565,7 +595,7 @@ fn js_wordlist(h: [i64], first: i64, list: str) {
         let u: [i64] = []
         js_units(w[i], u)
         let a = j_alloc(h, 4 + (len(u) + 3) / 4, T_RAW)
-        h[a + 1] = len(u) * 256 + 128
+        h[a + 1] = len(u) * 256 + 132
         let mut k = 0
         while k < len(u) { js_put(h, a, k, u[k])  k = k + 1 }
         h[a + (h[a] >> 8) - 1] = first + i

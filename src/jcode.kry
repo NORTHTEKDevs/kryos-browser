@@ -1,0 +1,2469 @@
+// The script language, part 3: from the tree to instructions.
+//
+// An instruction is one number: op | a << 8 | b << 24 | c << 40, a and b are
+// registers (16 bits), c is a register, a small number or a jump distance (24
+// bits with sign). Some have one or two more words behind them.
+// Every running function has a window of registers: first its parameters, then
+// its variables, then room for values in between. Variables that inner
+// functions use live in a block of their own (env) instead.
+use js
+use jlex
+use jparse
+use jstub
+
+let OP_MOV = 1
+let OP_LOADK = 2       // a [value]
+let OP_LOADI = 3       // a, number in the bits from 24 on
+let OP_UNDEF = 4       // a, b of them
+let OP_HOLE = 5        // a
+let OP_CHECK = 6       // a [name]: set yet?
+let OP_CONSTERR = 7    // [name]
+let OP_GETENV = 8      // a, b blocks out, c place [name]
+let OP_SETENV = 9      // the same, a is the value; must be set already
+let OP_INITENV = 10    // the same, first value
+let OP_ENV = 11        // a places, b of them undefined, c constant: names
+let OP_ENVPOP = 12     // a blocks
+let OP_ENVCOPY = 13
+let OP_ENVSAVE = 14    // a
+let OP_ENVLOAD = 15    // a
+let OP_GETGLOBAL = 16  // a, b cache, c 1: no error when missing [name]
+let OP_SETGLOBAL = 17  // a, b cache [name]
+let OP_GLOBALS = 18    // a constant: list of names to declare
+let OP_LEXINIT = 19    // a, c constant bit [name]
+let OP_GETNAME = 20    // a, c 1: no error, 2: also this into a + 1 [name]
+let OP_SETNAME = 21    // a [name]
+let OP_DELNAME = 22    // a [name]
+let OP_GETP = 23       // a, b object, c cache [key]
+let OP_SETP = 24       // a object, b value, c cache [key]
+let OP_GETE = 25       // a, b object, c key
+let OP_SETE = 26       // a object, b key, c value
+let OP_GETSUPER = 27   // a, b function, c key; [register of this]
+let OP_SETSUPER = 28   // a value, b function, c key; [register of this]
+let OP_DELP = 29       // a, b object, c key
+let OP_GETPRIV = 30    // a, b object, c name
+let OP_SETPRIV = 31    // a object, b name, c value
+let OP_HASPRIV = 32    // a, b name, c object
+let OP_DEFP = 33       // a object, b value, c cache [key]
+let OP_DEFE = 34       // a object, b key, c value [kind + 4 visible + 8 name it]
+let OP_SETPROTO = 35   // a object, b
+let OP_NEWOBJ = 36     // a, b places
+let OP_NEWARR = 37     // a, b places
+let OP_PUSH = 38       // a list, b
+let OP_PUSHGAP = 39    // a
+let OP_SPREAD = 40     // a list, b
+let OP_COPYPROPS = 41  // a into, b from, c first left out [how many]
+let OP_FUNC = 42       // a, b constant
+let OP_CLASS = 43      // a (and a + 1: its prototype), b parent or 65535, c constant
+let OP_HOME = 44       // a function, b object
+let OP_FNNAME = 45     // a function, b key, c 0, 1 get, 2 set
+let OP_CALL = 46       // a area, b count, c result
+let OP_CALLS = 47      // a area, b list, c result
+let OP_NEW = 48        // as CALL
+let OP_NEWS = 49
+let OP_SUPER = 50      // as CALL
+let OP_SUPERS = 51
+let OP_EVAL = 52       // as CALL [constant: names seen from here]
+let OP_RET = 53        // a
+let OP_RETU = 54
+let OP_THROW = 55      // a
+let OP_JMP = 56        // distance in the bits from 8 on
+let OP_JT = 57         // a, distance in the bits from 24 on (also the next ones)
+let OP_JF = 58
+let OP_JNULL = 59      // null or undefined
+let OP_JNNULL = 60
+let OP_JUNDEF = 61
+let OP_JNUNDEF = 62
+let OP_LOOP = 63       // JMP backwards
+let OP_JKIND = 64      // a, b number, c distance: a is this whole number
+let OP_ADD = 70
+let OP_SUB = 71
+let OP_MUL = 72
+let OP_DIV = 73
+let OP_MOD = 74
+let OP_POW = 75
+let OP_AND = 76
+let OP_OR = 77
+let OP_XOR = 78
+let OP_SHL = 79
+let OP_SAR = 80
+let OP_SHR = 81
+let OP_EQ = 82
+let OP_NE = 83
+let OP_SEQ = 84
+let OP_SNE = 85
+let OP_LT = 86
+let OP_LE = 87
+let OP_GT = 88
+let OP_GE = 89
+let OP_INSTANCE = 90
+let OP_IN = 91
+let OP_ADDI = 92       // a, b, c number
+let OP_ANDI = 93
+let OP_SUBI = 94
+let OP_JLT = 96        // a, b, distance
+let OP_JNLT = 97
+let OP_JLE = 98
+let OP_JNLE = 99
+let OP_JGT = 100
+let OP_JNGT = 101
+let OP_JGE = 102
+let OP_JNGE = 103
+let OP_JSEQ = 104
+let OP_JSNE = 105
+let OP_JEQ = 106
+let OP_JNE = 107
+let OP_NEG = 110       // a, b
+let OP_PLUS = 111
+let OP_NOT = 112
+let OP_BNOT = 113
+let OP_TYPEOF = 114
+let OP_INC = 115
+let OP_DEC = 116
+let OP_NUMERIC = 117
+let OP_PROPKEY = 118
+let OP_TOTEXT = 119
+let OP_ITER = 130      // a (iterator, next, done), b
+let OP_NEXT = 131      // a, b value, c distance when finished
+let OP_CLOSE = 132     // a
+let OP_CLOSEQ = 133    // a: quietly, an error is under way
+let OP_FORIN = 134     // a, b
+let OP_FORINNEXT = 135 // a, b, c distance when finished
+let OP_AITER = 136     // a, b
+let OP_ANEXT = 137     // a, b the promise
+let OP_ARESULT = 138   // a value, b result object, c distance when finished
+let OP_ACLOSE = 139    // a, b the promise or undefined; c 1: quietly
+let OP_YIELD = 140     // a value and answer, a + 1 how it goes on
+let OP_AWAIT = 141     // a
+let OP_GENSTART = 142
+let OP_ASYNCSTART = 143
+let OP_NEEDOBJ = 144   // a: not null or undefined
+let OP_ARGS = 145      // a, b 1: tied to the parameters
+let OP_REST = 146      // a, b first
+let OP_REGEX = 147     // a, b constant
+let OP_TPLOBJ = 148    // a, b constant
+let OP_THIS = 149      // a
+let OP_NEWT = 150      // a
+let OP_CALLEE = 151    // a
+let OP_IMPORT = 152    // a, b, c options or 65535
+let OP_META = 153      // a
+let OP_TOOBJ = 154     // a, b
+let OP_WITH = 155      // a
+let OP_FIELDS = 156    // a this, b function
+let OP_CLASSPART = 157 // a class, b key, c value [kind + 8 static + 16 private + 32 plain value + 64 name it]
+let OP_PRIVNAME = 158  // a [name]
+let OP_RETC = 159      // a: from a constructor; b 1: this is in a + 1
+let OP_ERROR = 160     // a kind [text]
+let OP_GETIMP = 161    // as GETENV
+let OP_EVALVARS = 162  // a constant: names an eval adds
+let OP_YSTAR = 163     // a iterator, b value and answer, c distance when finished: one step of yield*
+let OP_BIND = 164      // a from, b to: variable a of the block outside
+let OP_NEEDRES = 165   // a: result of a method must be an object
+let OP_GETTER = 166    // a object, b function, c 1 get 2 set [key]
+let OP_VAROBJ = 167    // block for names that evals may add
+let OP_THISSET = 168   // a: super() was called twice?
+let OP_PARENT = 169    // a: the constructor above this one
+
+// state of the translation: s
+let G_NEXT = 0       // next free register
+let G_MAX = 1
+let G_ENV = 2        // number of env blocks around us in this function
+let G_CTL = 3        // what must be tidied up when we jump out (tree nodes)
+let G_CONSTS = 4     // heap list
+let G_ICN = 5
+let G_HAND = 6       // handlers, last first
+let G_LINES = 7
+let G_FLAGS = 8
+let G_INFO = 9       // names of the env blocks around us (heap)
+let G_SCRIPT = 10
+let G_CHAIN = 11     // jumps out of an a?.b
+let G_DONE = 12      // register for the value of the whole text, or -1
+let G_POS = 13
+let G_LABEL = 14     // labels in front of the statement
+let G_GOAL = 15
+let G_BASEINFO = 16
+let G_TOP = 17       // the outermost scope
+let G_COUNT = 18     // for new numbers of ways out
+let G_NP = 19
+
+// ways out: kind, next, ...
+let CT_LOOP = 100     // label list, breaks, continues, env level
+let CT_FINALLY = 101  // kind register, jumps to it, env level, targets, number of targets
+let CT_ITER = 102     // iterator register, env level, bits (1 async)
+let CT_BLOCK = 103    // label list, breaks, env level
+
+fn g_new() -> [i64] {
+    let s: [i64] = []
+    let mut i = 0
+    while i < 64 { push(s, 0)  i = i + 1 }
+    return s
+}
+fn g_e(c: [i64], op: i64, x: i64, y: i64, z: i64) -> i64 {
+    push(c, op | (x << 8) | (y << 24) | (z << 40))
+    return len(c) - 1
+}
+fn g_ek(c: [i64], op: i64, x: i64, y: i64, z: i64, k: i64) {
+    push(c, op | (x << 8) | (y << 24) | (z << 40))
+    push(c, k)
+}
+fn g_tmp(s: [i64]) -> i64 {
+    let r = s[0]
+    s[0] = r + 1
+    if r + 1 > s[1] { s[1] = r + 1 }
+    if r > 60000 { throw "toobig" }
+    return r
+}
+fn g_room(s: [i64], n: i64) -> i64 {
+    let r = s[0]
+    s[0] = r + n
+    if s[0] > s[1] { s[1] = s[0] }
+    if r > 60000 { throw "toobig" }
+    return r
+}
+fn g_reach(s: [i64], n: i64) { if n > s[1] { s[1] = n } }
+fn g_konst(h: [i64], s: [i64], v: i64) -> i64 {
+    let l = s[G_CONSTS] >> 3
+    let n = jl_len(h, l)
+    s[G_CONSTS] = jl_push(h, l, v) * 8 + 5
+    return n
+}
+// A name behind an instruction: kept alive by the constants, except for the
+// words the engine keeps anyway.
+fn g_key(h: [i64], s: [i64], v: i64) -> i64 {
+    if j_isstr(v) { g_konst(h, s, v) }
+    return v
+}
+fn g_ic(s: [i64]) -> i64 { let n = s[G_ICN]  s[G_ICN] = n + 1  return if n < 65535 { n } else { 65535 } }
+fn g_pos(a: [i64], s: [i64], c: [i64], pos: i64) {
+    if s[G_POS] == pos { return }
+    s[G_POS] = pos
+    let n = pn(a, 126, 0, 4)
+    a[n + 1] = s[G_LINES]
+    a[n + 2] = len(c)
+    a[n + 3] = pos
+    s[G_LINES] = n
+}
+
+// --- jumps -------------------------------------------------------------------
+// A list of jumps to one place not known yet: nodes [_, next, where].
+
+fn g_later(a: [i64], list: i64, at: i64) -> i64 {
+    let n = pn(a, 125, 0, 3)
+    a[n + 1] = list
+    a[n + 2] = at
+    return n
+}
+fn g_aim(c: [i64], at: i64, to: i64) {
+    let w = c[at]
+    let op = w & 255
+    let d = to - at - 1
+    if op == OP_JMP or op == OP_LOOP { c[at] = op | (d << 8) } elif op >= OP_JT and op <= OP_JNUNDEF { c[at] = (w & 16777215) | (d << 24) } else {
+        if d > 8000000 or d < -8000000 { throw "toobig" }
+        c[at] = (w & 1099511627775) | (d << 40)
+    }
+}
+fn g_here(a: [i64], c: [i64], list: i64) { let mut l = list  while l != 0 { g_aim(c, a[l + 2], len(c))  l = a[l + 1] } }
+fn g_to(a: [i64], c: [i64], list: i64, to: i64) { let mut l = list  while l != 0 { g_aim(c, a[l + 2], to)  l = a[l + 1] } }
+fn g_jump(c: [i64]) -> i64 { return g_e(c, OP_JMP, 0, 0, 0) }
+fn g_back(c: [i64], to: i64) { let j = g_e(c, OP_LOOP, 0, 0, 0)  g_aim(c, j, to) }
+
+// Everything thrown between two places goes to a third; the error lands in reg.
+fn g_guard(a: [i64], s: [i64], from: i64, to: i64, goal: i64, reg: i64, env: i64) {
+    if from == to { return }
+    let n = pn(a, 124, 0, 7)
+    a[n + 1] = s[G_HAND]
+    a[n + 2] = from
+    a[n + 3] = to
+    a[n + 4] = goal
+    a[n + 5] = reg
+    a[n + 6] = env
+    s[G_HAND] = n
+}
+
+// --- scopes ------------------------------------------------------------------
+// A declaration's place: register + 1, or -(place in the env block + 1).
+// A scope's place (a[s + 9]): how many env blocks there are once it is open, 0 if it has none.
+
+// kind of a name in the names of an env block
+// 1 const 2 import 3 own name of the function, + 4 when a var of the same name does no harm
+fn g_namebits(a: [i64], d: i64) -> i64 {
+    let k = a[d + 3]
+    if k == KD_VAR or k == KD_PARAM or k == KD_CATCH or k == KD_IMPL { return 4 }
+    if k == KD_FNNAME { return 7 }
+    if k == KD_CONST { return 1 }
+    if k == KD_IMPORT { return 2 }
+    return 0
+}
+fn g_info(h: [i64], outer: i64, kind: i64) -> i64 {
+    let i = j_alloc(h, 6, T_VALS)
+    h[i + 1] = outer
+    h[i + 2] = j_ref(sh_new(h, sh_desc(h, 4), 0, NULL, 1))
+    h[i + 3] = kind * 8
+    return i
+}
+// Gives every declaration of a scope its place and opens an env block if one needs it.
+fn g_open(h: [i64], a: [i64], s: [i64], c: [i64], sc: i64) {
+    let bits = a[sc + 7]
+    let mut n = 0
+    let mut d = a[sc + 4]
+    while d != 0 { if (a[d + 4] & DF_OUT) != 0 and a[d + 5] == 0 { n = n + 1 }  d = a[d + 1] }
+    if n > 0 or (bits & SK_EVAL) != 0 and a[sc + 4] != 0 {
+        let info = g_info(h, s[G_INFO], 0)
+        s[G_INFO] = j_ref(info)
+        let shape = h[info + 2] >> 3
+        // first the ones that start as undefined
+        let mut at = 0
+        let mut early = 0
+        let mut turn = 0
+        while turn < 2 {
+            d = a[sc + 4]
+            while d != 0 {
+                let k = a[d + 3]
+                let und = k == KD_VAR or (k == KD_FUNC) or k == KD_CATCH or (k == KD_PARAM and (s[G_FLAGS] & FN_NOSIMPLE) == 0)
+                if (a[d + 4] & DF_OUT) != 0 and und == (turn == 0) {
+                    // a parameter may have been given twice: the last one counts
+                    let was = sh_find(h, shape, a[d + 2])
+                    if was >= 0 { a[d + 5] = 0 - (was >> 4) - 1 } else {
+                        a[d + 5] = 0 - at - 1
+                        sh_desc_add(h, h[shape + S_DESC] >> 3, a[d + 2], g_namebits(a, d))
+                        h[shape + S_COUNT] = (at + 1) * 8
+                        at = at + 1
+                    }
+                }
+                d = a[d + 1]
+            }
+            if turn == 0 { early = at }
+            turn = turn + 1
+        }
+        if at > 60000 { throw "toobig" }
+        g_e(c, OP_ENV, at, early, g_konst(h, s, j_ref(info)))
+        s[G_ENV] = s[G_ENV] + 1
+        a[sc + 9] = s[G_ENV]
+    }
+    d = a[sc + 4]
+    while d != 0 {
+        if a[d + 5] == 0 {
+            let r = g_tmp(s)
+            a[d + 5] = r + 1
+            if (a[d + 4] & DF_EARLY) != 0 and a[d + 3] != KD_VAR { g_e(c, OP_HOLE, r, 0, 0) } elif a[d + 3] == KD_VAR or a[d + 3] == KD_FUNC { g_e(c, OP_UNDEF, r, 1, 0) }
+        }
+        d = a[d + 1]
+    }
+}
+// Leaves a scope on the normal way.
+fn g_shut(h: [i64], a: [i64], s: [i64], c: [i64], sc: i64) {
+    if a[sc + 9] != 0 {
+        g_e(c, OP_ENVPOP, 1, 0, 0)
+        s[G_ENV] = s[G_ENV] - 1
+        s[G_INFO] = h[(s[G_INFO] >> 3) + 1]
+    }
+}
+// The functions of a block exist from its start.
+fn g_hoist(h: [i64], a: [i64], s: [i64], c: [i64], sc: i64) {
+    let mut f = a[sc + 8]
+    while f != 0 {
+        let mark = s[0]
+        let r = g_func(h, a, s, c, a[f + 3], 0, -1)
+        g_store(h, a, s, c, a[f + 2], r, true)
+        s[0] = mark
+        f = a[f + 5]
+    }
+}
+
+// Where a name lives that this function does not declare itself.
+// Gives 0 global, 1 look up while running, 2 found: s[40] blocks out, s[41] place, s[42] bits.
+fn g_seek(h: [i64], s: [i64], name: i64) -> i64 {
+    let mut i = s[G_INFO]
+    let mut out = 0
+    while i != 0 {
+        let b = i >> 3
+        let kind = h[b + 3] >> 3
+        if kind == 1 or kind == 2 { return 1 }
+        let q = sh_find(h, h[b + 2] >> 3, name)
+        if q >= 0 {
+            s[40] = out
+            s[41] = q >> 4
+            s[42] = q & 3
+            return 2
+        }
+        out = out + 1
+        i = h[b + 1]
+    }
+    return 0
+}
+
+// The value of a name. dst -1: any register. soft: no error when it does not exist.
+fn g_name(h: [i64], a: [i64], s: [i64], c: [i64], n: i64, dst: i64, soft: bool) -> i64 {
+    let d = a[n + 4]
+    let name = a[n + 2]
+    if d != 0 and (a[n + 5] & 2) == 0 and not g_loose(a, s, d) {
+        let p = a[d + 5]
+        if p > 0 {
+            if (a[d + 4] & DF_EARLY) != 0 and a[d + 3] != KD_VAR and ((a[n] >> 8) < (a[d] >> 8) or (a[a[d + 8] + 7] & SK_SWITCH) != 0) or (name == h[K_this] and (s[G_FLAGS] & FN_DERIVED) != 0) { g_pos(a, s, c, a[n] >> 8)  g_ek(c, OP_CHECK, p - 1, 0, 0, g_key(h, s, name)) }
+            if dst < 0 or dst == p - 1 { return p - 1 }
+            g_e(c, OP_MOV, dst, p - 1, 0)
+            return dst
+        }
+        let to = if dst < 0 { g_tmp(s) } else { dst }
+        g_pos(a, s, c, a[n] >> 8)
+        g_ek(c, if a[d + 3] == KD_IMPORT { OP_GETIMP } else { OP_GETENV }, to, s[G_ENV] - a[a[d + 8] + 9], 0 - p - 1, g_key(h, s, name))
+        return to
+    }
+    let to = if dst < 0 { g_tmp(s) } else { dst }
+    g_pos(a, s, c, a[n] >> 8)
+    let w = if (a[n + 5] & 2) != 0 or d != 0 { 1 } else { g_seek(h, s, name) }
+    let k = g_key(h, s, name)
+    if w == 2 { g_ek(c, if s[42] == 2 { OP_GETIMP } else { OP_GETENV }, to, s[40], s[41], k)  return to }
+    let bit = if soft { 1 } else { 0 }
+    if w == 1 { g_ek(c, OP_GETNAME, to, 0, bit, k)  return to }
+    if (a[n] & 127) == N_THIS { g_e(c, OP_THIS, to, 0, 0)  return to }
+    if name == h[K_undefined] { g_e(c, OP_UNDEF, to, 1, 0)  return to }
+    g_ek(c, OP_GETGLOBAL, to, g_ic(s), bit, k)
+    return to
+}
+// Declared at the top of a script or by a loose eval: known by name only.
+fn g_loose(a: [i64], s: [i64], d: i64) -> bool {
+    let sc = a[d + 8]
+    if (a[sc + 7] & SK_TOP) == 0 or (a[sc + 7] & SK_MODULE) != 0 { return false }
+    if s[G_GOAL] == 0 { return true }
+    return a[d + 3] == KD_VAR and (s[G_FLAGS] & FN_STRICT) == 0
+}
+// Gives a name a value. first: its declaration runs now.
+fn g_store(h: [i64], a: [i64], s: [i64], c: [i64], n: i64, r: i64, first: bool) {
+    let d = a[n + 4]
+    let name = a[n + 2]
+    if (a[n + 5] & 2) == 0 or (first and d != 0 and a[d + 3] != KD_VAR) {
+        if d != 0 and not g_loose(a, s, d) {
+            let p = a[d + 5]
+            let k = a[d + 3]
+            if not first {
+                if k == KD_FNNAME { if (s[G_FLAGS] & FN_STRICT) != 0 { g_ek(c, OP_CONSTERR, 0, 0, 0, g_key(h, s, name)) }  return }
+                if k == KD_CONST or k == KD_IMPORT {
+                    if p > 0 { if (a[d + 4] & DF_EARLY) != 0 { g_ek(c, OP_CHECK, p - 1, 0, 0, g_key(h, s, name)) } } elif k == KD_CONST { let t = g_tmp(s)  g_ek(c, OP_GETENV, t, s[G_ENV] - a[a[d + 8] + 9], 0 - p - 1, g_key(h, s, name)) }
+                    g_ek(c, OP_CONSTERR, 0, 0, 0, g_key(h, s, name))
+                    return
+                }
+            }
+            if p > 0 {
+                if not first and (a[d + 4] & DF_EARLY) != 0 and k != KD_VAR and ((a[n] >> 8) < (a[d] >> 8) or (a[a[d + 8] + 7] & SK_SWITCH) != 0) { g_ek(c, OP_CHECK, p - 1, 0, 0, g_key(h, s, name)) }
+                if p - 1 != r { g_e(c, OP_MOV, p - 1, r, 0) }
+                return
+            }
+            g_ek(c, if first or k == KD_VAR { OP_INITENV } else { OP_SETENV }, r, s[G_ENV] - a[a[d + 8] + 9], 0 - p - 1, g_key(h, s, name))
+            return
+        }
+    }
+    let k = g_key(h, s, name)
+    if first and d != 0 and a[d + 3] != KD_VAR and s[G_GOAL] == 0 { g_ek(c, OP_LEXINIT, r, 0, g_namebits(a, d) & 3, k)  return }
+    let w = if (a[n + 5] & 2) != 0 or (d != 0 and s[G_GOAL] != 0) { 1 } else { g_seek(h, s, name) }
+    if w == 2 {
+        if s[42] == 3 { if (s[G_FLAGS] & FN_STRICT) != 0 { g_ek(c, OP_CONSTERR, 0, 0, 0, k) }  return }
+        if s[42] == 1 or s[42] == 2 {
+            let o = s[40]
+            let q = s[41]
+            if s[42] == 1 { let t = g_tmp(s)  g_ek(c, OP_GETENV, t, o, q, k) }
+            g_ek(c, OP_CONSTERR, 0, 0, 0, k)
+            return
+        }
+        g_ek(c, OP_SETENV, r, s[40], s[41], k)
+        return
+    }
+    if w == 1 { g_ek(c, OP_SETNAME, r, 0, 0, k)  return }
+    g_ek(c, OP_SETGLOBAL, r, g_ic(s), 0, k)
+}
+
+// --- values ------------------------------------------------------------------
+
+// Can this value be worked out without running anything that could change a variable?
+fn g_calm(a: [i64], n: i64) -> bool {
+    let k = a[n] & 127
+    return k == N_NUM or k == N_STR or k == N_CONST or k == N_ID or k == N_THIS or k == N_FUNC
+}
+// A value that must stay the same while `other` is worked out.
+fn g_keep(h: [i64], a: [i64], s: [i64], c: [i64], n: i64, other: i64) -> i64 {
+    let r = g_x(h, a, s, c, n, -1)
+    if (a[n] & 127) != N_ID or g_calm(a, other) or r >= s[0] { return r }
+    let d = a[n + 4]
+    if d == 0 { return r }
+    if a[d + 5] != r + 1 { return r }
+    let t = g_tmp(s)
+    g_e(c, OP_MOV, t, r, 0)
+    return t
+}
+fn g_loadv(h: [i64], s: [i64], c: [i64], v: i64, dst: i64) -> i64 {
+    let to = if dst < 0 { g_tmp(s) } else { dst }
+    if v == UNDEF { g_e(c, OP_UNDEF, to, 1, 0) } elif j_isint(v) { push(c, OP_LOADI | (to << 8) | (j_toint(v) << 24)) } else {
+        if j_isstr(v) { g_konst(h, s, v) }
+        g_ek(c, OP_LOADK, to, 0, 0, v)
+    }
+    return to
+}
+fn g_x(h: [i64], a: [i64], s: [i64], c: [i64], n: i64, dst: i64) -> i64 {
+    let k = a[n] & 127
+    if k == N_ID { return g_name(h, a, s, c, n, dst, false) }
+    if k == N_NUM or k == N_CONST { return g_loadv(h, s, c, a[n + 2], dst) }
+    if k == N_STR { return g_loadv(h, s, c, js_atom(h, a[n + 2]), dst) }
+    a[A_DEPTH] = a[A_DEPTH] + 1
+    if a[A_DEPTH] > 1500 { throw "toobig" }
+    let r = g_x2(h, a, s, c, n, dst, k)
+    a[A_DEPTH] = a[A_DEPTH] - 1
+    return r
+}
+fn g_x2(h: [i64], a: [i64], s: [i64], c: [i64], n: i64, dst: i64, k: i64) -> i64 {
+    let mark = s[0]
+    match k {
+        19 => { return g_bin(h, a, s, c, n, dst) }
+        27 | 29 => { return g_callish(h, a, s, c, n, dst) }
+        24 | 25 | 26 => {
+            let r = g_member(h, a, s, c, n, dst, 0)
+            return r
+        }
+        7 | 8 | 9 => { return g_name(h, a, s, c, n, dst, false) }
+        22 => { return g_set(h, a, s, c, n, dst) }
+        14 => { return g_func(h, a, s, c, n, 0, dst) }
+        15 => { return g_class(h, a, s, c, n, 0, dst) }
+        17 => { return g_un(h, a, s, c, n, dst) }
+        18 => { return g_update(h, a, s, c, n, dst, true) }
+        20 | 21 => {
+            let to = if dst < 0 { g_tmp(s) } else { dst }
+            let keep = s[0]
+            if k == N_COND {
+                let no = g_test(h, a, s, c, a[n + 2], false, 0)
+                s[0] = keep
+                g_x(h, a, s, c, a[n + 3], to)
+                s[0] = keep
+                let j = g_jump(c)
+                g_here(a, c, no)
+                g_x(h, a, s, c, a[n + 4], to)
+                g_aim(c, j, len(c))
+            } else {
+                g_x(h, a, s, c, a[n + 3], to)
+                s[0] = keep
+                let op = a[n + 2]
+                let j = g_e(c, if op == TK_AND { OP_JF } elif op == TK_OR { OP_JT } else { OP_JNNULL }, to, 0, 0)
+                g_x(h, a, s, c, a[n + 4], to)
+                g_aim(c, j, len(c))
+            }
+            s[0] = keep
+            return to
+        }
+        23 => {
+            let mut e = a[n + 2]
+            while a[e + 1] != 0 { g_x(h, a, s, c, e, -1)  s[0] = mark  e = a[e + 1] }
+            return g_x(h, a, s, c, e, dst)
+        }
+        11 => { return g_array(h, a, s, c, a[n + 2], dst) }
+        12 => { return g_object(h, a, s, c, n, dst) }
+        28 => { return g_call(h, a, s, c, n, dst, 0) }
+        39 | 40 => { return g_super(h, a, s, c, n, dst) }
+        33 => {
+            let t = g_tmp(s)
+            let u = g_tmp(s)
+            let mut e = a[n + 2]
+            g_x(h, a, s, c, e, t)
+            e = a[e + 1]
+            while e != 0 {
+                let r = g_x(h, a, s, c, e, u)
+                g_pos(a, s, c, a[e] >> 8)
+                g_e(c, OP_TOTEXT, u, u, 0)
+                g_e(c, OP_ADD, t, t, u)
+                e = a[e + 1]
+                if js_len(h, a[e + 2]) > 0 { g_x(h, a, s, c, e, u)  g_e(c, OP_ADD, t, t, u) }
+                e = a[e + 1]
+            }
+            s[0] = mark
+            if dst < 0 { g_tmp(s)  return t }
+            g_e(c, OP_MOV, dst, t, 0)
+            return dst
+        }
+        34 => { return g_call(h, a, s, c, n, dst, 1) }
+        5 => {
+            let to = if dst < 0 { g_tmp(s) } else { dst }
+            let p = g_konst(h, s, a[n + 2])
+            g_konst(h, s, a[n + 3])
+            g_konst(h, s, 0)
+            g_e(c, OP_REGEX, to, 0, p)
+            return to
+        }
+        4 => {
+            let to = if dst < 0 { g_tmp(s) } else { dst }
+            let v = big_literal(h, a[n + 2])
+            g_konst(h, s, v)
+            g_ek(c, OP_LOADK, to, 0, 0, v)
+            return to
+        }
+        31 => { return g_yield(h, a, s, c, n, dst) }
+        32 => {
+            let t = g_room(s, 2)
+            g_x(h, a, s, c, a[n + 2], t)
+            g_pos(a, s, c, a[n] >> 8)
+            g_e(c, OP_AWAIT, t, 0, 0)
+            s[0] = mark
+            if dst < 0 { g_tmp(s)  return t }
+            g_e(c, OP_MOV, dst, t, 0)
+            return dst
+        }
+        36 => {
+            let to = if dst < 0 { g_tmp(s) } else { dst }
+            g_e(c, OP_META, to, 0, 0)
+            return to
+        }
+        37 => {
+            let r = g_keep(h, a, s, c, a[n + 2], n)
+            let o = if a[n + 3] != 0 { g_x(h, a, s, c, a[n + 3], -1) } else { 65535 }
+            s[0] = mark
+            let to = if dst < 0 { g_tmp(s) } else { dst }
+            g_pos(a, s, c, a[n] >> 8)
+            g_e(c, OP_IMPORT, to, r, o)
+            return to
+        }
+        38 => {
+            let p = g_name(h, a, s, c, a[n + 2], -1, false)
+            let r = g_x(h, a, s, c, a[n + 3], -1)
+            s[0] = mark
+            let to = if dst < 0 { g_tmp(s) } else { dst }
+            g_pos(a, s, c, a[n] >> 8)
+            g_e(c, OP_HASPRIV, to, p, r)
+            return to
+        }
+        _ => { throw "tree {k}" }
+    }
+    return 0
+}
+fn g_binop(t: i64) -> i64 {
+    match t {
+        43 | 280 => OP_ADD,
+        45 | 281 => OP_SUB,
+        42 | 282 => OP_MUL,
+        47 | 283 => OP_DIV,
+        37 | 284 => OP_MOD,
+        271 | 285 => OP_POW,
+        38 | 289 => OP_AND,
+        124 | 290 => OP_OR,
+        94 | 291 => OP_XOR,
+        268 | 286 => OP_SHL,
+        269 | 287 => OP_SAR,
+        270 | 288 => OP_SHR,
+        262 => OP_EQ,
+        263 => OP_NE,
+        264 => OP_SEQ,
+        265 => OP_SNE,
+        60 => OP_LT,
+        266 => OP_LE,
+        62 => OP_GT,
+        267 => OP_GE,
+        319 => OP_INSTANCE,
+        318 => OP_IN,
+        _ => 0,
+    }
+}
+fn g_bin(h: [i64], a: [i64], s: [i64], c: [i64], n: i64, dst: i64) -> i64 {
+    let mark = s[0]
+    let op = g_binop(a[n + 2])
+    let l = g_keep(h, a, s, c, a[n + 3], a[n + 4])
+    let y = a[n + 4]
+    if (a[y] & 127) == N_NUM and (op == OP_ADD or op == OP_SUB or op == OP_AND) {
+        let v = a[y + 2]
+        if j_isint(v) {
+            let i = j_toint(v)
+            if i > -1000000 and i < 1000000 and op != OP_ADD or i >= 0 and i < 1000000 {
+                s[0] = mark
+                let to = if dst < 0 { g_tmp(s) } else { dst }
+                g_pos(a, s, c, a[n] >> 8)
+                // x - 5 is not x + -5 for texts: SUB makes numbers first
+                if op == OP_AND { g_e(c, OP_ANDI, to, l, i)  return to }
+                if op == OP_ADD { g_e(c, OP_ADDI, to, l, i)  return to }
+                g_e(c, 94, to, l, i)
+                return to
+            }
+        }
+    }
+    let r = g_x(h, a, s, c, y, -1)
+    s[0] = mark
+    let to = if dst < 0 { g_tmp(s) } else { dst }
+    g_pos(a, s, c, a[n] >> 8)
+    g_e(c, op, to, l, r)
+    return to
+}
+// Jumps when the test comes out as `when`; gives the list of jumps, added to `list`.
+fn g_test(h: [i64], a: [i64], s: [i64], c: [i64], n: i64, when: bool, list: i64) -> i64 {
+    let k = a[n] & 127
+    let mark = s[0]
+    if k == N_UNARY and a[n + 2] == 33 { return g_test(h, a, s, c, a[n + 3], not when, list) }
+    if k == N_LOGIC and a[n + 2] != TK_NULLISH {
+        let isand = a[n + 2] == TK_AND
+        if isand != when {
+            // a && b false: either one false. a || b true: either one true
+            let l = g_test(h, a, s, c, a[n + 3], when, list)
+            return g_test(h, a, s, c, a[n + 4], when, l)
+        }
+        let skip = g_test(h, a, s, c, a[n + 3], not when, 0)
+        let l = g_test(h, a, s, c, a[n + 4], when, list)
+        g_here(a, c, skip)
+        return l
+    }
+    if k == N_BIN {
+        let t = a[n + 2]
+        let mut op = 0
+        if t == 60 { op = if when { OP_JLT } else { OP_JNLT } } elif t == 266 { op = if when { OP_JLE } else { OP_JNLE } } elif t == 62 { op = if when { OP_JGT } else { OP_JNGT } } elif t == 267 { op = if when { OP_JGE } else { OP_JNGE } } elif t == 264 { op = if when { OP_JSEQ } else { OP_JSNE } } elif t == 265 { op = if when { OP_JSNE } else { OP_JSEQ } } elif t == 262 { op = if when { OP_JEQ } else { OP_JNE } } elif t == 263 { op = if when { OP_JNE } else { OP_JEQ } }
+        if op != 0 {
+            let l = g_keep(h, a, s, c, a[n + 3], a[n + 4])
+            let r = g_x(h, a, s, c, a[n + 4], -1)
+            g_pos(a, s, c, a[n] >> 8)
+            s[0] = mark
+            return g_later(a, list, g_e(c, op, l, r, 0))
+        }
+    }
+    if k == N_CONST {
+        if (a[n + 2] == TRUE) == when { return g_later(a, list, g_jump(c)) }
+        return list
+    }
+    let r = g_x(h, a, s, c, n, -1)
+    s[0] = mark
+    return g_later(a, list, g_e(c, if when { OP_JT } else { OP_JF }, r, 0, 0))
+}
+fn g_un(h: [i64], a: [i64], s: [i64], c: [i64], n: i64, dst: i64) -> i64 {
+    let mark = s[0]
+    let t = a[n + 2]
+    let x = a[n + 3]
+    let k = a[x] & 127
+    if t == 45 and k == N_NUM { return g_loadv(h, s, c, j_num(0.0 - j_f64(a[x + 2])), dst) }
+    if t == W_delete {
+        let to = if dst < 0 { g_tmp(s) } else { dst }
+        let mut y = x
+        let old = s[G_CHAIN]
+        if k == N_CHAIN { y = a[x + 2]  s[G_CHAIN] = 0 }
+        let ky = a[y] & 127
+        g_pos(a, s, c, a[n] >> 8)
+        if ky == N_DOT or ky == N_INDEX {
+            let o = g_base(h, a, s, c, y, if ky == N_INDEX { a[y + 3] } else { y })
+            let r = if ky == N_INDEX { g_x(h, a, s, c, a[y + 3], -1) } else { g_loadv(h, s, c, jk_value(h, a[y + 3]), -1) }
+            g_e(c, OP_DELP, to, o, r)
+        } elif ky == N_ID {
+            let d = a[y + 4]
+            let known = d != 0 and (a[y + 5] & 2) == 0 and not g_loose(a, s, d)
+            if known or (a[y + 5] & 2) == 0 and d == 0 and g_seek(h, s, a[y + 2]) == 2 { g_loadv(h, s, c, FALSE, to) } else { g_ek(c, OP_DELNAME, to, 0, 0, g_key(h, s, a[y + 2])) }
+        } elif ky == N_THIS { g_loadv(h, s, c, TRUE, to) } elif ky == N_SUPERDOT {
+            g_name(h, a, s, c, a[y + 4], -1, false)
+            if a[y + 3] != 0 { g_x(h, a, s, c, a[y + 3], -1) }
+            g_ek(c, OP_ERROR, 1, 0, 0, g_key(h, s, js_atomof(h, "Unsupported reference to 'super'")))
+        } else {
+            g_x(h, a, s, c, y, -1)
+            g_loadv(h, s, c, TRUE, to)
+        }
+        if k == N_CHAIN {
+            if s[G_CHAIN] != 0 {
+                let j = g_jump(c)
+                g_here(a, c, s[G_CHAIN])
+                g_loadv(h, s, c, TRUE, to)
+                g_aim(c, j, len(c))
+            }
+            s[G_CHAIN] = old
+        }
+        s[0] = mark
+        if dst < 0 { g_tmp(s) }
+        return to
+    }
+    if t == W_void {
+        g_x(h, a, s, c, x, -1)
+        s[0] = mark
+        return g_loadv(h, s, c, UNDEF, dst)
+    }
+    let r = if t == W_typeof and k == N_ID { g_name(h, a, s, c, x, -1, true) } else { g_x(h, a, s, c, x, -1) }
+    s[0] = mark
+    let to = if dst < 0 { g_tmp(s) } else { dst }
+    g_pos(a, s, c, a[n] >> 8)
+    g_e(c, if t == 33 { OP_NOT } elif t == 126 { OP_BNOT } elif t == 43 { OP_PLUS } elif t == 45 { OP_NEG } else { OP_TYPEOF }, to, r, 0)
+    return to
+}
+
+// The object in front of . or [, with the way out of a?.b
+fn g_base(h: [i64], a: [i64], s: [i64], c: [i64], n: i64, other: i64) -> i64 {
+    let r = g_keep(h, a, s, c, a[n + 2], other)
+    if a[n + 4] == 1 { s[G_CHAIN] = g_later(a, s[G_CHAIN], g_e(c, OP_JNULL, r, 0, 0)) }
+    return r
+}
+// a.b, a[b], a.#b. keep: register that also gets the object (for calls), or 0.
+fn g_member(h: [i64], a: [i64], s: [i64], c: [i64], n: i64, dst: i64, keep: i64) -> i64 {
+    let mark = s[0]
+    let k = a[n] & 127
+    let mut o = g_base(h, a, s, c, n, if k == N_INDEX { a[n + 3] } else { n })
+    if keep != 0 { g_e(c, OP_MOV, keep, o, 0)  o = keep }
+    if k == N_DOT {
+        s[0] = mark
+        let to = if dst < 0 { g_tmp(s) } else { dst }
+        g_pos(a, s, c, a[n] >> 8)
+        g_ek(c, OP_GETP, to, o, g_ic(s), g_key(h, s, a[n + 3]))
+        return to
+    }
+    let i = if k == N_INDEX { g_x(h, a, s, c, a[n + 3], -1) } else { g_name(h, a, s, c, a[n + 3], -1, false) }
+    s[0] = mark
+    let to = if dst < 0 { g_tmp(s) } else { dst }
+    g_pos(a, s, c, a[n] >> 8)
+    g_e(c, if k == N_INDEX { OP_GETE } else { OP_GETPRIV }, to, o, i)
+    return to
+}
+fn g_callish(h: [i64], a: [i64], s: [i64], c: [i64], n: i64, dst: i64) -> i64 {
+    if (a[n] & 127) == N_CALL { return g_call(h, a, s, c, n, dst, 2) }
+    // a?.b...: any of the jumps gives undefined
+    let to = if dst < 0 { g_tmp(s) } else { dst }
+    let mark = s[0]
+    let old = s[G_CHAIN]
+    s[G_CHAIN] = 0
+    g_x(h, a, s, c, a[n + 2], to)
+    if s[G_CHAIN] != 0 {
+        let j = g_jump(c)
+        g_here(a, c, s[G_CHAIN])
+        g_e(c, OP_UNDEF, to, 1, 0)
+        g_aim(c, j, len(c))
+    }
+    s[G_CHAIN] = old
+    s[0] = mark
+    return to
+}
+// how: 0 new, 1 text behind a function, 2 call
+fn g_call(h: [i64], a: [i64], s: [i64], c: [i64], n: i64, dst: i64, how: i64) -> i64 {
+    let mark = s[0]
+    let at = g_room(s, 8)
+    let f = a[n + 2]
+    let k = a[f] & 127
+    let fr = at + 2
+    let tr = at + 3
+    if how == 0 { g_x(h, a, s, c, f, fr) } elif k == N_DOT or k == N_INDEX or k == N_PRIVATE { g_member(h, a, s, c, f, fr, tr) } elif k == N_SUPERDOT {
+        g_super(h, a, s, c, f, fr)
+        g_name(h, a, s, c, a[f + 4], tr, false)
+    } elif k == N_ID and ((a[f + 5] & 2) != 0 or a[f + 4] == 0 and g_seek(h, s, a[f + 2]) == 1) {
+        let t = g_room(s, 2)
+        g_pos(a, s, c, a[f] >> 8)
+        g_ek(c, OP_GETNAME, t, 0, 2, g_key(h, s, a[f + 2]))
+        g_e(c, OP_MOV, fr, t, 0)
+        g_e(c, OP_MOV, tr, t + 1, 0)
+    } elif k == N_CHAIN and ((a[a[f + 2]] & 127) == N_DOT or (a[a[f + 2]] & 127) == N_INDEX or (a[a[f + 2]] & 127) == N_PRIVATE) {
+        // (a?.b)(): this is still a
+        let old = s[G_CHAIN]
+        s[G_CHAIN] = 0
+        g_member(h, a, s, c, a[f + 2], fr, tr)
+        let j = g_jump(c)
+        g_here(a, c, s[G_CHAIN])
+        g_e(c, OP_UNDEF, fr, 2, 0)
+        g_aim(c, j, len(c))
+        s[G_CHAIN] = old
+    } else {
+        g_x(h, a, s, c, f, fr)
+        g_e(c, OP_UNDEF, tr, 1, 0)
+    }
+    s[0] = at + 8
+    if how == 2 and a[n + 4] == 1 { s[G_CHAIN] = g_later(a, s[G_CHAIN], g_e(c, OP_JNULL, fr, 0, 0)) }
+    let mut l = a[n + 3]
+    let mut count = 0
+    if how == 1 {
+        // the list of texts, the same object every time
+        let q = g_tpl(h, a, s, a[n + 3])
+        g_e(c, OP_TPLOBJ, g_tmp(s), 0, q)
+        l = a[n + 4]
+        count = 1
+    }
+    let mut spread = false
+    let mut e = l
+    while e != 0 { if (a[e] & 127) == N_SPREAD { spread = true }  e = a[e + 1] }
+    if spread {
+        let arr = g_array(h, a, s, c, l, -1)
+        g_pos(a, s, c, a[n] >> 8)
+        s[0] = mark
+        let to = if dst < 0 { g_tmp(s) } else { dst }
+        g_reach(s, at + 24)
+        g_e(c, if how == 0 { OP_NEWS } else { OP_CALLS }, at, arr, to)
+        return to
+    }
+    e = l
+    while e != 0 {
+        let r = g_tmp(s)
+        g_x(h, a, s, c, e, r)
+        s[0] = r + 1
+        count = count + 1
+        e = a[e + 1]
+    }
+    g_pos(a, s, c, a[n] >> 8)
+    s[0] = mark
+    let to = if dst < 0 { g_tmp(s) } else { dst }
+    g_reach(s, at + 15)
+    if how == 2 and a[n + 5] == 1 { g_ek(c, OP_EVAL, at, count, to, g_konst(h, s, s[G_INFO])) } else { g_e(c, if how == 0 { OP_NEW } else { OP_CALL }, at, count, to) }
+    return to
+}
+fn g_tpl(h: [i64], a: [i64], s: [i64], first: i64) -> i64 {
+    // constants: count, then text and raw text of each piece, then room for the object
+    let mut n = 0
+    let mut q = first
+    while q != 0 { n = n + 1  q = a[q + 1] }
+    let at = g_konst(h, s, 0)
+    g_konst(h, s, j_int(n))
+    q = first
+    while q != 0 { g_konst(h, s, a[q + 2])  g_konst(h, s, a[q + 3])  q = a[q + 1] }
+    return at
+}
+fn g_super(h: [i64], a: [i64], s: [i64], c: [i64], n: i64, dst: i64) -> i64 {
+    let mark = s[0]
+    if (a[n] & 127) == N_SUPERDOT {
+        let t = g_name(h, a, s, c, a[n + 4], g_tmp(s), false)
+        let k = if a[n + 3] != 0 { g_x(h, a, s, c, a[n + 3], -1) } else { g_loadv(h, s, c, jk_value(h, a[n + 2]), -1) }
+        let f = g_name(h, a, s, c, a[n + 5], -1, false)
+        s[0] = mark
+        let to = if dst < 0 { g_tmp(s) } else { dst }
+        g_pos(a, s, c, a[n] >> 8)
+        g_ek(c, OP_GETSUPER, to, f, k, t)
+        return to
+    }
+    // super(...): the constructor is looked up before the list is worked out
+    let at = g_room(s, 8)
+    g_name(h, a, s, c, a[n + 4], at + 2, false)
+    g_e(c, OP_PARENT, at + 2, 0, 0)
+    g_name(h, a, s, c, a[n + 5], at + 6, false)
+    let mut e = a[n + 2]
+    let mut spread = false
+    let mut count = 0
+    while e != 0 { if (a[e] & 127) == N_SPREAD { spread = true }  e = a[e + 1] }
+    let res = at + 3
+    if spread {
+        let arr = g_array(h, a, s, c, a[n + 2], -1)
+        g_pos(a, s, c, a[n] >> 8)
+        g_reach(s, at + 24)
+        g_e(c, OP_SUPERS, at, arr, res)
+    } else {
+        e = a[n + 2]
+        while e != 0 { let r = g_tmp(s)  g_x(h, a, s, c, e, r)  s[0] = r + 1  count = count + 1  e = a[e + 1] }
+        g_pos(a, s, c, a[n] >> 8)
+        g_reach(s, at + 15)
+        g_e(c, OP_SUPER, at, count, res)
+    }
+    // this gets its value, once
+    s[0] = at + 4
+    let old = g_tmp(s)
+    let th = a[n + 3]
+    let d = a[th + 4]
+    if d != 0 and (a[th + 5] & 2) == 0 and a[d + 5] > 0 { g_e(c, OP_THISSET, a[d + 5] - 1, res, 0)  g_e(c, OP_MOV, a[d + 5] - 1, res, 0) } else {
+        let mut out = 0
+        let mut q = 0
+        if d != 0 and (a[th + 5] & 2) == 0 { out = s[G_ENV] - a[a[d + 8] + 9]  q = 0 - a[d + 5] - 1 } else { g_seekthis(h, s, h[K_this])  out = s[40]  q = s[41] }
+        g_e(c, OP_ENVSAVE, old, 0, 0)
+        g_ek(c, OP_THISSET, old, res, 1, out | (q << 16))
+    }
+    let f = g_name(h, a, s, c, a[n + 4], old, false)
+    g_e(c, OP_FIELDS, res, f, 0)
+    s[0] = mark
+    let to = if dst < 0 { g_tmp(s) } else { dst }
+    if to != res { g_e(c, OP_MOV, to, res, 0) }
+    return to
+}
+// As g_seek, but goes through with blocks: this is never one of their names.
+fn g_seekthis(h: [i64], s: [i64], name: i64) {
+    let mut i = s[G_INFO]
+    let mut out = 0
+    while i != 0 {
+        let b = i >> 3
+        if (h[b + 3] >> 3) == 0 {
+            let q = sh_find(h, h[b + 2] >> 3, name)
+            if q >= 0 { s[40] = out  s[41] = q >> 4  return }
+        }
+        out = out + 1
+        i = h[b + 1]
+    }
+    throw "tree this"
+}
+fn g_array(h: [i64], a: [i64], s: [i64], c: [i64], first: i64, dst: i64) -> i64 {
+    let mark = s[0]
+    let t = g_tmp(s)
+    let mut n = 0
+    let mut e = first
+    while e != 0 { n = n + 1  e = a[e + 1] }
+    g_e(c, OP_NEWARR, t, min(n, 60000), 0)
+    e = first
+    while e != 0 {
+        let keep = s[0]
+        let k = a[e] & 127
+        if k == N_HOLE { g_e(c, OP_PUSHGAP, t, 0, 0) } elif k == N_SPREAD {
+            let r = g_x(h, a, s, c, a[e + 2], -1)
+            g_pos(a, s, c, a[e] >> 8)
+            g_e(c, OP_SPREAD, t, r, 0)
+        } else {
+            let r = g_x(h, a, s, c, e, -1)
+            g_e(c, OP_PUSH, t, r, 0)
+        }
+        s[0] = keep
+        e = a[e + 1]
+    }
+    s[0] = mark
+    if dst < 0 { g_tmp(s)  return t }
+    g_e(c, OP_MOV, dst, t, 0)
+    return dst
+}
+// Functions and classes without a name take the name of what they are given to.
+fn g_named(h: [i64], a: [i64], s: [i64], c: [i64], n: i64, name: i64, dst: i64) -> i64 {
+    let k = a[n] & 127
+    if k == N_FUNC and a[n + 6] == 0 { return g_func(h, a, s, c, n, name, dst) }
+    if k == N_CLASS and a[n + 2] == 0 { return g_class(h, a, s, c, n, name, dst) }
+    return g_x(h, a, s, c, n, dst)
+}
+fn g_noname(a: [i64], n: i64) -> bool {
+    let k = a[n] & 127
+    return (k == N_FUNC and a[n + 6] == 0) or (k == N_CLASS and a[n + 2] == 0)
+}
+fn g_object(h: [i64], a: [i64], s: [i64], c: [i64], n: i64, dst: i64) -> i64 {
+    let mark = s[0]
+    let t = g_tmp(s)
+    let mut count = 0
+    let mut p = a[n + 2]
+    while p != 0 { count = count + 1  p = a[p + 1] }
+    g_e(c, OP_NEWOBJ, t, min(count, 60), 0)
+    p = a[n + 2]
+    while p != 0 {
+        let keep = s[0]
+        let kind = a[p + 2]
+        let v = a[p + 4]
+        if kind == 3 {
+            let r = g_x(h, a, s, c, v, -1)
+            g_ek(c, OP_COPYPROPS, t, r, 0, 0)
+        } elif kind == 5 {
+            let r = g_x(h, a, s, c, v, -1)
+            g_e(c, OP_SETPROTO, t, r, 0)
+        } elif a[p + 5] != 0 {
+            let k0 = g_x(h, a, s, c, a[p + 3], -1)
+            let k = g_tmp(s)
+            g_pos(a, s, c, a[p] >> 8)
+            g_e(c, OP_PROPKEY, k, k0, 0)
+            let r = g_x(h, a, s, c, v, -1)
+            if kind != 0 { g_e(c, OP_HOME, r, t, 0) }
+            g_ek(c, OP_DEFE, t, k, r, (if kind == 1 or kind == 2 { kind } else { 0 }) | 4 | (if kind != 0 or g_noname(a, v) { 8 } else { 0 }))
+        } else {
+            let key = a[a[p + 3] + 2]
+            let r = if kind == 0 { g_named(h, a, s, c, v, key, -1) } else { g_x(h, a, s, c, v, -1) }
+            if kind != 0 { g_e(c, OP_HOME, r, t, 0) }
+            if kind == 1 or kind == 2 { g_ek(c, OP_GETTER, t, r, kind | 4, g_key(h, s, key)) } else { g_ek(c, OP_DEFP, t, r, g_ic(s), g_key(h, s, key)) }
+        }
+        s[0] = keep
+        p = a[p + 1]
+    }
+    s[0] = mark
+    if dst < 0 { g_tmp(s)  return t }
+    g_e(c, OP_MOV, dst, t, 0)
+    return dst
+}
+
+// --- giving values -----------------------------------------------------------
+
+fn g_set(h: [i64], a: [i64], s: [i64], c: [i64], n: i64, dst: i64) -> i64 {
+    let mark = s[0]
+    let op = a[n + 2]
+    let t = a[n + 3]
+    let v = a[n + 4]
+    let k = a[t] & 127
+    if k == N_CALL {
+        g_x(h, a, s, c, t, -1)
+        g_ek(c, OP_ERROR, 2, 0, 0, g_key(h, s, js_atomof(h, "Invalid left-hand side in assignment")))
+        s[0] = mark
+        return if dst < 0 { g_tmp(s) } else { dst }
+    }
+    if op == 61 {
+        if k == N_ID {
+            let d = a[t + 4]
+            let mut r = 0
+            if d != 0 and (a[t + 5] & 2) == 0 and a[d + 5] > 0 and not g_loose(a, s, d) and dst < 0 and g_direct(a, v) and a[d + 3] != KD_CONST and a[d + 3] != KD_IMPORT and a[d + 3] != KD_FNNAME and (a[d + 4] & DF_EARLY) == 0 {
+                return g_named(h, a, s, c, v, a[t + 2], a[d + 5] - 1)
+            }
+            r = g_named(h, a, s, c, v, a[t + 2], dst)
+            g_pos(a, s, c, a[n] >> 8)
+            let m2 = s[0]
+            g_store(h, a, s, c, t, r, false)
+            s[0] = m2
+            return r
+        }
+        if k == N_DOT {
+            let o = g_base(h, a, s, c, t, v)
+            let r = g_x(h, a, s, c, v, dst)
+            g_pos(a, s, c, a[t] >> 8)
+            g_ek(c, OP_SETP, o, r, g_ic(s), g_key(h, s, a[t + 3]))
+            return g_give(s, c, mark, r, dst)
+        }
+        if k == N_INDEX or k == N_PRIVATE {
+            let o = g_base(h, a, s, c, t, n)
+            let i = if k == N_INDEX { g_keep(h, a, s, c, a[t + 3], v) } else { g_name(h, a, s, c, a[t + 3], -1, false) }
+            let r = g_x(h, a, s, c, v, dst)
+            g_pos(a, s, c, a[t] >> 8)
+            g_e(c, if k == N_INDEX { OP_SETE } else { OP_SETPRIV }, o, i, r)
+            return g_give(s, c, mark, r, dst)
+        }
+        if k == N_SUPERDOT {
+            let th = g_name(h, a, s, c, a[t + 4], g_tmp(s), false)
+            let i = if a[t + 3] != 0 { g_x(h, a, s, c, a[t + 3], g_tmp(s)) } else { g_loadv(h, s, c, jk_value(h, a[t + 2]), -1) }
+            let r = g_x(h, a, s, c, v, dst)
+            let f = g_name(h, a, s, c, a[t + 5], -1, false)
+            g_pos(a, s, c, a[t] >> 8)
+            g_ek(c, OP_SETSUPER, r, f, i, th)
+            return g_give(s, c, mark, r, dst)
+        }
+        // a pattern
+        let r = g_x(h, a, s, c, v, dst)
+        g_pattern(h, a, s, c, t, r, 0)
+        return g_give(s, c, mark, r, dst)
+    }
+    // x += v and x ||= v
+    let logic = op >= 292
+    let to = g_tmp(s)
+    let mut o = 0
+    let mut i = 0
+    let mut th = 0
+    if k == N_ID {
+        let r = g_name(h, a, s, c, t, -1, false)
+        if not logic and g_calm(a, v) and r != to {
+            // a plain variable and a plain value: straight into it
+            let d = a[t + 4]
+            if d != 0 and (a[t + 5] & 2) == 0 and a[d + 5] == r + 1 and a[d + 3] != KD_CONST and a[d + 3] != KD_IMPORT and a[d + 3] != KD_FNNAME {
+                let q = g_x(h, a, s, c, v, -1)
+                g_pos(a, s, c, a[n] >> 8)
+                g_e(c, g_binop(op), r, r, q)
+                s[0] = mark
+                if dst < 0 or dst == r { return r }
+                g_e(c, OP_MOV, dst, r, 0)
+                return dst
+            }
+        }
+        if r != to { g_e(c, OP_MOV, to, r, 0) }
+    } elif k == N_DOT {
+        o = g_base(h, a, s, c, t, n)
+        g_pos(a, s, c, a[t] >> 8)
+        g_ek(c, OP_GETP, to, o, g_ic(s), g_key(h, s, a[t + 3]))
+    } elif k == N_INDEX {
+        o = g_base(h, a, s, c, t, n)
+        let i0 = g_x(h, a, s, c, a[t + 3], -1)
+        i = g_tmp(s)
+        g_e(c, OP_NEEDOBJ, o, 1, 0)
+        g_e(c, OP_PROPKEY, i, i0, 0)
+        g_pos(a, s, c, a[t] >> 8)
+        g_e(c, OP_GETE, to, o, i)
+    } elif k == N_PRIVATE {
+        o = g_base(h, a, s, c, t, n)
+        i = g_name(h, a, s, c, a[t + 3], -1, false)
+        g_pos(a, s, c, a[t] >> 8)
+        g_e(c, OP_GETPRIV, to, o, i)
+    } elif k == N_SUPERDOT {
+        th = g_name(h, a, s, c, a[t + 4], g_tmp(s), false)
+        i = g_tmp(s)
+        if a[t + 3] != 0 { g_x(h, a, s, c, a[t + 3], i)  g_e(c, OP_PROPKEY, i, i, 0) } else { g_loadv(h, s, c, jk_value(h, a[t + 2]), i) }
+        o = g_name(h, a, s, c, a[t + 5], -1, false)
+        g_ek(c, OP_GETSUPER, to, o, i, th)
+    }
+    let mut skip = -1
+    if logic {
+        skip = g_e(c, if op == 292 { OP_JF } elif op == 293 { OP_JT } else { OP_JNNULL }, to, 0, 0)
+        if k == N_ID { g_named(h, a, s, c, v, a[t + 2], to) } else { g_x(h, a, s, c, v, to) }
+    } else {
+        let r = g_x(h, a, s, c, v, -1)
+        g_pos(a, s, c, a[n] >> 8)
+        g_e(c, g_binop(op), to, to, r)
+    }
+    g_pos(a, s, c, a[t] >> 8)
+    if k == N_ID { g_store(h, a, s, c, t, to, false) } elif k == N_DOT { g_ek(c, OP_SETP, o, to, g_ic(s), g_key(h, s, a[t + 3])) } elif k == N_INDEX { g_e(c, OP_SETE, o, i, to) } elif k == N_PRIVATE { g_e(c, OP_SETPRIV, o, i, to) } else { g_ek(c, OP_SETSUPER, to, o, i, th) }
+    if skip >= 0 { g_aim(c, skip, len(c)) }
+    s[0] = mark
+    if dst < 0 { g_tmp(s)  return to }
+    g_e(c, OP_MOV, dst, to, 0)
+    return dst
+}
+// Writes its result only at the very end, so it may go straight into a variable.
+fn g_direct(a: [i64], v: i64) -> bool {
+    let k = a[v] & 127
+    return k == N_BIN or k == N_NUM or k == N_STR or k == N_CONST or k == N_CALL or k == N_DOT or k == N_INDEX or k == N_NEW or k == N_FUNC or k == N_ID or (k == N_UNARY and a[v + 2] != W_delete) or k == N_ARRAY or k == N_OBJECT
+}
+// Frees the registers of an assignment but keeps its value.
+fn g_give(s: [i64], c: [i64], mark: i64, r: i64, dst: i64) -> i64 {
+    s[0] = mark
+    if dst >= 0 { if r != dst { g_e(c, OP_MOV, dst, r, 0) }  return dst }
+    if r < mark { return r }
+    let t = g_tmp(s)
+    if t != r { g_e(c, OP_MOV, t, r, 0) }
+    return t
+}
+fn g_update(h: [i64], a: [i64], s: [i64], c: [i64], n: i64, dst: i64, want: bool) -> i64 {
+    let mark = s[0]
+    let op = if a[n + 2] == TK_INC { OP_INC } else { OP_DEC }
+    let t = a[n + 3]
+    let front = a[n + 4] == 1 or not want
+    let k = a[t] & 127
+    if k == N_CALL {
+        g_x(h, a, s, c, t, -1)
+        g_ek(c, OP_ERROR, 2, 0, 0, g_key(h, s, js_atomof(h, "Invalid left-hand side expression in postfix operation")))
+        s[0] = mark
+        return if dst < 0 { g_tmp(s) } else { dst }
+    }
+    if k == N_ID and front {
+        let r = g_name(h, a, s, c, t, -1, false)
+        let d = a[t + 4]
+        g_pos(a, s, c, a[n] >> 8)
+        if d != 0 and (a[t + 5] & 2) == 0 and a[d + 5] == r + 1 and a[d + 3] != KD_CONST and a[d + 3] != KD_IMPORT and a[d + 3] != KD_FNNAME {
+            g_e(c, op, r, r, 0)
+            if dst < 0 or dst == r { return r }
+            g_e(c, OP_MOV, dst, r, 0)
+            return dst
+        }
+    }
+    let to = g_tmp(s)
+    let mut o = 0
+    let mut i = 0
+    let mut th = 0
+    if k == N_ID { g_name(h, a, s, c, t, to, false) } elif k == N_DOT {
+        o = g_base(h, a, s, c, t, n)
+        g_ek(c, OP_GETP, to, o, g_ic(s), g_key(h, s, a[t + 3]))
+    } elif k == N_INDEX {
+        o = g_base(h, a, s, c, t, n)
+        let i0 = g_x(h, a, s, c, a[t + 3], -1)
+        i = g_tmp(s)
+        g_e(c, OP_NEEDOBJ, o, 1, 0)
+        g_e(c, OP_PROPKEY, i, i0, 0)
+        g_e(c, OP_GETE, to, o, i)
+    } elif k == N_PRIVATE {
+        o = g_base(h, a, s, c, t, n)
+        i = g_name(h, a, s, c, a[t + 3], -1, false)
+        g_e(c, OP_GETPRIV, to, o, i)
+    } else {
+        th = g_name(h, a, s, c, a[t + 4], g_tmp(s), false)
+        i = g_tmp(s)
+        if a[t + 3] != 0 { g_x(h, a, s, c, a[t + 3], i)  g_e(c, OP_PROPKEY, i, i, 0) } else { g_loadv(h, s, c, jk_value(h, a[t + 2]), i) }
+        o = g_name(h, a, s, c, a[t + 5], -1, false)
+        g_ek(c, OP_GETSUPER, to, o, i, th)
+    }
+    g_pos(a, s, c, a[n] >> 8)
+    let mut nw = to
+    if front { g_e(c, op, to, to, 0) } else {
+        nw = g_tmp(s)
+        g_e(c, OP_NUMERIC, to, to, 0)
+        g_e(c, op, nw, to, 0)
+    }
+    if k == N_ID { g_store(h, a, s, c, t, nw, false) } elif k == N_DOT { g_ek(c, OP_SETP, o, nw, g_ic(s), g_key(h, s, a[t + 3])) } elif k == N_INDEX { g_e(c, OP_SETE, o, i, nw) } elif k == N_PRIVATE { g_e(c, OP_SETPRIV, o, i, nw) } else { g_ek(c, OP_SETSUPER, nw, o, i, th) }
+    s[0] = mark
+    if dst < 0 { g_tmp(s)  return to }
+    g_e(c, OP_MOV, dst, to, 0)
+    return dst
+}
+// Gives r to a target: a name, a place in an object, a pattern. kind: of the declaration, 0 none.
+fn g_give_to(h: [i64], a: [i64], s: [i64], c: [i64], t: i64, r: i64, kind: i64) {
+    let mark = s[0]
+    let k = a[t] & 127
+    if k == N_ID { g_pos(a, s, c, a[t] >> 8)  g_store(h, a, s, c, t, r, kind > 1) } elif k == N_DOT or k == N_INDEX or k == N_PRIVATE or k == N_SUPERDOT {
+        let p = g_place(h, a, s, c, t)
+        g_put(h, a, s, c, t, p, r)
+    } elif k == N_CALL {
+        g_x(h, a, s, c, t, -1)
+        g_ek(c, OP_ERROR, 2, 0, 0, g_key(h, s, js_atomof(h, "Invalid left-hand side in assignment")))
+    } elif k == N_DEFAULT {
+        let v = g_tmp(s)
+        g_e(c, OP_MOV, v, r, 0)
+        let j = g_e(c, OP_JNUNDEF, v, 0, 0)
+        let x = a[t + 3]
+        if (a[x] & 127) == N_ID { g_named(h, a, s, c, a[t + 4], a[x + 2], v) } else { g_x(h, a, s, c, a[t + 4], v) }
+        g_aim(c, j, len(c))
+        g_give_to(h, a, s, c, x, v, kind)
+    } else { g_pattern(h, a, s, c, t, r, kind) }
+    s[0] = mark
+}
+// Object and key of a place, worked out before the value: registers in a small node.
+fn g_place(h: [i64], a: [i64], s: [i64], c: [i64], t: i64) -> i64 {
+    let k = a[t] & 127
+    let p = pn(a, 123, 0, 5)
+    if k == N_DOT { let o = g_x(h, a, s, c, a[t + 2], g_tmp(s))  a[p + 2] = o } elif k == N_INDEX {
+        let o = g_x(h, a, s, c, a[t + 2], g_tmp(s))
+        a[p + 2] = o
+        let i = g_x(h, a, s, c, a[t + 3], g_tmp(s))
+        a[p + 3] = i
+    } elif k == N_PRIVATE {
+        let o = g_x(h, a, s, c, a[t + 2], g_tmp(s))
+        a[p + 2] = o
+        let i = g_name(h, a, s, c, a[t + 3], -1, false)
+        a[p + 3] = i
+    } elif k == N_SUPERDOT {
+        let th = g_name(h, a, s, c, a[t + 4], g_tmp(s), false)
+        a[p + 4] = th
+        let i = if a[t + 3] != 0 { g_x(h, a, s, c, a[t + 3], g_tmp(s)) } else { g_loadv(h, s, c, jk_value(h, a[t + 2]), -1) }
+        a[p + 3] = i
+        let f = g_name(h, a, s, c, a[t + 5], -1, false)
+        a[p + 2] = f
+    }
+    return p
+}
+fn g_put(h: [i64], a: [i64], s: [i64], c: [i64], t: i64, p: i64, r: i64) {
+    let k = a[t] & 127
+    g_pos(a, s, c, a[t] >> 8)
+    if k == N_DOT { g_ek(c, OP_SETP, a[p + 2], r, g_ic(s), g_key(h, s, a[t + 3])) } elif k == N_INDEX { g_e(c, OP_SETE, a[p + 2], a[p + 3], r) } elif k == N_PRIVATE { g_e(c, OP_SETPRIV, a[p + 2], a[p + 3], r) } else { g_ek(c, OP_SETSUPER, r, a[p + 2], a[p + 3], a[p + 4]) }
+}
+fn g_isplace(a: [i64], t: i64) -> i64 {
+    let mut x = t
+    if (a[x] & 127) == N_DEFAULT { x = a[x + 3] }
+    let k = a[x] & 127
+    if k == N_DOT or k == N_INDEX or k == N_PRIVATE or k == N_SUPERDOT { return x }
+    return 0
+}
+// One element of a pattern whose place was worked out before.
+fn g_give_placed(h: [i64], a: [i64], s: [i64], c: [i64], t: i64, r: i64, p: i64) {
+    let mark = s[0]
+    let mut v = r
+    if (a[t] & 127) == N_DEFAULT {
+        v = g_tmp(s)
+        g_e(c, OP_MOV, v, r, 0)
+        let j = g_e(c, OP_JNUNDEF, v, 0, 0)
+        g_x(h, a, s, c, a[t + 4], v)
+        g_aim(c, j, len(c))
+        g_put(h, a, s, c, a[t + 3], p, v)
+    } else { g_put(h, a, s, c, t, p, v) }
+    s[0] = mark
+}
+fn g_pattern(h: [i64], a: [i64], s: [i64], c: [i64], t: i64, r: i64, kind: i64) {
+    let mark = s[0]
+    if (a[t] & 127) == N_OBJPAT {
+        g_pos(a, s, c, a[t] >> 8)
+        g_e(c, OP_NEEDOBJ, r, 0, 0)
+        let mut p = a[t + 2]
+        // keys in a row, when the rest is wanted
+        let mut rest = false
+        let mut count = 0
+        while p != 0 { if a[p + 2] == 3 { rest = true } else { count = count + 1 }  p = a[p + 1] }
+        let keys = if rest { g_room(s, count) } else { 0 }
+        let mut i = 0
+        p = a[t + 2]
+        while p != 0 {
+            let keep = s[0]
+            let x = a[p + 4]
+            if a[p + 2] == 3 {
+                let q = g_isplace(a, x)
+                let pl = if q != 0 { g_place(h, a, s, c, q) } else { 0 }
+                let o = g_tmp(s)
+                g_e(c, OP_NEWOBJ, o, 4, 0)
+                g_ek(c, OP_COPYPROPS, o, r, keys, count)
+                if q != 0 { g_give_placed(h, a, s, c, x, o, pl) } else { g_give_to(h, a, s, c, x, o, kind) }
+            } else {
+                let comp = a[p + 5] != 0
+                let key = a[a[p + 3] + 2]
+                let mut kr = 0
+                if comp or rest {
+                    kr = if rest { keys + i } else { g_tmp(s) }
+                    if comp { g_x(h, a, s, c, a[p + 3], kr)  g_e(c, OP_PROPKEY, kr, kr, 0) } else { g_loadv(h, s, c, jk_value(h, key), kr) }
+                }
+                let q = g_isplace(a, x)
+                let pl = if q != 0 { g_place(h, a, s, c, q) } else { 0 }
+                let v = g_tmp(s)
+                g_pos(a, s, c, a[p] >> 8)
+                if comp { g_e(c, OP_GETE, v, r, kr) } else { g_ek(c, OP_GETP, v, r, g_ic(s), g_key(h, s, key)) }
+                if q != 0 { g_give_placed(h, a, s, c, x, v, pl) } else { g_give_to(h, a, s, c, x, v, kind) }
+            }
+            i = i + 1
+            s[0] = keep
+            p = a[p + 1]
+        }
+        s[0] = mark
+        return
+    }
+    // a list: through its iterator, which is closed when we stop early
+    let it = g_room(s, 3)
+    g_pos(a, s, c, a[t] >> 8)
+    g_e(c, OP_ITER, it, r, 0)
+    let save = g_tmp(s)
+    g_e(c, OP_ENVSAVE, save, 0, 0)
+    let from = len(c)
+    let ctl = pn(a, CT_ITER, 0, 6)
+    a[ctl + 1] = s[G_CTL]
+    a[ctl + 2] = it
+    a[ctl + 3] = s[G_ENV]
+    a[ctl + 4] = 2
+    s[G_CTL] = ctl
+    let mut e = a[t + 2]
+    while e != 0 {
+        let keep = s[0]
+        let k = a[e] & 127
+        if k == N_SPREAD {
+            let x = a[e + 2]
+            let q = g_isplace(a, x)
+            let pl = if q != 0 { g_place(h, a, s, c, q) } else { 0 }
+            let l = g_tmp(s)
+            let v = g_tmp(s)
+            g_e(c, OP_NEWARR, l, 4, 0)
+            let top = len(c)
+            let j = g_e(c, OP_NEXT, it, v, 0)
+            g_e(c, OP_PUSH, l, v, 0)
+            g_back(c, top)
+            g_aim(c, j, len(c))
+            if q != 0 { g_give_placed(h, a, s, c, x, l, pl) } else { g_give_to(h, a, s, c, x, l, kind) }
+        } else {
+            let q = if k == N_HOLE { 0 } else { g_isplace(a, e) }
+            let pl = if q != 0 { g_place(h, a, s, c, q) } else { 0 }
+            let v = g_tmp(s)
+            let j = g_e(c, OP_NEXT, it, v, 0)
+            // past the end: undefined (NEXT has put it there)
+            g_aim(c, j, len(c))
+            if q != 0 { g_give_placed(h, a, s, c, e, v, pl) } elif k != N_HOLE { g_give_to(h, a, s, c, e, v, kind) }
+        }
+        s[0] = keep
+        e = a[e + 1]
+    }
+    s[G_CTL] = a[ctl + 1]
+    let to = len(c)
+    g_e(c, OP_CLOSE, it, 0, 0)
+    let j = g_jump(c)
+    let x = g_tmp(s)
+    g_guard(a, s, from, to, len(c), x, save)
+    g_e(c, OP_CLOSEQ, it, 0, 0)
+    g_e(c, OP_THROW, x, 0, 0)
+    g_aim(c, j, len(c))
+    s[0] = mark
+}
+
+// --- functions and classes ---------------------------------------------------
+
+// Template of a function: what all functions made at this place share.
+let TP_CODE = 1
+let TP_CONSTS = 2
+let TP_CACHE = 3
+let TP_REGS = 4
+let TP_PARAMS = 5
+let TP_FLAGS = 6
+let TP_NAME = 7
+let TP_LENGTH = 8
+let TP_SCRIPT = 9
+let TP_REC = 10
+let TP_INFO = 11
+let TP_LINES = 12
+let TP_GUARDS = 13
+let TP_FROM = 14
+let TP_END = 15
+let TP_STATE = 16      // register of the generator or promise, + 1
+let TP_SHAPE = 17      // form of objects made by new
+let TP_ROOM = 18       // most properties an object made by it had
+let TP_KIND = 19       // how to call it: 0 not ready, 1 plain, 2 this must be an object, 3 arrow, 4 with care
+let TP_ARGS = 20       // needs all arguments
+let TP_SIZE = 22
+// a text that was read: source, goal, functions, their places, address, module
+let SC_SRC = 1
+let SC_GOAL = 2
+let SC_RECS = 3
+let SC_IDX = 4
+let SC_URL = 5
+let SC_MODULE = 6
+let SC_LINES = 7
+let SC_SIZE = 10
+
+fn g_template(h: [i64], script: i64, rec: i64, info: i64, name: i64) -> i64 {
+    let t = j_alloc(h, TP_SIZE, T_VALS)
+    let r = (h[(script >> 3) + SC_RECS] >> 3) + 2 + rec
+    h[t + TP_FLAGS] = h[r + 2]
+    h[t + TP_NAME] = if name != 0 { name } else { h[r + 4] }
+    h[t + TP_LENGTH] = h[r + 3]
+    h[t + TP_SCRIPT] = script
+    h[t + TP_REC] = rec * 8
+    h[t + TP_INFO] = info
+    h[t + TP_FROM] = h[r + 5]
+    h[t + TP_END] = h[r + 1]
+    return t
+}
+fn g_func(h: [i64], a: [i64], s: [i64], c: [i64], n: i64, name: i64, dst: i64) -> i64 {
+    let to = if dst < 0 { g_tmp(s) } else { dst }
+    let t = g_template(h, s[G_SCRIPT], a[n + 8], s[G_INFO], name)
+    g_e(c, OP_FUNC, to, 0, g_konst(h, s, j_ref(t)))
+    return to
+}
+fn g_class(h: [i64], a: [i64], s: [i64], c: [i64], n: i64, name: i64, dst: i64) -> i64 {
+    let mark = s[0]
+    let sc = a[n + 5]
+    let strict = s[G_FLAGS]
+    s[G_FLAGS] = strict | FN_STRICT
+    g_open(h, a, s, c, sc)
+    let mut d = a[sc + 4]
+    while d != 0 {
+        if a[d + 3] == KD_PRIV {
+            let t = g_tmp(s)
+            g_ek(c, OP_PRIVNAME, t, 0, 0, g_key(h, s, a[d + 2]))
+            if a[d + 5] > 0 { g_e(c, OP_MOV, a[d + 5] - 1, t, 0) } else { g_ek(c, OP_INITENV, t, 0, 0 - a[d + 5] - 1, a[d + 2]) }
+            s[0] = t
+        }
+        d = a[d + 1]
+    }
+    let cls = g_room(s, 2)
+    let mut parent = 65535
+    if a[n + 3] != 0 { parent = g_x(h, a, s, c, a[n + 3], g_tmp(s)) }
+    let nm = if a[n + 2] != 0 { a[n + 2] } elif name != 0 { name } else { h[H_BASE] }
+    let mut t = 0
+    if a[n + 6] != 0 { t = g_template(h, s[G_SCRIPT], a[a[n + 6] + 8], s[G_INFO], nm) } else {
+        // no constructor written: one that only passes everything on
+        t = j_alloc(h, TP_SIZE, T_VALS)
+        h[t + TP_FLAGS] = (FN_STRICT | FN_CTOR | FN_METHOD | (if parent != 65535 { FN_DERIVED } else { 0 })) * 8
+        h[t + TP_NAME] = nm
+        h[t + TP_SCRIPT] = s[G_SCRIPT]
+        h[t + TP_REC] = -8
+        h[t + TP_INFO] = s[G_INFO]
+    }
+    h[t + TP_FROM] = a[n + 7] * 8
+    h[t + TP_END] = a[n + 8] * 8
+    g_pos(a, s, c, a[n] >> 8)
+    g_e(c, OP_CLASS, cls, parent, g_konst(h, s, j_ref(t)))
+    let mut m = a[n + 4]
+    // methods first, fields in the order they stand; keys are worked out in order
+    let keys = s[0]
+    let mut lazy = 0       // members that must wait: fields and static blocks
+    while m != 0 {
+        let kind = a[m + 2]
+        let bits = a[m + 5]
+        let on = if (bits & 2) != 0 { cls } else { cls + 1 }
+        let v = a[m + 4]
+        if kind == 4 { m = a[m + 1]  continue }
+        if kind == 3 {
+            if (bits & 1) != 0 {
+                let k = g_tmp(s)
+                g_x(h, a, s, c, a[m + 3], k)
+                g_pos(a, s, c, a[m] >> 8)
+                g_e(c, OP_PROPKEY, k, k, 0)
+                a[m + 2] = 3 | ((k + 1) << 8)
+            }
+            m = a[m + 1]
+            continue
+        }
+        let keep = s[0]
+        if (bits & 4) != 0 {
+            let k = g_name(h, a, s, c, a[m + 3], -1, false)
+            let f = g_x(h, a, s, c, v, -1)
+            g_e(c, OP_HOME, f, on, 0)
+            g_ek(c, OP_CLASSPART, cls, k, f, kind | 16 | (if (bits & 2) != 0 { 8 } else { 0 }))
+        } elif (bits & 1) != 0 {
+            let k = g_tmp(s)
+            g_x(h, a, s, c, a[m + 3], k)
+            g_pos(a, s, c, a[m] >> 8)
+            g_e(c, OP_PROPKEY, k, k, 0)
+            let f = g_x(h, a, s, c, v, -1)
+            g_e(c, OP_HOME, f, on, 0)
+            g_ek(c, OP_DEFE, on, k, f, kind | 8)
+        } else {
+            let f = g_x(h, a, s, c, v, -1)
+            g_e(c, OP_HOME, f, on, 0)
+            let k = g_loadv(h, s, c, jk_value(h, a[a[m + 3] + 2]), -1)
+            g_ek(c, OP_DEFE, on, k, f, kind)
+        }
+        s[0] = keep
+        m = a[m + 1]
+    }
+    // the class knows its own name from here on
+    if a[n + 2] != 0 { g_store(h, a, s, c, a[n + 9], cls, true) }
+    let mut round = 0
+    while round < 2 {
+        m = a[n + 4]
+        while m != 0 {
+            let kind = a[m + 2] & 255
+            let bits = a[m + 5]
+            if kind >= 3 and ((bits & 2) != 0) == (round == 1) {
+                let keep = s[0]
+                let on = if (bits & 2) != 0 { cls } else { cls + 1 }
+                let mut k = 65535
+                if (bits & 4) != 0 { k = g_name(h, a, s, c, a[m + 3], -1, false) } elif (bits & 1) != 0 { k = (a[m + 2] >> 8) - 1 } elif kind == 3 { k = g_loadv(h, s, c, jk_value(h, a[a[m + 3] + 2]), -1) }
+                let mut f = 65535
+                let mut plain = 32
+                if a[m + 4] != 0 {
+                    f = g_x(h, a, s, c, a[m + 4], -1)
+                    if (a[a[m + 4]] & 127) == N_FUNC { g_e(c, OP_HOME, f, on, 0)  plain = 0 }
+                }
+                g_pos(a, s, c, a[m] >> 8)
+                g_ek(c, OP_CLASSPART, cls, k, f, kind | plain | (if (bits & 2) != 0 { 8 } else { 0 }) | (if (bits & 4) != 0 { 16 } else { 0 }) | (if (bits & 1) != 0 { 64 } else { 0 }))
+                s[0] = keep
+            }
+            m = a[m + 1]
+        }
+        round = round + 1
+    }
+    g_shut(h, a, s, c, sc)
+    s[G_FLAGS] = strict
+    s[0] = mark
+    if dst < 0 { let t2 = g_tmp(s)  if t2 != cls { g_e(c, OP_MOV, t2, cls, 0) }  return t2 }
+    g_e(c, OP_MOV, dst, cls, 0)
+    return dst
+}
+fn g_yield(h: [i64], a: [i64], s: [i64], c: [i64], n: i64, dst: i64) -> i64 {
+    let mark = s[0]
+    let t = g_room(s, 2)
+    let late = (s[G_FLAGS] & FN_ASYNC) != 0
+    if a[n + 3] == 1 {
+        // yield*: hand over to another iterator until it is finished
+        let v = g_x(h, a, s, c, a[n + 2], -1)
+        let it = g_room(s, 3)
+        g_pos(a, s, c, a[n] >> 8)
+        g_e(c, if late { OP_AITER } else { OP_ITER }, it, v, 1)
+        g_e(c, OP_UNDEF, t, 1, 0)
+        push(c, OP_LOADI | ((t + 1) << 8))
+        let top = len(c)
+        // t: what was sent in, t + 1: how. Afterwards t is the answer of the inner one
+        let q = g_room(s, 2)
+        g_e(c, OP_YSTAR, it, t, 0)
+        if late {
+            g_e(c, OP_MOV, q, t, 0)
+            g_e(c, OP_AWAIT, q, 0, 0)
+            g_e(c, OP_MOV, t, q, 0)
+        }
+        let jr = g_e(c, OP_JKIND, t + 1, 3, 0)
+        let jd = g_e(c, OP_ARESULT, t, t, if late { 1 } else { 0 })
+        // ARESULT is told apart by the jump behind it
+        let done = g_jump(c)
+        g_e(c, OP_YIELD, t, 1, 0)
+        if late {
+            // a value to return is waited for before the inner one hears of it
+            let save = g_tmp(s)
+            g_e(c, OP_ENVSAVE, save, 0, 0)
+            let k = g_e(c, OP_JKIND, t + 1, 2, 0)
+            let k2 = g_jump(c)
+            g_aim(c, k, len(c))
+            let f = len(c)
+            g_e(c, OP_AWAIT, t, 0, 0)
+            let k3 = g_jump(c)
+            g_guard(a, s, f, f + 1, len(c), t, save)
+            push(c, OP_LOADI | ((t + 1) << 8) | (1 << 24))
+            g_aim(c, k2, len(c))
+            g_aim(c, k3, len(c))
+        }
+        g_back(c, top)
+        // the inner one has no return, or it is finished after a return
+        g_aim(c, jr, len(c))
+        g_way_return(h, a, s, c, t)
+        g_aim(c, done, len(c))
+        let j2 = g_e(c, OP_JKIND, t + 1, 2, 0)
+        let j3 = g_jump(c)
+        g_aim(c, j2, len(c))
+        g_way_return(h, a, s, c, t)
+        g_aim(c, j3, len(c))
+    } else {
+        if a[n + 2] != 0 { g_x(h, a, s, c, a[n + 2], t) } else { g_e(c, OP_UNDEF, t, 1, 0) }
+        g_pos(a, s, c, a[n] >> 8)
+        if late { g_e(c, OP_AWAIT, t, 0, 0) }
+        g_e(c, OP_YIELD, t, 0, 0)
+        let j = g_e(c, OP_JKIND, t + 1, 0, 0)
+        if late { g_e(c, OP_AWAIT, t, 0, 0) }
+        g_way_return(h, a, s, c, t)
+        g_aim(c, j, len(c))
+    }
+    s[0] = mark
+    if dst < 0 { g_tmp(s)  return t }
+    g_e(c, OP_MOV, dst, t, 0)
+    return dst
+}
+
+// --- ways out ----------------------------------------------------------------
+
+// Tidies up everything between here and `goal` (0: the whole function).
+// Gives false when a finally block took over; then `kind` was put into its register.
+fn g_leave(h: [i64], a: [i64], s: [i64], c: [i64], goal: i64, val: i64) -> i64 {
+    let mut x = s[G_CTL]
+    let mut env = s[G_ENV]
+    let old = s[G_CTL]
+    while x != goal and x != 0 {
+        let k = a[x] & 127
+        if k == CT_ITER {
+            if env != a[x + 3] { g_e(c, OP_ENVPOP, env - a[x + 3], 0, 0)  env = a[x + 3] }
+            s[G_CTL] = a[x + 1]
+            if (a[x + 4] & 1) != 0 { g_aclose(s, c, a[x + 2]) } else { g_e(c, OP_CLOSE, a[x + 2], 0, 0) }
+        } elif k == CT_FINALLY {
+            if env != a[x + 4] { g_e(c, OP_ENVPOP, env - a[x + 4], 0, 0) }
+            s[G_CTL] = old
+            return x
+        }
+        x = a[x + 1]
+    }
+    s[G_CTL] = old
+    let level = if goal == 0 { 0 } else { a[goal + 5] }
+    if goal != 0 and env != level { g_e(c, OP_ENVPOP, env - level, 0, 0) }
+    return 0
+}
+fn g_aclose(s: [i64], c: [i64], it: i64) {
+    let t = g_room(s, 2)
+    g_e(c, OP_ACLOSE, it, t, 0)
+    let j = g_e(c, OP_JUNDEF, t, 0, 0)
+    g_e(c, OP_AWAIT, t, 0, 0)
+    g_e(c, OP_NEEDRES, t, 0, 0)
+    g_aim(c, j, len(c))
+    s[0] = t
+}
+// Sends the way out through a finally: its number is remembered there.
+fn g_through(a: [i64], s: [i64], c: [i64], f: i64, target: i64, sort: i64, val: i64) {
+    let mut t = a[f + 5]
+    let mut num = 0
+    while t != 0 { if a[t + 2] == target and a[t + 3] == sort { num = a[t + 4] }  t = a[t + 1] }
+    if num == 0 {
+        a[f + 6] = a[f + 6] + 1
+        num = a[f + 6] + 1
+        let q = pn(a, 122, 0, 5)
+        a[q + 1] = a[f + 5]
+        a[q + 2] = target
+        a[q + 3] = sort
+        a[q + 4] = num
+        a[f + 5] = q
+    }
+    push(c, OP_LOADI | (a[f + 2] << 8) | (num << 24))
+    if val >= 0 { g_e(c, OP_MOV, a[f + 2] + 1, val, 0) }
+    a[f + 3] = g_later(a, a[f + 3], g_jump(c))
+}
+// sort: 1 break, 2 continue, 3 return
+fn g_way(h: [i64], a: [i64], s: [i64], c: [i64], target: i64, sort: i64, val: i64) {
+    let f = g_leave(h, a, s, c, target, val)
+    if f != 0 { g_through(a, s, c, f, target, sort, val)  return }
+    if sort == 3 { g_ret(h, a, s, c, val)  return }
+    if sort == 1 { a[target + 3] = g_later(a, a[target + 3], g_jump(c)) } else { a[target + 4] = g_later(a, a[target + 4], g_jump(c)) }
+}
+fn g_way_return(h: [i64], a: [i64], s: [i64], c: [i64], r: i64) { g_way(h, a, s, c, 0, 3, r) }
+fn g_ret(h: [i64], a: [i64], s: [i64], c: [i64], r: i64) {
+    if (s[G_FLAGS] & FN_CTOR) != 0 {
+        if (s[G_FLAGS] & FN_DERIVED) != 0 {
+            let t = g_room(s, 2)
+            g_e(c, OP_MOV, t, r, 0)
+            // this may still be unset; RETC decides whether that matters
+            let q = g_rawthis(h, a, s, c, t + 1)
+            g_e(c, OP_RETC, t, 1, 0)
+            s[0] = t
+        } else { g_e(c, OP_RETC, r, 0, 0) }
+        return
+    }
+    g_e(c, OP_RET, r, 0, 0)
+}
+// The variable this without a look whether it is set.
+fn g_rawthis(h: [i64], a: [i64], s: [i64], c: [i64], to: i64) -> i64 {
+    let mut d = a[s[G_TOP] + 4]
+    while d != 0 { if a[d + 2] == h[K_this] and a[d + 3] == KD_IMPL { break }  d = a[d + 1] }
+    if d == 0 { g_e(c, OP_HOLE, to, 0, 0)  return to }
+    if a[d + 5] > 0 { g_e(c, OP_MOV, to, a[d + 5] - 1, 0) } else { g_ek(c, OP_GETENV, to, s[G_ENV] - a[s[G_TOP] + 9], 0 - a[d + 5] - 1, 0) }
+    return to
+}
+
+// --- statements --------------------------------------------------------------
+
+fn g_list(h: [i64], a: [i64], s: [i64], c: [i64], first: i64) {
+    let mut n = first
+    while n != 0 { g_st(h, a, s, c, n)  n = a[n + 1] }
+}
+fn g_blank(s: [i64], c: [i64]) { if s[G_DONE] >= 0 { g_e(c, OP_UNDEF, s[G_DONE], 1, 0) } }
+fn g_control(a: [i64], s: [i64], kind: i64) -> i64 {
+    let x = pn(a, kind, 0, 7)
+    a[x + 1] = s[G_CTL]
+    a[x + 2] = s[G_LABEL]
+    a[x + 5] = s[G_ENV]
+    s[G_LABEL] = 0
+    s[G_CTL] = x
+    return x
+}
+fn g_find(a: [i64], s: [i64], label: i64, goon: bool) -> i64 {
+    let mut x = s[G_CTL]
+    while x != 0 {
+        let k = a[x] & 127
+        if label == 0 {
+            if k == CT_LOOP { if not goon or a[x + 6] == 0 { return x } }
+        } elif k == CT_LOOP or k == CT_BLOCK {
+            let mut l = a[x + 2]
+            while l != 0 { if a[l + 2] == label { return x }  l = a[l + 1] }
+        }
+        x = a[x + 1]
+    }
+    throw "tree label"
+}
+// Keeps the arms of a match alike: they give nothing.
+fn g_none() { return }
+fn g_st(h: [i64], a: [i64], s: [i64], c: [i64], n: i64) {
+    let k = a[n] & 127
+    let mark = s[0]
+    a[A_DEPTH] = a[A_DEPTH] + 1
+    if a[A_DEPTH] > 1500 { throw "toobig" }
+    match k {
+        52 => {
+            let e = a[n + 2]
+            if s[G_DONE] >= 0 { g_x(h, a, s, c, e, s[G_DONE]) } elif (a[e] & 127) == N_UPDATE { g_update(h, a, s, c, e, -1, false) } else { g_x(h, a, s, c, e, -1) }
+            g_none()
+        }
+        50 => { g_vars(h, a, s, c, n)  g_none() }
+        53 => {
+            g_blank(s, c)
+            let no = g_test(h, a, s, c, a[n + 2], false, 0)
+            g_st(h, a, s, c, a[n + 3])
+            if a[n + 4] != 0 {
+                let j = g_jump(c)
+                g_here(a, c, no)
+                g_st(h, a, s, c, a[n + 4])
+                g_aim(c, j, len(c))
+            } else { g_here(a, c, no) }
+            g_none()
+        }
+        67 => {
+            let sc = a[n + 3]
+            g_open(h, a, s, c, sc)
+            let lb = s[G_LABEL]
+            let mut x = 0
+            if lb != 0 { x = g_control(a, s, CT_BLOCK) }
+            let lv = s[G_ENV]
+            g_hoist(h, a, s, c, sc)
+            g_list(h, a, s, c, a[n + 2])
+            if x != 0 { g_here(a, c, a[x + 3])  s[G_CTL] = a[x + 1] }
+            g_shut(h, a, s, c, sc)
+            g_none()
+        }
+        59 => {
+            let mut r = 0
+            if a[n + 2] != 0 {
+                r = if (s[G_FLAGS] & FN_FIELD) != 0 and (s[G_FLAGS] & FN_EXPR) != 0 { g_named(h, a, s, c, a[n + 2], s[45], -1) } else { g_x(h, a, s, c, a[n + 2], -1) }
+                if (s[G_FLAGS] & (FN_ASYNC | FN_GEN)) == (FN_ASYNC | FN_GEN) {
+                    let t = g_room(s, 2)
+                    g_e(c, OP_MOV, t, r, 0)
+                    g_e(c, OP_AWAIT, t, 0, 0)
+                    r = t
+                }
+                if s[G_CTL] != 0 and r < mark { let t = g_tmp(s)  g_e(c, OP_MOV, t, r, 0)  r = t }
+                g_pos(a, s, c, a[n] >> 8)
+                g_way_return(h, a, s, c, r)
+            } elif s[G_CTL] == 0 and (s[G_FLAGS] & FN_CTOR) == 0 { g_e(c, OP_RETU, 0, 0, 0) } else {
+                r = g_tmp(s)
+                g_e(c, OP_UNDEF, r, 1, 0)
+                g_way_return(h, a, s, c, r)
+            }
+            g_none()
+        }
+        54 => { g_blank(s, c)  g_for(h, a, s, c, n)  g_none() }
+        55 => { g_blank(s, c)  g_forin(h, a, s, c, n)  g_none() }
+        56 => { g_blank(s, c)  g_forof(h, a, s, c, n)  g_none() }
+        57 => {
+            g_blank(s, c)
+            let x = g_control(a, s, CT_LOOP)
+            let j = g_jump(c)
+            let top = len(c)
+            g_st(h, a, s, c, a[n + 3])
+            g_here(a, c, a[x + 4])
+            g_aim(c, j, len(c))
+            let l = g_test(h, a, s, c, a[n + 2], false, 0)
+            g_back(c, top)
+            g_here(a, c, l)
+            g_here(a, c, a[x + 3])
+            s[G_CTL] = a[x + 1]
+            g_none()
+        }
+        58 => {
+            g_blank(s, c)
+            let x = g_control(a, s, CT_LOOP)
+            let top = len(c)
+            g_st(h, a, s, c, a[n + 2])
+            g_here(a, c, a[x + 4])
+            let l = g_test(h, a, s, c, a[n + 3], false, 0)
+            g_back(c, top)
+            g_here(a, c, l)
+            g_here(a, c, a[x + 3])
+            s[G_CTL] = a[x + 1]
+            g_none()
+        }
+        60 => { g_way(h, a, s, c, g_find(a, s, a[n + 2], false), 1, -1)  g_none() }
+        61 => { g_way(h, a, s, c, g_find(a, s, a[n + 2], true), 2, -1)  g_none() }
+        62 => {
+            let r = g_x(h, a, s, c, a[n + 2], -1)
+            g_pos(a, s, c, a[n] >> 8)
+            g_e(c, OP_THROW, r, 0, 0)
+            g_none()
+        }
+        63 => { g_blank(s, c)  g_try(h, a, s, c, n)  g_none() }
+        64 => { g_blank(s, c)  g_switch(h, a, s, c, n)  g_none() }
+        66 => {
+            let l = pn(a, 121, 0, 3)
+            a[l + 1] = s[G_LABEL]
+            a[l + 2] = a[n + 2]
+            s[G_LABEL] = l
+            let b = a[n + 3]
+            let bk = a[b] & 127
+            if (bk >= N_FOR and bk <= N_FOROF) or bk == N_WHILE or bk == N_DO or bk == N_LABEL or bk == N_SWITCH { g_st(h, a, s, c, b) } else {
+                let x = g_control(a, s, CT_BLOCK)
+                g_st(h, a, s, c, b)
+                g_here(a, c, a[x + 3])
+                s[G_CTL] = a[x + 1]
+            }
+            s[G_LABEL] = 0
+            g_none()
+        }
+        70 => {
+            g_blank(s, c)
+            let t = g_tmp(s)
+            let r = g_x(h, a, s, c, a[n + 2], -1)
+            g_pos(a, s, c, a[n] >> 8)
+            g_e(c, OP_TOOBJ, t, r, 0)
+            g_e(c, OP_WITH, t, 0, 0)
+            s[G_INFO] = j_ref(g_info(h, s[G_INFO], 1))
+            s[G_ENV] = s[G_ENV] + 1
+            g_st(h, a, s, c, a[n + 3])
+            s[G_ENV] = s[G_ENV] - 1
+            s[G_INFO] = h[(s[G_INFO] >> 3) + 1]
+            g_e(c, OP_ENVPOP, 1, 0, 0)
+            g_none()
+        }
+        71 => {
+            // made when the block started; here it also becomes a var of the function
+            if a[n + 4] != 0 {
+                let r = g_name(h, a, s, c, a[n + 2], -1, false)
+                g_store(h, a, s, c, a[n + 4], r, false)
+            }
+            g_none()
+        }
+        72 => {
+            let r = g_class(h, a, s, c, a[n + 3], if a[a[n + 2] + 2] == h[K_defaultname] { h[K_default] } else { a[a[n + 2] + 2] }, -1)
+            g_store(h, a, s, c, a[n + 2], r, true)
+            g_none()
+        }
+        74 => {
+            if a[n + 4] != 0 {
+                if a[n + 5] != 0 {
+                    let r = g_named(h, a, s, c, a[n + 5], h[K_default], -1)
+                    g_store(h, a, s, c, a[n + 4], r, true)
+                } else { g_st(h, a, s, c, a[n + 4]) }
+            }
+            g_none()
+        }
+        68 | 69 | 73 => {  g_none() }
+        _ => { throw "tree {k}"  g_none() }
+    }
+    a[A_DEPTH] = a[A_DEPTH] - 1
+    s[0] = mark
+}
+fn g_vars(h: [i64], a: [i64], s: [i64], c: [i64], n: i64) {
+    let kind = a[n + 2]
+    let mut d = a[n + 3]
+    while d != 0 {
+        let mark = s[0]
+        let t = a[d + 2]
+        let v = a[d + 3]
+        if v == 0 {
+            if kind != KD_VAR { let r = g_tmp(s)  g_e(c, OP_UNDEF, r, 1, 0)  g_store(h, a, s, c, t, r, true) }
+        } elif (a[t] & 127) == N_ID {
+            let q = a[t + 4]
+            if q != 0 and (a[t + 5] & 2) == 0 and a[q + 5] > 0 and not g_loose(a, s, q) and g_direct(a, v) and (a[q + 4] & DF_EARLY) == 0 { g_named(h, a, s, c, v, a[t + 2], a[q + 5] - 1) } else {
+                let r = g_named(h, a, s, c, v, a[t + 2], -1)
+                g_pos(a, s, c, a[d] >> 8)
+                g_store(h, a, s, c, t, r, kind != KD_VAR)
+            }
+        } else {
+            let r = g_x(h, a, s, c, v, -1)
+            g_pattern(h, a, s, c, t, r, kind)
+        }
+        s[0] = mark
+        d = a[d + 1]
+    }
+}
+fn g_for(h: [i64], a: [i64], s: [i64], c: [i64], n: i64) {
+    let sc = a[n + 6]
+    let lb = s[G_LABEL]
+    s[G_LABEL] = 0
+    g_open(h, a, s, c, sc)
+    let own = a[sc + 9] != 0
+    let f = a[n + 2]
+    let mark = s[0]
+    if f != 0 { if (a[f] & 127) == N_VAR { g_vars(h, a, s, c, f) } elif (a[f] & 127) == N_UPDATE { g_update(h, a, s, c, f, -1, false) } else { g_x(h, a, s, c, f, -1) } }
+    s[0] = mark
+    s[G_LABEL] = lb
+    let x = g_control(a, s, CT_LOOP)
+    // every round has its own copy of the variables inner functions use
+    if own { g_e(c, OP_ENVCOPY, 0, 0, 0) }
+    let mut out = 0
+    if a[n + 3] != 0 { out = g_test(h, a, s, c, a[n + 3], false, 0) }
+    let top = len(c)
+    g_st(h, a, s, c, a[n + 5])
+    g_here(a, c, a[x + 4])
+    if own { g_e(c, OP_ENVCOPY, 0, 0, 0) }
+    if a[n + 4] != 0 {
+        let u = a[n + 4]
+        if (a[u] & 127) == N_UPDATE { g_update(h, a, s, c, u, -1, false) } else { g_x(h, a, s, c, u, -1) }
+        s[0] = mark
+    }
+    if a[n + 3] != 0 {
+        let t = g_test(h, a, s, c, a[n + 3], false, 0)
+        g_back(c, top)
+        g_here(a, c, t)
+    } else { g_back(c, top) }
+    g_here(a, c, out)
+    g_here(a, c, a[x + 3])
+    s[G_CTL] = a[x + 1]
+    g_shut(h, a, s, c, sc)
+}
+// The variables of a for-in/of are not set while its right side is worked out.
+fn g_forhead(h: [i64], a: [i64], s: [i64], c: [i64], n: i64) -> i64 {
+    let sc = a[n + 5]
+    let t = g_tmp(s)
+    if a[sc + 4] != 0 and a[n + 6] > 1 {
+        let keep = s[0]
+        g_open(h, a, s, c, sc)
+        g_x(h, a, s, c, a[n + 3], t)
+        g_shut(h, a, s, c, sc)
+        // the loop opens it anew
+        let mut d = a[sc + 4]
+        while d != 0 { a[d + 5] = 0  d = a[d + 1] }
+        a[sc + 9] = 0
+        s[0] = keep
+    } else { g_x(h, a, s, c, a[n + 3], t) }
+    return t
+}
+fn g_forin(h: [i64], a: [i64], s: [i64], c: [i64], n: i64) {
+    let sc = a[n + 5]
+    let lb = s[G_LABEL]
+    s[G_LABEL] = 0
+    if a[n + 7] != 0 {
+        let r = g_named(h, a, s, c, a[n + 7], a[a[n + 2] + 2], -1)
+        g_store(h, a, s, c, a[n + 2], r, false)
+    }
+    let r = g_forhead(h, a, s, c, n)
+    let it = g_tmp(s)
+    g_pos(a, s, c, a[n] >> 8)
+    g_e(c, OP_FORIN, it, r, 0)
+    let v = g_tmp(s)
+    s[G_LABEL] = lb
+    let x = g_control(a, s, CT_LOOP)
+    let top = len(c)
+    let j = g_e(c, OP_FORINNEXT, it, v, 0)
+    g_open(h, a, s, c, sc)
+    g_give_to(h, a, s, c, a[n + 2], v, a[n + 6])
+    g_st(h, a, s, c, a[n + 4])
+    g_shut(h, a, s, c, sc)
+    g_here(a, c, a[x + 4])
+    g_back(c, top)
+    g_aim(c, j, len(c))
+    g_here(a, c, a[x + 3])
+    s[G_CTL] = a[x + 1]
+}
+fn g_forof(h: [i64], a: [i64], s: [i64], c: [i64], n: i64) {
+    let sc = a[n + 5]
+    let late = a[n + 7] == 1
+    let lb = s[G_LABEL]
+    s[G_LABEL] = 0
+    let r = g_forhead(h, a, s, c, n)
+    let it = g_room(s, 3)
+    let save = g_tmp(s)
+    g_pos(a, s, c, a[n] >> 8)
+    g_e(c, if late { OP_AITER } else { OP_ITER }, it, r, 0)
+    g_e(c, OP_ENVSAVE, save, 0, 0)
+    let v = g_room(s, 2)
+    s[G_LABEL] = lb
+    let x = g_control(a, s, CT_LOOP)
+    let top = len(c)
+    let mut j = 0
+    g_pos(a, s, c, a[n + 3] >> 8)
+    if late {
+        g_e(c, OP_ANEXT, it, v, 0)
+        g_e(c, OP_AWAIT, v, 0, 0)
+        g_e(c, OP_ARESULT, v, v, 2)
+        j = g_jump(c)
+    } else { j = g_e(c, OP_NEXT, it, v, 0) }
+    let from = len(c)
+    let ctl = pn(a, CT_ITER, 0, 6)
+    // break leaves through the iterator, continue does not: two entries
+    a[ctl + 1] = a[x + 1]
+    a[ctl + 2] = it
+    a[ctl + 3] = s[G_ENV]
+    a[ctl + 4] = if late { 1 } else { 0 }
+    let inner = pn(a, CT_LOOP, 0, 7)
+    a[inner + 1] = ctl
+    a[inner + 2] = a[x + 2]
+    a[inner + 5] = s[G_ENV]
+    s[G_CTL] = inner
+    g_open(h, a, s, c, sc)
+    g_give_to(h, a, s, c, a[n + 2], v, a[n + 6])
+    g_st(h, a, s, c, a[n + 4])
+    g_shut(h, a, s, c, sc)
+    g_here(a, c, a[inner + 4])
+    let to = len(c)
+    g_back(c, top)
+    s[G_CTL] = a[x + 1]
+    // break
+    if a[inner + 3] != 0 {
+        g_here(a, c, a[inner + 3])
+        if late { g_aclose(s, c, it) } else { g_e(c, OP_CLOSE, it, 0, 0) }
+        a[x + 3] = g_later(a, a[x + 3], g_jump(c))
+    }
+    // an error inside the loop
+    let e = g_tmp(s)
+    g_guard(a, s, from, to, len(c), e, save)
+    if late {
+        let t = g_room(s, 2)
+        g_e(c, OP_ACLOSE, it, t, 1)
+        let u = g_e(c, OP_JUNDEF, t, 0, 0)
+        let f2 = len(c)
+        g_e(c, OP_AWAIT, t, 0, 0)
+        g_guard(a, s, f2, len(c), len(c), t, save)
+        g_aim(c, u, len(c))
+    } else { g_e(c, OP_CLOSEQ, it, 0, 0) }
+    g_e(c, OP_THROW, e, 0, 0)
+    g_aim(c, j, len(c))
+    g_here(a, c, a[x + 3])
+}
+fn g_try(h: [i64], a: [i64], s: [i64], c: [i64], n: i64) {
+    let save = g_tmp(s)
+    g_e(c, OP_ENVSAVE, save, 0, 0)
+    let fin = a[n + 6]
+    let mut f = 0
+    let mut kr = 0
+    let level = s[G_ENV]
+    let start = len(c)
+    if fin != 0 {
+        kr = g_room(s, 2)
+        f = pn(a, CT_FINALLY, 0, 7)
+        a[f + 1] = s[G_CTL]
+        a[f + 2] = kr
+        a[f + 4] = level
+        s[G_CTL] = f
+    }
+    let from = len(c)
+    g_st(h, a, s, c, a[n + 2])
+    let to = len(c)
+    let mut done = g_later(a, 0, g_jump(c))
+    if a[n + 5] != 0 {
+        let e = g_tmp(s)
+        g_guard(a, s, from, to, len(c), e, save)
+        g_blank(s, c)
+        let sc = a[n + 3]
+        g_open(h, a, s, c, sc)
+        if a[n + 4] != 0 { g_give_to(h, a, s, c, a[n + 4], e, KD_CATCH) }
+        g_st(h, a, s, c, a[n + 5])
+        g_shut(h, a, s, c, sc)
+        done = g_later(a, done, g_jump(c))
+    }
+    if fin != 0 {
+        let z = len(c)
+        s[G_CTL] = a[f + 1]
+        // an error on the way: number 1
+        g_guard(a, s, start, z, z, kr + 1, save)
+        push(c, OP_LOADI | (kr << 8) | (1 << 24))
+        let j = g_jump(c)
+        g_here(a, c, done)
+        push(c, OP_LOADI | (kr << 8))
+        g_aim(c, j, len(c))
+        g_here(a, c, a[f + 3])
+        let dn = s[G_DONE]
+        let mut kept = 0
+        if dn >= 0 { kept = g_tmp(s)  g_e(c, OP_MOV, kept, dn, 0) }
+        g_st(h, a, s, c, fin)
+        if dn >= 0 { g_e(c, OP_MOV, dn, kept, 0) }
+        let j1 = g_e(c, OP_JKIND, kr, 0, 0)
+        let j2 = g_e(c, OP_JKIND, kr, 1, 0)
+        let mut t = a[f + 5]
+        while t != 0 {
+            let q = g_e(c, OP_JKIND, kr, a[t + 4], 0)
+            let q2 = g_jump(c)
+            g_aim(c, q, len(c))
+            g_way(h, a, s, c, a[t + 2], a[t + 3], if a[t + 3] == 3 { kr + 1 } else { -1 })
+            g_aim(c, q2, len(c))
+            t = a[t + 1]
+        }
+        g_aim(c, j2, len(c))
+        g_e(c, OP_THROW, kr + 1, 0, 0)
+        g_aim(c, j1, len(c))
+    } else { g_here(a, c, done) }
+}
+fn g_switch(h: [i64], a: [i64], s: [i64], c: [i64], n: i64) {
+    let sc = a[n + 4]
+    let v = g_tmp(s)
+    g_x(h, a, s, c, a[n + 2], v)
+    let x = g_control(a, s, CT_LOOP)
+    a[x + 6] = 1
+    g_open(h, a, s, c, sc)
+    g_hoist(h, a, s, c, sc)
+    let mut k = a[n + 3]
+    let mut other = 0
+    while k != 0 {
+        if a[k + 2] != 0 {
+            let mark = s[0]
+            let r = g_x(h, a, s, c, a[k + 2], -1)
+            let j = g_e(c, OP_JSEQ, v, r, 0)
+            // the place of the jump waits in the node of the case
+            a[k + 2] = j + 1
+            s[0] = mark
+        } else { other = k }
+        k = a[k + 1]
+    }
+    let j = g_jump(c)
+    k = a[n + 3]
+    while k != 0 {
+        if a[k + 2] != 0 { g_aim(c, a[k + 2] - 1, len(c)) } else { g_aim(c, j, len(c)) }
+        g_list(h, a, s, c, a[k + 3])
+        k = a[k + 1]
+    }
+    let end = g_jump(c)
+    g_aim(c, end, len(c))
+    if other == 0 { g_aim(c, j, len(c)) }
+    // a break has already left the env block of the switch
+    if a[sc + 9] != 0 {
+        g_shut(h, a, s, c, sc)
+        let mut l = a[x + 3]
+        g_here(a, c, l)
+    } else { g_here(a, c, a[x + 3]) }
+    s[G_CTL] = a[x + 1]
+}
+
+// --- whole functions ---------------------------------------------------------
+
+fn g_finish(h: [i64], a: [i64], s: [i64], c: [i64], t: i64) {
+    let n = len(c)
+    let code = j_alloc(h, n + 1, T_RAW)
+    let mut i = 0
+    while i < n { h[code + 1 + i] = c[i]  i = i + 1 }
+    h[t + TP_CONSTS] = s[G_CONSTS]
+    h[t + TP_REGS] = (s[G_MAX] + 1) * 8
+    // four words a cache
+    h[t + TP_CACHE] = j_ref(j_alloc(h, min(s[G_ICN], 65536) * 4 + 5, T_VALS))
+    let mut k = 0
+    let mut x = s[G_HAND]
+    while x != 0 { k = k + 1  x = a[x + 1] }
+    if k > 0 {
+        let g = j_alloc(h, k * 5 + 1, T_RAW)
+        x = s[G_HAND]
+        i = g + k * 5 - 4
+        // inner ones were noted first and must be found first
+        while x != 0 {
+            h[i] = a[x + 2]
+            h[i + 1] = a[x + 3]
+            h[i + 2] = a[x + 4]
+            h[i + 3] = a[x + 5]
+            h[i + 4] = a[x + 6]
+            i = i - 5
+            x = a[x + 1]
+        }
+        h[t + TP_GUARDS] = j_ref(g)
+    }
+    k = 0
+    x = s[G_LINES]
+    while x != 0 { k = k + 1  x = a[x + 1] }
+    let l = j_alloc(h, k + 1, T_RAW)
+    x = s[G_LINES]
+    i = l + k
+    while x != 0 { h[i] = (a[x + 2] << 32) | a[x + 3]  i = i - 1  x = a[x + 1] }
+    h[t + TP_LINES] = j_ref(l)
+    h[t + TP_ARGS] = s[44] * 8
+    let fl = s[G_FLAGS]
+    h[t + TP_KIND] = 8 * (if s[44] != 0 or (fl & FN_CTOR) != 0 { 4 } elif (fl & FN_ARROW) != 0 { 3 } elif (fl & FN_STRICT) != 0 { 1 } else { 2 })
+    h[t + TP_CODE] = j_ref(code)
+}
+fn g_begin(h: [i64], s: [i64], script: i64, flags: i64, info: i64, goal: i64) {
+    let mut i = 0
+    while i < 64 { s[i] = 0  i = i + 1 }
+    s[G_CONSTS] = j_ref(jl_new(h, 12))
+    s[G_FLAGS] = flags
+    s[G_INFO] = info
+    s[G_BASEINFO] = info
+    s[G_SCRIPT] = script
+    s[G_DONE] = -1
+    s[G_POS] = -1
+    s[G_GOAL] = goal
+}
+// Names every function has: this, arguments, ...
+fn g_given(h: [i64], a: [i64], s: [i64], c: [i64], sc: i64) {
+    let fl = s[G_FLAGS]
+    let mut d = a[sc + 4]
+    while d != 0 {
+        let k = a[d + 3]
+        if k == KD_IMPL or k == KD_FNNAME {
+            let name = a[d + 2]
+            let mark = s[0]
+            let r = if a[d + 5] > 0 { a[d + 5] - 1 } else { g_tmp(s) }
+            let mut go = true
+            if k == KD_FNNAME { g_e(c, OP_CALLEE, r, 0, 0) } elif name == h[K_this] {
+                if (fl & FN_DERIVED) != 0 { g_e(c, OP_HOLE, r, 0, 0)  go = false } else { g_e(c, OP_THIS, r, 0, 0) }
+            } elif name == h[K_newtarget] { g_e(c, OP_NEWT, r, 0, 0) } elif name == h[K_ownfunction] { g_e(c, OP_CALLEE, r, 0, 0) } else {
+                s[44] = 1
+                let tied = (fl & (FN_STRICT | FN_NOSIMPLE)) == 0 and s[G_NP] > 0
+                if tied {
+                    // constant: place of each parameter in the env block
+                    let l = jl_new(h, s[G_NP])
+                    let mut p = a[sc + 4]
+                    let mut i = 0
+                    while i < s[G_NP] { h[l + 2 + i] = j_int(-1)  i = i + 1 }
+                    h[l + 1] = s[G_NP] * 8
+                    p = s[43]
+                    i = 0
+                    while p != 0 {
+                        // of two parameters with one name the last is the real one
+                        let q = a[p + 4]
+                        let mut later = false
+                        let mut z = a[p + 1]
+                        while z != 0 { if a[z + 2] == a[p + 2] { later = true }  z = a[z + 1] }
+                        if q != 0 and not later { h[l + 2 + i] = j_int(0 - a[q + 5] - 1) }
+                        i = i + 1
+                        p = a[p + 1]
+                    }
+                    g_e(c, OP_ARGS, r, g_konst(h, s, j_ref(l)) + 1, 0)
+                } else { g_e(c, OP_ARGS, r, 0, 0) }
+            }
+            if go and a[d + 5] <= 0 { g_ek(c, OP_INITENV, r, 0, 0 - a[d + 5] - 1, 0) }
+            s[0] = mark
+        }
+        d = a[d + 1]
+    }
+}
+// Translates a function whose tree is b.
+fn g_function(h: [i64], a: [i64], s: [i64], c: [i64], t: i64, b: i64) {
+    let sc = a[b + 2]
+    let fl = a[b + 6]
+    a[A_DEPTH] = 0
+    g_begin(h, s, h[t + TP_SCRIPT], fl, h[t + TP_INFO], 3)
+    s[G_TOP] = sc
+    s[45] = h[t + TP_NAME]
+    // parameters come in the first registers
+    let mut np = 0
+    let mut p = a[b + 3]
+    while p != 0 { if (a[p] & 127) != N_SPREAD { np = np + 1 }  p = a[p + 1] }
+    s[G_NP] = np
+    s[43] = a[b + 3]
+    s[G_NEXT] = np
+    s[G_MAX] = np
+    h[t + TP_PARAMS] = np * 8
+    if (fl & (FN_ASYNC | FN_GEN)) != 0 { let q = g_tmp(s)  h[t + TP_STATE] = (q + 1) * 8  g_e(c, OP_UNDEF, q, 1, 0) }
+    if (fl & (FN_ASYNC | FN_GEN)) == FN_ASYNC { g_e(c, OP_ASYNCSTART, 0, 0, 0) }
+    if (fl & (FN_CTOR | FN_DERIVED)) == FN_CTOR {
+        let q = g_room(s, 2)
+        g_e(c, OP_THIS, q, 0, 0)
+        g_e(c, OP_CALLEE, q + 1, 0, 0)
+        g_e(c, OP_FIELDS, q, q + 1, 0)
+        s[0] = q
+    }
+    let simple = (fl & FN_NOSIMPLE) == 0
+    if (fl & FN_LOOSE) != 0 and (fl & FN_STRICT) == 0 {
+        // an eval may add names to this function
+        g_e(c, OP_VAROBJ, 0, 0, 0)
+        s[G_INFO] = j_ref(g_info(h, s[G_INFO], 2))
+        s[G_ENV] = s[G_ENV] + 1
+    }
+    let mut args = false
+    let mut d = a[sc + 4]
+    while d != 0 { if a[d + 3] == KD_IMPL and a[d + 2] == h[K_arguments] { args = true }  d = a[d + 1] }
+    if simple {
+        let mut i = 0
+        p = a[b + 3]
+        while p != 0 {
+            let q = a[p + 4]
+            if q != 0 { if args and (fl & FN_STRICT) == 0 { a[q + 4] = a[q + 4] | DF_OUT } elif (a[q + 4] & DF_OUT) == 0 { a[q + 5] = i + 1 } }
+            i = i + 1
+            p = a[p + 1]
+        }
+    }
+    g_open(h, a, s, c, sc)
+    if simple {
+        let mut i = 0
+        p = a[b + 3]
+        while p != 0 {
+            let q = a[p + 4]
+            if q != 0 { if a[q + 5] < 0 { g_ek(c, OP_INITENV, i, 0, 0 - a[q + 5] - 1, 0) } }
+            i = i + 1
+            p = a[p + 1]
+        }
+        g_given(h, a, s, c, sc)
+    } else {
+        g_given(h, a, s, c, sc)
+        let mut i = 0
+        p = a[b + 3]
+        while p != 0 {
+            let mark = s[0]
+            if (a[p] & 127) == N_SPREAD {
+                let r = g_tmp(s)
+                g_e(c, OP_REST, r, i, 0)
+                s[44] = 1
+                g_give_to(h, a, s, c, a[p + 2], r, KD_PARAM)
+            } else { g_give_to(h, a, s, c, p, i, KD_PARAM) }
+            s[0] = mark
+            i = i + 1
+            p = a[p + 1]
+        }
+    }
+    let inner = a[b + 5]
+    if inner != 0 {
+        g_open(h, a, s, c, inner)
+        d = a[inner + 4]
+        while d != 0 {
+            if (a[d + 4] & DF_COPY) != 0 {
+                let q = a[d + 6]
+                let mark = s[0]
+                let mut r = 0
+                if a[q + 5] > 0 { r = a[q + 5] - 1 } else { r = g_tmp(s)  g_ek(c, OP_GETENV, r, s[G_ENV] - a[sc + 9], 0 - a[q + 5] - 1, 0) }
+                if a[d + 5] > 0 { g_e(c, OP_MOV, a[d + 5] - 1, r, 0) } else { g_ek(c, OP_INITENV, r, s[G_ENV] - a[inner + 9], 0 - a[d + 5] - 1, 0) }
+                s[0] = mark
+            }
+            d = a[d + 1]
+        }
+        g_hoist(h, a, s, c, inner)
+    } else { g_hoist(h, a, s, c, sc) }
+    if (fl & FN_GEN) != 0 { g_e(c, OP_GENSTART, 0, 0, 0) }
+    g_list(h, a, s, c, a[b + 4])
+    if (fl & FN_CTOR) != 0 { let r = g_tmp(s)  g_e(c, OP_UNDEF, r, 1, 0)  g_ret(h, a, s, c, r) } else { g_e(c, OP_RETU, 0, 0, 0) }
+    g_finish(h, a, s, c, t)
+}
+// The constructor of a class that has none.
+fn g_plainctor(h: [i64], a: [i64], s: [i64], c: [i64], t: i64) {
+    let fl = h[t + TP_FLAGS] >> 3
+    g_begin(h, s, h[t + TP_SCRIPT], fl, h[t + TP_INFO], 3)
+    if (fl & FN_DERIVED) != 0 {
+        let q = g_room(s, 10)
+        g_e(c, OP_REST, q + 9, 0, 0)
+        s[44] = 1
+        g_e(c, OP_CALLEE, q + 2, 0, 0)
+        g_e(c, OP_PARENT, q + 2, 0, 0)
+        g_e(c, OP_NEWT, q + 6, 0, 0)
+        g_reach(s, q + 34)
+        g_e(c, OP_SUPERS, q, q + 9, q + 3)
+        g_e(c, OP_CALLEE, q + 2, 0, 0)
+        g_e(c, OP_FIELDS, q + 3, q + 2, 0)
+        g_e(c, OP_RET, q + 3, 0, 0)
+    } else {
+        let q = g_room(s, 2)
+        g_e(c, OP_THIS, q, 0, 0)
+        g_e(c, OP_CALLEE, q + 1, 0, 0)
+        g_e(c, OP_FIELDS, q, q + 1, 0)
+        g_e(c, OP_RET, q, 0, 0)
+    }
+    g_finish(h, a, s, c, t)
+}
+// A list of names for GLOBALS and EVALVARS: name, kind (0 let, 1 const, 2 var, 3 function).
+fn g_topnames(h: [i64], a: [i64], sc: i64, only: bool) -> i64 {
+    let mut l = jl_new(h, 20)
+    let mut d = a[sc + 4]
+    while d != 0 {
+        let k = a[d + 3]
+        if k == KD_LET or k == KD_CLASS or k == KD_CONST { if not only { l = jl_push(h, l, a[d + 2])  l = jl_push(h, l, j_int(if k == KD_CONST { 1 } else { 0 })) } } elif k == KD_VAR {
+            let mut f = a[sc + 8]
+            let mut kind = 2
+            while f != 0 { if a[a[f + 2] + 2] == a[d + 2] { kind = 3 }  f = a[f + 5] }
+            l = jl_push(h, l, a[d + 2])
+            l = jl_push(h, l, j_int(kind))
+        }
+        d = a[d + 1]
+    }
+    return j_ref(l)
+}
+// A script, module or eval. Its template takes no parameters.
+fn g_program(h: [i64], a: [i64], s: [i64], c: [i64], t: i64, b: i64, goal: i64) {
+    let sc = a[b + 2]
+    let fl = a[b + 6]
+    a[A_DEPTH] = 0
+    g_begin(h, s, h[t + TP_SCRIPT], fl, h[t + TP_INFO], goal)
+    s[G_TOP] = sc
+    if goal == 1 {
+        // stops once right after its functions were made, like a generator; goes on when it is its turn
+        s[G_FLAGS] = fl | FN_ASYNC
+        h[t + TP_FLAGS] = (fl | FN_ASYNC) * 8
+        let q = g_tmp(s)
+        h[t + TP_STATE] = (q + 1) * 8
+        g_e(c, OP_UNDEF, q, 1, 0)
+        g_open(h, a, s, c, sc)
+        g_hoist(h, a, s, c, sc)
+        g_e(c, OP_GENSTART, 1, 0, 0)
+        g_list(h, a, s, c, a[b + 4])
+        g_e(c, OP_RETU, 0, 0, 0)
+        g_finish(h, a, s, c, t)
+        return
+    }
+    let done = g_tmp(s)
+    g_e(c, OP_UNDEF, done, 1, 0)
+    if goal == 0 {
+        g_e(c, OP_GLOBALS, 0, 0, g_konst(h, s, g_topnames(h, a, sc, false)))
+    } else {
+        if (fl & FN_STRICT) == 0 {
+            g_e(c, OP_EVALVARS, 0, 0, g_konst(h, s, g_topnames(h, a, sc, true)))
+            // its variables belong to the function around it
+            let mut d = a[sc + 4]
+            while d != 0 { if a[d + 3] == KD_VAR { a[d + 5] = 1  a[d + 4] = a[d + 4] & ~DF_OUT }  d = a[d + 1] }
+        }
+        g_open(h, a, s, c, sc)
+    }
+    g_hoist(h, a, s, c, sc)
+    s[G_DONE] = done
+    g_list(h, a, s, c, a[b + 4])
+    g_e(c, OP_RET, done, 0, 0)
+    g_finish(h, a, s, c, t)
+}

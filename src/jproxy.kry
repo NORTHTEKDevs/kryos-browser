@@ -1,0 +1,282 @@
+// The script language, part 9: proxies. Every question about the object goes to a
+// function of the script, and its answer is checked against the real object.
+use js
+use jsk
+use jval
+use jprop
+use jrun
+use jworld
+
+// proxy: O_X target, O_X + 1 handler (both null once it was revoked)
+fn jx_trap(h: [i64], w: World, o: i64, name: i64) -> i64 {
+    if h[o + O_X] == NULL { jr_type(h, "Cannot perform '" + js_str(h, name) + "' on a proxy that has been revoked") }
+    h[H_DEPTH] = h[H_DEPTH] + 1
+    if h[H_DEPTH] > 2500 { h[H_DEPTH] = h[H_DEPTH] - 1  throw "stack" }
+    let mut m = UNDEF
+    try { m = jp_method(h, w, h[o + O_X + 1], name) } catch e { h[H_DEPTH] = h[H_DEPTH] - 1  throw e }
+    h[H_DEPTH] = h[H_DEPTH] - 1
+    return m
+}
+fn jx_no(h: [i64], name: str, key: i64, why: str) { jr_type(h, "'" + name + "' on proxy: trap " + why + " for property '" + jr_showkey(h, key) + "'") }
+
+fn jx_own(h: [i64], w: World, o: i64, key: i64) -> bool {
+    let m = jx_trap(h, w, o, h[K_getOwnPropertyDescriptor])
+    let t = h[o + O_X]
+    if m == UNDEF { return jp_own(h, w, t >> 3, key) }
+    let sp = h[H_SP]
+    let d = jc_call2(h, w, m, h[o + O_X + 1], t, jk_value(h, key))
+    if not j_isobj(d) and d != UNDEF { jx_no(h, "getOwnPropertyDescriptor", key, "returned neither object nor undefined") }
+    j_hold(h, d)
+    let have = jp_own(h, w, t >> 3, key)
+    let at = h[H_DA] >> 3
+    if d == UNDEF {
+        h[H_SP] = sp
+        if not have { return false }
+        if (at & A_C) == 0 { jx_no(h, "getOwnPropertyDescriptor", key, "returned undefined for a non-configurable property") }
+        if not jp_isopen(h, w, t >> 3) { jx_no(h, "getOwnPropertyDescriptor", key, "returned undefined though the target is not extensible") }
+        return false
+    }
+    j_hold(h, h[H_DV])
+    j_hold(h, h[H_DG])
+    j_hold(h, h[H_DS])
+    let open = jp_isopen(h, w, t >> 3)
+    let mut mask = jp_todesc(h, w, d)
+    let v = h[H_DV]
+    let s = h[H_DS]
+    let on = h[H_DA] >> 3
+    let acc = (mask & 96) != 0
+    // what was left out counts as undefined or false
+    mask = mask | (if acc { 102 } else { 23 })
+    let mut fits = open
+    if have {
+        h[H_DV] = h[sp + 1]
+        h[H_DG] = h[sp + 2]
+        h[H_DS] = h[sp + 3]
+        h[H_DA] = at * 8
+        fits = jp_allowed(h, mask, v, s, on)
+    }
+    if not fits { jx_no(h, "getOwnPropertyDescriptor", key, "returned descriptor that is incompatible with the property in the target") }
+    if (on & A_C) == 0 {
+        if not have or (at & A_C) != 0 { jx_no(h, "getOwnPropertyDescriptor", key, "reported non-configurability") }
+        if not acc and (on & A_W) == 0 and (at & A_W) != 0 { jx_no(h, "getOwnPropertyDescriptor", key, "reported non-configurable and non-writable") }
+    }
+    h[H_SP] = sp
+    h[H_DV] = if acc { UNDEF } else { v }
+    h[H_DG] = if (mask & 32) != 0 and acc { v } else { UNDEF }
+    h[H_DS] = s
+    h[H_DA] = (on | (if acc { A_ACC } else { 0 })) * 8
+    return true
+}
+fn jx_define(h: [i64], w: World, o: i64, key: i64, mask: i64, v: i64, s: i64, on: i64) -> bool {
+    let m = jx_trap(h, w, o, h[K_defineProperty])
+    let t = h[o + O_X]
+    if m == UNDEF { return jp_define(h, w, t >> 3, key, mask, v, s, on) }
+    let sp = h[H_SP]
+    let r = jo_new(h, h[P_ObjectPrototype])
+    j_hold(h, r * 8 + 1)
+    if (mask & 16) != 0 { jo_add(h, r, h[K_value], v, 7) }
+    if (mask & 1) != 0 { jo_add(h, r, h[K_writable], j_bool((on & 1) != 0), 7) }
+    if (mask & 32) != 0 { jo_add(h, r, h[K_get], v, 7) }
+    if (mask & 64) != 0 { jo_add(h, r, h[K_set], s, 7) }
+    if (mask & 2) != 0 { jo_add(h, r, h[K_enumerable], j_bool((on & 2) != 0), 7) }
+    if (mask & 4) != 0 { jo_add(h, r, h[K_configurable], j_bool((on & 4) != 0), 7) }
+    j_hold(h, v)
+    j_hold(h, s)
+    let ok = jr_bool(h, jc_call3(h, w, m, h[o + O_X + 1], t, jk_value(h, key), r * 8 + 1))
+    h[H_SP] = sp
+    if not ok { return false }
+    let have = jp_own(h, w, t >> 3, key)
+    let at = h[H_DA] >> 3
+    let firm = (mask & 4) != 0 and (on & 4) == 0
+    if not have {
+        if not jp_isopen(h, w, t >> 3) { jx_no(h, "defineProperty", key, "returned truish for adding property to the non-extensible proxy target") }
+        if firm { jx_no(h, "defineProperty", key, "returned truish for defining non-configurable property which is non-existent in the target") }
+        return true
+    }
+    if not jp_allowed(h, mask, v, s, on) { jx_no(h, "defineProperty", key, "returned truish for adding property that is incompatible with the existing property in the target") }
+    if firm and (at & A_C) != 0 { jx_no(h, "defineProperty", key, "returned truish for defining non-configurable property which is configurable in the target") }
+    if (at & (A_ACC | A_C)) == 0 and (at & A_W) != 0 and (mask & 1) != 0 and (on & 1) == 0 { jx_no(h, "defineProperty", key, "returned truish for making a writable property read-only") }
+    return true
+}
+fn jx_has(h: [i64], w: World, o: i64, key: i64) -> bool {
+    let m = jx_trap(h, w, o, h[K_has])
+    let t = h[o + O_X]
+    if m == UNDEF { return jp_has(h, w, t, key) }
+    if jr_bool(h, jc_call2(h, w, m, h[o + O_X + 1], t, jk_value(h, key))) { return true }
+    if jp_own(h, w, t >> 3, key) {
+        if (h[H_DA] & 32) == 0 { jx_no(h, "has", key, "returned falsish for a non-configurable property") }
+        if not jp_isopen(h, w, t >> 3) { jx_no(h, "has", key, "returned falsish though the target is not extensible") }
+    }
+    return false
+}
+fn jx_get(h: [i64], w: World, o: i64, key: i64, self: i64) -> i64 {
+    let m = jx_trap(h, w, o, h[K_get])
+    let t = h[o + O_X]
+    if m == UNDEF { return jx_deepget(h, w, t, key, self) }
+    let v = jc_call3(h, w, m, h[o + O_X + 1], t, jk_value(h, key), self)
+    let sp = h[H_SP]
+    j_hold(h, v)
+    if jp_own(h, w, t >> 3, key) {
+        let at = h[H_DA] >> 3
+        if (at & A_C) == 0 {
+            if (at & (A_ACC | A_W)) == 0 and not jr_same(h, v, h[H_DV], false) { jx_no(h, "get", key, "returned a value that differs from the read-only one") }
+            if (at & A_ACC) != 0 and h[H_DG] == UNDEF and v != UNDEF { jx_no(h, "get", key, "returned a value though the property has no getter") }
+        }
+    }
+    h[H_SP] = sp
+    return v
+}
+// Long chains of proxies must end in an error, not in a crash.
+fn jx_deepget(h: [i64], w: World, t: i64, key: i64, self: i64) -> i64 {
+    h[H_DEPTH] = h[H_DEPTH] + 1
+    if h[H_DEPTH] > 2500 { h[H_DEPTH] = h[H_DEPTH] - 1  throw "stack" }
+    let mut v = UNDEF
+    try { v = jp_get(h, w, t, key, self) } catch e { h[H_DEPTH] = h[H_DEPTH] - 1  throw e }
+    h[H_DEPTH] = h[H_DEPTH] - 1
+    return v
+}
+fn jx_set(h: [i64], w: World, o: i64, key: i64, v: i64, self: i64) -> bool {
+    let m = jx_trap(h, w, o, h[K_set])
+    let t = h[o + O_X]
+    if m == UNDEF { return jp_set(h, w, t, key, v, self) }
+    if not jr_bool(h, jc_call4(h, w, m, h[o + O_X + 1], t, jk_value(h, key), v, self)) { return false }
+    if jp_own(h, w, t >> 3, key) {
+        let at = h[H_DA] >> 3
+        if (at & A_C) == 0 {
+            if (at & (A_ACC | A_W)) == 0 and not jr_same(h, v, h[H_DV], false) { jx_no(h, "set", key, "returned truish though the property is read-only with another value") }
+            if (at & A_ACC) != 0 and h[H_DS] == UNDEF { jx_no(h, "set", key, "returned truish though the property has no setter") }
+        }
+    }
+    return true
+}
+fn jx_delete(h: [i64], w: World, o: i64, key: i64) -> bool {
+    let m = jx_trap(h, w, o, h[K_deleteProperty])
+    let t = h[o + O_X]
+    if m == UNDEF { return jp_delete(h, w, t >> 3, key) }
+    if not jr_bool(h, jc_call2(h, w, m, h[o + O_X + 1], t, jk_value(h, key))) { return false }
+    if jp_own(h, w, t >> 3, key) {
+        if (h[H_DA] & 32) == 0 { jx_no(h, "deleteProperty", key, "returned truish for a non-configurable property") }
+        if not jp_isopen(h, w, t >> 3) { jx_no(h, "deleteProperty", key, "returned truish though the target is not extensible") }
+    }
+    return true
+}
+// Block with all keys, texts and symbols.
+fn jx_keys(h: [i64], w: World, o: i64) -> i64 {
+    let m = jx_trap(h, w, o, h[K_ownKeys])
+    let t = h[o + O_X]
+    if m == UNDEF { return jp_keys(h, w, t >> 3, 3) }
+    let r = jc_call1(h, w, m, h[o + O_X + 1], t)
+    if not j_isobj(r) { jr_type(h, "CreateListFromArrayLike called on non-object") }
+    let sp = h[H_SP]
+    j_hold(h, r)
+    let n = jp_lengthof(h, w, r)
+    let l = jl_new(h, min(n, 1000000) + 1)
+    j_hold(h, j_ref(l))
+    let seen: map<i64, i64> = {}
+    let mut i = 0
+    while i < n {
+        let v = jp_geti(h, w, r, i)
+        if not j_isstr(v) and not j_issym(v) { jr_type(h, jr_show(h, v) + " is not a valid property name") }
+        let k = jr_key(h, w, v)
+        if contains(seen, k) { jr_type(h, "'ownKeys' on proxy: trap returned duplicate entries") }
+        seen[k] = 1
+        if i >= 1000000 { throw "memory" }
+        h[l + 2 + i] = k
+        h[l + 1] = (i + 1) * 8
+        i = i + 1
+    }
+    let open = jp_isopen(h, w, t >> 3)
+    let real = jp_keys(h, w, t >> 3, 3)
+    j_hold(h, j_ref(real))
+    let q = jl_len(h, real)
+    let mut hits = 0
+    i = 0
+    while i < q {
+        let k = h[real + 2 + i]
+        if contains(seen, k) { hits = hits + 1 } else {
+            if not open { jr_type(h, "'ownKeys' on proxy: trap result did not include '" + jr_showkey(h, k) + "'") }
+            if jp_own(h, w, t >> 3, k) { if (h[H_DA] & 32) == 0 { jr_type(h, "'ownKeys' on proxy: trap result did not include '" + jr_showkey(h, k) + "'") } }
+        }
+        i = i + 1
+    }
+    if not open and hits != n { jr_type(h, "'ownKeys' on proxy: trap returned extra keys but proxy target is non-extensible") }
+    h[H_SP] = sp
+    return l
+}
+fn jx_getproto(h: [i64], w: World, o: i64) -> i64 {
+    let m = jx_trap(h, w, o, h[K_getPrototypeOf])
+    let t = h[o + O_X]
+    if m == UNDEF { return jp_proto(h, w, t >> 3) }
+    let p = jc_call1(h, w, m, h[o + O_X + 1], t)
+    if not j_isobj(p) and p != NULL { jr_type(h, "'getPrototypeOf' on proxy: trap returned neither object nor null") }
+    if jp_isopen(h, w, t >> 3) { return p }
+    if jp_proto(h, w, t >> 3) != p { jr_type(h, "'getPrototypeOf' on proxy: proxy target is non-extensible but the trap did not return its actual prototype") }
+    return p
+}
+fn jx_setproto(h: [i64], w: World, o: i64, p: i64) -> bool {
+    let m = jx_trap(h, w, o, h[K_setPrototypeOf])
+    let t = h[o + O_X]
+    if m == UNDEF { return jp_setproto(h, w, t >> 3, p) }
+    if not jr_bool(h, jc_call2(h, w, m, h[o + O_X + 1], t, p)) { return false }
+    if jp_isopen(h, w, t >> 3) { return true }
+    if jp_proto(h, w, t >> 3) != p { jr_type(h, "'setPrototypeOf' on proxy: trap returned truish for setting a new prototype on the non-extensible proxy target") }
+    return true
+}
+fn jx_isopen(h: [i64], w: World, o: i64) -> bool {
+    let m = jx_trap(h, w, o, h[K_isExtensible])
+    let t = h[o + O_X]
+    if m == UNDEF { return jp_isopen(h, w, t >> 3) }
+    let r = jr_bool(h, jc_call1(h, w, m, h[o + O_X + 1], t))
+    if r != jp_isopen(h, w, t >> 3) { jr_type(h, "'isExtensible' on proxy: trap result does not reflect extensibility of proxy target") }
+    return r
+}
+fn jx_shut(h: [i64], w: World, o: i64) -> bool {
+    let m = jx_trap(h, w, o, h[K_preventExtensions])
+    let t = h[o + O_X]
+    if m == UNDEF { return jp_shut(h, w, t >> 3) }
+    let r = jr_bool(h, jc_call1(h, w, m, h[o + O_X + 1], t))
+    if r and jp_isopen(h, w, t >> 3) { jr_type(h, "'preventExtensions' on proxy: trap returned truish but the proxy target is extensible") }
+    return r
+}
+fn jx_call(h: [i64], w: World, o: i64, at: i64, n: i64, newt: i64) -> i64 {
+    let m = jx_trap(h, w, o, if newt == UNDEF { h[K_apply] } else { h[K_construct] })
+    let t = h[o + O_X]
+    if m == UNDEF { return jc_apply(h, w, t, h[at - 5], at, n, if newt == o * 8 + 1 { t } else { newt }) }
+    let l = ja_new(h, n)
+    let mut i = 0
+    while i < n { ja_push(h, l, h[at + i])  i = i + 1 }
+    if newt == UNDEF { return jc_call3(h, w, m, h[o + O_X + 1], t, h[at - 5], l * 8 + 1) }
+    let r = jc_call3(h, w, m, h[o + O_X + 1], t, l * 8 + 1, newt)
+    if not j_isobj(r) { jr_type(h, "proxy [[Construct]] must return an object") }
+    return r
+}
+fn jx_make(h: [i64], t: i64, g: i64) -> i64 {
+    if not j_isobj(t) or not j_isobj(g) { jr_type(h, "Cannot create proxy with a non-object as target or handler") }
+    let o = jo_make(h, C_PROXY | F_ODD | ((h[(t >> 3) + 1] >> 3) & (F_CALL | F_NEW)), sh_root(h, NULL), 2, 0)
+    h[o + O_X] = t
+    h[o + O_X + 1] = g
+    return o * 8 + 1
+}
+//js class Proxy/2 noproto
+fn n_Proxy(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    if h[at - 2] == UNDEF { jr_type(h, "Constructor Proxy requires 'new'") }
+    return jx_make(h, h[at], h[at + 1])
+}
+//js Proxy.revocable/2
+fn n_Proxy_revocable(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let p = jx_make(h, h[at], h[at + 1])
+    j_hold(h, p)
+    let r = jo_new(h, h[P_ObjectPrototype])
+    jo_add(h, r, h[K_proxy], p, 7)
+    let f = jr_native(h, NATIVE_revokefn, h[H_BASE], 0, false)
+    h[f + NX_A] = p
+    jo_add(h, r, h[K_revoke], f * 8 + 1, 7)
+    return r * 8 + 1
+}
+//js hidden revokefn/0
+fn n_revokefn(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let f = h[at - 6] >> 3
+    let p = h[f + NX_A] >> 3
+    if p != 0 { h[p + O_X] = NULL  h[p + O_X + 1] = NULL  h[f + NX_A] = 0 }
+    return UNDEF
+}

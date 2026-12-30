@@ -8,6 +8,7 @@ K="$HOME/kryos-tools/kr/bin/kryos.exe"
 if [ "$1" = debug ]; then set -- build . -o browser.exe
 elif [ -n "$2" ]; then set -- build "$1" --release -o "$2"
 else cd "$(dirname "$0")" && set -- build . --release -o browser.exe; fi
+[ -n "$MAP" ] && export _LINK_="-MAP:$MAP"   # MAP=name.map: list of functions for tools/prof.py
 "$K" "$@" >"${TMPDIR:-/tmp}/kb.$$" 2>&1; code=$?
 sed 's/\x1b\[[0-9;]*m//g' "${TMPDIR:-/tmp}/kb.$$" | head -60
 rm -f "${TMPDIR:-/tmp}/kb.$$"

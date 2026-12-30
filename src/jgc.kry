@@ -1,0 +1,199 @@
+// The script language, part 7: throwing away what nobody can reach any more.
+// Marks everything that can be reached, then turns the rest into free runs. Blocks
+// never move. Only started from places where every living value is in h: in a
+// register, among the fixed places or held with j_hold.
+use js
+use jval
+use jworld
+use jhost
+
+// tables of Map, Set and their weak kin: own fields of the object
+let MX_ITEMS = 6       // block of three words per entry: key, value, next in the chain * 8
+let MX_HASH = 7        // block of chain starts
+let MX_USED = 8        // number * 8: entries including removed ones
+let MX_COUNT = 9       // number * 8: entries
+let WX_TARGET = 6      // WeakRef: the target without its kind, the kind * 8 behind it
+
+fn gc_mark(h: [i64], todo: [i64], v: i64) {
+    // kinds 1 to 5 are addresses
+    if (v >> 49) != 0 or (v & 7) == 0 { return }
+    let a = v >> 3
+    let k = h[a]
+    if (k & 16) != 0 { return }
+    h[a] = k | 16
+    if (k & 15) != 1 { push(todo, a) }
+}
+fn gc_alive(h: [i64], v: i64) -> bool {
+    if (v >> 49) != 0 or (v & 7) == 0 { return true }
+    return (h[v >> 3] & 16) != 0
+}
+fn gc_flow(h: [i64], todo: [i64], feeble: [i64]) {
+    while len(todo) > 0 {
+        let a = pop(todo)
+        let k = h[a]
+        let end = a + (k >> 8)
+        let mut i = a + 1
+        while i < end {
+            let v = h[i]
+            i = i + 1
+            if (v >> 49) != 0 or (v & 7) == 0 { continue }
+            let b = v >> 3
+            let q = h[b]
+            if (q & 16) != 0 { continue }
+            h[b] = q | 16
+            if (q & 15) != 1 { push(todo, b) }
+        }
+        if (k & 15) == 3 { let c = (h[a + 1] >> 3) & 255  if c == C_WEAKMAP or c == C_WEAKSET or c == C_WEAKREF { push(feeble, a) } }
+    }
+}
+fn jr_clean(h: [i64], w: World) {
+    let todo: [i64] = []
+    let feeble: [i64] = []
+    let cur = h[H_CUR]
+    if h[H_END] > cur { h[cur] = (h[H_END] - cur) * 256 }
+    // what is above the stack is old and may point anywhere
+    let mut i = h[H_SP]
+
+    while i < h[H_STACKEND] { h[i] = 0  i = i + 1 }
+    let fixed = [9, 12, 16, 20, 26, 27, 28, 33, 34, 35, 39, 40, 41, 43, 44, 45, 46, 47, 321, 324, 326]
+    i = 0
+    while i < len(fixed) { if fixed[i] != 12 { gc_mark(h, todo, h[fixed[i]]) }  i = i + 1 }
+    i = 29
+    while i < 33 { gc_mark(h, todo, h[i])  i = i + 1 }
+    i = H_BASE
+    while i < h[H_SP] { gc_mark(h, todo, h[i])  i = i + 1 }
+    jh_roots(h, w, todo)
+    gc_flow(h, todo, feeble)
+    // weak maps: a value lives when its key and the map do
+    let mut more = true
+    while more {
+        more = false
+        i = 0
+        while i < len(feeble) {
+            let o = feeble[i]
+            i = i + 1
+            if ((h[o + 1] >> 3) & 255) != C_WEAKMAP { continue }
+            let t = h[o + MX_ITEMS] >> 3
+            let n = h[o + MX_USED] >> 3
+            let mut k = 0
+            while k < n {
+                let p = t + 1 + k * 3
+                k = k + 1
+                if h[p] == 0 { continue }
+                if gc_alive(h, h[p]) and not gc_alive(h, h[p + 1]) { gc_mark(h, todo, h[p + 1])  more = true }
+            }
+            if len(todo) > 0 { gc_flow(h, todo, feeble) }
+        }
+    }
+    i = 0
+    while i < len(feeble) {
+        let o = feeble[i]
+        i = i + 1
+        if ((h[o + 1] >> 3) & 255) == C_WEAKREF {
+            let v = h[o + WX_TARGET] | (h[o + WX_TARGET + 1] >> 3)
+            if v != 0 and not gc_alive(h, v) { h[o + WX_TARGET] = 0  h[o + WX_TARGET + 1] = 0 }
+            continue
+        }
+        let t = h[o + MX_ITEMS] >> 3
+        let n = h[o + MX_USED] >> 3
+        let mut k = 0
+        while k < n {
+            let p = t + 1 + k * 3
+            k = k + 1
+            if h[p] != 0 and not gc_alive(h, h[p]) { h[p] = 0  h[p + 1] = 0  h[o + MX_COUNT] = h[o + MX_COUNT] - 8 }
+        }
+    }
+    jh_dead(h, w)
+    gc_texts(h)
+    gc_sweep(h)
+    h[H_CUR] = 0
+    h[H_END] = 0
+    h[H_USED] = 0
+    h[H_LIMIT] = max(4194304, h[H_LIVE])
+    if h[H_STRESS] != 0 { h[H_LIMIT] = h[H_STRESS] }
+}
+// The table of unique texts holds nothing alive, except for texts marked to be kept.
+fn gc_texts(h: [i64]) {
+    let t = h[H_INTERN] >> 3
+    if t == 0 { return }
+    h[t] = h[t] | 16
+    let room = (h[t] >> 8) - 1
+    let keep: [i64] = []
+    let mut i = 1
+    while i <= room {
+        let a = h[t + i]
+        if a != 0 {
+            if (h[a + 1] & 4) != 0 { h[a] = h[a] | 16 }
+            if (h[a] & 16) != 0 { push(keep, a) }
+            h[t + i] = 0
+        }
+        i = i + 1
+    }
+    i = 0
+    while i < len(keep) {
+        let a = keep[i]
+        let mut q = h[a + 2] & (room - 1)
+        while h[t + 1 + q] != 0 { q = (q + 1) & (room - 1) }
+        h[t + 1 + q] = a
+        i = i + 1
+    }
+    h[H_INTERNN] = len(keep)
+}
+fn gc_sweep(h: [i64]) {
+    let end = len(h)
+    let mut at = h[H_HEAP]
+    let mut last = 0
+    let mut live = 0
+    h[H_RUNS] = 0
+    while at < end {
+        let k = h[at]
+        if (k & 16) != 0 {
+            h[at] = k & ~16
+            live = live + (k >> 8)
+            at = at + (k >> 8)
+            continue
+        }
+        let from = at
+        while at < end {
+            let q = h[at]
+            if (q & 16) != 0 { break }
+            at = at + (q >> 8)
+        }
+        h[from] = (at - from) * 256
+        if at - from >= 8 {
+            if last == 0 { h[H_RUNS] = from } else { h[last + 1] = from }
+            h[from + 1] = 0
+            last = from
+        }
+    }
+    h[H_LIVE] = live
+}
+// For tests: is every block whole, does every reference lead to a block?
+fn gc_check(h: [i64]) -> str {
+    let cur = h[H_CUR]
+    if h[H_END] > cur { h[cur] = (h[H_END] - cur) * 256 }
+    let starts: map<i64, i64> = {}
+    let mut last = h[H_HEAP]
+    let mut at = h[H_HEAP]
+    while at < len(h) {
+        if (h[at] >> 8) <= 0 { return "block of no size at {at}, before it {h[last] >> 8} words type {h[last] & 15}: {h[last + 1]} {h[last + 2]} {h[last + 3]} {h[last + 4]}, cur {cur}: {h[at]} {h[at + 1]} {h[at + 2]} {h[at + 3]} {h[at + 4]} {h[at + 5]}" }
+        last = at
+        if (h[at] & 15) != 0 { starts[at] = 1 }
+        at = at + (h[at] >> 8)
+    }
+    at = h[H_HEAP]
+    while at < len(h) {
+        let k = h[at]
+        if (k & 15) > 1 {
+            let mut i = 1
+            while i < (k >> 8) {
+                let v = h[at + i]
+                if (v >> 49) == 0 and (v & 7) != 0 { if (v & 7) > 5 or not contains(starts, v >> 3) { return "block {at} type {k & 15} size {k >> 8} class {(h[at + 1] >> 3) & 255} word {i} leads nowhere: {v}" } }
+                i = i + 1
+            }
+        }
+        at = at + (k >> 8)
+    }
+    if h[H_END] > cur { h[cur] = 0 }
+    return ""
+}

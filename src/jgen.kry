@@ -1,0 +1,526 @@
+// The script language, part 8: promises and what is built on them - async functions,
+// generators, async generators, asynchronous iteration - and the list of waiting jobs.
+use js
+use jsk
+use jval
+use jprop
+use jrun
+use jworld
+use jhost
+use jgen
+use jproxy
+use jtyped
+use jmod
+use jtab
+
+// promise: own fields
+let PX_STATE = 6       // number * 8: 0 waiting 1 kept 2 refused
+let PX_VALUE = 7
+let PX_WAIT = 8        // list block of who waits: four words each: kind * 8, target, two functions
+let PX_SEEN = 9        // 8: somebody looks after a refusal
+// kinds of waiting: 0 then: target is a capability or 0; 1 an async function that goes on;
+// 2 an async generator that was asked to return
+// capability: block [head, promise, resolve, reject]; the functions are 0 for our own promises
+
+fn jq_make(h: [i64], proto: i64) -> i64 {
+    let p = jo_make(h, C_PROMISE, sh_root(h, proto), 4, 0)
+    h[p + PX_VALUE] = UNDEF
+    return p
+}
+fn jq_new(h: [i64]) -> i64 { return jq_make(h, h[P_PromisePrototype]) }
+fn jq_ispromise(h: [i64], v: i64) -> bool { return j_isobj(v) and ((h[(v >> 3) + 1] >> 3) & 255) == C_PROMISE }
+
+// A job: five words. kind 0 a reaction: function, capability, value, refused * 8
+//   1 go on: generator, value, how  2 thenable: promise, object, then  3 a function of the page
+//   4 return of an async generator: generator, value, refused * 8
+fn jq_job(h: [i64], kind: i64, a: i64, b: i64, c: i64, d: i64) {
+    let mut l = h[H_JOBS] >> 3
+    if l == 0 { l = jl_new(h, 200) }
+    let at = h[H_JOBAT]
+    let n = jl_len(h, l)
+    if at > 500 and at * 2 > n {
+        // the front is done with
+        let mut i = at
+        while i < n { h[l + 2 + i - at] = h[l + 2 + i]  i = i + 1 }
+        i = n - at
+        while i < n { h[l + 2 + i] = 0  i = i + 1 }
+        h[l + 1] = (n - at) * 8
+        h[H_JOBAT] = 0
+    }
+    l = jl_push(h, l, kind * 8)
+    l = jl_push(h, l, a)
+    l = jl_push(h, l, b)
+    l = jl_push(h, l, c)
+    l = jl_push(h, l, d)
+    h[H_JOBS] = j_ref(l)
+}
+fn jq_waiting(h: [i64]) -> bool { return h[H_JOBS] != 0 and h[H_JOBAT] < jl_len(h, h[H_JOBS] >> 3) }
+// Works through all jobs. Errors nobody catches go to the page.
+fn jq_run(h: [i64], w: World) {
+    while jq_waiting(h) {
+        let l = (h[H_JOBS] >> 3) + 2 + h[H_JOBAT]
+        h[H_JOBAT] = h[H_JOBAT] + 5
+        let kind = h[l] >> 3
+        let a = h[l + 1]
+        let b = h[l + 2]
+        let c = h[l + 3]
+        let d = h[l + 4]
+        let sp = h[H_SP]
+        j_hold(h, a)
+        j_hold(h, b)
+        j_hold(h, c)
+        j_hold(h, d)
+        try { jq_do(h, w, kind, a, b, c, d) } catch e {
+            if e != "js" { jr_convert(h, e)  if h[H_STOPPED] != 0 { throw "stop" } }
+            let x = h[H_EXC]
+            h[H_EXC] = 0
+            jh_report(h, w, x)
+        }
+        h[H_SP] = sp
+    }
+    if h[H_JOBS] != 0 { h[(h[H_JOBS] >> 3) + 1] = 0  h[H_JOBAT] = 0 }
+}
+fn jq_do(h: [i64], w: World, kind: i64, a: i64, b: i64, c: i64, d: i64) {
+    if kind == 0 {
+        // a function, or 0: pass the value on
+        let mut r = c
+        let mut bad = d == 8
+        if a != 0 {
+            bad = false
+            try { r = jc_call1(h, w, a, UNDEF, c) } catch e {
+                if e != "js" { jr_convert(h, e)  if h[H_STOPPED] != 0 { throw "stop" } }
+                bad = true
+                r = h[H_EXC]
+                h[H_EXC] = 0
+                j_hold(h, r)
+            }
+        }
+        if b == 0 { return }
+        if bad { jq_capreject(h, w, b, r) } else { jq_capresolve(h, w, b, r) }
+        return
+    }
+    if kind == 1 { jg_goon(h, w, a >> 3, d >> 3, b)  return }
+    if kind == 2 {
+        let f = jq_functions(h, a >> 3)
+        j_hold(h, h[f + 1])
+        j_hold(h, h[f + 2])
+        let y = h[f + 1]
+        let n = h[f + 2]
+        try { jc_call2(h, w, c, b, y, n) } catch e {
+            if e != "js" { jr_convert(h, e)  if h[H_STOPPED] != 0 { throw "stop" } }
+            let x = h[H_EXC]
+            h[H_EXC] = 0
+            jc_call1(h, w, n, UNDEF, x)
+        }
+        return
+    }
+    if kind == 3 { jc_call0(h, w, a, UNDEF)  return }
+    if kind == 4 { jg_returned(h, w, a >> 3, b, c == 8)  return }
+    jh_job(h, w, kind, a, b, c, d)
+}
+// The two functions that settle promise p; only the first call counts.
+fn jq_functions(h: [i64], p: i64) -> i64 {
+    let once = j_alloc(h, 2, T_VALS)
+    let b = j_alloc(h, 3, T_VALS)
+    let y = jr_native(h, NATIVE_resolvefn, h[H_BASE], 1, false)
+    h[y + NX_A] = p * 8 + 1
+    h[y + NX_B] = j_ref(once)
+    let n = jr_native(h, NATIVE_rejectfn, h[H_BASE], 1, false)
+    h[n + NX_A] = p * 8 + 1
+    h[n + NX_B] = j_ref(once)
+    h[b + 1] = y * 8 + 1
+    h[b + 2] = n * 8 + 1
+    return b
+}
+//js hidden resolvefn/1
+fn n_resolvefn(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let f = h[at - 6] >> 3
+    let once = h[f + NX_B] >> 3
+    if h[once + 1] != 0 { return UNDEF }
+    h[once + 1] = 8
+    jq_resolve(h, w, h[f + NX_A] >> 3, h[at])
+    return UNDEF
+}
+//js hidden rejectfn/1
+fn n_rejectfn(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let f = h[at - 6] >> 3
+    let once = h[f + NX_B] >> 3
+    if h[once + 1] != 0 { return UNDEF }
+    h[once + 1] = 8
+    jq_reject(h, w, h[f + NX_A] >> 3, h[at])
+    return UNDEF
+}
+fn jq_settle(h: [i64], p: i64, state: i64, v: i64) {
+    let l = h[p + PX_WAIT] >> 3
+    h[p + PX_STATE] = state * 8
+    h[p + PX_VALUE] = v
+    h[p + PX_WAIT] = 0
+    if l == 0 { return }
+    let n = jl_len(h, l)
+    let mut i = 0
+    while i < n { jq_react(h, h[l + 2 + i] >> 3, h[l + 3 + i], h[l + 4 + i], h[l + 5 + i], state, v)  i = i + 4 }
+}
+fn jq_react(h: [i64], kind: i64, target: i64, yes: i64, no: i64, state: i64, v: i64) {
+    let bad = if state == 2 { 8 } else { 0 }
+    if kind == 0 { jq_job(h, 0, if state == 2 { no } else { yes }, target, v, bad) } elif kind == 1 { jq_job(h, 1, target, v, 0, bad) } else { jq_job(h, 4, target, v, bad, 0) }
+}
+fn jq_fulfill(h: [i64], p: i64, v: i64) { if h[p + PX_STATE] == 0 { jq_settle(h, p, 1, v) } }
+fn jq_reject(h: [i64], w: World, p: i64, v: i64) {
+    if h[p + PX_STATE] != 0 { return }
+    if h[p + PX_SEEN] == 0 {
+        let l = if h[H_CATCHERS] == 0 { jl_new(h, 8) } else { h[H_CATCHERS] >> 3 }
+        h[H_CATCHERS] = j_ref(jl_push(h, l, p * 8 + 1))
+    }
+    jq_settle(h, p, 2, v)
+}
+fn jq_resolve(h: [i64], w: World, p: i64, v: i64) {
+    if h[p + PX_STATE] != 0 { return }
+    if not j_isobj(v) { jq_settle(h, p, 1, v)  return }
+    if v >> 3 == p { jq_reject(h, w, p, jr_error(h, h[P_TypeErrorPrototype], js_text(h, "Chaining cycle detected for promise #<Promise>")))  return }
+    let mut then = UNDEF
+    let sp = h[H_SP]
+    j_hold(h, p * 8 + 1)
+    j_hold(h, v)
+    try { then = jp_get(h, w, v, h[K_then], v) } catch e {
+        if e != "js" { jr_convert(h, e)  if h[H_STOPPED] != 0 { throw "stop" } }
+        let x = h[H_EXC]
+        h[H_EXC] = 0
+        h[H_SP] = sp
+        jq_reject(h, w, p, x)
+        return
+    }
+    h[H_SP] = sp
+    if not jr_callable(h, then) { jq_settle(h, p, 1, v)  return }
+    jq_job(h, 2, p * 8 + 1, v, then, 0)
+}
+fn jq_wait(h: [i64], p: i64, kind: i64, target: i64, yes: i64, no: i64) {
+    let st = h[p + PX_STATE] >> 3
+    if st == 0 {
+        let mut l = h[p + PX_WAIT] >> 3
+        if l == 0 { l = jl_new(h, 4) }
+        l = jl_push(h, l, kind * 8)
+        l = jl_push(h, l, target)
+        l = jl_push(h, l, yes)
+        l = jl_push(h, l, no)
+        h[p + PX_WAIT] = j_ref(l)
+    } else {
+        if st == 2 and h[p + PX_SEEN] == 0 { jh_caught(h, p) }
+        jq_react(h, kind, target, yes, no, st, h[p + PX_VALUE])
+    }
+    h[p + PX_SEEN] = 8
+}
+fn jq_cap(h: [i64], p: i64) -> i64 {
+    let b = j_alloc(h, 4, T_VALS)
+    h[b + 1] = p * 8 + 1
+    return j_ref(b)
+}
+fn jq_capresolve(h: [i64], w: World, cap: i64, v: i64) {
+    let b = cap >> 3
+    if h[b + 2] == 0 { jq_resolve(h, w, h[b + 1] >> 3, v) } else { jc_call1(h, w, h[b + 2], UNDEF, v) }
+}
+fn jq_capreject(h: [i64], w: World, cap: i64, v: i64) {
+    let b = cap >> 3
+    if h[b + 2] == 0 { jq_reject(h, w, h[b + 1] >> 3, v) } else { jc_call1(h, w, h[b + 3], UNDEF, v) }
+}
+// NewPromiseCapability. The caller holds the result.
+fn jq_newcap(h: [i64], w: World, c: i64) -> i64 {
+    if c == h[P_Promise] { return jq_cap(h, jq_new(h)) }
+    if not jr_isctor(h, c) { jr_type(h, jr_show(h, c) + " is not a constructor") }
+    let b = j_alloc(h, 4, T_VALS)
+    h[b + 2] = UNDEF
+    h[b + 3] = UNDEF
+    j_hold(h, j_ref(b))
+    let f = jr_native(h, NATIVE_capfn, h[H_BASE], 2, false)
+    h[f + NX_A] = j_ref(b)
+    let p = jc_new1(h, w, c, f * 8 + 1)
+    if not jr_callable(h, h[b + 2]) or not jr_callable(h, h[b + 3]) { jr_type(h, "Promise resolve or reject function is not callable") }
+    h[b + 1] = p
+    return j_ref(b)
+}
+//js hidden capfn/2
+fn n_capfn(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let b = h[(h[at - 6] >> 3) + NX_A] >> 3
+    if h[b + 2] != UNDEF or h[b + 3] != UNDEF { jr_type(h, "Promise executor has already been invoked with non-undefined arguments") }
+    h[b + 2] = h[at]
+    h[b + 3] = h[at + 1]
+    return UNDEF
+}
+// PromiseResolve(%Promise%, v)
+fn jq_from(h: [i64], w: World, v: i64) -> i64 {
+    if jq_ispromise(h, v) { if jp_get(h, w, v, h[K_constructor], v) == h[P_Promise] { return v >> 3 } }
+    let p = jq_new(h)
+    j_hold(h, p * 8 + 1)
+    jq_resolve(h, w, p, v)
+    return p
+}
+fn jq_await(h: [i64], w: World, g: i64, v: i64) {
+    let sp = h[H_SP]
+    j_hold(h, g * 8 + 1)
+    j_hold(h, v)
+    let p = jq_from(h, w, v)
+    h[H_SP] = sp
+    jq_wait(h, p, 1, g * 8 + 1, 0, 0)
+}
+
+// --- generators --------------------------------------------------------------
+
+fn jg_make(h: [i64], w: World, base: i64, module: i64) -> i64 {
+    let f = h[base - 6] >> 3
+    let fl = h[(h[f + FX_TPL] >> 3) + TP_FLAGS] >> 3
+    let late = (fl & FN_ASYNC) != 0
+    let mut proto = NULL
+    if module == 0 {
+        proto = jp_get(h, w, f * 8 + 1, h[K_prototype], f * 8 + 1)
+        if not j_isobj(proto) { proto = if late { h[P_AsyncGeneratorPrototype] } else { h[P_GeneratorPrototype] } }
+    }
+    let g = jo_make(h, if late and module == 0 { C_ASYNCGEN } else { C_GENERATOR }, sh_root(h, proto), 6, 0)
+    h[g + GX_KIND] = if module == 1 { 24 } elif late { 16 } else { 0 }
+    if module == 1 { h[g + GX_PROMISE] = jq_new(h) * 8 + 1 }
+    return g
+}
+fn jg_async(h: [i64], w: World) -> i64 {
+    let g = jo_make(h, C_GENERATOR, sh_root(h, NULL), 6, 0)
+    h[g + GX_KIND] = 8
+    h[g + GX_PROMISE] = jq_new(h) * 8 + 1
+    return g
+}
+// One step of an ordinary generator. h[H_DONE]: 0 a value, 16 a whole answer, 8 finished.
+fn jg_next(h: [i64], w: World, g: i64, mode: i64, v: i64) -> i64 {
+    let st = h[g + GX_STATE] >> 3
+    if st == 2 { jr_type(h, "Generator is already running") }
+    if st == 0 and mode != 0 { h[g + GX_STATE] = 24  h[g + GX_FRAME] = 0 }
+    if h[g + GX_STATE] == 24 {
+        if mode == 1 { jr_throwv(h, v) }
+        h[H_DONE] = 8
+        return if mode == 2 { v } else { UNDEF }
+    }
+    j_hold(h, g * 8 + 1)
+    let r = jr_unpark(h, w, g, mode, v)
+    h[H_SP] = h[H_SP] - 1
+    if h[g + GX_STATE] == 24 { h[g + GX_FRAME] = 0 }
+    return r
+}
+fn jg_this(h: [i64], at: i64, class: i64, name: str) -> i64 {
+    let v = h[at - 5]
+    if j_isobj(v) { if ((h[(v >> 3) + 1] >> 3) & 255) == class { return v >> 3 } }
+    jr_type(h, name + " called on incompatible receiver " + jr_show(h, v))
+    return 0
+}
+//js Generator.prototype.next/1 #0 as GeneratorNext
+//js Generator.prototype.throw/1 #1
+//js Generator.prototype.return/1 #2
+fn n_generator(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let mode = h[(h[at - 6] >> 3) + NX_A] >> 3
+    let g = jg_this(h, at, C_GENERATOR, "Generator method")
+    let v = jg_next(h, w, g, mode, h[at])
+    if h[H_DONE] == 16 { return v }
+    return ji_result(h, v, h[H_DONE] == 8)
+}
+// A waiting async function, module or async generator goes on.
+fn jg_goon(h: [i64], w: World, g: i64, mode: i64, v: i64) {
+    if h[g + GX_KIND] == 16 { jg_step(h, w, g, mode, v)  return }
+    jr_unpark(h, w, g, mode, v)
+    if h[g + GX_STATE] == 24 { h[g + GX_FRAME] = 0 }
+}
+
+// --- async generators --------------------------------------------------------
+// GX_QUEUE: list block of requests: how * 8, value, capability. GX_BUSY: 8 while it runs or waits.
+// State: 0 not started 1 stopped at a yield 2 running 3 finished 4 waits for a value to return
+
+//js AsyncGenerator.prototype.next/1 #0
+//js AsyncGenerator.prototype.throw/1 #1
+//js AsyncGenerator.prototype.return/1 #2
+fn n_asyncgenerator(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let mode = h[(h[at - 6] >> 3) + NX_A] >> 3
+    let p = jq_new(h)
+    j_hold(h, p * 8 + 1)
+    let v = h[at - 5]
+    let mut ok = j_isobj(v)
+    if ok { ok = ((h[(v >> 3) + 1] >> 3) & 255) == C_ASYNCGEN }
+    if not ok { jq_reject(h, w, p, jr_error(h, h[P_TypeErrorPrototype], js_text(h, "AsyncGenerator method called on incompatible receiver " + jr_show(h, v))))  return p * 8 + 1 }
+    let g = v >> 3
+    let mut l = h[g + GX_QUEUE] >> 3
+    if l == 0 { l = jl_new(h, 6) }
+    l = jl_push(h, l, mode * 8)
+    l = jl_push(h, l, h[at])
+    l = jl_push(h, l, p * 8 + 1)
+    h[g + GX_QUEUE] = j_ref(l)
+    let st = h[g + GX_STATE] >> 3
+    if st == 2 or st == 4 { return p * 8 + 1 }
+    jg_pump(h, w, g)
+    return p * 8 + 1
+}
+// Takes the first request out.
+fn jg_shift(h: [i64], g: i64) {
+    let l = h[g + GX_QUEUE] >> 3
+    let n = jl_len(h, l)
+    let mut i = 3
+    while i < n { h[l + 2 + i - 3] = h[l + 2 + i]  i = i + 1 }
+    i = n - 3
+    while i < n { h[l + 2 + i] = 0  i = i + 1 }
+    h[l + 1] = (n - 3) * 8
+}
+fn jg_answer(h: [i64], w: World, g: i64, v: i64, done: bool, bad: bool) {
+    let p = h[(h[g + GX_QUEUE] >> 3) + 4] >> 3
+    let sp = h[H_SP]
+    j_hold(h, p * 8 + 1)
+    jg_shift(h, g)
+    if bad { jq_reject(h, w, p, v) } else { jq_resolve(h, w, p, ji_result(h, v, done)) }
+    h[H_SP] = sp
+}
+// Serves requests until one of them has to wait.
+fn jg_pump(h: [i64], w: World, g: i64) {
+    while true {
+        let l = h[g + GX_QUEUE] >> 3
+        if l == 0 or jl_len(h, l) == 0 { return }
+        let mode = h[l + 2] >> 3
+        let v = h[l + 3]
+        let st = h[g + GX_STATE] >> 3
+        if st == 2 or st == 4 { return }
+        if st == 0 and mode != 0 { h[g + GX_STATE] = 24  h[g + GX_FRAME] = 0 }
+        if h[g + GX_STATE] == 24 {
+            if mode == 0 { jg_answer(h, w, g, UNDEF, true, false)  continue }
+            if mode == 1 { jg_answer(h, w, g, v, true, true)  continue }
+            h[g + GX_STATE] = 32
+            let mut bad = false
+            let sp = h[H_SP]
+            j_hold(h, v)
+            try { let p = jq_from(h, w, v)  jq_wait(h, p, 2, g * 8 + 1, 0, 0) } catch e {
+                if e != "js" { jr_convert(h, e)  if h[H_STOPPED] != 0 { throw "stop" } }
+                bad = true
+            }
+            h[H_SP] = sp
+            if not bad { return }
+            h[g + GX_STATE] = 24
+            let x = h[H_EXC]
+            h[H_EXC] = 0
+            jg_answer(h, w, g, x, true, true)
+            continue
+        }
+        if jg_turn(h, w, g, mode, v) { return }
+    }
+}
+fn jg_returned(h: [i64], w: World, g: i64, v: i64, bad: bool) {
+    h[g + GX_STATE] = 24
+    jg_answer(h, w, g, v, true, bad)
+    jg_pump(h, w, g)
+}
+fn jg_step(h: [i64], w: World, g: i64, mode: i64, v: i64) { if not jg_turn(h, w, g, mode, v) { jg_pump(h, w, g) } }
+// Lets the body run. true: it waits for something.
+fn jg_turn(h: [i64], w: World, g: i64, mode: i64, v: i64) -> bool {
+    let mut r = UNDEF
+    let mut bad = false
+    let sp = h[H_SP]
+    j_hold(h, g * 8 + 1)
+    try { r = jr_unpark(h, w, g, mode, v) } catch e {
+        if e != "js" { jr_convert(h, e)  if h[H_STOPPED] != 0 { throw "stop" } }
+        bad = true
+        r = h[H_EXC]
+        h[H_EXC] = 0
+        h[g + GX_STATE] = 24
+    }
+    h[H_SP] = sp
+    if not bad and h[H_DONE] == 32 { return true }
+    let done = h[g + GX_STATE] == 24
+    if done { h[g + GX_FRAME] = 0 }
+    jg_answer(h, w, g, r, done, bad)
+    return false
+}
+
+// --- asynchronous iteration --------------------------------------------------
+
+fn ja_asyncopen(h: [i64], w: World, p: i64, v: i64) {
+    let m = jp_method(h, w, v, h[Y_asyncIterator])
+    if m != UNDEF { ji_from(h, w, p, v, m)  return }
+    let s = jp_method(h, w, v, h[Y_iterator])
+    if s == UNDEF { jr_type(h, jr_show(h, v) + " is not async iterable") }
+    ji_from(h, w, p, v, s)
+    // an ordinary iterator, wrapped up
+    let o = jo_make(h, C_ITER, sh_root(h, h[P_AsyncFromSyncIteratorPrototype]), 2, 0)
+    h[o + 6] = h[p]
+    h[o + 7] = h[p + 1]
+    h[p] = o * 8 + 1
+    h[p + 1] = h[P_AsyncFromSyncNext]
+}
+fn ja_asyncclose(h: [i64], w: World, p: i64, quiet: bool) -> i64 {
+    if h[p + 2] == TRUE { return UNDEF }
+    h[p + 2] = TRUE
+    let mut r = UNDEF
+    let e = h[H_EXC]
+    try {
+        let m = jp_method(h, w, h[p], h[K_return])
+        if m != UNDEF { r = jc_call0(h, w, m, h[p])  if r == UNDEF { r = NULL } }
+    } catch x {
+        if not quiet or x != "js" { throw x }
+        r = UNDEF
+        h[H_EXC] = e
+    }
+    return r
+}
+//js proto AsyncFromSyncIteratorPrototype : AsyncIteratorPrototype
+//js AsyncFromSyncIteratorPrototype.next/1 #0 as AsyncFromSyncNext
+//js AsyncFromSyncIteratorPrototype.throw/1 #1
+//js AsyncFromSyncIteratorPrototype.return/1 #2
+fn n_fromsync(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let mode = h[(h[at - 6] >> 3) + NX_A] >> 3
+    let o = h[at - 5] >> 3
+    let it = h[o + 6]
+    let p = jq_new(h)
+    j_hold(h, p * 8 + 1)
+    let mut bad = false
+    let mut close = false
+    try {
+        let mut m = h[o + 7]
+        if mode != 0 {
+            m = jp_method(h, w, it, if mode == 1 { h[K_throw] } else { h[K_return] })
+            if m == UNDEF {
+                if mode == 2 { jq_resolve(h, w, p, ji_result(h, h[at], true))  return p * 8 + 1 }
+                let c = jp_method(h, w, it, h[K_return])
+                if c != UNDEF { let x = jc_call0(h, w, c, it)  if not j_isobj(x) { jr_type(h, jr_show(h, x) + " is not an object") } }
+                jr_type(h, "The iterator does not provide a 'throw' method")
+            }
+        }
+        let r = if n > 0 { jc_call1(h, w, m, it, h[at]) } else { jc_call0(h, w, m, it) }
+        if not j_isobj(r) { jr_type(h, "Iterator result " + jr_show(h, r) + " is not an object") }
+        j_hold(h, r)
+        let done = jr_bool(h, jp_get(h, w, r, h[K_done], r))
+        let v = jp_get(h, w, r, h[K_value], r)
+        j_hold(h, v)
+        close = not done and mode != 2
+        let q = jq_from(h, w, v)
+        close = false
+        let f = jr_native(h, NATIVE_unwrap, h[H_BASE], 1, false)
+        h[f + NX_A] = j_bool(done)
+        j_hold(h, f * 8 + 1)
+        let mut g = 0
+        if not done and mode != 2 {
+            let x = jr_native(h, NATIVE_closefn, h[H_BASE], 1, false)
+            h[x + NX_A] = it
+            g = x * 8 + 1
+        }
+        jq_wait(h, q, 0, jq_cap(h, p), f * 8 + 1, g)
+    } catch e {
+        if e != "js" { throw e }
+        bad = true
+    }
+    if bad {
+        let x = h[H_EXC]
+        h[H_EXC] = 0
+        j_hold(h, x)
+        if close {
+            try { let c = jp_method(h, w, it, h[K_return])  if c != UNDEF { jc_call0(h, w, c, it) } } catch e { if e != "js" { throw e } }
+        }
+        jq_reject(h, w, p, x)
+    }
+    return p * 8 + 1
+}
+//js hidden unwrap/1
+fn n_unwrap(h: [i64], w: World, at: i64, n: i64) -> i64 { return ji_result(h, h[at], h[(h[at - 6] >> 3) + NX_A] == TRUE) }
+//js hidden closefn/1
+fn n_closefn(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let it = h[(h[at - 6] >> 3) + NX_A]
+    let v = h[at]
+    try { let c = jp_method(h, w, it, h[K_return])  if c != UNDEF { jc_call0(h, w, c, it) } } catch e { if e != "js" { throw e } }
+    jr_throwv(h, v)
+    return UNDEF
+}

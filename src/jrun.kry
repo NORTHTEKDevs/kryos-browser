@@ -1,0 +1,2135 @@
+// The script language, part 6: running instructions.
+use js
+use jsk
+use jlex
+use jparse
+use jcode
+use jval
+use jprop
+use jworld
+use jgc
+use jhost
+use jgen
+use jproxy
+use jtyped
+use jmod
+use jtab
+
+// own fields of a function
+let FX_TPL = 6
+let FX_ENV = 7
+let FX_HOME = 8
+let FX_THIS = 9        // arrow: this of the place where it was made
+let FX_FIELDS = 10     // class: list of key, value, bits
+// native function
+let NX_ID = 6
+let NX_A = 7
+let NX_B = 8
+// bound function
+let BX_TARGET = 6
+let BX_THIS = 7
+let BX_ARGS = 8
+// generator, and what an async function leaves behind while it waits
+let GX_FRAME = 6
+let GX_STATE = 7       // number * 8: 0 not started 1 waiting 2 running 3 finished
+let GX_KIND = 8        // number * 8: 0 generator 1 async function 2 async generator 3 module
+let GX_PROMISE = 9
+let GX_QUEUE = 10
+
+// env block: [head, outer, names, values...]
+// frame: eight words, then the registers
+//   -8 where the caller goes on * 8, -7 the caller's registers * 8, -6 function, -5 this,
+//   -4 env, -3 number of arguments * 8, -2 new.target, -1 (register for the result | kind << 20) * 8
+let FK_NEW = 1
+let FK_ENTRY = 2
+let FK_ASYNC = 4
+let FK_GEN = 8
+
+// --- texts to code -----------------------------------------------------------
+
+// goal: 0 script 1 module 2 eval. Gives a template.
+fn jr_prepare(h: [i64], w: World, src: i64, goal: i64, strict: bool, flags: i64, privok: bool, info: i64, url: i64) -> i64 {
+    let a = w[WA]
+    let mut bad = false
+    let mut b = 0
+    try { b = p_program(h, a, src, goal, strict, flags, privok) } catch e {
+        if e != "syntax" and e != "toobig" { throw e }
+        bad = true
+        if e == "toobig" { h[H_TMP] = js_text(h, "Script is nested too deeply") }
+    }
+    let s = j_alloc(h, SC_SIZE, T_VALS)
+    h[s + SC_SRC] = src
+    h[s + SC_GOAL] = goal * 8
+    h[s + SC_URL] = url
+    if bad { jr_syntax(h, s, h[H_TMP], a[A_ERRPOS]) }
+    h[s + SC_RECS] = a[A_RECS]
+    h[s + SC_IDX] = p_index(h, a)
+    let t = j_alloc(h, TP_SIZE, T_VALS)
+    h[t + TP_SCRIPT] = j_ref(s)
+    h[t + TP_REC] = -8
+    h[t + TP_INFO] = info
+    h[t + TP_NAME] = h[H_BASE]
+    h[t + TP_FLAGS] = a[b + 6] * 8
+    let c: [i64] = []
+    try { g_program(h, a, w[WT], c, t, b, goal) } catch e {
+        if e != "toobig" { throw e }
+        bad = true
+    }
+    if bad { jr_syntax(h, s, js_text(h, "Script is too large"), 0) }
+    return t
+}
+fn jr_syntax(h: [i64], script: i64, msg: i64, pos: i64) {
+    let e = jr_error(h, h[P_SyntaxErrorPrototype], msg)
+    let l = jl_new(h, 4)
+    h[l + 1] = 24
+    h[l + 2] = j_ref(script)
+    h[l + 3] = pos * 8
+    h[l + 4] = 0
+    h[(e >> 3) + EX_STACK] = j_ref(l)
+    jr_throwv(h, e)
+}
+fn jr_compile(h: [i64], w: World, t: i64) {
+    let sc = h[t + TP_SCRIPT] >> 3
+    let c: [i64] = []
+    let mut bad = ""
+    try {
+        let rec = h[t + TP_REC] >> 3
+        if rec < 0 { g_plainctor(h, w[WA], w[WT], c, t) } else {
+            let b = p_again(h, w[WA], h[sc + SC_SRC], h[sc + SC_GOAL] >> 3, h[sc + SC_RECS], h[sc + SC_IDX], rec)
+            g_function(h, w[WA], w[WT], c, t, b)
+        }
+    } catch e { bad = e }
+    if bad == "toobig" { jr_range(h, "Function is too large") }
+    if bad != "" { throw bad }
+}
+
+// --- where are we ------------------------------------------------------------
+
+// Notes the running functions for error.stack: template, place in the text, ...
+fn jr_trace(h: [i64], fp: i64, pc: i64) -> i64 {
+    let l = jl_new(h, 30)
+    let mut base = fp
+    let mut at = pc
+    let mut n = 0
+    let mut deep = 0
+    while base != 0 and n < 10 and deep < 200 {
+        let f = h[base - 6] >> 3
+        if f != 0 and ((h[f + 1] >> 3) & 255) == C_FUNCTION {
+            let t = h[f + FX_TPL] >> 3
+            h[l + 2 + n * 3] = j_ref(t)
+            h[l + 3 + n * 3] = jr_place(h, t, at - (h[t + TP_CODE] >> 3) - 2) * 8
+            h[l + 4 + n * 3] = h[f + 1] & 8192
+            n = n + 1
+        }
+        at = h[base - 8] >> 3
+        base = h[base - 7] >> 3
+        deep = deep + 1
+    }
+    h[l + 1] = n * 24
+    return l
+}
+// Place in the text of instruction word i.
+fn jr_place(h: [i64], t: i64, i: i64) -> i64 {
+    let l = h[t + TP_LINES] >> 3
+    if l == 0 { return h[t + TP_FROM] >> 3 }
+    let n = (h[l] >> 8) - 1
+    let mut a = 0
+    let mut z = n
+    while a < z { let m = (a + z) / 2  if (h[l + 1 + m] >> 32) <= i { a = m + 1 } else { z = m } }
+    if a == 0 { return h[t + TP_FROM] >> 3 }
+    return h[l + a] & 4294967295
+}
+// Line * 65536 + column, both from 1.
+fn jr_linecol(h: [i64], script: i64, pos: i64) -> i64 {
+    let f = js_flat(h, h[script + SC_SRC])
+    let n = min(pos, h[f + 1] >> 8)
+    let mut line = 1
+    let mut start = 0
+    let mut i = 0
+    while i < n { if js_get(h, f, i) == 10 { line = line + 1  start = i + 1 }  i = i + 1 }
+    return line * 65536 + min(65535, pos - start + 1)
+}
+fn jr_stacktext(h: [i64], w: World, o: i64) -> i64 {
+    let mut head = "Error"
+    try { head = js_str(h, jr_errtext(h, w, o * 8 + 1)) } catch e { }
+    let l = h[o + EX_STACK] >> 3
+    if l == 0 { return js_text(h, head) }
+    let out: [str] = [head]
+    let mut i = 0
+    let n = jl_len(h, l)
+    while i < n {
+        let t = h[l + 2 + i] >> 3
+        // a template, or the script itself for errors of the reader
+        let whole = h[l + 4 + i] == 0 and (h[t] >> 8) == SC_SIZE
+        let sc = if whole { t } else { h[t + TP_SCRIPT] >> 3 }
+        let p = jr_linecol(h, sc, h[l + 3 + i] >> 3)
+        let url = if j_isstr(h[sc + SC_URL]) { js_str(h, h[sc + SC_URL]) } else { "<anonymous>" }
+        let name = if whole { "" } else { js_str(h, h[t + TP_NAME]) }
+        push(out, "\n    at " + (if len(name) > 0 { name + " (" } else { "" }) + url + ":{p >> 16}:{p & 65535}" + (if len(name) > 0 { ")" } else { "" }))
+        i = i + 3
+    }
+    return js_text(h, join(out, ""))
+}
+fn jr_errtext(h: [i64], w: World, e: i64) -> i64 {
+    let n = jp_get(h, w, e, h[K_name], e)
+    let m = jp_get(h, w, e, h[K_message], e)
+    let a = if n == UNDEF { h[K_Error] } else { jr_str(h, w, n) }
+    let b = if m == UNDEF { h[H_BASE] } else { jr_str(h, w, m) }
+    if js_len(h, a) == 0 { return b }
+    if js_len(h, b) == 0 { return a }
+    return js_join(h, js_join(h, a, js_text(h, ": ")), b)
+}
+
+// --- making functions --------------------------------------------------------
+
+// Forms of functions, in h[H_FSHAPE]: 1 arrow or method 2 with prototype 3 async
+// 4 generator 5 async generator 6 class
+fn jr_fnforms(h: [i64]) {
+    let l = j_alloc(h, 7, T_VALS)
+    h[H_FSHAPE] = j_ref(l)
+    let mut i = 1
+    while i <= 6 {
+        let p = if i == 3 { h[P_AsyncFunctionPrototype] } elif i == 4 { h[P_GeneratorFunctionPrototype] } elif i == 5 { h[P_AsyncGeneratorFunctionPrototype] } else { h[P_FunctionPrototype] }
+        let o = jo_make(h, C_OBJECT, sh_root(h, p), 0, 3)
+        jo_add(h, o, h[K_length], UNDEF, A_C)
+        jo_add(h, o, h[K_name], UNDEF, A_C)
+        if i == 2 or i >= 4 { jo_add(h, o, h[K_prototype], UNDEF, if i == 6 { 0 } else { A_W }) }
+        h[l + i] = h[o + O_SHAPE]
+        i = i + 1
+    }
+}
+fn jr_func(h: [i64], t: i64, env: i64, this: i64) -> i64 {
+    let fl = h[t + TP_FLAGS] >> 3
+    let mut form = 1
+    let mut bits = C_FUNCTION | F_CALL
+    if (fl & (FN_ASYNC | FN_GEN)) != 0 { form = if (fl & FN_GEN) == 0 { 3 } elif (fl & FN_ASYNC) == 0 { 4 } else { 5 } } elif (fl & FN_CTOR) != 0 { form = 6  bits = bits | F_NEW } elif (fl & (FN_ARROW | FN_METHOD | FN_GET | FN_SET)) == 0 { form = 2  bits = bits | F_NEW }
+    let o = j_alloc(h, 14, T_OBJ)
+    h[o + 1] = bits * 8
+    h[o + 2] = h[(h[H_FSHAPE] >> 3) + form]
+    h[o + 3] = (o + 10) * 8
+    h[o + 6] = t * 8 + 5
+    h[o + 7] = env
+    h[o + 9] = this
+    h[o + 11] = j_int(h[t + TP_LENGTH] >> 3)
+    h[o + 12] = h[t + TP_NAME]
+    return o
+}
+fn jr_makeproto(h: [i64], f: i64) -> i64 {
+    let fl = h[(h[f + FX_TPL] >> 3) + TP_FLAGS] >> 3
+    if (fl & FN_GEN) != 0 { return jo_new(h, if (fl & FN_ASYNC) != 0 { h[P_AsyncGeneratorPrototype] } else { h[P_GeneratorPrototype] }) * 8 + 1 }
+    let p = jo_new(h, h[P_ObjectPrototype])
+    jo_add(h, p, h[K_constructor], f * 8 + 1, A_W | A_C)
+    return p * 8 + 1
+}
+// Gives a function a name made from a key; pre 1 "get " 2 "set ".
+fn jr_fnname(h: [i64], f: i64, key: i64, pre: i64) {
+    let mut n = jk_value(h, key)
+    if j_issym(n) {
+        let d = h[(n >> 3) + 1]
+        n = if d == UNDEF { h[H_BASE] } elif (h[(n >> 3) + 3] & 8) != 0 { d } else { js_join(h, js_join(h, js_letter(h, 91), d), js_letter(h, 93)) }
+    }
+    if pre != 0 { n = js_join(h, js_text(h, if pre == 1 { "get " } else { "set " }), n) }
+    let o = f >> 3
+    let q = sh_find(h, h[o + 2] >> 3, h[K_name])
+    if q >= 0 { h[(h[o + 3] >> 3) + 1 + (q >> 4)] = n } else { jo_add(h, o, h[K_name], n, A_C) }
+}
+// Classes and functions without a name of their own (or with a static member "name") stay as they are.
+fn jr_nameless(h: [i64], f: i64) -> bool {
+    if not j_isobj(f) { return false }
+    let o = f >> 3
+    if ((h[o + 1] >> 3) & 255) != C_FUNCTION { return false }
+    let q = sh_find(h, h[o + 2] >> 3, h[K_name])
+    if q < 0 { return false }
+    let v = jo_slot(h, o, q >> 4)
+    return (q & A_ACC) == 0 and j_isstr(v) and js_len(h, v) == 0
+}
+fn jr_native(h: [i64], id: i64, name: i64, length: i64, ctor: bool) -> i64 {
+    let o = jo_make(h, C_NATIVE | F_CALL | (if ctor { F_NEW } else { 0 }), h[H_NSHAPE] >> 3, 3, 2)
+    h[o + NX_ID] = id * 8
+    h[o + 9] = j_int(length)
+    h[o + 10] = name
+    return o
+}
+
+// --- calling -----------------------------------------------------------------
+// at: first argument. The function is at h[at - 6], this at h[at - 5].
+
+fn jr_notfunction(h: [i64], v: i64) { jr_type(h, jr_show(h, v) + " is not a function") }
+
+// Prepares the frame of a script function whose arguments are at `at`; gives its registers.
+// The caller has filled in function, this, new.target and the arguments.
+fn jr_enter(h: [i64], w: World, at: i64, n: i64, kind: i64, dest: i64, pc: i64, from: i64) -> i64 {
+    let f = h[at - 6] >> 3
+    let t = h[f + FX_TPL] >> 3
+    if h[t + TP_CODE] == 0 { jr_compile(h, w, t) }
+    let np = h[t + TP_PARAMS] >> 3
+    let nr = h[t + TP_REGS] >> 3
+    let mut b = at
+    if h[t + TP_ARGS] != 0 {
+        // the arguments stay where they are, the function gets a copy of the first ones
+        b = at + n + 8
+        if b + nr + 80 >= h[H_STACKEND] or n > 200000 { throw "stack" }
+        h[b - 6] = h[at - 6]
+        h[b - 5] = h[at - 5]
+        h[b - 2] = h[at - 2]
+        let mut i = 0
+        while i < np { h[b + i] = if i < n { h[at + i] } else { UNDEF }  i = i + 1 }
+    } else {
+        if b + nr + 80 >= h[H_STACKEND] { throw "stack" }
+        let mut i = n
+        while i < np { h[b + i] = UNDEF  i = i + 1 }
+    }
+    h[b - 8] = pc * 8
+    h[b - 7] = from * 8
+    h[b - 4] = h[f + FX_ENV]
+    h[b - 3] = n * 8
+    h[b - 1] = (dest | (kind << 20)) * 8
+    let fl = h[t + TP_FLAGS] >> 3
+    if (fl & FN_ARROW) != 0 { h[b - 5] = h[f + FX_THIS]  h[b - 2] = UNDEF } elif (fl & FN_STRICT) == 0 and not j_isobj(h[b - 5]) { h[b - 5] = jr_sloppythis(h, h[b - 5]) }
+    h[H_SP] = b + nr
+    return b
+}
+fn jr_sloppythis(h: [i64], v: i64) -> i64 {
+    if j_isobj(v) or v == HOLE { return v }
+    if v == UNDEF or v == NULL { return h[H_GLOBAL] }
+    return jr_obj(h, v)
+}
+// Calls whatever is at h[at - 6] with n arguments and gives the result.
+// newt: new.target, or UNDEF for a plain call.
+fn jr_invoke(h: [i64], w: World, at: i64, n: i64, newt: i64) -> i64 {
+    let fv = h[at - 6]
+    if not j_isobj(fv) { jr_notfunction(h, fv) }
+    let f = fv >> 3
+    let cf = h[f + 1] >> 3
+    let class = cf & 255
+    let sp = h[H_SP]
+    let fp = h[H_FP]
+    let pc = h[H_PC]
+    if (cf & F_CALL) == 0 { jr_notfunction(h, fv) }
+    if class == C_NATIVE {
+        h[at - 2] = newt
+        let mut i = n
+        while i < 6 { h[at + i] = UNDEF  i = i + 1 }
+        h[H_SP] = max(sp, at + max(n, 6))
+        if h[H_SP] + 80 >= h[H_STACKEND] { throw "stack" }
+        let r = jt_call(h, w, h[f + NX_ID] >> 3, at, n)
+        h[H_SP] = sp
+        return r
+    }
+    if class == C_FUNCTION {
+        let t = h[f + FX_TPL] >> 3
+        let fl = h[t + TP_FLAGS] >> 3
+        if newt == UNDEF and (fl & FN_CTOR) != 0 { jr_type(h, "Class constructor " + js_str(h, h[t + TP_NAME]) + " cannot be invoked without 'new'") }
+        h[at - 2] = newt
+        let mut kind = FK_ENTRY
+        if newt != UNDEF { kind = kind | FK_NEW  h[at - 5] = if (fl & FN_DERIVED) != 0 { HOLE } else { jr_newthis(h, w, newt, t) } }
+        let b = jr_enter(h, w, at, n, kind, 0, pc, fp)
+        h[H_FP] = b
+        h[H_PC] = (h[t + TP_CODE] >> 3) + 1
+        let r = jr_loop(h, w)
+        h[H_SP] = sp
+        h[H_FP] = fp
+        h[H_PC] = pc
+        return r
+    }
+    if class == C_BOUND {
+        let l = h[f + BX_ARGS] >> 3
+        let k = jl_len(h, l)
+        let b = max(sp, at + n) + 8
+        if b + n + k + 80 >= h[H_STACKEND] { throw "stack" }
+        let mut i = 0
+        while i < k { h[b + i] = h[l + 2 + i]  i = i + 1 }
+        i = 0
+        while i < n { h[b + k + i] = h[at + i]  i = i + 1 }
+        h[b - 6] = h[f + BX_TARGET]
+        h[b - 5] = h[f + BX_THIS]
+        h[H_SP] = b + n + k
+        let r = jr_invoke(h, w, b, n + k, if newt == fv { h[f + BX_TARGET] } else { newt })
+        h[H_SP] = sp
+        return r
+    }
+    if class == C_PROXY { return jx_call(h, w, f, at, n, newt) }
+    return jh_call(h, w, f, at, n, newt)
+}
+// The object a constructor starts with.
+fn jr_newthis(h: [i64], w: World, newt: i64, t: i64) -> i64 {
+    let p = jr_protofrom(h, w, newt, h[P_ObjectPrototype])
+    // the form for this prototype is remembered at the function
+    let s = h[t + TP_SHAPE] >> 3
+    let form = if s != 0 { if h[s + S_PROTO] == p { s } else { 0 } } else { 0 }
+    let sh = if form != 0 { form } else { sh_root(h, p) }
+    h[t + TP_SHAPE] = j_ref(sh)
+    return jo_make(h, C_OBJECT, sh, 0, max(2, min(64, h[t + TP_ROOM] >> 3))) * 8 + 1
+}
+// new.target.prototype, or the usual one when that is no object.
+fn jr_protofrom(h: [i64], w: World, newt: i64, other: i64) -> i64 {
+    if newt == UNDEF { return other }
+    let p = jp_get(h, w, newt, h[K_prototype], newt)
+    if j_isobj(p) { return p }
+    if ((h[(newt >> 3) + 1] >> 3) & 255) == C_PROXY { if h[(newt >> 3) + O_X] == NULL { jr_type(h, "Cannot perform 'get' on a proxy that has been revoked") } }
+    return other
+}
+
+fn jc_area(h: [i64], f: i64, this: i64, n: i64) -> i64 {
+    let at = h[H_SP] + 8
+    if at + n + 100 >= h[H_STACKEND] { throw "stack" }
+    h[at - 6] = f
+    h[at - 5] = this
+    h[H_SP] = at + n
+    return at
+}
+fn jc_done(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let r = jr_invoke(h, w, at, n, UNDEF)
+    h[H_SP] = at - 8
+    return r
+}
+fn jc_call0(h: [i64], w: World, f: i64, this: i64) -> i64 { return jc_done(h, w, jc_area(h, f, this, 0), 0) }
+fn jc_call1(h: [i64], w: World, f: i64, this: i64, a: i64) -> i64 {
+    let at = jc_area(h, f, this, 1)
+    h[at] = a
+    return jc_done(h, w, at, 1)
+}
+fn jc_call2(h: [i64], w: World, f: i64, this: i64, a: i64, b: i64) -> i64 {
+    let at = jc_area(h, f, this, 2)
+    h[at] = a
+    h[at + 1] = b
+    return jc_done(h, w, at, 2)
+}
+fn jc_call3(h: [i64], w: World, f: i64, this: i64, a: i64, b: i64, c: i64) -> i64 {
+    let at = jc_area(h, f, this, 3)
+    h[at] = a
+    h[at + 1] = b
+    h[at + 2] = c
+    return jc_done(h, w, at, 3)
+}
+fn jc_call4(h: [i64], w: World, f: i64, this: i64, a: i64, b: i64, c: i64, d: i64) -> i64 {
+    let at = jc_area(h, f, this, 4)
+    h[at] = a
+    h[at + 1] = b
+    h[at + 2] = c
+    h[at + 3] = d
+    return jc_done(h, w, at, 4)
+}
+// l: list block with the arguments
+fn jc_list(h: [i64], w: World, f: i64, this: i64, l: i64) -> i64 { return jc_apply(h, w, f, this, l + 2, jl_len(h, l), UNDEF) }
+// n arguments from place p on.
+fn jc_apply(h: [i64], w: World, f: i64, this: i64, p: i64, n: i64, newt: i64) -> i64 {
+    let at = jc_area(h, f, this, n)
+    let mut i = 0
+    while i < n { let v = h[p + i]  h[at + i] = if v == 0 { UNDEF } else { v }  i = i + 1 }
+    let r = jr_invoke(h, w, at, n, newt)
+    h[H_SP] = at - 8
+    return r
+}
+// new f(...): l list block or 0
+fn jc_new(h: [i64], w: World, f: i64, l: i64, newt: i64) -> i64 {
+    if not jr_isctor(h, f) { jr_type(h, jr_show(h, f) + " is not a constructor") }
+    return jc_apply(h, w, f, UNDEF, l + 2, if l == 0 { 0 } else { jl_len(h, l) }, newt)
+}
+fn jc_new1(h: [i64], w: World, f: i64, a: i64) -> i64 {
+    if not jr_isctor(h, f) { jr_type(h, jr_show(h, f) + " is not a constructor") }
+    let at = jc_area(h, f, UNDEF, 1)
+    h[at] = a
+    let r = jr_invoke(h, w, at, 1, f)
+    h[H_SP] = at - 8
+    return r
+}
+
+// --- names looked up while running -------------------------------------------
+
+// Walks the env blocks from e. Gives the block (and place in h[H_DV]) or 0.
+// For with and eval blocks the place is 0 and the property belongs to the object in it.
+fn jr_lookup(h: [i64], w: World, from: i64, name: i64) -> i64 {
+    let mut e = from >> 3
+    while e != 0 {
+        let info = h[e + 2] >> 3
+        let kind = h[info + 3] >> 3
+        if kind == 0 {
+            let q = sh_find(h, h[info + 2] >> 3, name)
+            if q >= 0 { h[H_DV] = (e + 3 + (q >> 4)) * 8  h[H_DA] = (q & 3) * 8  return e }
+        } else {
+            let o = h[e + 3]
+            if jp_has(h, w, o, name) {
+                let mut hidden = false
+                if kind == 1 {
+                    let u = jp_get(h, w, o, h[Y_unscopables], o)
+                    if j_isobj(u) { hidden = jr_bool(h, jp_get(h, w, u, name, u)) }
+                }
+                if not hidden { h[H_DV] = 0  return e }
+            }
+        }
+        e = h[e + 1] >> 3
+    }
+    return 0
+}
+fn jr_early(h: [i64], name: i64) {
+    if name == h[K_this] or name == 0 { jr_err(h, 3, "Must call super constructor in derived class before accessing 'this' or returning from derived constructor") }
+    jr_err(h, 3, "Cannot access '" + js_str(h, name) + "' before initialization")
+}
+// how: 1 no error when missing, 2 gives this in h[H_DS]
+fn jr_getname(h: [i64], w: World, env: i64, name: i64, how: i64) -> i64 {
+    let e = jr_lookup(h, w, env, name)
+    h[H_DS] = UNDEF
+    if e == 0 { return jr_global(h, w, name, how == 1, -1) }
+    let p = h[H_DV] >> 3
+    if p != 0 {
+        let v = h[p]
+        if v == 0 { jr_early(h, name) }
+        if (v & 7) == 5 and (v >> 49) == 0 { return jm_cell(h, v, name) }
+        return v
+    }
+    let o = h[e + 3]
+    let kind = h[(h[e + 2] >> 3) + 3] >> 3
+    if kind == 1 { if not jp_has(h, w, o, name) { if how == 1 { return UNDEF }  jr_err(h, 3, js_str(h, name) + " is not defined") } }
+    let v = jp_get(h, w, o, name, o)
+    h[H_DS] = if kind == 1 { o } else { UNDEF }
+    return v
+}
+fn jr_setname(h: [i64], w: World, env: i64, name: i64, v: i64, strict: bool) {
+    let e = jr_lookup(h, w, env, name)
+    if e == 0 { jr_setglobal(h, w, name, v, strict, -1)  return }
+    let p = h[H_DV] >> 3
+    if p != 0 {
+        let bits = h[H_DA] >> 3
+        if h[p] == 0 { jr_early(h, name) }
+        if bits == 3 and not strict { return }
+        if bits != 0 { jr_type(h, "Assignment to constant variable.") }
+        h[p] = v
+        return
+    }
+    let o = h[e + 3]
+    if strict { if not jp_has(h, w, o, name) { jr_err(h, 3, js_str(h, name) + " is not defined") } }
+    if not jp_set(h, w, o, name, v, o) and strict { jr_type(h, "Cannot assign to read only property '" + js_str(h, name) + "' of object") }
+}
+// A global: first let, const and class, then the global object. q: cache or -1.
+fn jr_global(h: [i64], w: World, name: i64, soft: bool, q: i64) -> i64 {
+    let l = sh_find(h, h[H_GLEX] >> 3, name)
+    if l >= 0 {
+        let v = h[(h[H_GLEXV] >> 3) + 2 + (l >> 4)]
+        if v == 0 { jr_early(h, name) }
+        if q >= 0 { h[q] = (h[H_GLOBALGEN] * 2 + 1) * 8  h[q + 1] = (l >> 4) * 8 }
+        return v
+    }
+    let g = h[H_GLOBAL]
+    let o = g >> 3
+    let p = sh_find(h, h[o + 2] >> 3, name)
+    if p >= 0 and (h[o + 1] & 16384) == 0 {
+        if (p & A_ACC) == 0 {
+            if q >= 0 { h[q] = h[H_GLOBALGEN] * 16  h[q + 1] = (p >> 4) * 8 }
+            return jo_slot(h, o, p >> 4)
+        }
+        return jp_get(h, w, g, name, g)
+    }
+    if jp_has(h, w, g, name) { return jp_get(h, w, g, name, g) }
+    if soft { return UNDEF }
+    jr_err(h, 3, js_str(h, name) + " is not defined")
+    return 0
+}
+fn jr_setglobal(h: [i64], w: World, name: i64, v: i64, strict: bool, q: i64) {
+    let l = sh_find(h, h[H_GLEX] >> 3, name)
+    if l >= 0 {
+        let p = (h[H_GLEXV] >> 3) + 2 + (l >> 4)
+        if h[p] == 0 { jr_early(h, name) }
+        if (l & 1) != 0 { jr_type(h, "Assignment to constant variable.") }
+        h[p] = v
+        if q >= 0 { h[q] = (h[H_GLOBALGEN] * 2 + 1) * 8  h[q + 1] = (l >> 4) * 8 }
+        return
+    }
+    let g = h[H_GLOBAL]
+    let o = g >> 3
+    let p = sh_find(h, h[o + 2] >> 3, name)
+    if p >= 0 and (p & (A_ACC | A_W)) == A_W and (h[o + 1] & 16384) == 0 {
+        h[(h[o + 3] >> 3) + 1 + (p >> 4)] = v
+        if q >= 0 { h[q] = h[H_GLOBALGEN] * 16  h[q + 1] = (p >> 4) * 8 }
+        return
+    }
+    if strict { if not jp_has(h, w, g, name) { jr_err(h, 3, js_str(h, name) + " is not defined") } }
+    if not jp_set(h, w, g, name, v, g) and strict { jr_type(h, "Cannot assign to read only property '" + js_str(h, name) + "' of object '#<Window>'") }
+}
+// Names declared at the top of a script (list of name, kind: 0 let 1 const 2 var 3 function).
+fn jr_globals(h: [i64], w: World, l: i64) {
+    let n = jl_len(h, l)
+    let g = h[H_GLOBAL]
+    let o = g >> 3
+    let lex = h[H_GLEX] >> 3
+    let mut i = 0
+    while i < n {
+        let name = h[l + 2 + i]
+        let kind = j_toint(h[l + 3 + i])
+        if sh_find(h, lex, name) >= 0 { jr_err(h, 4, "Identifier '" + js_str(h, name) + "' has already been declared") }
+        let have = jp_own(h, w, o, name)
+        if kind < 2 { if have and (h[H_DA] & 32) == 0 { jr_err(h, 4, "Identifier '" + js_str(h, name) + "' has already been declared") } } else { jr_mayglobal(h, w, name, kind, have) }
+        i = i + 2
+    }
+    i = 0
+    while i < n {
+        let name = h[l + 2 + i]
+        let kind = j_toint(h[l + 3 + i])
+        if kind < 2 {
+            sh_desc_add(h, h[lex + S_DESC] >> 3, name, kind)
+            h[lex + S_COUNT] = h[lex + S_COUNT] + 8
+            h[H_GLEXV] = j_ref(jl_push(h, h[H_GLEXV] >> 3, 0))
+            h[H_GLOBALGEN] = h[H_GLOBALGEN] + 1
+        } else { jr_varglobal(h, w, name, kind, false) }
+        i = i + 2
+    }
+}
+fn jr_mayglobal(h: [i64], w: World, name: i64, kind: i64, have: bool) {
+    let mut ok = true
+    if not have { ok = jp_isopen(h, w, h[H_GLOBAL] >> 3) } elif kind == 3 { let at = h[H_DA] >> 3  ok = (at & 4) != 0 or ((at & A_ACC) == 0 and (at & 3) == 3) }
+    if not ok { jr_type(h, "Identifier '" + js_str(h, name) + "' cannot be declared as a global") }
+}
+fn jr_varglobal(h: [i64], w: World, name: i64, kind: i64, eval: bool) {
+    let o = h[H_GLOBAL] >> 3
+    let have = jp_own(h, w, o, name)
+    let at = h[H_DA] >> 3
+    if not have { jp_define(h, w, o, name, 23, UNDEF, 0, if eval { 7 } else { 3 }) } elif kind == 3 and (at & 4) != 0 { jp_define(h, w, o, name, 23, UNDEF, 0, if eval { 7 } else { 3 }) }
+}
+// var and function names of a loose eval.
+fn jr_evalvars(h: [i64], w: World, env: i64, l: i64) {
+    let n = jl_len(h, l)
+    // no let in between may have the same name
+    let mut e = env >> 3
+    while e != 0 {
+        let info = h[e + 2] >> 3
+        let kind = h[info + 3] >> 3
+        if kind == 2 { break }
+        if kind == 0 {
+            let mut i = 0
+            while i < n {
+                let q = sh_find(h, h[info + 2] >> 3, h[l + 2 + i])
+                if q >= 0 and (q & 4) == 0 { jr_err(h, 4, "Identifier '" + js_str(h, h[l + 2 + i]) + "' has already been declared") }
+                i = i + 2
+            }
+        }
+        e = h[e + 1] >> 3
+    }
+    let mut i = 0
+    if e == 0 {
+        while i < n {
+            let name = h[l + 2 + i]
+            if sh_find(h, h[H_GLEX] >> 3, name) >= 0 { jr_err(h, 4, "Identifier '" + js_str(h, name) + "' has already been declared") }
+            jr_mayglobal(h, w, name, j_toint(h[l + 3 + i]), jp_own(h, w, h[H_GLOBAL] >> 3, name))
+            i = i + 2
+        }
+        i = 0
+        while i < n { jr_varglobal(h, w, h[l + 2 + i], j_toint(h[l + 3 + i]), true)  i = i + 2 }
+        return
+    }
+    let o = h[e + 3] >> 3
+    while i < n {
+        let name = h[l + 2 + i]
+        // a name the function itself has is used as it is
+        let mut z = env >> 3
+        let mut known = false
+        while z != e and z != 0 { let q = sh_find(h, h[(h[z + 2] >> 3) + 2] >> 3, name)  if q >= 0 and (h[(h[z + 2] >> 3) + 3]) == 0 { known = true }  z = h[z + 1] >> 3 }
+        if not known and sh_find(h, h[o + 2] >> 3, name) < 0 { jo_add(h, o, name, UNDEF, 7) }
+        i = i + 2
+    }
+}
+
+// --- the quick ways that did not work ----------------------------------------
+
+// Reads o[key]; q is the cache to fill.
+fn jr_getmiss(h: [i64], w: World, v: i64, key: i64, q: i64) -> i64 {
+    if not j_isobj(v) { return jp_getv(h, w, v, key) }
+    let first = v >> 3
+    let form = h[first + 2] >> 3
+    // forms that belong to one object change in place: never remembered
+    let keep = (h[form + S_FLAGS] & 8) == 0 and (h[first + 1] & 16384) == 0 and (key >> 49) == 0
+    let mut o = first
+    while true {
+        let cf = h[o + 1] >> 3
+        if (cf & F_ODD) != 0 or (key >> 49) != 0 { return jp_get(h, w, v, key, v) }
+        if (cf & 255) == C_ARRAY and key == h[K_length] { if o == first { return j_numi(h[o + 5] >> 3) }  return jp_get(h, w, v, key, v) }
+        let p = sh_find(h, h[o + 2] >> 3, key)
+        if p >= 0 {
+            let mut x = jo_slot(h, o, p >> 4)
+            if x == 0 { x = jp_lazy(h, w, o, key, p >> 4) }
+            if keep {
+                h[q] = form * 8 + 5
+                h[q + 1] = (p >> 4) * 8
+                h[q + 2] = if o == first { 0 } else { o * 8 + 5 }
+                h[q + 3] = h[H_EPOCH] * 8
+            }
+            if (p & A_ACC) != 0 { return jr_getter(h, w, x, v) }
+            return x
+        }
+        let up = h[(h[o + 2] >> 3) + S_PROTO]
+        if not j_isobj(up) { return UNDEF }
+        o = up >> 3
+    }
+    return UNDEF
+}
+fn jr_getter(h: [i64], w: World, pair: i64, self: i64) -> i64 {
+    let g = h[(pair >> 3) + 1]
+    if g == UNDEF { return UNDEF }
+    return jc_call0(h, w, g, self)
+}
+fn jr_strict(h: [i64], base: i64) -> bool { return (h[(h[(h[base - 6] >> 3) + FX_TPL] >> 3) + TP_FLAGS] & 8) != 0 }
+fn jr_setmiss(h: [i64], w: World, v: i64, key: i64, x: i64, q: i64, base: i64) {
+    if j_isobj(v) {
+        let o = v >> 3
+        let cf = h[o + 1] >> 3
+        let form = h[o + 2] >> 3
+        if (cf & (F_ODD | F_FIXED | F_SPARSE)) == 0 and (key >> 49) == 0 and not ((cf & 255) == C_ARRAY and key == h[K_length]) {
+            let p = sh_find(h, form, key)
+            let common = (h[form + S_FLAGS] & 8) == 0
+            if p >= 0 {
+                if (p & (A_ACC | A_W)) == A_W {
+                    h[(h[o + 3] >> 3) + 1 + (p >> 4)] = x
+                    if common { h[q] = form * 8 + 5  h[q + 1] = (p >> 4) * 8  h[q + 2] = 0 }
+                    return
+                }
+            } elif jr_free(h, o, key) {
+                jo_add(h, o, key, x, A_ALL)
+                let now = h[o + 2] >> 3
+                if common and (h[now + S_FLAGS] & 8) == 0 and (cf & F_PROTO) == 0 {
+                    h[q] = form * 8 + 5
+                    h[q + 1] = ((h[now + S_COUNT] >> 3) - 1) * 8
+                    h[q + 2] = now * 8 + 5
+                    h[q + 3] = h[H_EPOCH] * 8
+                }
+                return
+            }
+        }
+        if not jp_set(h, w, v, key, x, v) and jr_strict(h, base) { jr_noset(h, w, v, key) }
+        return
+    }
+    let p = jr_protoof(h, v)
+    if p == 0 { jr_type(h, "Cannot set properties of " + (if v == NULL { "null" } else { "undefined" }) + " (setting '" + jr_showkey(h, key) + "')") }
+    if not jp_setprim(h, w, v, p, key, x) and jr_strict(h, base) { jr_type(h, "Cannot create property '" + jr_showkey(h, key) + "' on " + js_str(h, jr_typeof(h, v)) + " '" + jr_show(h, v) + "'") }
+}
+fn jp_setprim(h: [i64], w: World, v: i64, p: i64, key: i64, x: i64) -> bool {
+    if j_isstr(v) { if key == h[K_length] or (jk_index(key) >= 0 and jk_index(key) < js_len(h, v)) { return false } }
+    return jp_set(h, w, p, key, x, v)
+}
+fn jr_noset(h: [i64], w: World, v: i64, key: i64) {
+    let o = v >> 3
+    if not jp_own(h, w, o, key) and not jp_isopen(h, w, o) { jr_type(h, "Cannot add property " + jr_showkey(h, key) + ", object is not extensible") }
+    let mut p = v
+    while j_isobj(p) {
+        if jp_own(h, w, p >> 3, key) {
+            if (h[H_DA] & 64) != 0 { jr_type(h, "Cannot set property " + jr_showkey(h, key) + " of " + jr_show(h, v) + " which has only a getter") }
+            break
+        }
+        p = jo_proto(h, p >> 3)
+    }
+    jr_type(h, "Cannot assign to read only property '" + jr_showkey(h, key) + "' of object '" + jr_show(h, v) + "'")
+}
+// Nothing above o has something to say about a new property `key`.
+fn jr_free(h: [i64], from: i64, key: i64) -> bool {
+    let mut o = from
+    while true {
+        let p = h[(h[o + 2] >> 3) + S_PROTO]
+        if not j_isobj(p) { return true }
+        o = p >> 3
+        let cf = h[o + 1] >> 3
+        if (cf & F_ODD) != 0 { return false }
+        if (cf & 255) == C_ARRAY and key == h[K_length] { return false }
+        let q = sh_find(h, h[o + 2] >> 3, key)
+        if q >= 0 { return (q & (A_ACC | A_W)) == A_W }
+    }
+    return true
+}
+fn jr_getelem(h: [i64], w: World, v: i64, k: i64) -> i64 {
+    if j_isobj(v) {
+        let i = jk_index(k)
+        if i >= 0 {
+            if ((h[(v >> 3) + 1] >> 3) & 255) == C_TYPED { return jt_read(h, v >> 3, i) }
+            return jp_get(h, w, v, k, v)
+        }
+        return jp_get(h, w, v, jr_key(h, w, k), v)
+    }
+    if v == UNDEF or v == NULL { return jr_type(h, "Cannot read properties of " + (if v == NULL { "null" } else { "undefined" }) + " (reading '" + (if j_isobj(k) { "#<Object>" } else { jr_showkey(h, jr_key(h, w, k)) }) + "')") }
+    return jp_getv(h, w, v, jr_key(h, w, k))
+}
+fn jr_setelem(h: [i64], w: World, v: i64, k: i64, x: i64, base: i64) {
+    if j_isobj(v) {
+        let o = v >> 3
+        let cf = h[o + 1] >> 3
+        let i = jk_index(k)
+        if i >= 0 and (cf & (F_ODD | F_FIXED | F_SPARSE | F_LENFIXED | F_PROTO)) == 0 and h[H_ODDINDEX] == 0 {
+            // a new element of a plain object or list
+            if je_grow(h, o, i + 1) {
+                h[(h[o + 4] >> 3) + 1 + i] = x
+                if (cf & 255) == C_ARRAY and i >= (h[o + 5] >> 3) { h[o + 5] = (i + 1) * 8 }
+                return
+            }
+        }
+        let key = jr_key(h, w, k)
+        if not jp_set(h, w, v, key, x, v) and jr_strict(h, base) { jr_noset(h, w, v, key) }
+        return
+    }
+    if v == UNDEF or v == NULL { jr_type(h, "Cannot set properties of " + (if v == NULL { "null" } else { "undefined" }) + " (setting '" + (if j_isobj(k) { "#<Object>" } else { jr_showkey(h, jr_key(h, w, k)) }) + "')") }
+    let key = jr_key(h, w, k)
+    if not jp_setprim(h, w, v, jr_protoof(h, v), key, x) and jr_strict(h, base) { jr_type(h, "Cannot create property '" + jr_showkey(h, key) + "' on " + js_str(h, jr_typeof(h, v))) }
+}
+
+// --- iterators ---------------------------------------------------------------
+// Three registers at p: the iterator, its next function, finished? A list that is
+// walked in the normal way has the position (a whole number) in place of next.
+
+fn ji_plain(h: [i64], v: i64) -> bool {
+    if not j_isobj(v) { return false }
+    let o = v >> 3
+    if ((h[o + 1] >> 3) & 255) != C_ARRAY or (h[o + 1] & 16384) != 0 { return false }
+    let s = h[o + 2]
+    if s != h[H_ARRSHAPE] { if h[(s >> 3) + S_PROTO] != h[P_ArrayPrototype] or sh_find(h, s >> 3, h[Y_iterator]) >= 0 { return false } }
+    return ji_pristine(h)
+}
+// Nobody changed how lists are walked.
+fn ji_pristine(h: [i64]) -> bool {
+    let p = h[P_ArrayPrototype] >> 3
+    let q = sh_find(h, h[p + 2] >> 3, h[Y_iterator])
+    if q < 0 { return false }
+    if jo_slot(h, p, q >> 4) != h[P_ArrayValues] { return false }
+    let r = h[P_ArrayIteratorPrototype] >> 3
+    let s = sh_find(h, h[r + 2] >> 3, h[K_next])
+    return s >= 0 and jo_slot(h, r, s >> 4) == h[P_ArrayIteratorNext]
+}
+fn ji_open(h: [i64], w: World, p: i64, v: i64, strict: bool) {
+    h[p + 2] = FALSE
+    if not strict and ji_plain(h, v) { h[p] = v  h[p + 1] = JZERO  return }
+    let m = jp_method(h, w, v, h[Y_iterator])
+    if m == UNDEF { jr_type(h, jr_show(h, v) + " is not iterable") }
+    ji_from(h, w, p, v, m)
+}
+fn ji_from(h: [i64], w: World, p: i64, v: i64, m: i64) {
+    h[p + 2] = FALSE
+    let it = jc_call0(h, w, m, v)
+    if not j_isobj(it) { jr_type(h, "Result of the Symbol.iterator method is not an object") }
+    h[p] = it
+    h[p + 1] = UNDEF
+    h[p + 1] = jp_get(h, w, it, h[K_next], it)
+}
+// The next value; h[H_DONE] is 8 when there is none.
+fn ji_next(h: [i64], w: World, p: i64) -> i64 {
+    let n = h[p + 1]
+    if (n >> 49) == -1 {
+        let i = j_toint(n)
+        let o = h[p] >> 3
+        if h[p + 2] == TRUE or i >= (h[o + 5] >> 3) { h[p + 2] = TRUE  h[H_DONE] = 8  return UNDEF }
+        h[p + 1] = j_int(i + 1)
+        let mut v = je_get(h, o, i)
+        if v == 0 { h[p + 2] = TRUE  v = jp_geti(h, w, h[p], i)  h[p + 2] = FALSE }
+        h[H_DONE] = 0
+        return v
+    }
+    // until it has answered it counts as finished: nobody closes it after an error
+    h[p + 2] = TRUE
+    let it = h[p]
+    if n == h[P_GeneratorNext] and ((h[(it >> 3) + 1] >> 3) & 255) == C_GENERATOR {
+        let v = jg_next(h, w, it >> 3, 0, UNDEF)
+        if h[H_DONE] == 0 { h[p + 2] = FALSE  return v }
+        if h[H_DONE] == 8 { return UNDEF }
+        // the generator hands through the answer of another iterator
+        return ji_unpack(h, w, p, v)
+    }
+    if not jr_callable(h, n) { jr_type(h, jr_show(h, n) + " is not a function") }
+    let r = jc_call0(h, w, n, it)
+    return ji_unpack(h, w, p, r)
+}
+fn ji_unpack(h: [i64], w: World, p: i64, r: i64) -> i64 {
+    if not j_isobj(r) { jr_type(h, "Iterator result " + jr_show(h, r) + " is not an object") }
+    if h[(r >> 3) + 2] == h[H_RESSHAPE] {
+        // our own kind: both are plain
+        let s = h[(r >> 3) + 3] >> 3
+        if h[s + 2] == TRUE { h[H_DONE] = 8  return UNDEF }
+        if h[s + 2] == FALSE { h[p + 2] = FALSE  h[H_DONE] = 0  return h[s + 1] }
+    }
+    j_hold(h, r)
+    let d = jr_bool(h, jp_get(h, w, r, h[K_done], r))
+    if d { h[H_DONE] = 8  return UNDEF }
+    let v = jp_get(h, w, r, h[K_value], r)
+    h[p + 2] = FALSE
+    h[H_DONE] = 0
+    return v
+}
+fn ji_result(h: [i64], v: i64, done: bool) -> i64 {
+    let o = jo_make(h, C_OBJECT, h[H_RESSHAPE] >> 3, 0, 2)
+    h[o + 6] = v
+    h[o + 7] = if done { TRUE } else { FALSE }
+    return o * 8 + 1
+}
+fn ji_close(h: [i64], w: World, p: i64) {
+    if h[p + 2] == TRUE or (h[p + 1] >> 49) == -1 { h[p + 2] = TRUE  return }
+    h[p + 2] = TRUE
+    let it = h[p]
+    let m = jp_method(h, w, it, h[K_return])
+    if m == UNDEF { return }
+    let r = jc_call0(h, w, m, it)
+    if not j_isobj(r) { jr_type(h, jr_show(h, r) + " is not an object") }
+}
+// Because of an error: what return() does or throws does not matter.
+fn ji_quiet(h: [i64], w: World, p: i64) {
+    let e = h[H_EXC]
+    let sp = h[H_SP]
+    j_hold(h, e)
+    try { ji_close(h, w, p) } catch x { if x != "js" and x != "stack" { throw x } }
+    h[H_SP] = sp
+    h[H_EXC] = e
+}
+// For native functions: walks v. Use:
+//   let p = ji_start(h, w, v)
+//   while ji_step(h, w, p) { let x = h[p + 3]  try { ... } catch e { ji_fail(h, w, p, e) } }
+//   h[H_SP] = p
+fn ji_start(h: [i64], w: World, v: i64) -> i64 {
+    let p = h[H_SP]
+    j_hold(h, UNDEF)
+    j_hold(h, UNDEF)
+    j_hold(h, TRUE)
+    j_hold(h, v)
+    ji_open(h, w, p, v, false)
+    return p
+}
+fn ji_step(h: [i64], w: World, p: i64) -> bool {
+    h[H_SP] = p + 4
+    h[p + 3] = ji_next(h, w, p)
+    return h[H_DONE] != 8
+}
+fn ji_fail(h: [i64], w: World, p: i64, e: str) { if e == "js" { h[H_SP] = p + 4  ji_quiet(h, w, p) }  throw e }
+
+// Appends everything v gives to the list object.
+fn ji_spread(h: [i64], w: World, list: i64, v: i64) {
+    if ji_plain(h, v) {
+        let o = v >> 3
+        let mut i = 0
+        while i < (h[o + 5] >> 3) { let x = je_get(h, o, i)  ja_push(h, list, if x == 0 { jp_geti(h, w, v, i) } else { x })  i = i + 1 }
+        return
+    }
+    let sp = h[H_SP]
+    let p = ji_start(h, w, v)
+    while ji_step(h, w, p) { ja_push(h, list, h[p + 3]) }
+    h[H_SP] = sp
+}
+
+// for (x in o): block [head, position * 8, count * 8, object, form, keys...]
+fn jr_forin(h: [i64], w: World, v: i64) -> i64 {
+    if v == UNDEF or v == NULL { return j_ref(j_alloc(h, 6, T_VALS)) }
+    let first = jr_obj(h, v)
+    j_hold(h, first)
+    let mut l = jl_new(h, 16)
+    let mut o = first
+    let mut deep = 0
+    let seen: map<i64, i64> = {}
+    while j_isobj(o) {
+        let up = jp_proto(h, w, o >> 3)
+        // most prototypes have nothing to list
+        let k = jp_keys(h, w, o >> 3, 1)
+        j_hold(h, k * 8 + 5)
+        j_hold(h, l * 8 + 5)
+        let n = jl_len(h, k)
+        let last = not j_isobj(up)
+        let proxy = ((h[(o >> 3) + 1] >> 3) & 255) == C_PROXY
+        let mut i = 0
+        while i < n {
+            let key = h[k + 2 + i]
+            i = i + 1
+            if deep > 0 { if contains(seen, key) { continue } }
+            if not last or deep > 0 { seen[key] = 1 }
+            let there = jp_own(h, w, o >> 3, key)
+            if there and (h[H_DA] & 16) != 0 { l = jl_push(h, l, key)  j_hold(h, l * 8 + 5) }
+        }
+        o = up
+        deep = deep + 1
+        if deep > 10000 { break }
+    }
+    let n = jl_len(h, l)
+    let b = j_alloc(h, n + 6, T_VALS)
+    h[b + 2] = n * 8
+    h[b + 3] = first
+    h[b + 4] = h[(first >> 3) + 2]
+    let mut i = 0
+    while i < n { h[b + 5 + i] = h[l + 2 + i]  i = i + 1 }
+    return j_ref(b)
+}
+// The next key as a text, or 0.
+fn jr_forinnext(h: [i64], w: World, r: i64) -> i64 {
+    let b = r >> 3
+    while true {
+        let i = h[b + 1] >> 3
+        if i >= (h[b + 2] >> 3) { return 0 }
+        h[b + 1] = (i + 1) * 8
+        let key = h[b + 5 + i]
+        let o = h[b + 3] >> 3
+        if (key >> 49) == 0 and h[o + 2] == h[b + 4] and (h[(h[o + 2] >> 3) + S_FLAGS] & 8) == 0 { if sh_find(h, h[o + 2] >> 3, key) >= 0 { return key } }
+        // it may have been deleted meanwhile
+        let mut p = h[b + 3]
+        while j_isobj(p) {
+            if jp_own(h, w, p >> 3, key) { if (h[H_DA] & 16) != 0 { return jk_value(h, key) }  break }
+            p = jp_proto(h, w, p >> 3)
+        }
+    }
+    return 0
+}
+
+// --- pieces of instructions --------------------------------------------------
+
+fn jr_konst(h: [i64], base: i64, i: i64) -> i64 { return h[(h[(h[(h[base - 6] >> 3) + FX_TPL] >> 3) + TP_CONSTS] >> 3) + 2 + i] }
+fn jr_kplace(h: [i64], base: i64, i: i64) -> i64 { return (h[(h[(h[base - 6] >> 3) + FX_TPL] >> 3) + TP_CONSTS] >> 3) + 2 + i }
+
+// The arguments of the running function: at the front of the copied ones.
+fn jr_argplace(h: [i64], base: i64) -> i64 {
+    let t = h[(h[base - 6] >> 3) + FX_TPL] >> 3
+    if h[t + TP_ARGS] == 0 { return base }
+    return base - 8 - (h[base - 3] >> 3)
+}
+fn jr_args(h: [i64], base: i64, tie: i64) -> i64 {
+    let n = h[base - 3] >> 3
+    let from = jr_argplace(h, base)
+    let f = h[base - 6] >> 3
+    let strict = (h[(h[f + FX_TPL] >> 3) + TP_FLAGS] & 8) != 0
+    let nosimple = ((h[(h[f + FX_TPL] >> 3) + TP_FLAGS] >> 3) & FN_NOSIMPLE) != 0
+    let o = jo_make(h, C_ARGS, sh_root(h, h[P_ObjectPrototype]), 2, 3)
+    if n > 0 {
+        let e = j_alloc(h, n + 1, T_VALS)
+        let mut i = 0
+        while i < n { h[e + 1 + i] = h[from + i]  i = i + 1 }
+        h[o + 4] = j_ref(e)
+    }
+    jo_add(h, o, h[K_length], j_int(n), A_W | A_C)
+    if strict or nosimple { jo_add(h, o, h[K_callee], h[P_ThrowerPair], A_ACC) } else { jo_add(h, o, h[K_callee], f * 8 + 1, A_W | A_C) }
+    jo_add(h, o, h[Y_iterator], h[P_ArrayValues], A_W | A_C)
+    if tie > 0 and n > 0 {
+        let k = jr_konst(h, base, tie - 1) >> 3
+        let m = min(n, jl_len(h, k))
+        let l = jl_new(h, m)
+        let mut i = 0
+        while i < m { h[l + 2 + i] = h[k + 2 + i]  i = i + 1 }
+        h[l + 1] = m * 8
+        h[o + O_X] = h[base - 4]
+        h[o + O_X + 1] = j_ref(l)
+        jo_setflag(h, o, F_ODD)
+    }
+    return o * 8 + 1
+}
+fn jr_rest(h: [i64], base: i64, first: i64) -> i64 {
+    let n = h[base - 3] >> 3
+    let from = jr_argplace(h, base)
+    let o = ja_new(h, max(0, n - first))
+    let mut i = first
+    while i < n { ja_push(h, o, h[from + i])  i = i + 1 }
+    return o * 8 + 1
+}
+// Copies the own listed properties of v into o, except the n keys at skip.
+fn jr_copyprops(h: [i64], w: World, o: i64, v: i64, skip: i64, n: i64) {
+    if v == UNDEF or v == NULL { return }
+    let from = jr_obj(h, v)
+    j_hold(h, from)
+    let l = jp_keys(h, w, from >> 3, 3)
+    j_hold(h, l * 8 + 5)
+    let m = jl_len(h, l)
+    let mut i = 0
+    while i < m {
+        let k = h[l + 2 + i]
+        i = i + 1
+        let mut out = false
+        let mut j = 0
+        while j < n { let s = h[skip + j]  if s == k or (j_isstr(s) and (k >> 49) == -1 and jk_str(h, s) == k) { out = true }  j = j + 1 }
+        if out { continue }
+        if not jp_own(h, w, from >> 3, k) { continue }
+        if (h[H_DA] & 16) == 0 { continue }
+        let x = if ((h[(from >> 3) + 1] >> 3) & 255) == C_PROXY { jp_get(h, w, from, k, from) } else { jp_value(h, w, from) }
+        jp_put(h, w, o, k, x)
+    }
+}
+fn jr_instance(h: [i64], w: World, v: i64, c: i64) -> bool {
+    if not j_isobj(c) { jr_type(h, "Right-hand side of 'instanceof' is not callable") }
+    let m = jp_method(h, w, c, h[Y_hasInstance])
+    if m != UNDEF {
+        if m == h[P_FunctionHasInstance] { return jr_ordinstance(h, w, v, c) }
+        return jr_bool(h, jc_call1(h, w, m, c, v))
+    }
+    if not jr_callable(h, c) { jr_type(h, "Right-hand side of 'instanceof' is not callable") }
+    return jr_ordinstance(h, w, v, c)
+}
+fn jr_ordinstance(h: [i64], w: World, v: i64, c: i64) -> bool {
+    if not jr_callable(h, c) { return false }
+    if ((h[(c >> 3) + 1] >> 3) & 255) == C_BOUND { return jr_instance(h, w, v, h[(c >> 3) + BX_TARGET]) }
+    if not j_isobj(v) { return false }
+    let p = jp_get(h, w, c, h[K_prototype], c)
+    if not j_isobj(p) { jr_type(h, "Function has non-object prototype '" + jr_show(h, p) + "' in instanceof check") }
+    let mut o = jp_proto(h, w, v >> 3)
+    while j_isobj(o) { if o == p { return true }  o = jp_proto(h, w, o >> 3) }
+    return false
+}
+// class: r gets the constructor, r + 1 its prototype.
+fn jr_class(h: [i64], w: World, r: i64, parent: i64, t: i64, env: i64) {
+    let mut up = h[P_ObjectPrototype]
+    let mut above = h[P_FunctionPrototype]
+    if parent != 0 {
+        if parent == NULL { up = NULL } else {
+            if not jr_isctor(h, parent) { jr_type(h, "Class extends value " + jr_show(h, parent) + " is not a constructor or null") }
+            up = jp_get(h, w, parent, h[K_prototype], parent)
+            if not j_isobj(up) and up != NULL { jr_type(h, "Class extends value does not have valid prototype property " + jr_show(h, up)) }
+            above = parent
+        }
+    }
+    let p = jo_new(h, up)
+    h[r + 1] = p * 8 + 1
+    let f = jr_func(h, t, env, UNDEF)
+    h[r] = f * 8 + 1
+    if above != h[P_FunctionPrototype] {
+        h[f + 2] = j_ref(sh_root(h, above))
+        jo_add(h, f, h[K_length], h[f + 11], A_C)
+        jo_add(h, f, h[K_name], h[f + 12], A_C)
+        jo_add(h, f, h[K_prototype], 0, 0)
+    }
+    h[f + 13] = p * 8 + 1
+    h[f + FX_HOME] = p * 8 + 1
+    jo_add(h, p, h[K_constructor], f * 8 + 1, A_W | A_C)
+}
+// A member that is not a plain method. bits: kind (0 method 1 get 2 set 3 field 4 static block)
+// + 8 static + 16 private + 32 value is ready + 64 named after its key
+fn jr_classpart(h: [i64], w: World, c: i64, key: i64, v: i64, bits: i64) {
+    let kind = bits & 7
+    if (bits & 8) == 0 {
+        let f = h[c] >> 3
+        let mut l = h[f + FX_FIELDS] >> 3
+        if l == 0 { l = jl_new(h, 6) }
+        l = jl_push(h, l, key)
+        l = jl_push(h, l, v)
+        l = jl_push(h, l, j_int(bits))
+        h[f + FX_FIELDS] = j_ref(l)
+        return
+    }
+    jr_member(h, w, h[c], key, v, bits)
+}
+fn jr_member(h: [i64], w: World, this: i64, key: i64, v: i64, bits: i64) {
+    let kind = bits & 7
+    if kind == 4 { jc_call0(h, w, v, this)  return }
+    let mut x = v
+    if kind == 3 {
+        if x == 0 { x = UNDEF } elif (bits & 32) == 0 { x = jc_call0(h, w, v, this) }
+        if (bits & 64) != 0 and jr_nameless(h, x) { jr_fnname(h, x, key, 0) }
+    }
+    if (bits & 16) != 0 { jr_addprivate(h, w, this, key, x, kind)  return }
+    let k = if j_isstr(key) { jk_str(h, key) } else { key }
+    if not jp_put(h, w, this, k, x) { jr_type(h, "Cannot redefine property: " + jr_showkey(h, k)) }
+}
+// Private names are symbols with bit 1; they live among the properties, never listed,
+// never going through a proxy. Symbols with this bit are left out by jp_keys.
+fn jr_addprivate(h: [i64], w: World, this: i64, key: i64, v: i64, kind: i64) {
+    let o = this >> 3
+    let q = sh_find(h, h[o + 2] >> 3, key)
+    if q >= 0 {
+        if kind == 1 or kind == 2 {
+            let p = jo_slot(h, o, q >> 4) >> 3
+            if (q & A_ACC) != 0 { if h[p + kind] == UNDEF { h[(h[o + 3] >> 3) + 1 + (q >> 4)] = jo_pair(h, if kind == 1 { v } else { h[p + 1] }, if kind == 2 { v } else { h[p + 2] })  return } }
+        }
+        jr_type(h, "Cannot initialize " + js_str(h, h[(key >> 3) + 1]) + " twice on the same object")
+    }
+    if ((h[o + 1] >> 3) & F_FIXED) != 0 and jh_strictprivate() { jr_type(h, "Cannot define private field on a non-extensible object") }
+    if kind == 1 or kind == 2 { jo_add(h, o, key, jo_pair(h, if kind == 1 { v } else { UNDEF }, if kind == 2 { v } else { UNDEF }), A_ACC) } else { jo_add(h, o, key, v, if kind == 3 { A_W } else { 0 }) }
+}
+fn jr_getprivate(h: [i64], w: World, v: i64, key: i64) -> i64 {
+    if j_isobj(v) {
+        let o = v >> 3
+        let q = sh_find(h, h[o + 2] >> 3, key)
+        if q >= 0 {
+            let x = jo_slot(h, o, q >> 4)
+            if (q & A_ACC) == 0 { return x }
+            if h[(x >> 3) + 1] == UNDEF { jr_type(h, "'" + js_str(h, h[(key >> 3) + 1]) + "' was defined without a getter") }
+            return jc_call0(h, w, h[(x >> 3) + 1], v)
+        }
+    }
+    return jr_type(h, "Cannot read private member " + js_str(h, h[(key >> 3) + 1]) + " from an object whose class did not declare it")
+}
+fn jr_setprivate(h: [i64], w: World, v: i64, key: i64, x: i64) {
+    if j_isobj(v) {
+        let o = v >> 3
+        let q = sh_find(h, h[o + 2] >> 3, key)
+        if q >= 0 {
+            if (q & A_ACC) != 0 {
+                let s = h[(jo_slot(h, o, q >> 4) >> 3) + 2]
+                if s == UNDEF { jr_type(h, "'" + js_str(h, h[(key >> 3) + 1]) + "' was defined without a setter") }
+                jc_call1(h, w, s, v, x)
+                return
+            }
+            if (q & A_W) == 0 { jr_type(h, "Private method '" + js_str(h, h[(key >> 3) + 1]) + "' is not writable") }
+            h[(h[o + 3] >> 3) + 1 + (q >> 4)] = x
+            return
+        }
+    }
+    jr_type(h, "Cannot write private member " + js_str(h, h[(key >> 3) + 1]) + " to an object whose class did not declare it")
+}
+fn jr_fields(h: [i64], w: World, this: i64, f: i64) {
+    let l = h[(f >> 3) + FX_FIELDS] >> 3
+    if l == 0 { return }
+    let n = jl_len(h, l)
+    let mut i = 0
+    while i < n { jr_member(h, w, this, h[l + 2 + i], h[l + 3 + i], j_toint(h[l + 4 + i]))  i = i + 3 }
+}
+// Result of a[key] = v style definitions: bits kind (0 value 1 get 2 set) + 4 listed + 8 named after its key
+fn jr_defelem(h: [i64], w: World, o: i64, key: i64, v: i64, bits: i64) {
+    let kind = bits & 3
+    let k = if j_isstr(key) { jk_str(h, key) } else { key }
+    if (bits & 8) != 0 { if kind != 0 or jr_nameless(h, v) { jr_fnname(h, v, k, kind) } } elif kind != 0 { jr_fnname(h, v, k, kind) }
+    let at = A_C | (if (bits & 4) != 0 { A_E } else { 0 })
+    let ok = if kind == 0 { jp_define(h, w, o >> 3, k, 23, v, 0, at | A_W) } elif kind == 1 { jp_define(h, w, o >> 3, k, 38, v, 0, at) } else { jp_define(h, w, o >> 3, k, 70, 0, v, at) }
+    if not ok { jr_type(h, "Cannot redefine property: " + jr_showkey(h, k)) }
+}
+fn jr_getsuper(h: [i64], w: World, f: i64, k: i64, this: i64) -> i64 {
+    let home = h[(f >> 3) + FX_HOME]
+    let key = jr_key(h, w, k)
+    let p = if j_isobj(home) { jp_proto(h, w, home >> 3) } else { NULL }
+    if not j_isobj(p) { return jr_type(h, "Cannot read properties of null (reading '" + jr_showkey(h, key) + "')") }
+    return jp_get(h, w, p, key, this)
+}
+fn jr_setsuper(h: [i64], w: World, f: i64, k: i64, this: i64, v: i64, strict: bool) {
+    let home = h[(f >> 3) + FX_HOME]
+    let key = jr_key(h, w, k)
+    let p = if j_isobj(home) { jp_proto(h, w, home >> 3) } else { NULL }
+    if not j_isobj(p) { jr_type(h, "Cannot set properties of null (setting '" + jr_showkey(h, key) + "')") }
+    if not jp_set(h, w, p, key, v, this) and strict { jr_noset(h, w, this, key) }
+}
+// Text of a template literal in front of a function: made once.
+fn jr_tplobj(h: [i64], place: i64) -> i64 {
+    if h[place] != 0 { return h[place] }
+    let n = j_toint(h[place + 1])
+    let a = ja_new(h, n)
+    let b = ja_new(h, n)
+    let mut i = 0
+    while i < n { ja_push(h, a, h[place + 2 + i * 2])  ja_push(h, b, h[place + 3 + i * 2])  i = i + 1 }
+    h[place] = a * 8 + 1
+    jo_add(h, a, h[K_raw], b * 8 + 1, 0)
+    ja_freeze(h, b)
+    ja_freeze(h, a)
+    return a * 8 + 1
+}
+fn ja_freeze(h: [i64], o: i64) {
+    je_sparse(h, o)
+    let s = sh_own(h, o)
+    let n = h[s + S_COUNT] >> 3
+    let p = h[(h[s + S_DESC] >> 3) + D_PAIRS] >> 3
+    let mut i = 0
+    while i < n { h[p + 2 + i * 2] = h[p + 2 + i * 2] & ~40  i = i + 1 }
+    jo_setflag(h, o, F_FIXED | F_LENFIXED)
+}
+// Direct eval: x is the text, info the names seen from there.
+fn jr_eval(h: [i64], w: World, x: i64, base: i64, info: i64) -> i64 {
+    if not j_isstr(x) { return x }
+    let f = h[base - 6] >> 3
+    let t = h[f + FX_TPL] >> 3
+    let fl = h[t + TP_FLAGS] >> 3
+    let goal = h[(h[t + TP_SCRIPT] >> 3) + SC_GOAL] >> 3
+    let keep = fl & (FN_SUPERP | FN_SUPERC | FN_NEWT | FN_NOARGS)
+    let e = jr_prepare(h, w, x, 2, (fl & 1) != 0, keep, true, info, h[(h[t + TP_SCRIPT] >> 3) + SC_URL])
+    return jr_runtop(h, w, e, h[base - 4], h[base - 5], h[f + FX_HOME])
+}
+// Runs a script or eval.
+fn jr_runtop(h: [i64], w: World, t: i64, env: i64, this: i64, home: i64) -> i64 {
+    let f = jr_func(h, t, env, this)
+    h[f + FX_HOME] = home
+    let at = jc_area(h, f * 8 + 1, this, 0)
+    let b = jr_enter(h, w, at, 0, FK_ENTRY, 0, h[H_PC], h[H_FP])
+    // strict or not: this is what it is
+    h[b - 5] = this
+    let fp = h[H_FP]
+    let pc = h[H_PC]
+    h[H_FP] = b
+    h[H_PC] = (h[t + TP_CODE] >> 3) + 1
+    let r = jr_loop(h, w)
+    h[H_FP] = fp
+    h[H_PC] = pc
+    h[H_SP] = at - 8
+    return r
+}
+// A whole script; the value of its last statement.
+fn jr_script(h: [i64], w: World, src: i64, url: i64) -> i64 {
+    let t = jr_prepare(h, w, src, 0, false, 0, false, 0, url)
+    return jr_runtop(h, w, t, 0, h[H_GLOBAL], UNDEF)
+}
+
+// --- the loop ----------------------------------------------------------------
+
+// Keeps the running frame of a generator or async function at g.
+fn jr_park(h: [i64], g: i64, base: i64, pc: i64) {
+    let t = h[(h[base - 6] >> 3) + FX_TPL] >> 3
+    let n = (h[t + TP_REGS] >> 3) + 8
+    let mut b = h[g + GX_FRAME] >> 3
+    if b == 0 { b = j_alloc(h, n + 1, T_VALS)  h[g + GX_FRAME] = j_ref(b) }
+    let from = base - 9
+    let mut i = 1
+    while i <= n { h[b + i] = h[from + i]  i = i + 1 }
+    h[b + 1] = pc * 8
+}
+// Takes it up again: mode 0 value, 1 error, 2 return. Gives what the body yields or returns.
+// h[H_DONE]: 0 yielded, 16 yielded a whole answer, 8 finished.
+fn jr_unpark(h: [i64], w: World, g: i64, mode: i64, v: i64) -> i64 {
+    let b = h[g + GX_FRAME] >> 3
+    let n = (h[b] >> 8) - 1
+    let sp = h[H_SP]
+    let fp = h[H_FP]
+    let pc = h[H_PC]
+    if sp + n + 80 >= h[H_STACKEND] { throw "stack" }
+    let mut i = 0
+    while i < n { h[sp + i] = h[b + 1 + i]  i = i + 1 }
+    let base = sp + 8
+    let at = h[sp] >> 3
+    h[base - 8] = pc * 8
+    h[base - 7] = fp * 8
+    let kind = h[g + GX_KIND] >> 3
+    h[base - 1] = ((FK_ENTRY | (if kind == 1 or kind == 3 { FK_ASYNC } else { FK_GEN })) << 20) * 8
+    h[H_SP] = sp + n
+    h[g + GX_STATE] = 16
+    // the instruction it stopped at tells where the value goes
+    let op = h[at - 1]
+    let r = base + ((op >> 8) & 65535)
+    h[H_RAISE] = 0
+    if (op & 255) == OP_YIELD { h[r] = v  h[r + 1] = j_int(mode)  if mode == 1 and ((op >> 24) & 1) == 0 { h[H_EXC] = v  h[H_RAISE] = 8 } } elif (op & 255) == OP_AWAIT { h[r] = v  if mode == 1 { h[H_EXC] = v  h[H_RAISE] = 8 } }
+    h[H_FP] = base
+    h[H_PC] = at
+    h[H_DONE] = 8
+    let out = jr_loop(h, w)
+    h[H_SP] = sp
+    h[H_FP] = fp
+    h[H_PC] = pc
+    return out
+}
+
+// A stop from outside, too much work, or time to clean.
+fn jr_pause(h: [i64], w: World) {
+    if h[H_USED] > h[H_LIMIT] and h[H_NOGC] == 0 { jr_clean(h, w) }
+    if h[H_TICKS] <= 0 { h[H_TICKS] = 100000  if jh_tick(h, w) { h[H_STOPPED] = 8  throw "stop" } }
+}
+
+// Runs from h[H_FP], h[H_PC] until the frame marked as entry is left.
+fn jr_loop(h: [i64], w: World) -> i64 {
+    let mut base = h[H_FP]
+    let mut pc = h[H_PC]
+    let depth = h[H_DEPTH] + 1
+    if depth > 2500 { throw "stack" }
+    h[H_DEPTH] = depth
+    let mut ic = (h[(h[(h[base - 6] >> 3) + 6] >> 3) + 3] >> 3) + 1
+    while true {
+        try {
+            if h[H_RAISE] != 0 { h[H_RAISE] = 0  throw "js" }
+            while true {
+                let i = h[pc]
+                pc = pc + 1
+                let a = base + ((i >> 8) & 65535)
+                match i & 255 {
+                    1 => { h[a] = h[base + ((i >> 24) & 65535)] }
+                    2 => { h[a] = h[pc]  pc = pc + 1 }
+                    3 => { h[a] = -562949953421312 | ((i >> 24) & 4294967295) }
+                    4 => { let n = (i >> 24) & 65535  let mut k = 0  while k < n { h[a + k] = 8  k = k + 1 } }
+                    5 => { h[a] = 0 }
+                    6 => { if h[a] == 0 { jr_early(h, h[pc]) }  pc = pc + 1 }
+                    7 => { jr_err(h, 1, "Assignment to constant variable.") }
+                    8 => {
+                        let mut e = h[base - 4] >> 3
+                        let mut n = (i >> 24) & 65535
+                        while n > 0 { e = h[e + 1] >> 3  n = n - 1 }
+                        let v = h[e + 3 + (i >> 40)]
+                        if v == 0 { jr_early(h, h[pc]) }
+                        h[a] = v
+                        pc = pc + 1
+                    }
+                    9 => {
+                        let mut e = h[base - 4] >> 3
+                        let mut n = (i >> 24) & 65535
+                        while n > 0 { e = h[e + 1] >> 3  n = n - 1 }
+                        if h[e + 3 + (i >> 40)] == 0 { jr_early(h, h[pc]) }
+                        h[e + 3 + (i >> 40)] = h[a]
+                        pc = pc + 1
+                    }
+                    10 => {
+                        let mut e = h[base - 4] >> 3
+                        let mut n = (i >> 24) & 65535
+                        while n > 0 { e = h[e + 1] >> 3  n = n - 1 }
+                        h[e + 3 + (i >> 40)] = h[a]
+                        pc = pc + 1
+                    }
+                    11 => {
+                        let n = a - base
+                        let e = j_alloc(h, n + 3, 2)
+                        h[e + 1] = h[base - 4]
+                        h[e + 2] = jr_konst(h, base, i >> 40)
+                        let mut k = (i >> 24) & 65535
+                        while k > 0 { h[e + 2 + k] = 8  k = k - 1 }
+                        h[base - 4] = e * 8 + 5
+                    }
+                    12 => { let mut n = a - base  while n > 0 { h[base - 4] = h[(h[base - 4] >> 3) + 1]  n = n - 1 } }
+                    13 => {
+                        let e = h[base - 4] >> 3
+                        let n = h[e] >> 8
+                        let c = j_alloc(h, n, 2)
+                        let mut k = 1
+                        while k < n { h[c + k] = h[e + k]  k = k + 1 }
+                        h[base - 4] = c * 8 + 5
+                    }
+                    14 => { h[a] = h[base - 4] }
+                    15 => { h[base - 4] = h[a] }
+                    16 => {
+                        let q = ic + ((i >> 24) & 65535) * 4
+                        let g = h[H_GLOBALGEN]
+                        if h[q] == g * 16 and h[q + 1] != 0 { h[a] = h[(h[(h[H_GLOBAL] >> 3) + 3] >> 3) + 1 + (h[q + 1] >> 3)] } elif h[q] == g * 16 + 8 { h[a] = h[(h[H_GLEXV] >> 3) + 2 + (h[q + 1] >> 3)] } else { h[a] = jr_global(h, w, h[pc], (i >> 40) == 1, q) }
+                        pc = pc + 1
+                    }
+                    17 => {
+                        let q = ic + ((i >> 24) & 65535) * 4
+                        let g = h[H_GLOBALGEN] * 16
+                        if h[q] == g and h[q + 1] != 0 { h[(h[(h[H_GLOBAL] >> 3) + 3] >> 3) + 1 + (h[q + 1] >> 3)] = h[a] } elif h[q] == g + 8 { h[(h[H_GLEXV] >> 3) + 2 + (h[q + 1] >> 3)] = h[a] } else { jr_setglobal(h, w, h[pc], h[a], jr_strict(h, base), q) }
+                        pc = pc + 1
+                    }
+                    18 => { jr_globals(h, w, jr_konst(h, base, i >> 40) >> 3) }
+                    19 => {
+                        let q = sh_find(h, h[H_GLEX] >> 3, h[pc])
+                        h[(h[H_GLEXV] >> 3) + 2 + (q >> 4)] = h[a]
+                        pc = pc + 1
+                    }
+                    20 => {
+                        let v = jr_getname(h, w, h[base - 4], h[pc], i >> 40)
+                        h[a] = v
+                        if (i >> 40) == 2 { h[a + 1] = h[H_DS] }
+                        pc = pc + 1
+                    }
+                    21 => { jr_setname(h, w, h[base - 4], h[pc], h[a], jr_strict(h, base))  pc = pc + 1 }
+                    22 => { h[a] = jr_delname(h, w, h[base - 4], h[pc])  pc = pc + 1 }
+                    23 => {
+                        let v = h[base + ((i >> 24) & 65535)]
+                        let q = ic + (i >> 40) * 4
+                        let key = h[pc]
+                        pc = pc + 1
+                        if (v & -562949953421305) == 1 {
+                            let o = v >> 3
+                            if h[o + 2] == h[q] {
+                                let mut x = 0
+                                if h[q + 2] == 0 { x = h[(h[o + 3] >> 3) + 1 + (h[q + 1] >> 3)] } elif h[q + 3] == h[14] * 8 { x = h[(h[(h[q + 2] >> 3) + 3] >> 3) + 1 + (h[q + 1] >> 3)] }
+                                if x != 0 {
+                                    if (x & -562949953421305) != 5 { h[a] = x } else { h[H_FP] = base  h[H_PC] = pc  h[a] = jr_getter(h, w, x, v) }
+                                    continue
+                                }
+                            } elif (h[o + 1] & 2040) == 16 {
+                                if key == h[K_length] { h[a] = j_numi(h[o + 5] >> 3)  continue }
+                            }
+                        }
+                        h[H_FP] = base
+                        h[H_PC] = pc
+                        h[a] = jr_getmiss(h, w, v, key, q)
+                    }
+                    24 => {
+                        let v = h[a]
+                        let x = h[base + ((i >> 24) & 65535)]
+                        let q = ic + (i >> 40) * 4
+                        let key = h[pc]
+                        pc = pc + 1
+                        if (v & -562949953421305) == 1 {
+                            let o = v >> 3
+                            if h[o + 2] == h[q] {
+                                if h[q + 2] == 0 { h[(h[o + 3] >> 3) + 1 + (h[q + 1] >> 3)] = x  continue }
+                                if h[q + 3] == h[14] * 8 {
+                                    // a new property: the form after it is known
+                                    let s = h[o + 3]
+                                    let from = s >> 3
+                                    let n = h[q + 1] >> 3
+                                    let room = if (s & 7) == 5 { (h[from] >> 8) - 1 } else { o + (h[o] >> 8) - from - 1 }
+                                    if n < room and (h[o + 1] & 34816) == 0 { h[from + 1 + n] = x  h[o + 2] = h[q + 2]  continue }
+                                }
+                            }
+                        }
+                        h[H_FP] = base
+                        h[H_PC] = pc
+                        jr_setmiss(h, w, v, key, x, q, base)
+                    }
+                    25 => {
+                        let v = h[base + ((i >> 24) & 65535)]
+                        let k = h[base + (i >> 40)]
+                        if (v & -562949953421305) == 1 and (k >> 49) == -1 {
+                            let o = v >> 3
+                            if (h[o + 1] & 16384) == 0 {
+                                let e = h[o + 4] >> 3
+                                let n = (k << 32) >> 32
+                                if e != 0 and n >= 0 and n + 1 < (h[e] >> 8) {
+                                    let x = h[e + 1 + n]
+                                    if x != 0 { h[a] = x  continue }
+                                }
+                            }
+                        }
+                        h[H_FP] = base
+                        h[H_PC] = pc
+                        h[a] = jr_getelem(h, w, v, k)
+                    }
+                    26 => {
+                        let v = h[a]
+                        let k = h[base + ((i >> 24) & 65535)]
+                        let x = h[base + (i >> 40)]
+                        if (v & -562949953421305) == 1 and (k >> 49) == -1 {
+                            let o = v >> 3
+                            if (h[o + 1] & 16384) == 0 {
+                                let e = h[o + 4] >> 3
+                                let n = (k << 32) >> 32
+                                if e != 0 and n >= 0 and n + 1 < (h[e] >> 8) { if h[e + 1 + n] != 0 { h[e + 1 + n] = x  continue } }
+                            }
+                        }
+                        h[H_FP] = base
+                        h[H_PC] = pc
+                        jr_setelem(h, w, v, k, x, base)
+                    }
+                    27 => {
+                        h[H_FP] = base
+                        h[H_PC] = pc
+                        h[a] = jr_getsuper(h, w, h[base + ((i >> 24) & 65535)], h[base + (i >> 40)], h[base + h[pc]])
+                        pc = pc + 1
+                    }
+                    28 => {
+                        h[H_FP] = base
+                        h[H_PC] = pc
+                        jr_setsuper(h, w, h[base + ((i >> 24) & 65535)], h[base + (i >> 40)], h[base + h[pc]], h[a], jr_strict(h, base))
+                        pc = pc + 1
+                    }
+                    29 => {
+                        h[H_FP] = base
+                        h[H_PC] = pc
+                        h[a] = jr_delprop(h, w, h[base + ((i >> 24) & 65535)], h[base + (i >> 40)], jr_strict(h, base))
+                    }
+                    30 => { h[H_FP] = base  h[H_PC] = pc  h[a] = jr_getprivate(h, w, h[base + ((i >> 24) & 65535)], h[base + (i >> 40)]) }
+                    31 => { h[H_FP] = base  h[H_PC] = pc  jr_setprivate(h, w, h[a], h[base + ((i >> 24) & 65535)], h[base + (i >> 40)]) }
+                    32 => {
+                        let v = h[base + (i >> 40)]
+                        if not j_isobj(v) { jr_type(h, "Cannot use 'in' operator to search for a private field in " + jr_show(h, v)) }
+                        h[a] = j_bool(sh_find(h, h[(v >> 3) + 2] >> 3, h[base + ((i >> 24) & 65535)]) >= 0)
+                    }
+                    33 => {
+                        let o = h[a] >> 3
+                        let x = h[base + ((i >> 24) & 65535)]
+                        let q = ic + (i >> 40) * 4
+                        let key = h[pc]
+                        pc = pc + 1
+                        if h[o + 2] == h[q] and (h[o + 3] & 7) == 0 and h[q + 2] != 0 {
+                            let from = h[o + 3] >> 3
+                            let n = h[q + 1] >> 3
+                            if n < o + (h[o] >> 8) - from - 1 { h[from + 1 + n] = x  h[o + 2] = h[q + 2]  continue }
+                        }
+                        let form = h[o + 2]
+                        if (key >> 49) == 0 and sh_find(h, form >> 3, key) < 0 {
+                            jo_add(h, o, key, x, 7)
+                            let now = h[o + 2] >> 3
+                            if (h[(form >> 3) + 6] & 8) == 0 and (h[now + 6] & 8) == 0 { h[q] = form  h[q + 1] = h[now + 2] - 8  h[q + 2] = now * 8 + 5 }
+                        } elif not jp_define(h, w, o, key, 23, x, 0, 7) { jr_noset(h, w, h[a], key) }
+                    }
+                    34 => {
+                        h[H_FP] = base
+                        h[H_PC] = pc
+                        jr_defelem(h, w, h[a], h[base + ((i >> 24) & 65535)], h[base + (i >> 40)], h[pc])
+                        pc = pc + 1
+                    }
+                    35 => { let v = h[base + ((i >> 24) & 65535)]  if j_isobj(v) or v == 16 { jp_setproto(h, w, h[a] >> 3, v) } }
+                    36 => { h[a] = jo_make(h, 1, h[47] >> 3, 0, (i >> 24) & 65535) * 8 + 1 }
+                    37 => { h[a] = ja_new(h, (i >> 24) & 65535) * 8 + 1 }
+                    38 => {
+                        let o = h[a] >> 3
+                        let e = h[o + 4] >> 3
+                        let n = h[o + 5] >> 3
+                        if e != 0 and n + 1 < (h[e] >> 8) { h[e + 1 + n] = h[base + ((i >> 24) & 65535)]  h[o + 5] = (n + 1) * 8 } else { ja_push(h, o, h[base + ((i >> 24) & 65535)]) }
+                    }
+                    39 => { ja_push(h, h[a] >> 3, 0) }
+                    40 => { h[H_FP] = base  h[H_PC] = pc  ji_spread(h, w, h[a] >> 3, h[base + ((i >> 24) & 65535)]) }
+                    41 => {
+                        h[H_FP] = base
+                        h[H_PC] = pc
+                        let sp = h[8]
+                        jr_copyprops(h, w, h[a], h[base + ((i >> 24) & 65535)], base + (i >> 40), h[pc])
+                        h[8] = sp
+                        pc = pc + 1
+                    }
+                    42 => { h[a] = jr_func(h, jr_konst(h, base, i >> 40) >> 3, h[base - 4], h[base - 5]) * 8 + 1 }
+                    43 => {
+                        let p = (i >> 24) & 65535
+                        h[H_FP] = base
+                        h[H_PC] = pc
+                        jr_class(h, w, a, if p == 65535 { 0 } else { h[base + p] }, jr_konst(h, base, i >> 40) >> 3, h[base - 4])
+                    }
+                    44 => { let v = h[a]  if j_isobj(v) { if (h[(v >> 3) + 1] & 2040) == 24 { h[(v >> 3) + 8] = h[base + ((i >> 24) & 65535)] } } }
+                    45 => { jr_fnname(h, h[a], h[base + ((i >> 24) & 65535)], i >> 40) }
+                    46 => {
+                        let at = a + 8
+                        let n = (i >> 24) & 65535
+                        let f = h[a + 2]
+                        if (f & -562949953421305) == 1 {
+                            let fo = f >> 3
+                            let class = h[fo + 1] & 2040
+                            if class == 24 {
+                                let t = h[fo + 6] >> 3
+                                let kind = h[t + 19]
+                                let top = at + (h[t + 4] >> 3)
+                                if kind > 0 and kind < 32 and top + 80 < h[7] and h[4] <= h[5] {
+                                    let np = h[t + 5] >> 3
+                                    let mut k = n
+                                    while k < np { h[at + k] = 8  k = k + 1 }
+                                    h[a] = pc * 8
+                                    h[a + 1] = base * 8
+                                    h[a + 4] = h[fo + 7]
+                                    h[a + 5] = n * 8
+                                    h[a + 6] = 8
+                                    h[a + 7] = (i >> 40) * 8
+                                    if kind == 24 { h[a + 3] = h[fo + 9] } elif kind == 16 { if (h[a + 3] & -562949953421305) != 1 { h[a + 3] = jr_sloppythis(h, h[a + 3]) } }
+                                    base = at
+                                    h[8] = top
+                                    pc = (h[t + 1] >> 3) + 1
+                                    ic = (h[t + 3] >> 3) + 1
+                                    continue
+                                }
+                                if h[4] > h[5] { jr_pause(h, w) }
+                                if (h[t + 6] & 256) != 0 { jr_type(h, "Class constructor " + js_str(h, h[t + 7]) + " cannot be invoked without 'new'") }
+                                h[H_FP] = base
+                                h[H_PC] = pc
+                                h[a + 6] = 8
+                                base = jr_enter(h, w, at, n, 0, i >> 40, pc, base)
+                                pc = (h[t + 1] >> 3) + 1
+                                ic = (h[t + 3] >> 3) + 1
+                                continue
+                            }
+                            h[H_FP] = base
+                            h[H_PC] = pc
+                            if class == 32 {
+                                let mut k = n
+                                while k < 6 { h[at + k] = 8  k = k + 1 }
+                                h[a + 6] = 8
+                                let sp = h[8]
+                                let r = jt_call(h, w, h[fo + 6] >> 3, at, n)
+                                h[8] = sp
+                                h[base + (i >> 40)] = r
+                                continue
+                            }
+                        }
+                        h[H_FP] = base
+                        h[H_PC] = pc
+                        h[base + (i >> 40)] = jr_invoke(h, w, at, n, 8)
+                    }
+                    47 => {
+                        h[H_FP] = base
+                        h[H_PC] = pc
+                        let l = h[base + ((i >> 24) & 65535)] >> 3
+                        h[base + (i >> 40)] = jc_apply(h, w, h[a + 2], h[a + 3], (h[l + 4] >> 3) + 1, h[l + 5] >> 3, 8)
+                    }
+                    48 => {
+                        h[H_FP] = base
+                        h[H_PC] = pc
+                        if h[4] > h[5] { jr_pause(h, w) }
+                        let f = h[a + 2]
+                        if not jr_isctor(h, f) { jr_type(h, jr_show(h, f) + " is not a constructor") }
+                        let t = h[(f >> 3) + 6] >> 3
+                        if (h[(f >> 3) + 1] & 2040) == 24 {
+                            h[a + 6] = f
+                            h[a + 3] = 0
+                            if (h[t + 6] & 512) == 0 { h[a + 3] = jr_newthis(h, w, f, t) }
+                            base = jr_enter(h, w, a + 8, (i >> 24) & 65535, 1, i >> 40, pc, base)
+                            pc = (h[t + 1] >> 3) + 1
+                            ic = (h[t + 3] >> 3) + 1
+                            continue
+                        }
+                        h[base + (i >> 40)] = jr_invoke(h, w, a + 8, (i >> 24) & 65535, f)
+                    }
+                    49 => {
+                        h[H_FP] = base
+                        h[H_PC] = pc
+                        let f = h[a + 2]
+                        if not jr_isctor(h, f) { jr_type(h, jr_show(h, f) + " is not a constructor") }
+                        let l = h[base + ((i >> 24) & 65535)] >> 3
+                        h[base + (i >> 40)] = jc_apply(h, w, f, 8, (h[l + 4] >> 3) + 1, h[l + 5] >> 3, f)
+                    }
+                    50 => {
+                        h[H_FP] = base
+                        h[H_PC] = pc
+                        let f = h[a + 2]
+                        if not jr_isctor(h, f) { jr_type(h, "Super constructor " + jr_show(h, f) + " of anonymous class is not a constructor") }
+                        h[base + (i >> 40)] = jr_invoke(h, w, a + 8, (i >> 24) & 65535, h[a + 6])
+                    }
+                    51 => {
+                        h[H_FP] = base
+                        h[H_PC] = pc
+                        let f = h[a + 2]
+                        if not jr_isctor(h, f) { jr_type(h, "Super constructor " + jr_show(h, f) + " of anonymous class is not a constructor") }
+                        let l = h[base + ((i >> 24) & 65535)] >> 3
+                        h[base + (i >> 40)] = jc_apply(h, w, f, 8, (h[l + 4] >> 3) + 1, h[l + 5] >> 3, h[a + 6])
+                    }
+                    52 => {
+                        h[H_FP] = base
+                        h[H_PC] = pc
+                        let n = (i >> 24) & 65535
+                        if h[a + 2] == h[P_eval] { h[base + (i >> 40)] = if n == 0 { 8 } else { jr_eval(h, w, h[a + 8], base, jr_konst(h, base, h[pc])) } } else { h[base + (i >> 40)] = jr_invoke(h, w, a + 8, n, 8) }
+                        pc = pc + 1
+                    }
+                    53 | 54 => {
+                        let mut v = if (i & 255) == 54 { 8 } else { h[a] }
+                        let d = h[base - 1] >> 3
+                        if d > 1048575 {
+                            h[H_FP] = base
+                            h[H_PC] = pc
+                            v = jr_leave(h, w, base, v, d >> 20)
+                            if ((d >> 20) & 2) != 0 { h[H_DEPTH] = depth - 1  return v }
+                        }
+                        pc = h[base - 8] >> 3
+                        base = h[base - 7] >> 3
+                        let t = h[(h[base - 6] >> 3) + 6] >> 3
+                        h[8] = base + (h[t + 4] >> 3)
+                        ic = (h[t + 3] >> 3) + 1
+                        h[base + (d & 1048575)] = v
+                    }
+                    55 => { h[H_EXC] = h[a]  h[H_FP] = base  h[H_PC] = pc  throw "js" }
+                    56 => { pc = pc + (i >> 8) }
+                    57 => { let v = h[a]  if v == 24 or (v != 32 and jr_bool(h, v)) { pc = pc + (i >> 24) } }
+                    58 => { let v = h[a]  if v == 32 or (v != 24 and not jr_bool(h, v)) { pc = pc + (i >> 24) } }
+                    59 => { let v = h[a]  if v == 8 or v == 16 { pc = pc + (i >> 24) } }
+                    60 => { let v = h[a]  if v != 8 and v != 16 { pc = pc + (i >> 24) } }
+                    61 => { if h[a] == 8 { pc = pc + (i >> 24) } }
+                    62 => { if h[a] != 8 { pc = pc + (i >> 24) } }
+                    63 => {
+                        pc = pc + (i >> 8)
+                        h[19] = h[19] - 1
+                        if h[4] > h[5] or h[19] <= 0 { h[H_FP] = base  h[H_PC] = pc  jr_pause(h, w) }
+                    }
+                    64 => { if h[a] == (-562949953421312 | ((i >> 24) & 65535)) { pc = pc + (i >> 40) } }
+                    70 => {
+                        let x = h[base + ((i >> 24) & 65535)]
+                        let y = h[base + (i >> 40)]
+                        if (x >> 49) == -1 and (y >> 49) == -1 { h[a] = j_numi(((x << 32) >> 32) + ((y << 32) >> 32)) } elif (x >> 49) != 0 and (y >> 49) != 0 { h[a] = j_num(j_f64(x) + j_f64(y)) } else { h[H_FP] = base  h[H_PC] = pc  h[a] = jr_add(h, w, x, y) }
+                    }
+                    71 => {
+                        let x = h[base + ((i >> 24) & 65535)]
+                        let y = h[base + (i >> 40)]
+                        if (x >> 49) == -1 and (y >> 49) == -1 { h[a] = j_numi(((x << 32) >> 32) - ((y << 32) >> 32)) } elif (x >> 49) != 0 and (y >> 49) != 0 { h[a] = j_num(j_f64(x) - j_f64(y)) } else { h[H_FP] = base  h[H_PC] = pc  h[a] = jr_arith(h, w, 1, x, y) }
+                    }
+                    72 => {
+                        let x = h[base + ((i >> 24) & 65535)]
+                        let y = h[base + (i >> 40)]
+                        if (x >> 49) != 0 and (y >> 49) != 0 { h[a] = j_num(j_f64(x) * j_f64(y)) } else { h[H_FP] = base  h[H_PC] = pc  h[a] = jr_arith(h, w, 2, x, y) }
+                    }
+                    73 => {
+                        let x = h[base + ((i >> 24) & 65535)]
+                        let y = h[base + (i >> 40)]
+                        if (x >> 49) != 0 and (y >> 49) != 0 { h[a] = j_num(j_f64(x) / j_f64(y)) } else { h[H_FP] = base  h[H_PC] = pc  h[a] = jr_arith(h, w, 3, x, y) }
+                    }
+                    74 => {
+                        let x = h[base + ((i >> 24) & 65535)]
+                        let y = h[base + (i >> 40)]
+                        if (x >> 49) == -1 and (y >> 49) == -1 and (x & 2147483648) == 0 and (y & 2147483648) == 0 and (y & 4294967295) != 0 { h[a] = -562949953421312 | ((x & 4294967295) % (y & 4294967295)) } else { h[H_FP] = base  h[H_PC] = pc  h[a] = jr_arith(h, w, 4, x, y) }
+                    }
+                    75 => { h[H_FP] = base  h[H_PC] = pc  h[a] = jr_arith(h, w, 5, h[base + ((i >> 24) & 65535)], h[base + (i >> 40)]) }
+                    76 => {
+                        let x = h[base + ((i >> 24) & 65535)]
+                        let y = h[base + (i >> 40)]
+                        if (x >> 49) == -1 and (y >> 49) == -1 { h[a] = x & y } else { h[H_FP] = base  h[H_PC] = pc  h[a] = jr_arith(h, w, 6, x, y) }
+                    }
+                    77 => {
+                        let x = h[base + ((i >> 24) & 65535)]
+                        let y = h[base + (i >> 40)]
+                        if (x >> 49) == -1 and (y >> 49) == -1 { h[a] = x | y } else { h[H_FP] = base  h[H_PC] = pc  h[a] = jr_arith(h, w, 7, x, y) }
+                    }
+                    78 => {
+                        let x = h[base + ((i >> 24) & 65535)]
+                        let y = h[base + (i >> 40)]
+                        if (x >> 49) == -1 and (y >> 49) == -1 { h[a] = -562949953421312 | ((x ^ y) & 4294967295) } else { h[H_FP] = base  h[H_PC] = pc  h[a] = jr_arith(h, w, 8, x, y) }
+                    }
+                    79 => {
+                        let x = h[base + ((i >> 24) & 65535)]
+                        let y = h[base + (i >> 40)]
+                        if (x >> 49) == -1 and (y >> 49) == -1 { h[a] = -562949953421312 | (((x & 4294967295) << (y & 31)) & 4294967295) } else { h[H_FP] = base  h[H_PC] = pc  h[a] = jr_arith(h, w, 9, x, y) }
+                    }
+                    80 => {
+                        let x = h[base + ((i >> 24) & 65535)]
+                        let y = h[base + (i >> 40)]
+                        if (x >> 49) == -1 and (y >> 49) == -1 { h[a] = -562949953421312 | ((((x << 32) >> 32) >> (y & 31)) & 4294967295) } else { h[H_FP] = base  h[H_PC] = pc  h[a] = jr_arith(h, w, 10, x, y) }
+                    }
+                    81 => {
+                        let x = h[base + ((i >> 24) & 65535)]
+                        let y = h[base + (i >> 40)]
+                        if (x >> 49) == -1 and (y >> 49) == -1 { h[a] = j_numi((x & 4294967295) >> (y & 31)) } else { h[H_FP] = base  h[H_PC] = pc  h[a] = jr_arith(h, w, 11, x, y) }
+                    }
+                    82 => { h[H_FP] = base  h[H_PC] = pc  h[a] = j_bool(jr_eq(h, w, h[base + ((i >> 24) & 65535)], h[base + (i >> 40)])) }
+                    83 => { h[H_FP] = base  h[H_PC] = pc  h[a] = j_bool(not jr_eq(h, w, h[base + ((i >> 24) & 65535)], h[base + (i >> 40)])) }
+                    84 => { h[a] = j_bool(jr_seq(h, h[base + ((i >> 24) & 65535)], h[base + (i >> 40)])) }
+                    85 => { h[a] = j_bool(not jr_seq(h, h[base + ((i >> 24) & 65535)], h[base + (i >> 40)])) }
+                    86 | 87 | 88 | 89 => { h[H_FP] = base  h[H_PC] = pc  h[a] = j_bool(jr_cmp(h, w, h[base + ((i >> 24) & 65535)], h[base + (i >> 40)], (i & 255) - 86)) }
+                    90 => { h[H_FP] = base  h[H_PC] = pc  h[a] = j_bool(jr_instance(h, w, h[base + ((i >> 24) & 65535)], h[base + (i >> 40)])) }
+                    91 => {
+                        let o = h[base + (i >> 40)]
+                        let k = h[base + ((i >> 24) & 65535)]
+                        h[H_FP] = base
+                        h[H_PC] = pc
+                        if not j_isobj(o) { jr_type(h, "Cannot use 'in' operator to search for a key in " + jr_show(h, o)) }
+                        h[a] = j_bool(jp_has(h, w, o, jr_key(h, w, k)))
+                    }
+                    92 => {
+                        let x = h[base + ((i >> 24) & 65535)]
+                        if (x >> 49) == -1 { h[a] = j_numi(((x << 32) >> 32) + (i >> 40)) } elif (x >> 49) != 0 { h[a] = j_num(j_f64(x) + ((i >> 40) as f64)) } else { h[H_FP] = base  h[H_PC] = pc  h[a] = jr_add(h, w, x, j_int(i >> 40)) }
+                    }
+                    93 => {
+                        let x = h[base + ((i >> 24) & 65535)]
+                        if (x >> 49) == -1 { h[a] = -562949953421312 | (x & (i >> 40) & 4294967295) } else { h[H_FP] = base  h[H_PC] = pc  h[a] = jr_arith(h, w, 6, x, j_int(i >> 40)) }
+                    }
+                    94 => {
+                        let x = h[base + ((i >> 24) & 65535)]
+                        if (x >> 49) == -1 { h[a] = j_numi(((x << 32) >> 32) - (i >> 40)) } elif (x >> 49) != 0 { h[a] = j_num(j_f64(x) - ((i >> 40) as f64)) } else { h[H_FP] = base  h[H_PC] = pc  h[a] = jr_arith(h, w, 1, x, j_int(i >> 40)) }
+                    }
+                    96 => {
+                        let x = h[a]
+                        let y = h[base + ((i >> 24) & 65535)]
+                        if (x >> 49) == -1 and (y >> 49) == -1 { if ((x << 32) >> 32) < ((y << 32) >> 32) { pc = pc + (i >> 40) } } elif (x >> 49) != 0 and (y >> 49) != 0 { if j_f64(x) < j_f64(y) { pc = pc + (i >> 40) } } else { h[H_FP] = base  h[H_PC] = pc  if jr_cmp(h, w, x, y, 0) { pc = pc + (i >> 40) } }
+                    }
+                    97 => {
+                        let x = h[a]
+                        let y = h[base + ((i >> 24) & 65535)]
+                        if (x >> 49) == -1 and (y >> 49) == -1 { if ((x << 32) >> 32) >= ((y << 32) >> 32) { pc = pc + (i >> 40) } } elif (x >> 49) != 0 and (y >> 49) != 0 { if not (j_f64(x) < j_f64(y)) { pc = pc + (i >> 40) } } else { h[H_FP] = base  h[H_PC] = pc  if not jr_cmp(h, w, x, y, 0) { pc = pc + (i >> 40) } }
+                    }
+                    98 => {
+                        let x = h[a]
+                        let y = h[base + ((i >> 24) & 65535)]
+                        if (x >> 49) != 0 and (y >> 49) != 0 { if j_f64(x) <= j_f64(y) { pc = pc + (i >> 40) } } else { h[H_FP] = base  h[H_PC] = pc  if jr_cmp(h, w, x, y, 1) { pc = pc + (i >> 40) } }
+                    }
+                    99 => {
+                        let x = h[a]
+                        let y = h[base + ((i >> 24) & 65535)]
+                        if (x >> 49) != 0 and (y >> 49) != 0 { if not (j_f64(x) <= j_f64(y)) { pc = pc + (i >> 40) } } else { h[H_FP] = base  h[H_PC] = pc  if not jr_cmp(h, w, x, y, 1) { pc = pc + (i >> 40) } }
+                    }
+                    100 => {
+                        let x = h[a]
+                        let y = h[base + ((i >> 24) & 65535)]
+                        if (x >> 49) != 0 and (y >> 49) != 0 { if j_f64(x) > j_f64(y) { pc = pc + (i >> 40) } } else { h[H_FP] = base  h[H_PC] = pc  if jr_cmp(h, w, x, y, 2) { pc = pc + (i >> 40) } }
+                    }
+                    101 => {
+                        let x = h[a]
+                        let y = h[base + ((i >> 24) & 65535)]
+                        if (x >> 49) != 0 and (y >> 49) != 0 { if not (j_f64(x) > j_f64(y)) { pc = pc + (i >> 40) } } else { h[H_FP] = base  h[H_PC] = pc  if not jr_cmp(h, w, x, y, 2) { pc = pc + (i >> 40) } }
+                    }
+                    102 => {
+                        let x = h[a]
+                        let y = h[base + ((i >> 24) & 65535)]
+                        if (x >> 49) != 0 and (y >> 49) != 0 { if j_f64(x) >= j_f64(y) { pc = pc + (i >> 40) } } else { h[H_FP] = base  h[H_PC] = pc  if jr_cmp(h, w, x, y, 3) { pc = pc + (i >> 40) } }
+                    }
+                    103 => {
+                        let x = h[a]
+                        let y = h[base + ((i >> 24) & 65535)]
+                        if (x >> 49) != 0 and (y >> 49) != 0 { if not (j_f64(x) >= j_f64(y)) { pc = pc + (i >> 40) } } else { h[H_FP] = base  h[H_PC] = pc  if not jr_cmp(h, w, x, y, 3) { pc = pc + (i >> 40) } }
+                    }
+                    104 => { if jr_seq(h, h[a], h[base + ((i >> 24) & 65535)]) { pc = pc + (i >> 40) } }
+                    105 => { if not jr_seq(h, h[a], h[base + ((i >> 24) & 65535)]) { pc = pc + (i >> 40) } }
+                    106 => { h[H_FP] = base  h[H_PC] = pc  if jr_eq(h, w, h[a], h[base + ((i >> 24) & 65535)]) { pc = pc + (i >> 40) } }
+                    107 => { h[H_FP] = base  h[H_PC] = pc  if not jr_eq(h, w, h[a], h[base + ((i >> 24) & 65535)]) { pc = pc + (i >> 40) } }
+                    110 => {
+                        let x = h[base + ((i >> 24) & 65535)]
+                        if (x >> 49) == -1 and (x & 2147483647) != 0 { h[a] = j_numi(0 - ((x << 32) >> 32)) } else { h[H_FP] = base  h[H_PC] = pc  h[a] = jr_unary(h, w, 0, x) }
+                    }
+                    111 => { let x = h[base + ((i >> 24) & 65535)]  if (x >> 49) != 0 { h[a] = x } else { h[H_FP] = base  h[H_PC] = pc  h[a] = jr_num(h, w, x) } }
+                    112 => { h[a] = j_bool(not jr_bool(h, h[base + ((i >> 24) & 65535)])) }
+                    113 => { let x = h[base + ((i >> 24) & 65535)]  if (x >> 49) == -1 { h[a] = -562949953421312 | (~x & 4294967295) } else { h[H_FP] = base  h[H_PC] = pc  h[a] = jr_unary(h, w, 1, x) } }
+                    114 => { h[a] = jr_typeof(h, h[base + ((i >> 24) & 65535)]) }
+                    115 => { let x = h[base + ((i >> 24) & 65535)]  if (x >> 49) == -1 { h[a] = j_numi(((x << 32) >> 32) + 1) } else { h[H_FP] = base  h[H_PC] = pc  h[a] = jr_unary(h, w, 2, x) } }
+                    116 => { let x = h[base + ((i >> 24) & 65535)]  if (x >> 49) == -1 { h[a] = j_numi(((x << 32) >> 32) - 1) } else { h[H_FP] = base  h[H_PC] = pc  h[a] = jr_unary(h, w, 3, x) } }
+                    117 => { let x = h[base + ((i >> 24) & 65535)]  if (x >> 49) != 0 { h[a] = x } else { h[H_FP] = base  h[H_PC] = pc  h[a] = jr_numeric(h, w, x) } }
+                    118 => { h[H_FP] = base  h[H_PC] = pc  h[a] = jk_value(h, jr_key(h, w, h[base + ((i >> 24) & 65535)])) }
+                    119 => { h[H_FP] = base  h[H_PC] = pc  h[a] = jr_str(h, w, h[base + ((i >> 24) & 65535)]) }
+                    130 => { h[H_FP] = base  h[H_PC] = pc  ji_open(h, w, a, h[base + ((i >> 24) & 65535)], (i >> 40) == 1) }
+                    131 => {
+                        h[H_FP] = base
+                        h[H_PC] = pc
+                        let sp = h[8]
+                        let v = ji_next(h, w, a)
+                        h[8] = sp
+                        h[base + ((i >> 24) & 65535)] = v
+                        if h[H_DONE] == 8 { pc = pc + (i >> 40) }
+                    }
+                    132 => { h[H_FP] = base  h[H_PC] = pc  ji_close(h, w, a) }
+                    133 => { h[H_FP] = base  h[H_PC] = pc  ji_quiet(h, w, a) }
+                    134 => { h[H_FP] = base  h[H_PC] = pc  let sp = h[8]  h[a] = jr_forin(h, w, h[base + ((i >> 24) & 65535)])  h[8] = sp }
+                    135 => { h[H_FP] = base  h[H_PC] = pc  let v = jr_forinnext(h, w, h[a])  if v == 0 { pc = pc + (i >> 40) } else { h[base + ((i >> 24) & 65535)] = v } }
+                    136 => { h[H_FP] = base  h[H_PC] = pc  ja_asyncopen(h, w, a, h[base + ((i >> 24) & 65535)]) }
+                    137 => { h[H_FP] = base  h[H_PC] = pc  h[base + ((i >> 24) & 65535)] = jc_call0(h, w, h[a + 1], h[a]) }
+                    138 => {
+                        h[H_FP] = base
+                        h[H_PC] = pc
+                        let r = h[base + ((i >> 24) & 65535)]
+                        let how = i >> 40
+                        if not j_isobj(r) { jr_type(h, "Iterator result " + jr_show(h, r) + " is not an object") }
+                        if how == 1 and h[base + ((i >> 24) & 65535) + 1] == j_int(4) { jr_type(h, "The iterator does not provide a 'throw' method") }
+                        if jr_bool(h, jp_get(h, w, r, h[K_done], r)) { if how != 2 { h[a] = jp_get(h, w, r, h[K_value], r) } } else {
+                            if how != 0 { h[a] = jp_get(h, w, r, h[K_value], r) } else { h[a] = r }
+                            pc = pc + 1
+                        }
+                    }
+                    139 => { h[H_FP] = base  h[H_PC] = pc  h[base + ((i >> 24) & 65535)] = ja_asyncclose(h, w, a, (i >> 40) == 1) }
+                    140 => {
+                        let g = h[base + (h[(h[(h[base - 6] >> 3) + 6] >> 3) + 16] >> 3) - 1] >> 3
+                        let v = h[a]
+                        jr_park(h, g, base, pc)
+                        h[g + GX_STATE] = 8
+                        h[H_DONE] = if ((i >> 24) & 1) != 0 { 16 } else { 0 }
+                        h[H_DEPTH] = depth - 1
+                        return v
+                    }
+                    141 => {
+                        h[H_FP] = base
+                        h[H_PC] = pc
+                        let g = h[base + (h[(h[(h[base - 6] >> 3) + 6] >> 3) + 16] >> 3) - 1] >> 3
+                        jq_await(h, w, g, h[a])
+                        jr_park(h, g, base, pc)
+                        let d = h[base - 1] >> 3
+                        if h[g + GX_KIND] != 16 { h[g + GX_STATE] = 8 }
+                        // first stop of an async function: its caller gets the promise
+                        let v = h[g + GX_PROMISE]
+                        if ((d >> 20) & 2) != 0 { h[H_DONE] = 32  h[H_DEPTH] = depth - 1  return v }
+                        pc = h[base - 8] >> 3
+                        base = h[base - 7] >> 3
+                        let t = h[(h[base - 6] >> 3) + 6] >> 3
+                        h[8] = base + (h[t + 4] >> 3)
+                        ic = (h[t + 3] >> 3) + 1
+                        h[base + (d & 1048575)] = v
+                    }
+                    142 => {
+                        h[H_FP] = base
+                        h[H_PC] = pc
+                        let g = jg_make(h, w, base, a - base)
+                        h[base + (h[(h[(h[base - 6] >> 3) + 6] >> 3) + 16] >> 3) - 1] = g * 8 + 1
+                        jr_park(h, g, base, pc)
+                        let d = h[base - 1] >> 3
+                        if ((d >> 20) & 2) != 0 { h[H_DEPTH] = depth - 1  return g * 8 + 1 }
+                        pc = h[base - 8] >> 3
+                        base = h[base - 7] >> 3
+                        let t = h[(h[base - 6] >> 3) + 6] >> 3
+                        h[8] = base + (h[t + 4] >> 3)
+                        ic = (h[t + 3] >> 3) + 1
+                        h[base + (d & 1048575)] = g * 8 + 1
+                    }
+                    143 => {
+                        let g = jg_async(h, w)
+                        h[base + (h[(h[(h[base - 6] >> 3) + 6] >> 3) + 16] >> 3) - 1] = g * 8 + 1
+                        h[base - 1] = h[base - 1] | ((4 << 20) * 8)
+                    }
+                    144 => {
+                        let v = h[a]
+                        if v == 8 or v == 16 { jr_type(h, if ((i >> 24) & 65535) == 1 { "Cannot read properties of " + jr_show(h, v) } else { "Cannot destructure '" + jr_show(h, v) + "' as it is " + jr_show(h, v) + "." }) }
+                    }
+                    145 => { h[a] = jr_args(h, base, (i >> 24) & 65535) }
+                    146 => { h[a] = jr_rest(h, base, (i >> 24) & 65535) }
+                    147 => { let k = jr_kplace(h, base, i >> 40)  h[a] = jt_regexp(h, w, h[k], h[k + 1], k + 2) }
+                    148 => { h[a] = jr_tplobj(h, jr_kplace(h, base, i >> 40)) }
+                    149 => { h[a] = h[base - 5] }
+                    150 => { h[a] = h[base - 2] }
+                    151 => { h[a] = h[base - 6] }
+                    152 => { h[H_FP] = base  h[H_PC] = pc  h[a] = jm_importcall(h, w, base, h[base + ((i >> 24) & 65535)], if (i >> 40) == 65535 { 8 } else { h[base + (i >> 40)] }) }
+                    153 => { h[a] = jm_meta(h, w, base) }
+                    154 => { h[H_FP] = base  h[H_PC] = pc  h[a] = jr_obj(h, h[base + ((i >> 24) & 65535)]) }
+                    155 => {
+                        let e = j_alloc(h, 4, 2)
+                        h[e + 1] = h[base - 4]
+                        h[e + 2] = j_ref(g_info(h, 0, 1))
+                        h[e + 3] = h[a]
+                        h[base - 4] = e * 8 + 5
+                    }
+                    156 => { h[H_FP] = base  h[H_PC] = pc  jr_fields(h, w, h[a], h[base + ((i >> 24) & 65535)]) }
+                    157 => {
+                        h[H_FP] = base
+                        h[H_PC] = pc
+                        let k = (i >> 24) & 65535
+                        let v = i >> 40
+                        jr_classpart(h, w, a, if k == 65535 { 8 } else { h[base + k] }, if v == 65535 { 0 } else { h[base + v] }, h[pc])
+                        pc = pc + 1
+                    }
+                    158 => { let y = jy_new(h, h[pc])  h[(y >> 3) + 3] = 8  h[a] = y  pc = pc + 1 }
+                    159 => {
+                        let mut v = h[a]
+                        if not j_isobj(v) {
+                            let two = ((i >> 24) & 1) != 0
+                            if two and v != 8 { jr_type(h, "Derived constructors may only return object or undefined") }
+                            v = if two { h[a + 1] } else { h[base - 5] }
+                            if v == 0 { jr_early(h, 0) }
+                        }
+                        let d = h[base - 1] >> 3
+                        if ((d >> 20) & 2) != 0 { h[H_DEPTH] = depth - 1  return v }
+                        jr_learn(h, base)
+                        pc = h[base - 8] >> 3
+                        base = h[base - 7] >> 3
+                        let t = h[(h[base - 6] >> 3) + 6] >> 3
+                        h[8] = base + (h[t + 4] >> 3)
+                        ic = (h[t + 3] >> 3) + 1
+                        h[base + (d & 1048575)] = v
+                    }
+                    160 => { jr_err(h, if a - base == 1 { 3 } else { 3 }, js_str(h, h[pc])) }
+                    161 => {
+                        let mut e = h[base - 4] >> 3
+                        let mut n = (i >> 24) & 65535
+                        while n > 0 { e = h[e + 1] >> 3  n = n - 1 }
+                        let v = h[e + 3 + (i >> 40)]
+                        h[a] = if (v & -562949953421305) == 5 { jm_cell(h, v, h[pc]) } else { v }
+                        pc = pc + 1
+                    }
+                    162 => { h[H_FP] = base  h[H_PC] = pc  jr_evalvars(h, w, h[base - 4], jr_konst(h, base, i >> 40) >> 3) }
+                    163 => { h[H_FP] = base  h[H_PC] = pc  jr_ystar(h, w, a, base + ((i >> 24) & 65535)) }
+                    165 => { if not j_isobj(h[a]) { jr_type(h, jr_show(h, h[a]) + " is not an object") } }
+                    166 => {
+                        let f = h[base + ((i >> 24) & 65535)]
+                        let kind = (i >> 40) & 3
+                        let k = h[pc]
+                        pc = pc + 1
+                        jr_fnname(h, f, k, kind)
+                        let ok = if kind == 1 { jp_define(h, w, h[a] >> 3, k, 38, f, 0, 6) } else { jp_define(h, w, h[a] >> 3, k, 70, 0, f, 6) }
+                        if not ok { jr_noset(h, w, h[a], k) }
+                    }
+                    167 => {
+                        let e = j_alloc(h, 4, 2)
+                        h[e + 1] = h[base - 4]
+                        h[e + 2] = j_ref(g_info(h, 0, 2))
+                        h[e + 3] = jo_new(h, 16) * 8 + 1
+                        h[base - 4] = e * 8 + 5
+                    }
+                    168 => {
+                        if (i >> 40) == 1 {
+                            let mut e = h[a] >> 3
+                            let mut n = h[pc] & 65535
+                            while n > 0 { e = h[e + 1] >> 3  n = n - 1 }
+                            let p = e + 3 + (h[pc] >> 16)
+                            pc = pc + 1
+                            if h[p] != 0 { jr_err(h, 3, "Super constructor may only be called once") }
+                            h[p] = h[base + ((i >> 24) & 65535)]
+                        } elif h[a] != 0 { jr_err(h, 3, "Super constructor may only be called once") }
+                    }
+                    169 => { h[H_FP] = base  h[H_PC] = pc  h[a] = jp_proto(h, w, h[a] >> 3) }
+                    _ => { throw "op {i & 255}" }
+                }
+            }
+        } catch e {
+            h[H_DEPTH] = depth
+            h[H_RAISE] = 0
+            let quiet = e == "js"
+            if not quiet { jr_convert(h, e) }
+            let caught = quiet or h[H_STOPPED] == 0
+            // the deepest frame that is still ours
+            let mut done = false
+            let mut out = 0
+            if caught { jr_fillstack(h, base, pc) }
+            while not done {
+                let t = h[(h[base - 6] >> 3) + 6] >> 3
+                let g = h[t + 13] >> 3
+                let at = pc - 1 - ((h[t + 1] >> 3) + 1)
+                let mut hit = 0
+                if g != 0 and caught {
+                    let n = h[g] >> 8
+                    let mut k = g + 1
+                    while k < g + n { if at >= h[k] and at < h[k + 1] { hit = k  break }  k = k + 5 }
+                }
+                if hit != 0 {
+                    h[base - 4] = h[base + h[hit + 4]]
+                    h[base + h[hit + 3]] = h[H_EXC]
+                    h[H_EXC] = 0
+                    pc = (h[t + 1] >> 3) + 1 + h[hit + 2]
+                    h[8] = base + (h[t + 4] >> 3)
+                    ic = (h[t + 3] >> 3) + 1
+                    break
+                }
+                let d = h[base - 1] >> 3
+                let kind = d >> 20
+                if (kind & 4) != 0 and caught {
+                    // an async function turns errors into a refused promise
+                    let st = h[base + (h[t + 16] >> 3) - 1] >> 3
+                    h[st + GX_STATE] = 24
+                    let p = h[st + GX_PROMISE]
+                    let x = h[H_EXC]
+                    h[8] = base + (h[t + 4] >> 3)
+                    jq_reject(h, w, p >> 3, x)
+                    h[H_DONE] = 8
+                    if (kind & 2) != 0 { done = true  out = p  break }
+                    pc = h[base - 8] >> 3
+                    base = h[base - 7] >> 3
+                    let t2 = h[(h[base - 6] >> 3) + 6] >> 3
+                    h[8] = base + (h[t2 + 4] >> 3)
+                    ic = (h[t2 + 3] >> 3) + 1
+                    h[base + (d & 1048575)] = p
+                    break
+                }
+                if (kind & 8) != 0 { let st = h[base + (h[t + 16] >> 3) - 1] >> 3  h[st + GX_STATE] = 24  h[H_DONE] = 8 }
+                if (kind & 2) != 0 {
+                    h[H_DEPTH] = depth - 1
+                    h[H_FP] = h[base - 7] >> 3
+                    h[H_PC] = h[base - 8] >> 3
+                    if caught { throw "js" }
+                    throw "stop"
+                }
+                pc = h[base - 8] >> 3
+                base = h[base - 7] >> 3
+            }
+            if done { h[H_DEPTH] = depth - 1  return out }
+        }
+    }
+    return 0
+}
+// Other troubles become errors scripts can catch.
+fn jr_convert(h: [i64], e: str) {
+    if h[H_STOPPED] != 0 { return }
+    if e == "stop" or e == "slow" { h[H_STOPPED] = 8  return }
+    let kind = if e == "stack" { 0 } elif e == "memory" or e == "toobig" or e == "range" { 1 } else { 2 }
+    let m = if kind == 0 { "Maximum call stack size exceeded" } elif kind == 1 { "Out of memory" } else { "Internal: " + e }
+    h[H_EXC] = jr_error(h, h[P_RangeErrorPrototype], js_text(h, m))
+}
+fn jr_fillstack(h: [i64], base: i64, pc: i64) {
+    let v = h[H_EXC]
+    if not j_isobj(v) { return }
+    let o = v >> 3
+    if ((h[o + 1] >> 3) & 255) != C_ERROR { return }
+    if h[o + EX_STACK] == 0 { h[o + EX_STACK] = j_ref(jr_trace(h, base, pc)) }
+}
+fn jr_learn(h: [i64], base: i64) {
+    let v = h[base - 5]
+    if not j_isobj(v) { return }
+    let t = h[(h[base - 6] >> 3) + FX_TPL] >> 3
+    let n = jo_count(h, v >> 3)
+    if n * 8 > h[t + TP_ROOM] { h[t + TP_ROOM] = n * 8 }
+}
+// The end of a frame that is not an ordinary call.
+fn jr_leave(h: [i64], w: World, base: i64, v: i64, kind: i64) -> i64 {
+    if (kind & FK_NEW) != 0 {
+        if j_isobj(v) { return v }
+        jr_learn(h, base)
+        return h[base - 5]
+    }
+    if (kind & FK_ASYNC) != 0 {
+        let t = h[(h[base - 6] >> 3) + FX_TPL] >> 3
+        let g = h[base + (h[t + TP_STATE] >> 3) - 1] >> 3
+        h[g + GX_STATE] = 24
+        let p = h[g + GX_PROMISE]
+        jq_resolve(h, w, p >> 3, v)
+        h[H_DONE] = 8
+        return p
+    }
+    if (kind & FK_GEN) != 0 {
+        let t = h[(h[base - 6] >> 3) + FX_TPL] >> 3
+        h[(h[base + (h[t + TP_STATE] >> 3) - 1] >> 3) + GX_STATE] = 24
+        h[H_DONE] = 8
+    }
+    return v
+}
+fn jr_delname(h: [i64], w: World, env: i64, name: i64) -> i64 {
+    let e = jr_lookup(h, w, env, name)
+    if e != 0 {
+        if h[H_DV] != 0 { return FALSE }
+        return j_bool(jp_delete(h, w, h[e + 3] >> 3, name))
+    }
+    if sh_find(h, h[H_GLEX] >> 3, name) >= 0 { return FALSE }
+    return j_bool(jp_delete(h, w, h[H_GLOBAL] >> 3, name))
+}
+fn jr_delprop(h: [i64], w: World, v: i64, k: i64, strict: bool) -> i64 {
+    if v == UNDEF or v == NULL { return jr_type(h, "Cannot convert undefined or null to object") }
+    let o = jr_obj(h, v)
+    let key = jr_key(h, w, k)
+    let ok = jp_delete(h, w, o >> 3, key)
+    if not ok and strict { return jr_type(h, "Cannot delete property '" + jr_showkey(h, key) + "' of " + jr_show(h, v)) }
+    return j_bool(ok)
+}
+// One step of yield*: r has what was sent in, r + 1 how (0 next 1 throw 2 return). r becomes
+// the answer; r + 1 becomes 3 when the other one has no return.
+fn jr_ystar(h: [i64], w: World, p: i64, r: i64) {
+    let mode = j_toint(h[r + 1])
+    let v = h[r]
+    if mode == 0 { h[r] = jc_call1(h, w, h[p + 1], h[p], v)  return }
+    let m = jp_method(h, w, h[p], if mode == 1 { h[K_throw] } else { h[K_return] })
+    if m != UNDEF { h[r] = jc_call1(h, w, m, h[p], v)  return }
+    if mode == 2 { h[r + 1] = j_int(3)  return }
+    // no throw: tidy up, then complain
+    h[p + 2] = FALSE
+    let late = ((h[(h[(h[h[H_FP] - 6] >> 3) + FX_TPL] >> 3) + TP_FLAGS] >> 3) & FN_ASYNC) != 0
+    if late { h[r + 1] = j_int(4)  h[r] = ja_asyncclose(h, w, p, false)  if h[r] == UNDEF { jr_type(h, "The iterator does not provide a 'throw' method") }  return }
+    ji_close(h, w, p)
+    jr_type(h, "The iterator does not provide a 'throw' method")
+}

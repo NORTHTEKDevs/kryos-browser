@@ -1,0 +1,467 @@
+// The script language, part 4: values. Turning one kind into another, comparing,
+// calculating, errors.
+use js
+use std::bits::{f64_to_bits, f64_from_bits}
+use jsk
+use jstub
+use jworld
+use jprop
+use jrun
+
+// more fixed places in h (see js.kry)
+let H_GLOBAL = 33      // the global object
+let H_GLEX = 34        // form with the names of let, const and class at the top
+let H_GLEXV = 35       // list block of their values
+let H_FP = 36          // running frame and place in its code, kept when natives run
+let H_PC = 37
+let H_DONE = 38        // second result: finished?
+let H_DV = 39          // a property just looked up: value, getter, setter, attributes * 8
+let H_DG = 40
+let H_DS = 41
+let H_DA = 42
+let H_FSHAPE = 43      // forms: function; function with prototype; generator functions; native
+let H_FSHAPEP = 44
+let H_CATCHERS = 45    // list block: promises rejected without anybody listening
+let H_NSHAPE = 46
+let H_OBJSHAPE = 47    // plain object
+let H_RESSHAPE = 321   // { value, done }
+let H_RAISE = 322      // 8: the loop starts by throwing h[H_EXC]
+let H_STOPPED = 323    // 8: the script was stopped from outside
+let H_ERRSHAPE = 324
+let H_ODDINDEX = 325   // 8: some prototype has a property that is a list position
+let H_MODULES = 326    // map object: address -> module
+let H_REJMARK = 327
+let H_HIGH = 328
+let H_STRESS = 329     // for tests: clean after so many words
+
+let E_ERROR = 0
+let E_TYPE = 1
+let E_RANGE = 2
+let E_REF = 3
+let E_SYNTAX = 4
+let E_URI = 5
+let E_EVAL = 6
+
+// --- errors ------------------------------------------------------------------
+
+fn jr_errproto(h: [i64], kind: i64) -> i64 {
+    match kind {
+        1 => h[P_TypeErrorPrototype],
+        2 => h[P_RangeErrorPrototype],
+        3 => h[P_ReferenceErrorPrototype],
+        4 => h[P_SyntaxErrorPrototype],
+        5 => h[P_URIErrorPrototype],
+        6 => h[P_EvalErrorPrototype],
+        _ => h[P_ErrorPrototype],
+    }
+}
+// own field of an error: what the stack looked like (list block), turned into text when asked for
+let EX_STACK = 6
+fn jr_error(h: [i64], proto: i64, msg: i64) -> i64 {
+    let o = jo_make(h, C_ERROR, sh_root(h, proto), 1, 3)
+    jo_add(h, o, h[K_stack], 0, A_W | A_C)
+    if msg != UNDEF { jo_add(h, o, h[K_message], msg, A_W | A_C) }
+    return o * 8 + 1
+}
+fn jr_throwv(h: [i64], v: i64) {
+    h[H_EXC] = v
+    throw "js"
+}
+fn jr_err(h: [i64], kind: i64, msg: str) { jr_throwv(h, jr_error(h, jr_errproto(h, kind), js_text(h, msg))) }
+fn jr_type(h: [i64], msg: str) -> i64 { jr_err(h, 1, msg)  return 0 }
+fn jr_range(h: [i64], msg: str) -> i64 { jr_err(h, 2, msg)  return 0 }
+
+// A value in a message.
+fn jr_show(h: [i64], v: i64) -> str {
+    if j_isstr(v) { if js_len(h, v) > 60 { return "\"" + js_str(h, js_part(h, v, 0, 60)) + "...\"" }  return "\"" + js_str(h, v) + "\"" }
+    if j_isnum(v) { return js_str(h, js_ofnum(h, v)) }
+    if v == UNDEF { return "undefined" }
+    if v == NULL { return "null" }
+    if v == TRUE { return "true" }
+    if v == FALSE { return "false" }
+    if j_issym(v) { return jy_text(h, v) }
+    if j_isbig(v) { return js_str(h, big_text(h, v, 10)) }
+    if j_isobj(v) {
+        let o = v >> 3
+        if (h[o + 1] & 4096) != 0 {
+            let q = sh_find(h, h[o + O_SHAPE] >> 3, h[K_name])
+            if q >= 0 { let n = jo_slot(h, o, q >> 4)  if j_isstr(n) { if js_len(h, n) > 0 { return "function " + js_str(h, n) } } }
+            return "function"
+        }
+        if ((h[o + 1] >> 3) & 255) == C_ARRAY { return "[object Array]" }
+        return "#<Object>"
+    }
+    return "?"
+}
+fn jr_showkey(h: [i64], k: i64) -> str {
+    if j_issym(k) { return jy_text(h, k) }
+    return js_str(h, jk_value(h, k))
+}
+// symbol: [head VALS, description (text or UNDEF), number * 8, bits * 8]
+fn jy_new(h: [i64], desc: i64) -> i64 {
+    let s = j_alloc(h, 4, T_VALS)
+    h[H_SYMS] = h[H_SYMS] + 1
+    h[s + 1] = desc
+    h[s + 2] = h[H_SYMS] * 8
+    return s * 8 + 3
+}
+fn jy_text(h: [i64], v: i64) -> str {
+    let d = h[(v >> 3) + 1]
+    return "Symbol(" + (if d == UNDEF { "" } else { js_str(h, d) }) + ")"
+}
+
+// --- one kind into another ----------------------------------------------------
+
+fn jr_bool(h: [i64], v: i64) -> bool {
+    if v == TRUE { return true }
+    if v <= 40 and v >= 0 { return false }
+    if (v >> 49) == -1 { return (v & 4294967295) != 0 }
+    if (v >> 49) != 0 { return v != JNAN and v != JOFF and v != -9222809086901354496 }
+    let k = v & 7
+    if k == 2 { return js_len(h, v) != 0 }
+    if k == 4 { return not big_iszero(h, v) }
+    if k == 1 { return ((h[(v >> 3) + 1] >> 3) & F_HIDDEN) == 0 }
+    return true
+}
+fn jr_prim(h: [i64], w: World, v: i64, hint: i64) -> i64 {
+    if not j_isobj(v) { return v }
+    let m = jp_get(h, w, v, h[Y_toPrimitive], v)
+    if m != UNDEF and m != NULL {
+        if not jr_callable(h, m) { jr_type(h, jr_show(h, m) + " is not a function") }
+        let r = jc_call1(h, w, m, v, if hint == 1 { h[K_number] } elif hint == 2 { h[K_string] } else { h[K_default] })
+        if j_isobj(r) { jr_type(h, "Cannot convert object to primitive value") }
+        return r
+    }
+    let mut i = 0
+    while i < 2 {
+        let f = jp_get(h, w, v, if (i == 0) == (hint == 2) { h[K_toString] } else { h[K_valueOf] }, v)
+        if jr_callable(h, f) {
+            let r = jc_call0(h, w, f, v)
+            if not j_isobj(r) { return r }
+        }
+        i = i + 1
+    }
+    return jr_type(h, "Cannot convert object to primitive value")
+}
+// A number value (never a big one).
+fn jr_num(h: [i64], w: World, v: i64) -> i64 {
+    if (v >> 49) != 0 { return v }
+    if v == UNDEF { return JNAN }
+    if v == NULL or v == FALSE { return JZERO }
+    if v == TRUE { return j_int(1) }
+    let k = v & 7
+    if k == 2 { return jn_parse(h, v) }
+    if k == 3 { return jr_type(h, "Cannot convert a Symbol value to a number") }
+    if k == 4 { return jr_type(h, "Cannot convert a BigInt value to a number") }
+    return jr_num(h, w, jr_prim(h, w, v, 1))
+}
+fn jr_numeric(h: [i64], w: World, v: i64) -> i64 {
+    if (v >> 49) != 0 or j_isbig(v) { return v }
+    let p = jr_prim(h, w, v, 1)
+    if j_isbig(p) { return p }
+    return jr_num(h, w, p)
+}
+fn jr_f64(h: [i64], w: World, v: i64) -> f64 { return j_f64(jr_num(h, w, v)) }
+// Whole number, cut towards zero; NaN is 0; very large ones stay within +- 2^62.
+fn jr_whole(h: [i64], w: World, v: i64) -> i64 {
+    if (v >> 49) == -1 { return (v << 32) >> 32 }
+    let f = j_f64(jr_num(h, w, v))
+    if f != f { return 0 }
+    if f >= 4611686018427387904.0 { return 4611686018427387904 }
+    if f <= -4611686018427387904.0 { return -4611686018427387904 }
+    return f as i64
+}
+fn jr_int32(h: [i64], w: World, v: i64) -> i64 {
+    if (v >> 49) == -1 { return (v << 32) >> 32 }
+    return j_wrap(j_f64(jr_num(h, w, v)))
+}
+// 32 bits with sign of any number.
+fn j_wrap(f: f64) -> i64 {
+    if f > -9000000000000000000.0 and f < 9000000000000000000.0 { return ((f as i64) << 32) >> 32 }
+    if f != f { return 0 }
+    let b = f64_to_bits(f)
+    let e = ((b >> 52) & 2047) - 1075
+    if e > 31 or e < 0 { return 0 }
+    let m = (((b & 4503599627370495) | 4503599627370496) << e) & 4294967295
+    return ((if b < 0 { 0 - m } else { m }) << 32) >> 32
+}
+// ToLength: 0 .. 2^53 - 1
+fn jr_length(h: [i64], w: World, v: i64) -> i64 {
+    if (v >> 49) == -1 { return max(0, (v << 32) >> 32) }
+    return max(0, min(9007199254740991, jr_whole(h, w, v)))
+}
+fn jr_index(h: [i64], w: World, v: i64) -> i64 {
+    if v == UNDEF { return 0 }
+    let n = jr_whole(h, w, v)
+    if n < 0 or n > 9007199254740991 { jr_range(h, "Invalid index") }
+    return n
+}
+// A start or end in a list of n: negative counts from the end.
+fn jr_within(h: [i64], w: World, v: i64, n: i64, other: i64) -> i64 {
+    if v == UNDEF { return other }
+    let k = jr_whole(h, w, v)
+    if k < 0 { return max(0, n + k) }
+    return min(k, n)
+}
+fn jr_str(h: [i64], w: World, v: i64) -> i64 {
+    if (v & -562949953421305) == 2 { return v }
+    if (v >> 49) == -1 { return js_ofint(h, (v << 32) >> 32) }
+    if (v >> 49) != 0 { return js_ofnum(h, v) }
+    if v == UNDEF { return h[K_undefined] }
+    if v == NULL { return h[K_null] }
+    if v == TRUE { return h[K_true] }
+    if v == FALSE { return h[K_false] }
+    let k = v & 7
+    if k == 3 { return jr_type(h, "Cannot convert a Symbol value to a string") }
+    if k == 4 { return big_text(h, v, 10) }
+    return jr_str(h, w, jr_prim(h, w, v, 2))
+}
+fn jr_key(h: [i64], w: World, v: i64) -> i64 {
+    if (v >> 49) == -1 and (v & 2147483648) == 0 { return v }
+    let k = v & -562949953421305
+    if k == 2 { return jk_str(h, v) }
+    if k == 3 { return v }
+    if k == 1 { return jr_key(h, w, jr_prim(h, w, v, 2)) }
+    return jk_str(h, jr_str(h, w, v))
+}
+// A list position as a key, also beyond 2^31.
+fn jk_of(h: [i64], i: i64) -> i64 {
+    if i < 2147483647 { return -562949953421312 | i }
+    return jk_str(h, js_ofnum(h, j_numi(i)))
+}
+fn jr_wrap(h: [i64], class: i64, proto: i64, v: i64) -> i64 {
+    let o = jo_make(h, class, sh_root(h, proto), 1, 0)
+    h[o + O_X] = v
+    if class == C_STRING { jo_setflag(h, o, F_ODD) }
+    return o * 8 + 1
+}
+fn jr_obj(h: [i64], v: i64) -> i64 {
+    let k = v & -562949953421305
+    if k == 1 { return v }
+    if k == 2 { return jr_wrap(h, C_STRING, h[P_StringPrototype], v) }
+    if (v >> 49) != 0 { return jr_wrap(h, C_NUMBER, h[P_NumberPrototype], v) }
+    if v == TRUE or v == FALSE { return jr_wrap(h, C_BOOLEAN, h[P_BooleanPrototype], v) }
+    if k == 3 { return jr_wrap(h, C_SYMBOL, h[P_SymbolPrototype], v) }
+    if k == 4 { return jr_wrap(h, C_BIGINT, h[P_BigIntPrototype], v) }
+    return jr_type(h, "Cannot convert undefined or null to object")
+}
+// The object where the properties of a value are found.
+fn jr_protoof(h: [i64], v: i64) -> i64 {
+    let k = v & -562949953421305
+    if k == 1 { return v }
+    if k == 2 { return h[P_StringPrototype] }
+    if (v >> 49) != 0 { return h[P_NumberPrototype] }
+    if v == TRUE or v == FALSE { return h[P_BooleanPrototype] }
+    if k == 3 { return h[P_SymbolPrototype] }
+    if k == 4 { return h[P_BigIntPrototype] }
+    return 0
+}
+fn jr_typeof(h: [i64], v: i64) -> i64 {
+    if (v >> 49) != 0 { return h[K_number] }
+    let k = v & 7
+    if k == 2 { return h[K_string] }
+    if k == 1 {
+        let f = h[(v >> 3) + 1] >> 3
+        if (f & F_HIDDEN) != 0 { return h[K_undefined] }
+        if (f & F_CALL) != 0 { return h[K_function] }
+        return h[K_object]
+    }
+    if v == UNDEF { return h[K_undefined] }
+    if v == NULL { return h[K_object] }
+    if v == TRUE or v == FALSE { return h[K_boolean] }
+    if k == 3 { return h[K_symbol] }
+    if k == 4 { return h[K_bigint] }
+    return h[K_undefined]
+}
+fn jr_callable(h: [i64], v: i64) -> bool { return (v & -562949953421305) == 1 and (h[(v >> 3) + 1] & 4096) != 0 }
+fn jr_isctor(h: [i64], v: i64) -> bool { return (v & -562949953421305) == 1 and (h[(v >> 3) + 1] & 8192) != 0 }
+
+// --- comparing ---------------------------------------------------------------
+
+fn jr_seq(h: [i64], a: i64, b: i64) -> bool {
+    if a == b { return a != JNAN }
+    if (a >> 49) != 0 and (b >> 49) != 0 { return j_f64(a) == j_f64(b) }
+    if (a & -562949953421305) == 2 and (b & -562949953421305) == 2 { return js_same(h, a, b) }
+    if (a & -562949953421305) == 4 and (b & -562949953421305) == 4 { return big_order(h, a, b) == 0 }
+    return false
+}
+// SameValue: NaN is NaN, -0 is not 0. SameValueZero with zero.
+fn jr_same(h: [i64], a: i64, b: i64, zero: bool) -> bool {
+    if a == b { return true }
+    if (a >> 49) != 0 and (b >> 49) != 0 { return zero and j_f64(a) == j_f64(b) }
+    return jr_seq(h, a, b)
+}
+fn jr_eq(h: [i64], w: World, x: i64, y: i64) -> bool {
+    let mut a = x
+    let mut b = y
+    while true {
+        if (a >> 49) != 0 and (b >> 49) != 0 { return jr_seq(h, a, b) }
+        let na = a == UNDEF or a == NULL
+        let nb = b == UNDEF or b == NULL
+        if na or nb {
+            if na and nb { return true }
+            let o = if na { b } else { a }
+            return j_isobj(o) and ((h[(o >> 3) + 1] >> 3) & F_HIDDEN) != 0
+        }
+        let oa = j_isobj(a)
+        let ob = j_isobj(b)
+        if oa and ob { return a == b }
+        if a == TRUE { a = j_int(1)  continue }
+        if a == FALSE { a = JZERO  continue }
+        if b == TRUE { b = j_int(1)  continue }
+        if b == FALSE { b = JZERO  continue }
+        if oa { a = jr_prim(h, w, a, 0)  continue }
+        if ob { b = jr_prim(h, w, b, 0)  continue }
+        if j_isstr(a) and j_isstr(b) { return js_same(h, a, b) }
+        if j_issym(a) or j_issym(b) { return a == b }
+        if j_isbig(a) or j_isbig(b) {
+            if j_isbig(a) and j_isbig(b) { return big_order(h, a, b) == 0 }
+            let g = if j_isbig(a) { a } else { b }
+            let o = if j_isbig(a) { b } else { a }
+            if j_isstr(o) { let q = big_parse(h, o)  if q == UNDEF { return false }  return big_order(h, g, q) == 0 }
+            return big_ordernum(h, g, j_f64(o)) == 0
+        }
+        return j_f64(jr_num(h, w, a)) == j_f64(jr_num(h, w, b))
+    }
+    return false
+}
+// 1 when a < b, 0 when not, -1 when they cannot be compared. first: a is turned into a plain value first.
+fn jr_less(h: [i64], w: World, x: i64, y: i64, first: bool) -> i64 {
+    let mut a = x
+    let mut b = y
+    if (a >> 49) == 0 or (b >> 49) == 0 {
+        if first { a = jr_prim(h, w, a, 1)  b = jr_prim(h, w, b, 1) } else { b = jr_prim(h, w, b, 1)  a = jr_prim(h, w, a, 1) }
+        if j_isstr(a) and j_isstr(b) { return if js_order(h, a, b) < 0 { 1 } else { 0 } }
+        if j_isbig(a) and j_isstr(b) { b = big_parse(h, b)  if b == UNDEF { return -1 } }
+        if j_isbig(b) and j_isstr(a) { a = big_parse(h, a)  if a == UNDEF { return -1 } }
+        if not j_isbig(a) { a = jr_num(h, w, a) }
+        if not j_isbig(b) { b = jr_num(h, w, b) }
+        if j_isbig(a) or j_isbig(b) {
+            let r = if j_isbig(a) and j_isbig(b) { big_order(h, a, b) } elif j_isbig(a) { big_ordernum(h, a, j_f64(b)) } else { let q = big_ordernum(h, b, j_f64(a))  if q == 2 { 2 } else { 0 - q } }
+            if r == 2 { return -1 }
+            return if r < 0 { 1 } else { 0 }
+        }
+    }
+    let f = j_f64(a)
+    let g = j_f64(b)
+    if f < g { return 1 }
+    if f >= g { return 0 }
+    return -1
+}
+// Is the comparison op (OP_LT .. OP_GE as 0 .. 3) true?
+fn jr_cmp(h: [i64], w: World, a: i64, b: i64, op: i64) -> bool {
+    if op == 0 { return jr_less(h, w, a, b, true) == 1 }
+    if op == 1 { return jr_less(h, w, b, a, false) == 0 }
+    if op == 2 { return jr_less(h, w, b, a, false) == 1 }
+    return jr_less(h, w, a, b, true) == 0
+}
+
+// --- calculating -------------------------------------------------------------
+
+fn jr_add(h: [i64], w: World, x: i64, y: i64) -> i64 {
+    let sa = (x & -562949953421305) == 2
+    let sb = (y & -562949953421305) == 2
+    if sa and sb { return js_join(h, x, y) }
+    if sa and (y >> 49) != 0 { return js_join(h, x, jr_str(h, w, y)) }
+    if sb and (x >> 49) != 0 { return js_join(h, jr_str(h, w, x), y) }
+    let sp = h[H_SP]
+    j_hold(h, y)
+    let a = jr_prim(h, w, x, 0)
+    j_hold(h, a)
+    let b = jr_prim(h, w, y, 0)
+    h[H_SP] = sp
+    if j_isstr(a) or j_isstr(b) { return js_join(h, jr_str(h, w, a), jr_str(h, w, b)) }
+    return jr_calc(h, w, 0, a, b)
+}
+// op: 0 + 1 - 2 * 3 / 4 % 5 ** 6 & 7 | 8 ^ 9 << 10 >> 11 >>>
+fn jr_arith(h: [i64], w: World, op: i64, x: i64, y: i64) -> i64 {
+    if (x >> 49) != 0 and (y >> 49) != 0 { return jr_calc(h, w, op, x, y) }
+    let sp = h[H_SP]
+    j_hold(h, y)
+    let a = jr_numeric(h, w, x)
+    j_hold(h, a)
+    let b = jr_numeric(h, w, y)
+    h[H_SP] = sp
+    return jr_calc(h, w, op, a, b)
+}
+fn jr_calc(h: [i64], w: World, op: i64, a: i64, b: i64) -> i64 {
+    let ba = j_isbig(a)
+    let bb = j_isbig(b)
+    if ba or bb {
+        if ba != bb { return jr_type(h, "Cannot mix BigInt and other types, use explicit conversions") }
+        return jr_bigcalc(h, op, a, b)
+    }
+    if op >= 6 {
+        let i = jr_int32(h, w, a)
+        let k = jr_int32(h, w, b)
+        match op {
+            6 => { return j_int(i & k) }
+            7 => { return j_int(i | k) }
+            8 => { return j_int(i ^ k) }
+            9 => { return j_int((i << (k & 31))) }
+            10 => { return j_int(i >> (k & 31)) }
+            _ => { return j_numi((i & 4294967295) >> (k & 31)) }
+        }
+    }
+    let f = jr_f64(h, w, a)
+    let g = jr_f64(h, w, b)
+    match op {
+        0 => { return j_num(f + g) }
+        1 => { return j_num(f - g) }
+        2 => { return j_num(f * g) }
+        3 => { return j_num(f / g) }
+        4 => { return j_num(jr_mod(f, g)) }
+        _ => { return j_num(jn_pow(f, g)) }
+    }
+    return 0
+}
+fn jr_mod(f: f64, g: f64) -> f64 {
+    if g == 0.0 or f != f or g != g or f - f != 0.0 { return 0.0 / 0.0 }
+    if g - g != 0.0 { return f }
+    if f == 0.0 { return f }
+    if f < 9007199254740992.0 and f > -9007199254740992.0 and g < 9007199254740992.0 and g > -9007199254740992.0 {
+        let i = f as i64
+        let k = g as i64
+        if (i as f64) == f and (k as f64) == g {
+            let r = i % k
+            if r == 0 and f < 0.0 { return -0.0 }
+            return r as f64
+        }
+    }
+    let r = f % g
+    if r == 0.0 and f < 0.0 { return -0.0 }
+    return r
+}
+fn jr_bigcalc(h: [i64], op: i64, a: i64, b: i64) -> i64 {
+    if op == 11 { return jr_type(h, "BigInts have no unsigned right shift, use >> instead") }
+    if (op == 3 or op == 4) and big_iszero(h, b) { return jr_range(h, "Division by zero") }
+    if op == 5 and big_isneg(h, b) { return jr_range(h, "Exponent must be non-negative") }
+    let mut r = 0
+    try { r = big_calc(h, op, a, b) } catch e {
+        if e == "range" or e == "memory" { return jr_range(h, "Maximum BigInt size exceeded") }
+        throw e
+    }
+    return r
+}
+// -x, ~x, x + 1, x - 1 for anything: op 0 .. 3
+fn jr_unary(h: [i64], w: World, op: i64, x: i64) -> i64 {
+    let v = jr_numeric(h, w, x)
+    if j_isbig(v) {
+        if op == 0 { return big_neg(h, v) }
+        if op == 1 { return big_not(h, v) }
+        return jr_bigcalc(h, if op == 2 { 0 } else { 1 }, v, big_ofint(h, 1))
+    }
+    if op == 1 { return j_int(~jr_int32(h, w, v)) }
+    let f = j_f64(v)
+    if op == 0 { return j_num(f * -1.0) }
+    if op == 2 { return j_num(f + 1.0) }
+    return j_num(f - 1.0)
+}
+
+// Keeps a value alive until the native function that called this returns.
+fn j_hold(h: [i64], v: i64) {
+    let sp = h[8]
+    if sp + 70 >= h[7] { throw "stack" }
+    h[sp] = v
+    h[8] = sp + 1
+}
