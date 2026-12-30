@@ -28,6 +28,10 @@ use jrealm
 use bbytes
 use bmouse
 use jtab
+use bcsp
+use bfar
+use csp
+use bwork
 
 let C_NAMED = 49       // the object behind Window.prototype whose properties are named elements
 let C_STORE = 50       // Storage: 6 its texts (an object without prototype), 7 number * 8: size in letters, 8 number * 8: 1 local 2 session
@@ -88,8 +92,12 @@ fn b_window(h: [i64], w: World, at: i64, n: i64) -> i64 { return h[H_GLOBAL] }
 //web get Window.parent
 //web get Window.top #1
 fn b_parent(h: [i64], w: World, at: i64, n: i64) -> i64 {
-    if jw_isframe(h) { return fr_above(h, bx_k(h, at) == 1) }
+    return bw_above(h, bx_k(h, at) == 1)
+}
+fn bw_above(h: [i64], top: bool) -> i64 {
+    if jw_isframe(h) { return fr_above(h, top) }
     let p = bl_pg(h, PG_PARENT)
+    if top and bl_pg(h, PG_TOPWIN) != 0 { return bl_pg(h, PG_TOPWIN) }
     return if p == 0 { h[H_GLOBAL] } else { p }
 }
 //web get Window.document
@@ -155,8 +163,9 @@ fn bw_open(h: [i64], w: World, url: i64, target: i64) -> i64 {
         full = js_text(h, url_href(u))
     }
     let t = if target == UNDEF { "_blank" } else { js_str(h, bx_low(h, target)) }
-    if t == "_self" or t == "_top" or t == "_parent" { bw_go(h, w, full, js_text(h, t), 0)  return if t == "_self" or not jw_isframe(h) { h[H_GLOBAL] } else { fr_above(h, t == "_top") } }
+    if t == "_self" or t == "_top" or t == "_parent" { bw_go(h, w, full, js_text(h, t), 0)  return if t == "_self" { h[H_GLOBAL] } elif jw_isframe(h) { fr_above(h, t == "_top") } elif t == "_top" and bl_pg(h, PG_TOPWIN) != 0 { bl_pg(h, PG_TOPWIN) } elif bl_pg(h, PG_PARENT) != 0 { bl_pg(h, PG_PARENT) } else { h[H_GLOBAL] } }
     if target != UNDEF { let f = fr_find(h, w, target)  if f != 0 { if js_len(h, full) > 0 { fr_go(h, w, f, full) }  return fr_shown(h, f) } }
+    if not fa_lets(h, SB_POPUPS) { return NULL }
     // windows nobody asked for are not opened
     if w[WN][WN_LINE] != 0 { if not mo_active(w) { return NULL }  w[WN][WN_LASTACT] = 0 }
     bq_say(h, w, QM_OPEN, [0], full)
@@ -199,11 +208,14 @@ fn bw_go(h: [i64], w: World, url: i64, target: i64, how: i64) {
         bl_task(h, TK_INTERNAL, BT_CODE * 8, code, 0)
         return
     }
-    if (t == "_top" or t == "_parent") and jw_isframe(h) { fr_goabove(h, w, url, t == "_top", how)  return }
+    if t == "_top" or t == "_parent" {
+        if jw_isframe(h) { fr_goabove(h, w, url, t == "_top", how)  return }
+        if bl_pg(h, PG_PARENT) != 0 { bq_say(h, w, QM_FRAMEGO, [if t == "_top" { -2 } else { -1 }], url)  return }
+    }
     if t != "" and t != "_self" and t != "_top" and t != "_parent" {
         let f = fr_find(h, w, target)
         if f != 0 { fr_go(h, w, f, url)  return }
-        bq_say(h, w, QM_OPEN, [0], url)
+        if fa_lets(h, SB_POPUPS) { bq_say(h, w, QM_OPEN, [0], url) }
         return
     }
     let d = h[H_DOC] >> 3
@@ -257,14 +269,14 @@ fn bw_moved(h: [i64], w: World, url: str, state: [i64], place: i64, count: i64) 
     if js_same(h, h[d + DN_BASE], old) { h[d + DN_BASE] = now }
     w[WN][WN_HISTAT] = place
     w[WN][WN_HISTLEN] = count
-    let v = if len(state) == 0 { NULL } else { bk_read(h, w, state) }
+    let v = if len(state) == 0 { NULL } else { bk_safe(h, w, state) }
     bl_put(h, PG_STATE, v)
     bm_tofragment(h, w)
     bl_task(h, TK_INTERNAL, BT_POP * 8, v, 0)
     if not js_same(h, old, now) and bw_nofrag(js_str(h, old)) == bw_nofrag(url) { bl_task(h, TK_INTERNAL, BT_HASH * 8, old, now) }
 }
 fn bw_task(h: [i64], w: World, kind: i64, a: i64, b: i64) {
-    if kind == BT_CODE { bl_eval(h, w, a)  return }
+    if kind == BT_CODE { if cy_inline(h, w, "script-src-elem", a, 0) { bl_eval(h, w, a) }  return }
     if kind == BT_HASH {
         if not be_wanted(h, h[K_hashchange]) { return }
         let e = be_new(h, w, IF_HashChangeEvent, h[K_hashchange], false, false)
@@ -285,24 +297,6 @@ fn bw_task(h: [i64], w: World, kind: i64, a: i64, b: i64) {
         h[o + 7] = j_num(be_now(w) + 30.0)
         be_run(h, w, a, UNDEF, jl_push(h, jl_new(h, 1), o * 8 + 1))
     }
-}
-fn url_unpercent(s: str) -> str {
-    if not contains(s, "%") { return s }
-    let p = url_points(s)
-    let b: [i64] = []
-    let mut i = 0
-    while i < len(p) {
-        if p[i] == 37 and i + 2 < len(p) { let a = url_hexv(p[i + 1])  let c = url_hexv(p[i + 2])  if a >= 0 and c >= 0 { push(b, a * 16 + c)  i = i + 3  continue } }
-        url_bytes(b, p[i])
-        i = i + 1
-    }
-    let q = url_utf8(b)
-    return url_text(q, 0, len(q))
-}
-fn url_bytes(b: [i64], c: i64) {
-    if c < 128 { push(b, c) } elif c < 2048 { push(b, 192 | (c >> 6))  push(b, 128 | (c & 63)) }
-    elif c < 65536 { push(b, 224 | (c >> 12))  push(b, 128 | ((c >> 6) & 63))  push(b, 128 | (c & 63)) }
-    else { push(b, 240 | (c >> 18))  push(b, 128 | ((c >> 12) & 63))  push(b, 128 | ((c >> 6) & 63))  push(b, 128 | (c & 63)) }
 }
 
 // --- bars, screen, sizes -----------------------------------------------------
@@ -395,7 +389,7 @@ fn b_viewport(h: [i64], w: World, at: i64, n: i64) -> i64 {
 //web Window.setInterval #1
 fn b_setTimeout(h: [i64], w: World, at: i64, n: i64) -> i64 {
     let mut f = h[at]
-    if not jr_callable(h, f) { f = jr_str(h, w, f)  j_hold(h, f) }
+    if not jr_callable(h, f) { f = jr_str(h, w, f)  j_hold(h, f)  if not cy_eval(h, w) { return JZERO } }
     let mut args = UNDEF
     if n > 2 {
         let l = jl_new(h, n - 2)
@@ -688,6 +682,7 @@ fn bw_urlpart(u: Url, k: i64) -> str {
 //web set Location.hash #8
 fn b_loc_set(h: [i64], w: World, at: i64, n: i64) -> i64 {
     let k = bx_k(h, at)
+    fr_maysend(h, w)
     let u = url_parse(js_str(h, h[(h[H_DOC] >> 3) + DN_URL]), "")
     let v = js_str(h, h[at])
     let x = url_set(u, bw_partname(k), v)
@@ -705,6 +700,7 @@ fn bw_early(h: [i64]) -> i64 { return if bl_bit(h, PB_LOADED) { 0 } else { 1 } }
 //web Location.assign #0
 //web Location.replace #1
 fn b_loc_assign(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    fr_maysend(h, w)
     let u = url_parse(js_str(h, h[at]), js_str(h, fr_basehere(h)))
     if not u.ok { bx_error(h, at, "SyntaxError", "'" + js_str(h, h[at]) + "' is not a valid URL.") }
     bw_go(h, w, js_text(h, url_href(u)), h[H_BASE], if bx_k(h, at) == 1 { 1 } else { bw_early(h) })
@@ -712,6 +708,7 @@ fn b_loc_assign(h: [i64], w: World, at: i64, n: i64) -> i64 {
 }
 //web Location.reload
 fn b_reload(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    fr_maysend(h, w)
     if jw_isframe(h) { fr_goself(h, w, h[(h[H_DOC] >> 3) + DN_URL])  return UNDEF }
     bq_say(h, w, QM_GO, [2], h[(h[H_DOC] >> 3) + DN_URL])  return UNDEF }
 //web get Location.ancestorOrigins
@@ -836,8 +833,23 @@ fn bw_marktime(h: [i64], w: World, at: i64, v: i64) -> f64 {
     let l = bl_pg(h, PG_MARKS) >> 3
     let mut i = if l == 0 { -1 } else { jl_len(h, l) - 1 }
     while i >= 0 { let e = h[l + 2 + i] >> 3  if h[e + 7] == h[K_mark] { if js_same(h, h[e + 6], s) { return j_f64(h[e + 8]) } }  i = i - 1 }
-    bx_error(h, at, "SyntaxError", "The mark '" + js_str(h, s) + "' does not exist.")
+    // the old names of what happens while a page loads count as marks too
+    let name = js_str(h, s)
+    let t = bw_milestone(h, w, name)
+    if t >= 0.0 { return t }
+    if t == -2.0 { bx_error(h, at, "InvalidAccessError", "'" + name + "' is empty: either the event hasn't happened yet, or it would provide cross-origin timing information.") }
+    bx_error(h, at, "SyntaxError", "The mark '" + name + "' does not exist.")
     return 0.0
+}
+// When the page reached a place of performance.timing, from the start of the page. -1: no such place, -2: not yet.
+fn bw_milestone(h: [i64], w: World, name: str) -> f64 {
+    if name == "navigationStart" { return 0.0 }
+    if not contains(" unloadEventStart unloadEventEnd redirectStart redirectEnd fetchStart domainLookupStart domainLookupEnd connectStart connectEnd secureConnectionStart requestStart responseStart responseEnd domLoading domInteractive domContentLoadedEventStart domContentLoadedEventEnd domComplete loadEventStart loadEventEnd ", " " + name + " ") { return -1.0 }
+    let p = jp_get(h, w, h[H_GLOBAL], js_atomof(h, "performance"), h[H_GLOBAL])
+    let t = jp_get(h, w, p, js_atomof(h, "timing"), p)
+    if not j_isobj(t) { return 0.0 }
+    let v = jr_f64(h, w, jp_get(h, w, t, js_atomof(h, name), t))
+    return if v > 0.0 { v - jr_f64(h, w, jp_get(h, w, p, js_atomof(h, "timeOrigin"), p)) } else { -2.0 }
 }
 //web Performance.measure
 fn b_perf_measure(h: [i64], w: World, at: i64, n: i64) -> i64 {
@@ -847,11 +859,14 @@ fn b_perf_measure(h: [i64], w: World, at: i64, n: i64) -> i64 {
     let mut len_ = UNDEF
     if j_isobj(a) {
         let d = a
-        if z != UNDEF { bx_type(h, at, "If a non-empty PerformanceMeasureOptions object was passed, |end_mark| must not be passed.") }
+        let mark = z
         a = bd_get(h, w, d, h[K_start])
         z = bd_get(h, w, d, h[K_end])
         len_ = bd_get(h, w, d, h[K_duration])
         let dt = bd_get(h, w, d, h[K_detail])
+        if a == UNDEF and z == UNDEF and len_ == UNDEF and dt == UNDEF { z = mark }
+        elif mark != UNDEF { bx_type(h, at, "If a non-empty PerformanceMeasureOptions object was passed, |end_mark| must not be passed.") }
+        elif a == UNDEF and z == UNDEF { bx_type(h, at, "If a non-empty PerformanceMeasureOptions object was passed, at least one of its 'start' or 'end' properties must be present.") }
         if a != UNDEF and z != UNDEF and len_ != UNDEF { bx_type(h, at, "If a non-empty PerformanceMeasureOptions object was passed, it must not have all of its 'start', 'duration', and 'end' properties defined") }
         if dt != UNDEF and dt != NULL { let u = bk_write(h, w, dt, 0)  detail = bk_read(h, w, u)  j_hold(h, detail) }
     }
@@ -1039,7 +1054,28 @@ fn bw_remoteown(h: [i64], w: World, o: i64, key: i64) -> i64 {
         jp_found(h, f * 8 + 1, A_C)
         return 1
     }
-    if key == h[K_window] or key == h[K_self] or key == h[K_frames] or key == h[K_parent] or key == h[K_top] { jp_found(h, o * 8 + 1, A_C)  return 1 }
+    if key == h[K_window] or key == h[K_self] or key == h[K_frames] { jp_found(h, o * 8 + 1, A_C)  return 1 }
+    if key == h[K_top] { jp_found(h, bw_above(h, true), A_C)  return 1 }
+    if key == h[K_parent] {
+        // a frame of ours: the window it is in. Of others only the top is known
+        let i = fa_place(h, h[o + 6] >> 3)
+        jp_found(h, if i < 0 or h[o + 6] <= 0 { bw_above(h, true) } else { fr_windowof(h, h[(bl_pg(h, PG_FAR) >> 3) + 4 + i]) }, A_C)
+        return 1
+    }
+    if key == h[K_location] {
+        // it can be sent somewhere, where it is stays unknown
+        let l = jo_new(h, NULL)
+        let f = jr_native(h, NATIVE_remotefn, h[K_replace], 1, false)
+        h[f + NX_A] = o * 8 + 1
+        jo_add(h, l, h[K_replace], f * 8 + 1, A_ALL)
+        let g = jr_native(h, NATIVE_remotefn, h[K_get], 0, false)
+        let s = jr_native(h, NATIVE_remotefn, h[K_set], 1, false)
+        h[g + NX_A] = o * 8 + 1
+        h[s + NX_A] = o * 8 + 1
+        jo_add(h, l, h[K_href], jo_pair(h, g * 8 + 1, s * 8 + 1), A_C | A_ACC)
+        jp_found(h, l * 8 + 1, A_C)
+        return 1
+    }
     if key == h[K_closed] { jp_found(h, FALSE, A_C)  return 1 }
     if key == h[K_length] { jp_found(h, JZERO, A_C)  return 1 }
     if key == h[K_opener] { jp_found(h, NULL, A_C)  return 1 }
@@ -1051,6 +1087,16 @@ fn bw_remoteown(h: [i64], w: World, o: i64, key: i64) -> i64 {
 fn n_remotefn(h: [i64], w: World, at: i64, n: i64) -> i64 {
     let f = h[at - 6] >> 3
     let q = sh_find(h, h[f + 2] >> 3, h[K_name])
+    let what = jo_slot(h, f, q >> 4)
+    if what == h[K_replace] or what == h[K_set] {
+        if n == 0 { return UNDEF }
+        let o = h[f + NX_A] >> 3
+        let s = jr_str(h, w, h[at])
+        bw_remotego(h, w, o, s)
+        return UNDEF
+    }
+    if what == h[K_get] { return bx_fail(h, "SecurityError", "Failed to read a named property 'href' from 'Location': Blocked a frame with origin \"" + js_str(h, bw_origin(h)) + "\" from accessing a cross-origin frame.") }
+    if jo_slot(h, f, q >> 4) == h[K_focus] { let no = h[(h[f + NX_A] >> 3) + 6] >> 3  if no > 0 { bq_say(h, w, QM_KEYS, [no, 0], 0) } }
     if jo_slot(h, f, q >> 4) != h[K_postMessage] { return UNDEF }
     if n == 0 { return jr_type(h, "Failed to execute 'postMessage' on 'Window': 1 argument required, but only 0 present.") }
     let mut to = h[at + 1]
@@ -1059,15 +1105,22 @@ fn n_remotefn(h: [i64], w: World, at: i64, n: i64) -> i64 {
     bw_post(h, w, h[(h[f + NX_A] >> 3) + 6] >> 3, h[at], if to == UNDEF { js_text(h, "/") } else { jr_str(h, w, to) }, t)
     return UNDEF
 }
-let QM_POST = 19       // to which page, words of the message ..., text: for which origin
+let QM_POST = 19       // to which page (-1 the one around, -2 that of the tab, a frame by its number), how many words, they; text: for which origin
 fn bw_post(h: [i64], w: World, no: i64, v: i64, origin: i64, transfer: i64) {
     j_hold(h, origin)
     let l = if transfer == UNDEF { 0 } else { bx_list(h, w, transfer) >> 3 }
-    let u = bk_write(h, w, v, l)
-    let k: [i64] = [no]
+    let to = bw_target(h, origin)
+    j_hold(h, to)
+    let u = bk_away(h, w, v, l)
+    bw_sendwords(h, w, no, u, to)
+}
+// Words made by bk_away go to page `no`.
+fn bw_sendwords(h: [i64], w: World, no: i64, u: [i64], origin: i64) {
+    let k: [i64] = [no, len(u)]
     let mut i = 0
     while i < len(u) { push(k, u[i])  i = i + 1 }
-    bq_say(h, w, QM_POST, k, bw_target(h, origin))
+    bq_say(h, w, QM_POST, k, origin)
+    wk_late(h, w)
 }
 // "*", or the origin a message is for.
 fn bw_target(h: [i64], v: i64) -> i64 {
@@ -1105,11 +1158,14 @@ fn bw_message(h: [i64], w: World, v: i64, origin: i64, source: i64) {
     h[e + EF_MessageEvent_ports] = bk_ports(h)
     bl_task(h, TK_INTERNAL, BT_SEND * 8, e * 8 + 1, h[H_GLOBAL])
 }
-// From another page: words made by its bk_write.
-fn bw_posted(h: [i64], w: World, u: [i64], origin: str, from: i64) {
+// From another page: words made by its bk_away. mine: the frame whose window it is for, 0 the page's own.
+fn bw_posted(h: [i64], w: World, u: [i64], origin: str, from: i64, mine: i64) {
+    if wk_posted(h, w, u, from) { return }
     let sp = h[H_SP]
-    let v = bk_read(h, w, u)
+    if mine != 0 { let i = fa_place(h, mine)  if i < 0 { return }  jw_to(h, w, h[(bl_pg(h, PG_FAR) >> 3) + 4 + i]) }
+    let v = bk_come(h, w, u)
     j_hold(h, v)
-    bw_message(h, w, v, js_text(h, origin), if from != 0 { bm_framewindow(h, from) } elif bl_pg(h, PG_PARENT) == 0 { h[H_GLOBAL] } else { bl_pg(h, PG_PARENT) })
+    bw_message(h, w, v, js_text(h, origin), bm_framewindow(h, from))
+    if mine != 0 { jw_to(h, w, 0) }
     h[H_SP] = sp
 }

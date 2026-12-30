@@ -1,0 +1,290 @@
+// Modules of a page: scripts with type=module, import maps, where import() finds things; links that
+// load something early; pages that say after which time another one follows.
+use js
+use jsk
+use jval
+use jworld
+use jprop
+use jrun
+use jbase
+use jgen
+use jjson
+use jmod
+use jrealm
+use jtab
+use dom
+use url
+use bweb
+use btab
+use bnode
+use bevent
+use bload
+use bpage
+use bstyle
+use bwin
+use bframe
+use jhost
+use raw
+use bcsp
+use bwork
+
+let PG_MAP = 107       // the import maps: list, 3 words each: scope or 0, name, address (texts; address 0: must not be found)
+let LD_EARLY = 10      // a load for <link rel=preload>: whom the link
+let BT_MODULES = 16    // bp_task: modules came
+let BT_REFRESH = 17    // bp_task: time to go to the address b
+
+// --- scripts with type=module ------------------------------------------------
+
+// Script element e wants the module at url. Whether it waits its turn bl_script has noted.
+fn mx_load(h: [i64], w: World, e: i64, url: i64) {
+    let m = jm_byurl(h, w, url, 0)
+    jm_want(h, 0, e * 8 + 1, m)
+    bl_task(h, TK_INTERNAL, BT_MODULES * 8, 0, 0)
+}
+fn mx_inline(h: [i64], w: World, e: i64, text: i64, base: i64) {
+    let m = jm_new(h, base, 0)
+    j_hold(h, j_ref(m))
+    jm_text(h, w, m, text)
+    jm_want(h, 0, e * 8 + 1, m)
+    bl_task(h, TK_INTERNAL, BT_MODULES * 8, 0, 0)
+}
+fn mx_check(h: [i64], w: World) {
+    be_enter(w)
+    jm_check(h, w)
+    be_leave(h, w)
+}
+// All of the graph below m is there, or never will be.
+fn mx_ready(h: [i64], w: World, whom: i64, m: i64, good: bool) {
+    if whom == h[H_GLOBAL] { wk_moduleready(h, w, m, good)  return }
+    let e = whom >> 3
+    if dm_is(h, e, h[K_link]) { bl_fire(h, e, if good { h[K_load] } else { h[K_error] })  return }
+    if not good { bp_console(h, w, 3, js_text(h, "A module of this page could not be loaded: " + js_str(h, h[m + MD_URL]))) }
+    bl_loaded(h, w, e, if good { j_ref(m) } else { 0 }, if dm_hasattr(h, e, h[K_src]) { h[m + MD_URL] } else { h[(h[H_DOC] >> 3) + DN_URL] })
+}
+fn mx_run(h: [i64], w: World, m: i64) {
+    let sp = h[H_SP]
+    let old = h[H_SCRIPT]
+    j_hold(h, old)
+    j_hold(h, m)
+    h[H_SCRIPT] = NULL
+    be_enter(w)
+    let from = raw_ms()
+    jm_start(h, w, m >> 3, 0)
+    if jw_logs() { jw_slow("module {js_str(h, h[(m >> 3) + MD_URL])}", from) }
+    h[H_SCRIPT] = old
+    be_leave(h, w)
+    h[H_SP] = sp
+}
+fn mx_fetch(h: [i64], w: World, m: i64) { bl_ask(h, w, LD_MODULE, if cy_module(h, w, cy_upgrade(h, js_str(h, h[m + MD_URL]))) { h[m + MD_URL] } else { js_text(h, "blob:blocked") }, j_ref(m), 0, 0, 4) }
+fn mx_answer(h: [i64], w: World, m: i64, status: i64, type_: str, bytes: [i64]) {
+    let kind = h[m + MD_KIND] >> 3
+    let good = status >= 200 and status < 300 and (if kind == 0 { bl_isjs(type_) } elif kind == 1 { type_ == "application/json" or type_ == "text/json" or ends_with(type_, "+json") } else { type_ == "text/css" })
+    let text = if good { bl_decode(h, w, bytes, "utf-8", "") } else { 0 }
+    jm_text(h, w, m, text)
+    bl_task(h, TK_INTERNAL, BT_MODULES * 8, 0, 0)
+}
+// import sheet from "x.css" with { type: "css" }
+fn mx_sheet(h: [i64], w: World, text: i64) -> i64 {
+    let c = jp_get(h, w, h[H_GLOBAL], js_atomof(h, "CSSStyleSheet"), h[H_GLOBAL])
+    let l = jl_new(h, 1)
+    let s = jc_new(h, w, c, l, c)
+    j_hold(h, s)
+    jc_call1(h, w, jp_get(h, w, s, js_atomof(h, "replaceSync"), s), s, text)
+    return s
+}
+fn mx_meta(h: [i64], w: World, o: i64, url: i64) {
+    jo_add(h, o, h[K_url], url, A_ALL)
+    let f = jr_native(h, NATIVE_metaresolve, h[K_resolve], 1, false)
+    h[f + NX_A] = url
+    jo_add(h, o, h[K_resolve], f * 8 + 1, A_ALL)
+}
+//js hidden metaresolve/1
+fn n_metaresolve(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let s = jr_str(h, w, h[at])
+    j_hold(h, s)
+    return mx_resolve(h, w, h[(h[at - 6] >> 3) + NX_A], s)
+}
+
+// --- import maps -------------------------------------------------------------
+
+// The address a name in an import stands for. from: address of the script or module that asks, UNDEF: the page.
+fn mx_resolve(h: [i64], w: World, from: i64, spec: i64) -> i64 {
+    let base = if from == UNDEF or from == 0 { js_str(h, bh_base(h, h[H_DOC] >> 3)) } else { js_str(h, from) }
+    let s = js_str(h, spec)
+    let u = mx_urlish(s, base)
+    let name = if u == "" { s } else { u }
+    let l = bl_pg(h, PG_MAP) >> 3
+    if l != 0 {
+        let n = jl_len(h, l)
+        // the scopes that hold the asking script, the longest first, then the names for everybody
+        let mut long = 1000000
+        while true {
+            let mut best = -1
+            let mut i = 0
+            while i < n {
+                if h[l + 2 + i] != 0 {
+                    let c = js_str(h, h[l + 2 + i])
+                    if len(c) < long and len(c) > best and (c == base or ends_with(c, "/") and starts_with(base, c)) { best = len(c) }
+                }
+                i = i + 3
+            }
+            if best < 0 { break }
+            let r = mx_mapped(h, l, substr(base, 0, best), true, name, u != "")
+            if r != 0 { return r }
+            long = best
+        }
+        let r = mx_mapped(h, l, "", false, name, u != "")
+        if r != 0 { return r }
+    }
+    if u == "" { jr_type(h, "Failed to resolve module specifier \"{s}\". Relative references must start with either \"/\", \"./\", or \"../\".") }
+    return js_text(h, u)
+}
+// The whole address when s is written like one, else "".
+fn mx_urlish(s: str, base: str) -> str {
+    let near = starts_with(s, "/") or starts_with(s, "./") or starts_with(s, "../")
+    let u = url_parse(s, if near { base } else { "" })
+    return if u.ok { url_href(u) } else { "" }
+}
+fn mx_mapped(h: [i64], l: i64, scope: str, scoped: bool, name: str, isurl: bool) -> i64 {
+    let n = jl_len(h, l)
+    let mut best = -1
+    let mut at = 0
+    let mut i = 0
+    while i < n {
+        let c = h[l + 2 + i]
+        let mut mine = (c != 0) == scoped
+        if mine and scoped { mine = js_str(h, c) == scope }
+        if mine {
+            let k = js_str(h, h[l + 3 + i])
+            if k == name { best = len(k)  at = i  break }
+            if ends_with(k, "/") and starts_with(name, k) and len(k) > best { if not isurl or mx_special(name) { best = len(k)  at = i } }
+        }
+        i = i + 3
+    }
+    if best < 0 { return 0 }
+    if h[l + 4 + at] == 0 { jr_type(h, "Failed to resolve module specifier \"{name}\": it is blocked by the import map.") }
+    let there = js_str(h, h[l + 4 + at])
+    if best == len(name) { return h[l + 4 + at] }
+    let u = url_parse(substr(name, best, len(name)), there)
+    if not u.ok { jr_type(h, "Failed to resolve module specifier \"{name}\": the import map gives no address.") }
+    let r = url_href(u)
+    if not starts_with(r, there) { jr_type(h, "Failed to resolve module specifier \"{name}\": it leaves the place the import map gives.") }
+    return js_text(h, r)
+}
+fn mx_special(u: str) -> bool { return starts_with(u, "http:") or starts_with(u, "https:") or starts_with(u, "ws:") or starts_with(u, "wss:") or starts_with(u, "ftp:") or starts_with(u, "file:") }
+// <script type=importmap>
+fn mx_importmap(h: [i64], w: World, e: i64, text: i64, base: i64) {
+    let sp = h[H_SP]
+    try {
+        let recs: [i64] = []
+        let v = jj_parse(h, w, text, recs)
+        j_hold(h, v)
+        if not j_isobj(v) { jr_type(h, "Failed to parse import map: the top level must be an object.") }
+        let b = js_str(h, base)
+        mx_names(h, w, 0, jp_get(h, w, v, h[K_imports], v), b)
+        let s = jp_get(h, w, v, h[K_scopes], v)
+        if j_isobj(s) {
+            let l = jp_keys(h, w, s >> 3, 5)
+            j_hold(h, j_ref(l))
+            let mut i = 0
+            while i < jl_len(h, l) {
+                let k = h[l + 2 + i]
+                let u = url_parse(js_str(h, jk_value(h, k)), b)
+                if u.ok { mx_names(h, w, js_text(h, url_href(u)), jp_get(h, w, s, k, s), b) }
+                i = i + 1
+            }
+        }
+    } catch x {
+        if x != "js" { jr_convert(h, x)  if h[H_STOPPED] != 0 { throw "stop" } }
+        let v = h[H_EXC]
+        h[H_EXC] = 0
+        jh_report(h, w, v)
+    }
+    h[H_SP] = sp
+}
+fn mx_names(h: [i64], w: World, scope: i64, o: i64, base: str) {
+    if not j_isobj(o) { return }
+    j_hold(h, scope)
+    let l = jp_keys(h, w, o >> 3, 5)
+    j_hold(h, j_ref(l))
+    let mut i = 0
+    while i < jl_len(h, l) {
+        let k = h[l + 2 + i]
+        let v = jp_get(h, w, o, k, o)
+        let name = js_str(h, jk_value(h, k))
+        i = i + 1
+        if name == "" { continue }
+        let there = if j_isstr(v) { mx_urlish(js_str(h, v), base) } else { "" }
+        let whole = mx_urlish(name, base)
+        let mut m = bl_list(h, PG_MAP)
+        m = jl_push(h, m, scope)
+        m = jl_push(h, m, js_text(h, if whole == "" { name } else { whole }))
+        m = jl_push(h, m, if there == "" or ends_with(name, "/") and not ends_with(there, "/") { 0 } else { js_text(h, there) })
+        bl_put(h, PG_MAP, j_ref(m))
+    }
+}
+
+// --- links that load early ---------------------------------------------------
+
+// rel=preload and rel=modulepreload. The answer stays in the cache of the browser until somebody needs it.
+fn mx_link(h: [i64], w: World, e: i64, words: str) {
+    if not dm_bit(h, e, DB_IN) { return }
+    let a = dm_attr(h, e, h[K_href])
+    if a == 0 { return }
+    let mod_ = contains(words, " modulepreload ")
+    if not mod_ and not contains(words, " preload ") or js_len(h, a) == 0 { return }
+    if not bs_mediafits(h, w, bs_media(h, e)) { return }
+    let u = bx_url(h, e, a)
+    if mod_ { mx_load(h, w, e, u)  return }
+    let t = dm_attr(h, e, h[K_as])
+    let what = if t == 0 { "" } else { js_str(h, bx_low(h, t)) }
+    if not contains(" script style image font fetch document track ", " " + what + " ") or what == "" { return }
+    if cy_on(h) != 0 {
+        let s = cy_upgrade(h, js_str(h, u))
+        if what == "script" { if not cy_script(h, w, e, s, true, false) { return } }
+        elif not cy_url(h, w, if what == "style" { "style-src-elem" } elif what == "image" { "img-src" } elif what == "font" { "font-src" } elif what == "track" { "media-src" } else { "connect-src" }, s, e, false) { return }
+    }
+    let c = dm_attr(h, e, h[K_crossorigin])
+    bl_ask(h, w, LD_EARLY, u, e * 8 + 1, 0, 0, (if c == 0 and what != "font" and what != "fetch" { 1 } elif c != 0 and js_str(h, bx_low(h, if c == 0 { h[H_BASE] } else { c })) == "use-credentials" { 1 } else { 4 }) | 2)
+}
+
+// --- <meta http-equiv> -------------------------------------------------------
+
+fn mx_metacame(h: [i64], w: World, e: i64) {
+    let k = dm_attr(h, e, h[K_http_equiv])
+    let v = dm_attr(h, e, h[K_content])
+    if k == 0 or v == 0 or h[e + DN_DOC] != h[H_DOC] { return }
+    let what = js_str(h, bx_low(h, k))
+    if what == "refresh" { mx_refresh(h, w, js_str(h, v)) }
+    if what == "content-security-policy" { let p = dm_parent(h, e)  if p != 0 { if dm_is(h, p, h[K_head]) { cy_add(h, js_str(h, v), true) } } }
+}
+// "5; url=there"
+fn mx_refresh(h: [i64], w: World, s: str) {
+    let n = len(s)
+    let mut i = 0
+    while i < n and mx_blank(byte_at(s, i)) { i = i + 1 }
+    let from = i
+    let mut secs = 0
+    while i < n and byte_at(s, i) >= 48 and byte_at(s, i) <= 57 { secs = min(secs * 10 + byte_at(s, i) - 48, 100000000)  i = i + 1 }
+    if i == from { if i >= n { return }  if byte_at(s, i) != 46 { return } }
+    while i < n and (byte_at(s, i) >= 48 and byte_at(s, i) <= 57 or byte_at(s, i) == 46) { i = i + 1 }
+    let d = h[H_DOC] >> 3
+    let mut url = js_str(h, h[d + DN_URL])
+    if i < n {
+        let c = byte_at(s, i)
+        if c != 59 and c != 44 and not mx_blank(c) { return }
+        while i < n and mx_blank(byte_at(s, i)) { i = i + 1 }
+        if i < n and (byte_at(s, i) == 59 or byte_at(s, i) == 44) { i = i + 1 }
+        while i < n and mx_blank(byte_at(s, i)) { i = i + 1 }
+        let mut t = substr(s, i, n)
+        if starts_with(to_lower(t), "url") {
+            let q = trim(substr(t, 3, len(t)))
+            if starts_with(q, "=") { t = trim(substr(q, 1, len(q))) }
+        }
+        if starts_with(t, "\"") or starts_with(t, "'") { let c0 = substr(t, 0, 1)  t = split(substr(t, 1, len(t)), c0)[0] }
+        if t != "" { let u = url_parse(t, js_str(h, bh_base(h, d)))  if not u.ok { return }  url = url_href(u) }
+    }
+    if starts_with(url, "javascript:") { return }
+    bp_timer(h, w, BT_REFRESH, js_text(h, url), secs as f64 * 1000.0, UNDEF)
+}
+fn mx_blank(c: i64) -> bool { return c == 32 or c == 9 or c == 10 or c == 12 or c == 13 }

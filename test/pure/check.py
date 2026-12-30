@@ -19,7 +19,7 @@ free = sorted(m + "." + f for (m, f), r in rights.items() if "all" in r)
 say(free == ["raw.net_close", "raw.net_write", "raw.raw_codes", "raw.raw_data", "raw.raw_load", "raw.raw_save"], f"functions with all rights in its {len(page)} modules are the browser's own six: {' '.join(free)}")
 ffi = sorted(m for m in page if re.search(r"(?m)^use std::ffi", text[m]))
 say(ffi == ["jzone", "pgproc", "prc", "raw"], "modules that speak to Windows: " + " ".join(ffi))
-READ = "hread.hr_feed encode.en_decode cstok.ct_tokens cshost.cs_sheet pict.pict_read webp.wp_read svgfile.sv_open font.font_face woff.woff_open brot.brotli pict.inflate jre.re_compile http.hp_unpack url.url_parse shape.shape_run path.pa_fill".split()
+READ = "hread.hr_feed encode.en_decode cstok.ct_tokens cshost.cs_sheet pict.pict_read webp.wp_read svgfile.sv_open font.font_face woff.woff_open brot.brotli pict.inflate jre.re_compile http.hp_unpack csp.pol_read url.url_parse shape.shape_run path.pa_fill".split()
 wide = [n for n in READ if rights.get(tuple(n.split("."))) != {"compute"}]
 say(not wide, f"{len(READ)} readers of what comes from outside may only compute" + (": not " + " ".join(wide) if wide else ""))
 CHEATS = [("nothing added", None, None, None), ("the HTML reader reads a file", "hread", "hr_token", 'let zz = file_read("C:/Users/x/.ssh/id_rsa")'), ("the script engine starts a program", "jrun", "jr_runtop", 'let zz = exec("calc.exe", ["x"])'),

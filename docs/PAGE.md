@@ -21,6 +21,11 @@ itself are in `docs/NATIVES.md`, the big picture is in `docs/ENGINE.md`.
 | `bstyle`, `bcssom` | style sheets, element.style, getComputedStyle, matchMedia; rules as objects |
 | `bhtml` | links, pictures, frames, dialogs, focus, tables, document details |
 | `bform` | form fields |
+| `bmod` | module scripts, import maps, import() |
+| `bframe`, `bfar` | frames of this site (same process); frames of other sites (the hole they leave, messages about them) |
+| `bcsp` | what the site's own policy (Content-Security-Policy, integrity, sandbox) allows; rules are read by `csp` |
+| `bwork` | workers, and message ports whose other end is in another process |
+| `bwait`, `pgproc` | the page process: its messages, its loop, painting, waiting for an answer |
 | `jhost` | what the engine calls: objects with their own ideas of properties |
 
 ## Writing a function
@@ -98,3 +103,30 @@ size. Rare things of a node: `bn_extra(h, node, EX_...)` and `bn_setextra`. Fixe
 `sh test/page/build.sh` builds `out/page/page.exe`, which runs a page without a window.
 `python test/page/check.py dom/nodes` runs pages of web-platform-tests (`SHOW=1`: every
 failure with its reason). `test/page/known.txt` has what is known to fail.
+
+## Processes and messages
+
+The browser process (`host`, `hnet`, `hframe`, `hui`, ...) owns the window, the network, the disk.
+A page, a frame of another site, a worker and the browser's own bar are each a locked process that
+runs `pg_main`. They talk through two rings of shared memory (`prc`): numbers and texts in a
+row, with a kind in front.
+
+- `PM_` kinds go to the page (list in `pgproc`), `HM_` kinds come from it. Most of what the page
+  code says is a `QM_` message: `bq_say(h, w, QM_X, [numbers], text)`; all of one turn go out as one `HM_QUEUE`
+  and are taken apart in `ho_wish`. What a frame or a worker may say is listed in `hf_wish` and `hf_workwish`:
+  **a new QM_ kind does nothing for them until it is written there.**
+- A page asks for a file with `bl_ask(h, w, LD_X, url, whom, a, b, bits)`; the answer comes to `bl_answer`, and from
+  there to `bm_answer` with the same `whom, a, b`.
+- `PG_` places hold what belongs to a window (0-79, 100-131) or to all windows of the process (80-99).
+- Values cross processes as words: `bk_away` (with buffers and ports that are handed over in front) and `bk_come`.
+  A port whose other end is elsewhere has a number for its wire, 56 random bits; the browser process only knows which
+  page has which end (`HWIRES`).
+- A worker is `kind` 3 in `HP`, a frame elsewhere kind 2, the bar 1, a page 0.
+
+## Finding faults
+
+- `sh tools/try.sh NAME`: runs the steps in `test/browser/NAME.txt` without a window (commands: `src/htest.kry`).
+- `sh tools/trywhere.sh NAME`: the same, and prints the call stack of whatever stops, in any process.
+- `--log 15`: every step that takes 15 ms or longer, and counters. `--log 1000000`: after every picture the layout and
+  the picture are made again from nothing and compared ("layout WRONG", "proof WRONG").
+- `tools/stacks.py`: where the time goes. `tools/copies.py`, `tools/lists.py`: hidden copies of lists.

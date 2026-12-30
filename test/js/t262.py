@@ -5,7 +5,7 @@
 import collections, concurrent.futures as cf, json, os, pathlib, re, subprocess, sys, threading, time
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent)); import pack
 home = pathlib.Path.home(); root = pathlib.Path(__file__).resolve().parents[2]; exe = os.environ.get("EXE") or root/"out/t262.exe"; harness = str(home/"kryos-tools/suites/test262/harness").replace("\\", "/") + "/"
-tmp = root/"out/js/results"; tmp.mkdir(parents=True, exist_ok=True)
+tests = str(home/"kryos-tools/suites/test262/test").replace("\\", "/") + "/"; tmp = root/"out/js/results"; tmp.mkdir(parents=True, exist_ok=True)
 env = os.environ.get
 later = {"Temporal", "ShadowRealm", "cross-realm", "tail-call-optimization", "Atomics.waitAsync", "immutable-arraybuffer", "decorators", "IsHTMLDDA", "iterator-chunking", "iterator-includes", "Iterator.prototype.join", "import-text", "import-bytes", "source-phase-imports", "import-defer", "explicit-resource-management", "joint-iteration", "await-dictionary", "Intl.Era-monthcode"}
 want = [x for x in sys.argv[1:] if x[0] != "-"]; no = [x[1:] for x in sys.argv[1:] if x[0] == "-"]
@@ -24,7 +24,7 @@ limit = float(env("LIMIT") or (60 if env("STRESS") else 10))
 def run(i):
     part = parts[i]; res = []; f = tmp/f"{os.getpid()}-{i}.jobs"
     with open(f, "wb") as o:
-        for j in part: b = j["src"].encode("utf8", "surrogatepass"); o.write(f"{j['head']} {len(b)}\n".encode()); o.write(b)
+        for j in part: b = j["src"].encode("utf8", "surrogatepass"); o.write(f"{j['head']} {len(b)} {tests}{j['path']}\n".encode()); o.write(b)
     tries = 0
     try:
         while len(res) < len(part):

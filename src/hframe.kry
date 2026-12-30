@@ -1,0 +1,692 @@
+// Frames whose content is of another origin, or locked up with sandbox: each is a page in a locked process
+// of its own (kind 2 in HP), so no site shares memory with another one. The page around it (up) names it by a
+// number (key), leaves a hole in its own picture where the frame is and says where that is (QM_FRAMES);
+// the frame's picture is laid under the hole. What frames say to each other goes through here. Prefix hf_.
+use raw
+use prc
+use wnd
+use url
+use net
+use cook
+use csp
+use pgproc
+use bload
+use bwin
+use bfar
+use host
+use hnet
+use hstore
+use hblock
+use hui
+use stash
+
+let HRULES: map<str, i64> = {}     // what counts as one site, for hn_site
+let HF_MOST = 48                   // frames with processes of their own in one tab
+
+let HWIRES: map<i64, i64> = {}     // ends of wires (bwork.kry): wire * 2 + side -> slot << 40 | number of the page that has it
+let HWAIT: [[i64]] = []            // words for ends nobody has yet: end, number of the page they are from, words ...
+
+// --- who is who ----------------------------------------------------------------
+
+// Does p belong to a page around it? A frame, or a worker.
+fn hf_part(p: i64) -> bool { return HP[p].kind == 2 or HP[p].kind == 3 }
+
+// The page around frame q, -1 when it is gone.
+fn hf_up(q: i64) -> i64 {
+    let u = HP[q].up
+    if not hf_part(q) or u < 0 { return -1 }
+    return if HP[u].no == HP[q].upno { u } else { -1 }
+}
+// The page of the tab that p is in, itself when it is no frame.
+fn hf_top(p: i64) -> i64 {
+    let mut q = p
+    let mut n = 0
+    while q >= 0 and n < 60 { if not hf_part(q) { return q }  q = hf_up(q)  n = n + 1 }
+    return -1
+}
+fn hf_topurl(p: i64) -> str { let t = hf_top(p)  return if t < 0 { "" } else { HP[t].url } }
+// The frame or worker page p calls `key`.
+fn hf_child(p: i64, key: i64) -> i64 {
+    let mut q = 0
+    while q < len(HP) { if HP[q].no != 0 and hf_part(q) and HP[q].up == p and HP[q].upno == HP[p].no and HP[q].key == key and key != 0 and HP[q].state != PGS_LEAVES { return q }  q = q + 1 }
+    return -1
+}
+// Frames in p that can be seen, those painted first in front.
+fn hf_kids(p: i64) -> [i64] {
+    let r: [i64] = []
+    let mut q = 0
+    while q < len(HP) {
+        if HP[q].no != 0 and HP[q].kind == 2 and HP[q].up == p and HP[q].upno == HP[p].no and HP[q].shown == 1 and HP[q].state != PGS_LEAVES {
+            push(r, q)
+            let mut i = len(r) - 1
+            while i > 0 { if HP[r[i - 1]].order <= HP[r[i]].order { break }  let t = r[i - 1]  r[i - 1] = r[i]  r[i] = t  i = i - 1 }
+        }
+        q = q + 1
+    }
+    return r
+}
+@capabilities(all)
+fn hn_site(url: str) -> str {
+    if len(keys(HRULES)) == 0 { let r = ck_rules(raw_text(raw_data("", "suffix.txt")))  for k in keys(r) { HRULES[k] = r[k] }  HRULES["-"] = 1 }
+    let u = url_parse(url, "")
+    return if u.host == "" { url } else { u.scheme + "://" + ck_site(HRULES, u.host) }
+}
+// Is frame p of another site than the page of its tab? Then it keeps nothing on this computer.
+@capabilities(all)
+fn hf_third(p: i64) -> bool {
+    if not hf_part(p) { return false }
+    let t = hf_top(p)
+    if t < 0 or HP[p].origin == "null" { return true }
+    return hn_site(HP[p].origin) != hn_site(HP[t].url)
+}
+// How pages call each other: -1 the one around, -2 the one of the tab, a frame by its key, others by their number.
+fn hf_target(p: i64, to: i64) -> i64 {
+    if to == -1 { return hf_up(p) }
+    if to == -2 { return hf_top(p) }
+    if to < 1000000000 { return hf_child(p, to) }
+    let mut q = 0
+    while q < len(HP) { if HP[q].no == to - 1000000000 and HP[q].tab == HP[p].tab and HP[q].tab >= 0 and HP[q].state == PGS_RUNS { return q }  q = q + 1 }
+    return -1
+}
+fn hf_seen(q: i64, p: i64) -> i64 {
+    if hf_up(q) == p { return -1 }
+    if hf_up(p) == q { return HP[p].key }
+    if HP[q].kind == 2 and hf_top(q) == p { return -2 }
+    return 1000000000 + HP[p].no
+}
+// Did the person do something in p just now?
+fn hf_acted(p: i64) -> bool { return HP[p].hand > 0 and raw_ms() - HP[p].hand < 5000 }
+
+// --- loading -------------------------------------------------------------------
+
+// Page p wants something in its frame `key`. The text: name of the frame, the policies it takes over
+// (between them char 1), the address; for about:srcdoc then the address it counts from and its text.
+@capabilities(all)
+fn hf_load(p: i64, key: i64, bits: i64, text: str) {
+    let l = split(text, "\n")
+    if len(l) < 3 or HP[p].inside { ho_text(p, PM_LOADED, [key, 0], ["", "", ""])  return }
+    let name = l[0]
+    let rules = replace(l[1], char_from(1), "\n")
+    let url = l[2]
+    let box = pol_both(bits >> 8, HP[p].box)
+    if url == "about:srcdoc" {
+        if len(l) < 4 { return }
+        let b = wn_utf(substr(text, len(l[0]) + len(l[1]) + len(l[2]) + len(l[3]) + 4, len(text)))
+        hf_new(p, key, box, box, [url, "text/html", "utf-8\n" + rules, HP[p].url, name, l[3], if pol_lets(box, SB_ORIGIN) { HP[p].origin } else { "null" }], b[0], b[1])
+        free_bytes(b[0], b[1] + 8)
+        return
+    }
+    let u = url_parse(url, "")
+    if u.scheme == "data" {
+        let head = split(substr(url, 5, len(url)), ",")[0]
+        let h = split(head, ";")
+        let mut set = "utf-8"
+        for x in h { if starts_with(to_lower(x), "charset=") { set = substr(x, 8, len(x)) } }
+        let t = if contains(h[0], "/") { to_lower(trim(h[0])) } else { "text/plain" }
+        if not hn_shows(t) { ho_text(p, PM_LOADED, [key, 204], ["", "", url])  return }
+        let d = hn_data(url)
+        hf_new(p, key, box, box, [url, t, set + "\n" + rules, "", name, "", "null"], d[0], d[1])
+        st_free(d[0], d[1])
+        return
+    }
+    if not u.ok or u.scheme != "http" and u.scheme != "https" or hn_blocked(p, url) { ho_text(p, PM_LOADED, [key, 0], ["", "", url])  return }
+    let none_: [i64] = []
+    hf_ask(p, key, box, url, none_, "", p, name)
+}
+// from: the page that wants it, for the site to know where the person comes from.
+@capabilities(all)
+fn hf_ask(p: i64, key: i64, box: i64, url: str, body: [i64], type_: str, from: i64, name: str) {
+    let i = hn_new(2)
+    NW[i].net = hn_net(HP[p].private)
+    NW[i].page = p
+    NW[i].key = key
+    NW[i].ld = 7
+    NW[i].kind = NET_FRAME
+    NW[i].url = url
+    NW[i].first = url
+    NW[i].origin = HP[from].origin
+    NW[i].from = HP[from].url
+    NW[i].top = hf_topurl(p)
+    NW[i].mode = NM_NOCORS
+    NW[i].cred = 2
+    NW[i].box = box
+    NW[i].name = name
+    if type_ != "" { NW[i].method = "POST"  NW[i].body = body  NW[i].heads = ["content-type", type_] }
+    hn_send(i)
+}
+// Frame q goes on by itself, or a page that may sends it on.
+@capabilities(all)
+fn hf_go(q: i64, url: str, body: [i64], type_: str, from: i64) {
+    let p = hf_up(q)
+    if p < 0 { return }
+    let u = url_parse(url, "")
+    if not u.ok or u.scheme != "http" and u.scheme != "https" or hn_blocked(q, url) { return }
+    // one that was on its way before does not count any more
+    let mut i = 0
+    while i < len(NW) { if NW[i].no != 0 and NW[i].page == p and NW[i].what == 2 and NW[i].ld == 7 and NW[i].key == HP[q].key { hn_drop(i) }  i = i + 1 }
+    hf_ask(p, HP[q].key, HP[q].lock, url, body, type_, from, HP[q].name)
+}
+// The site has answered.
+@capabilities(all)
+fn hf_came(i: i64, r: Reply) {
+    let p = NW[i].page
+    let key = NW[i].key
+    let lock = NW[i].box
+    let name = NW[i].name
+    let from = NW[i].from
+    hn_free(i)
+    let old = hf_child(p, key)
+    if r.status == 0 or r.status == 204 or r.status == 205 { if old < 0 { ho_text(p, PM_LOADED, [key, r.status], ["", "", ""]) }  return }
+    let how = net_header(r, "content-disposition")
+    let mut t = hn_type(r)
+    if t == "" or t == "application/octet-stream" and how == "" and r.size < 4194304 { t = hn_guess(r.body, r.size, r.url) }
+    if starts_with(trim(to_lower(how)), "attachment") or not hn_shows(t) {
+        if pol_lets(lock, SB_DOWNLOADS) { hn_keep(r.url, hn_nameof(how, r.url, t), r.body, r.size, HP[p].private) }
+        if old < 0 { ho_text(p, PM_LOADED, [key, 204], ["", "", ""]) }
+        return
+    }
+    let rules: [Rule] = []
+    pol_read(rules, net_header(r, "content-security-policy"), false)
+    let box = pol_both(lock, pol_boxof(rules))
+    let own = url_origin(url_parse(r.url, ""))
+    if not hf_framable(p, r, rules, own) {
+        hs_log("a frame was refused: the site does not want to be shown inside others")
+        if old < 0 { ho_text(p, PM_LOADED, [key, 0], ["", "", ""]) } else { hf_end(old)  ho_say(p, PM_FRAME, [key, 1]) }
+        return
+    }
+    let words = hn_charset(r) + "\n" + replace(net_header(r, "content-security-policy"), "\n", " ")
+    if own == HP[p].origin and pol_lets(box, SB_ORIGIN) {
+        // it belongs into the page around it
+        if old >= 0 { hf_end(old)  ho_text(p, PM_FRAME, [key, 3], [r.url])  return }
+        let m: [i64] = [key, r.status]
+        ms_puttext(m, t)
+        ms_puttext(m, words)
+        ms_puttext(m, r.url)
+        wr_send(HR[p], ms_new(PM_LOADED, m, r.body, r.size))
+        return
+    }
+    hf_new(p, key, lock, box, [r.url, t, words, hn_referrer(from, r.url), name, "", if pol_lets(box, SB_ORIGIN) { own } else { "null" }], r.body, r.size)
+}
+// X-Frame-Options and frame-ancestors, against every page around.
+@capabilities(all)
+fn hf_framable(p: i64, r: Reply, rules: [Rule], own: str) -> bool {
+    let around: [str] = []
+    let mut q = p
+    while q >= 0 and len(around) < 60 { push(around, HP[q].origin)  q = hf_up(q) }
+    if pol_has(rules, "frame-ancestors") { return pol_framable(rules, own, around) }
+    let x = to_lower(net_header(r, "x-frame-options"))
+    if contains(x, "deny") { return false }
+    if contains(x, "sameorigin") { for o in around { if o != own { return false } } }
+    return true
+}
+
+// --- its process ---------------------------------------------------------------
+
+// words: address, type, character set and policies, referrer, name, address relative ones count from, origin
+@capabilities(all)
+fn hf_new(p: i64, key: i64, lock: i64, box: i64, words: [str], body: i64, size: i64) {
+    let old = hf_child(p, key)
+    let mut n = 0
+    for x in HP { if x.no != 0 and x.kind >= 2 and x.tab == HP[p].tab { n = n + 1 } }
+    let q = if n >= HF_MOST { -1 } else { ho_take() }
+    if q < 0 { if old < 0 { ho_text(p, PM_LOADED, [key, 0], ["", "", ""]) }  return }
+    HP[q].kind = 2
+    HP[q].up = p
+    HP[q].upno = HP[p].no
+    HP[q].key = key
+    HP[q].tab = HP[p].tab
+    HP[q].win = HP[p].win
+    HP[q].private = HP[p].private
+    HP[q].lock = lock
+    HP[q].box = box
+    HP[q].name = words[4]
+    HP[q].start = words
+    HP[q].body = alloc(size + 8)
+    HP[q].size = size
+    if size > 0 { wn_copy(HP[q].body, body, size) }
+    if old < 0 {
+        // the page around says how large it is, then it begins
+        ho_text(p, PM_LOADED, [key, 200], ["@elsewhere", "", ""])
+        return
+    }
+    HP[q].fx = HP[old].fx
+    HP[q].fy = HP[old].fy
+    HP[q].fw = HP[old].fw
+    HP[q].fh = HP[old].fh
+    HP[q].scale = HP[old].scale
+    HP[q].shown = HP[old].shown
+    HP[q].order = HP[old].order
+    HP[q].back = HP[old].back
+    let t = HP[q].tab
+    let had = if t >= 0 { HT[t].keys == old } else { false }
+    HP[old].key = 0
+    hf_end(old)
+    if had { HT[t].keys = q }
+    hf_begin(q)
+    hf_dirty(q)
+}
+@capabilities(all)
+fn hf_begin(q: i64) {
+    let s = HP[q].start
+    if len(s) < 7 or HP[q].state != PGS_NEW { return }
+    let t = HP[q].tab
+    let st: [i64] = []
+    HP[q].origin = s[6]
+    ho_begin(q, 0, s[0], s[1], s[2], HP[q].body, HP[q].size, s[3], if t >= 0 { len(HT[t].steps) } else { 1 }, if t >= 0 { max(0, HT[t].at) } else { 0 }, -1, -1, st)
+    free_bytes(HP[q].body, HP[q].size + 8)
+    HP[q].body = 0
+    let none_: [str] = []
+    HP[q].start = none_
+}
+// What a page needs to know to be a frame, or to be locked up: see pg_start.
+fn hf_words(p: i64) -> str {
+    if HP[p].kind == 3 { return "0\n{HP[p].box}\n0\n0\n\n" + HP[p].name }
+    if HP[p].kind != 2 { return if HP[p].box == 0 { "" } else { "0\n{HP[p].box}\n0\n0\n\n" } }
+    let u = hf_up(p)
+    return "1\n{HP[p].box}\n{HP[p].back}\n{if u >= 0 { if HP[u].kind == 2 { 1 } else { 0 } } else { 0 }}\n" + (if len(HP[p].start) > 5 { HP[p].start[5] } else { "" }) + "\n" + HP[p].name
+}
+// The frame is not needed any more. It may say good-bye.
+@capabilities(all)
+fn hf_end(q: i64) {
+    if q < 0 { return }
+    hf_dirty(q)
+    let t = HP[q].tab
+    if t >= 0 { if HT[t].keys == q { HT[t].keys = -1  ho_allflags() } }
+    let k = HP[q].win
+    if k >= 0 { if HW[k].grab == q { HW[k].grab = -1 } }
+    HP[q].key = 0
+    HP[q].shown = 0
+    ho_leave(q)
+}
+// The process of a frame is gone although nobody wanted that: only the frame is empty.
+@capabilities(all)
+fn hf_died(q: i64) {
+    let p = hf_up(q)
+    let key = HP[q].key
+    let t = HP[q].tab
+    if t >= 0 { if HT[t].keys == q { HT[t].keys = -1 } }
+    let k = HP[q].win
+    if k >= 0 { if HW[k].grab == q { HW[k].grab = -1 } }
+    hf_dirty(q)
+    ho_drop(q)
+    if p >= 0 { ho_say(p, PM_FRAME, [key, 2]) }
+}
+// Is p in a frame nobody can see, or in one that is in such a frame?
+fn hf_hidden(p: i64) -> bool {
+    let mut q = p
+    let mut i = 0
+    while q >= 0 and i < 20 { if HP[q].kind != 2 { return false }  if HP[q].shown == 0 { return true }  q = hf_up(q)  i = i + 1 }
+    return false
+}
+// The page p goes: its frames go with it. now: without a good-bye.
+@capabilities(all)
+fn hf_orphans(p: i64, now: bool) {
+    let mut q = 0
+    while q < len(HP) {
+        if HP[q].no != 0 and hf_part(q) and HP[q].up == p and HP[q].upno == HP[p].no and HP[q].state != PGS_LEAVES { if now { ho_drop(q) } else { ho_leave(q) } }
+        q = q + 1
+    }
+}
+
+// --- where they are ------------------------------------------------------------
+
+// The page around tells of all its frames: number, width, height (device px), scale, 1 it can be seen, x, y, colour behind it
+@capabilities(all)
+fn hf_places(p: i64, m: i64, i: i64, n: i64) {
+    let mut j = 0
+    let mut told = false
+    while j + 8 <= n {
+        let a = i + j
+        j = j + 8
+        let q = hf_child(p, ms_at(m, a))
+        if q < 0 { continue }
+        let w = max(0, min(16000, ms_at(m, a + 1)))
+        let mut h = max(0, min(16000, ms_at(m, a + 2)))
+        if w * h > 16777216 { h = 16777216 / w }
+        let s = max(100, min(20000, ms_at(m, a + 3)))
+        let shown = if ms_at(m, a + 4) == 1 and w > 0 and h > 0 { 1 } else { 0 }
+        let x = max(-1000000, min(1000000, ms_at(m, a + 5)))
+        let y = max(-1000000, min(1000000, ms_at(m, a + 6)))
+        let back = ms_at(m, a + 7) & 16777215
+        if HP[q].shown == 1 { hf_dirty(q) }
+        let other = HP[q].shown != shown
+        HP[q].shown = shown
+        HP[q].fx = x
+        HP[q].fy = y
+        HP[q].order = j
+        if shown == 1 { hf_dirty(q) }
+        if HP[q].state == PGS_NEW {
+            HP[q].fw = w
+            HP[q].fh = h
+            HP[q].scale = s
+            HP[q].back = back
+            hf_begin(q)
+            continue
+        }
+        if other { ho_allflags() }
+        if HP[q].back != back { HP[q].back = back  ho_say(q, PM_BACK, [back]) }
+        if w != HP[q].fw or h != HP[q].fh {
+            HP[q].fw = w
+            HP[q].fh = h
+            HP[q].scale = s
+            let c = ho_canvas(q, w, h)
+            ho_say(q, PM_SIZE, [w, h, s, c])
+        } elif s != HP[q].scale { HP[q].scale = s  ho_say(q, PM_ZOOM, [s]) }
+    }
+}
+// Where the corner of page p is, from that of the page area of its window.
+fn hf_corner(p: i64) -> [i64] {
+    let mut x = 0
+    let mut y = 0
+    let mut q = p
+    let mut n = 0
+    while q >= 0 and n < 60 { if HP[q].kind != 2 { break }  x = x + HP[q].fx  y = y + HP[q].fy  q = hf_up(q)  n = n + 1 }
+    return [x, y]
+}
+// Is what p shows on the screen now?
+fn hf_onscreen(p: i64) -> bool {
+    let k = HP[p].win
+    let t = HP[p].tab
+    if k < 0 or t < 0 { return false }
+    return HW[k].tab == t and HT[t].page == hf_top(p)
+}
+fn hf_dirty(q: i64) { hf_dirtypart(q, 0, 0, HP[q].fw, HP[q].fh) }
+fn hf_dirtypart(q: i64, x: i64, y: i64, w: i64, h: i64) {
+    if not hf_onscreen(q) { return }
+    let k = HP[q].win
+    let c = hf_corner(q)
+    let x0 = max(HW[k].x, HW[k].x + c[0] + x)
+    let y0 = max(HW[k].y, HW[k].y + c[1] + y)
+    let x1 = min(HW[k].x + HW[k].w, HW[k].x + c[0] + x + w)
+    let y1 = min(HW[k].y + HW[k].h, HW[k].y + c[1] + y + h)
+    ho_dirty(k, x0, y0, x1 - x0, y1 - y0)
+}
+// Paints page p, its corner at ox, oy of the window, and the frames under its holes.
+@capabilities(all)
+fn hf_layer(k: i64, p: i64, ox: i64, oy: i64, x0: i64, y0: i64, x1: i64, y1: i64, depth: i64) {
+    wd_blit(k, HP[p].bmp, x0 - ox, y0 - oy, x1 - x0, y1 - y0, x0, y0, false)
+    if depth > 20 { return }
+    let l = hf_kids(p)
+    for q in l {
+        let ax = max(x0, ox + HP[q].fx)
+        let ay = max(y0, oy + HP[q].fy)
+        let bx = min(x1, ox + HP[q].fx + HP[q].fw)
+        let by = min(y1, oy + HP[q].fy + HP[q].fh)
+        if bx <= ax or by <= ay { continue }
+        if HP[q].pics > 0 and HP[q].bmp != 0 { hf_layer(k, q, ox + HP[q].fx, oy + HP[q].fy, ax, ay, bx, by, depth + 1) } else { wd_box(k, ax, ay, bx - ax, by - ay, HP[q].back) }
+    }
+    for q in l {
+        let ax = max(x0, ox + HP[q].fx)
+        let ay = max(y0, oy + HP[q].fy)
+        let bx = min(x1, ox + HP[q].fx + HP[q].fw)
+        let by = min(y1, oy + HP[q].fy + HP[q].fh)
+        if bx > ax and by > ay { wd_blit(k, HP[p].bmp, ax - ox, ay - oy, bx - ax, by - ay, ax, ay, true) }
+    }
+}
+
+// --- keyboard and mouse ----------------------------------------------------------
+
+// The page of tab t that has the keyboard: a frame, or the page itself.
+fn ho_front(t: i64) -> i64 {
+    if t < 0 { return -1 }
+    let q = HT[t].keys
+    if q >= 0 { if HP[q].no != 0 and HP[q].kind == 2 and HP[q].tab == t and HP[q].state == PGS_RUNS and hf_top(q) == HT[t].page { return q } }
+    return HT[t].page
+}
+@capabilities(all)
+fn hf_keys(t: i64, p: i64) {
+    let old = ho_front(t)
+    HT[t].keys = if HP[max(p, 0)].kind == 2 { p } else { -1 }
+    if old == ho_front(t) { return }
+    if old >= 0 { ho_tellflags(old) }
+    ho_tellflags(ho_front(t))
+}
+// The page p says the mouse is over its frame: number, kind (0 to 3 as PM_MOUSE, 10 the wheel), x, y in it, the rest
+@capabilities(all)
+fn hf_mouse(p: i64, m: i64, i: i64, n: i64) {
+    let q = hf_child(p, ms_at(m, i))
+    if q < 0 or n < 8 { return }
+    let kind = ms_at(m, i + 1)
+    let x = ms_at(m, i + 2)
+    let y = ms_at(m, i + 3)
+    if kind == 10 { ho_say(q, PM_WHEEL, [x, y, ms_at(m, i + 4), ms_at(m, i + 5), ms_at(m, i + 6), ms_at(m, i + 7)])  return }
+    if kind == 1 {
+        HP[q].hand = raw_ms()
+        let k = HP[q].win
+        // from here on it has the mouse until the button goes up
+        if HW[k].grab == p { HW[k].grab = q }
+        hf_keys(HP[q].tab, q)
+    }
+    ho_say(q, PM_MOUSE, [kind, x, y, ms_at(m, i + 4), ms_at(m, i + 5), ms_at(m, i + 6), ms_at(m, i + 7)])
+}
+// Words from one page to another. numbers: to which, how many words, they; text: for which origin.
+@capabilities(all)
+fn hf_post(p: i64, m: i64, i: i64, n: i64) {
+    let c = ms_at(m, i + 1)
+    if c < 0 or c + 3 > n { return }
+    let q = hf_target(p, ms_at(m, i))
+    if q < 0 { return }
+    if HP[q].state != PGS_RUNS or HP[q].kind == 1 or HP[q].inside { return }
+    let want = ho_units(m, i + 3 + c, ms_at(m, i + 2 + c))
+    if want != "*" and want != HP[q].origin { return }
+    let u: [i64] = [hf_seen(q, p), if hf_up(p) == q and ms_at(m, i) == -1 { HP[p].key } else { 0 }, c]
+    let mut j = 0
+    while j < c { push(u, ms_at(m, i + 2 + j))  j = j + 1 }
+    let ends = hf_given(m, i + 2, c)
+    ms_puttext(u, HP[p].origin)
+    ho_say(q, PM_POSTED, u)
+    hf_wire(p, q, ends)
+}
+// Page p sends another one somewhere: a frame of its own, or what is around it.
+@capabilities(all)
+fn hf_send(p: i64, to: i64, url: str, body: [i64], type_: str) {
+    let q = hf_target(p, to)
+    if q < 0 { return }
+    if to != -1 and to != -2 { if HP[q].kind == 2 and hf_up(q) == p { hf_go(q, url, body, type_, p) }  return }
+    if HP[q].kind == 2 {
+        if pol_lets(HP[p].box, SB_TOP) { hf_go(q, url, body, type_, p) }
+        return
+    }
+    // the whole tab: only when the person did something in the frame, or both are of one origin
+    let ok = if HP[p].origin == HP[q].origin and HP[p].origin != "null" { true } else { hf_acted(p) }
+    if not pol_lets(HP[p].box, SB_TOP) and not (pol_lets(HP[p].box, SB_TOPUSER) and hf_acted(p)) or not ok or not hn_mayopen(url) { hs_log("a frame may not send the tab somewhere else")  return }
+    ho_ask(HP[p].tab, url, 0, 0, body, type_, HP[p].url)
+}
+// What a frame says. The rest is as for the page of a tab.
+@capabilities(all)
+fn hf_wish(p: i64, m: i64, kind: i64, i: i64, n: i64) -> bool {
+    let a = ms_at(m, i)
+    let b = ms_at(m, i + 1)
+    let u = hf_up(p)
+    if u < 0 { return true }
+    match kind {
+        3 => {}
+        4 => { let none_: [i64] = []  hf_go(p, ho_units(m, i + 2, b), none_, "", p) }
+        6 => { if a == 2 { ho_say(u, PM_FRAME, [HP[p].key, 1]) } }
+        8 => {
+            let c = b
+            let s = ho_units(m, i + 3 + c, ms_at(m, i + 2 + c))
+            let v = url_parse(s, "")
+            if v.ok and url_origin(v) == HP[p].origin { HP[p].url = s }
+        }
+        // no windows with questions from what is only a part of the page
+        10 => { ho_text(p, PM_ANSWER, [0], [""]) }
+        11 => { if pol_lets(HP[p].box, SB_POPUPS) { return false } }
+        12 => {}
+        13 => {}
+        17 => {}
+        18 => { if not hf_third(p) { return false } }
+        20 => { if not hf_third(p) { return false } }
+        30 => { if pol_lets(HP[p].box, SB_DOWNLOADS) { return false } }
+        32 => {
+            // Tab goes on behind the frame
+            hf_keys(HP[p].tab, u)
+            ho_say(u, PM_FRAME, [HP[p].key, 5, a])
+        }
+        34 => {}
+        39 => { ho_say(u, PM_FRAME, [HP[p].key, 4, a, b, ms_at(m, i + 2)]) }
+        _ => { return false }
+    }
+    return true
+}
+
+// --- workers ---------------------------------------------------------------------
+
+// Page p starts one. Numbers: how it calls it, 1 a module; text: name, policies, address, the script.
+@capabilities(all)
+fn hf_worker(p: i64, m: i64, i: i64) {
+    let key = ms_at(m, i)
+    let text = ho_units(m, i + 3, ms_at(m, i + 2))
+    let l: [str] = []
+    let mut at = 0
+    while len(l) < 3 {
+        let mut z = at
+        while z < len(text) and byte_at(text, z) != 10 { z = z + 1 }
+        push(l, substr(text, at, z))
+        at = min(len(text), z + 1)
+    }
+    let mut n = 0
+    for x in HP { if x.no != 0 and x.kind >= 2 and x.tab == HP[p].tab { n = n + 1 } }
+    let q = if HP[p].inside or n >= HF_MOST { -1 } else { ho_take() }
+    if q < 0 { ho_say(p, PM_FRAME, [key, 2])  return }
+    HP[q].kind = 3
+    HP[q].up = p
+    HP[q].upno = HP[p].no
+    HP[q].key = key
+    HP[q].tab = HP[p].tab
+    HP[q].win = HP[p].win
+    HP[q].private = HP[p].private
+    HP[q].box = HP[p].box
+    HP[q].lock = HP[p].lock
+    HP[q].name = l[0]
+    HP[q].origin = if starts_with(l[2], "data:") { "null" } else { HP[p].origin }
+    let b = wn_utf(substr(text, at, len(text)))
+    let st: [i64] = []
+    ho_begin(q, 3, l[2], if ms_at(m, i + 1) == 1 { "module" } else { "classic" }, "utf-8\n" + replace(l[1], char_from(1), "\n"), b[0], b[1], HP[p].url, 1, 0, -1, -1, st)
+    free_bytes(b[0], b[1] + 8)
+}
+// What a worker says. The rest it has no right to.
+@capabilities(all)
+fn hf_workwish(p: i64, m: i64, kind: i64, i: i64, n: i64) -> bool {
+    let u = hf_up(p)
+    if u < 0 { return true }
+    match kind {
+        1 => { return ms_at(m, i + 1) == 7 }
+        2 => { return false }
+        5 => { return false }
+        12 => { ho_say(u, PM_FRAME, [HP[p].key, 2])  hf_end(p) }
+        19 => { return false }
+        20 => { return hf_third(p) }
+        21 => { return false }
+        23 => { return false }
+        41 => { return false }
+        42 => {
+            let r: [i64] = [HP[p].key, 6, ms_at(m, i), ms_at(m, i + 1)]
+            ms_puttext(r, ho_units(m, i + 3, ms_at(m, i + 2)))
+            ho_say(u, PM_FRAME, r)
+        }
+        43 => { return false }
+        44 => { return false }
+        _ => {}
+    }
+    return true
+}
+
+// --- wires: message ports whose two ends are in different processes ------------------
+
+// The ends of wires that words made by bk_away hand over; the words are m[i] to m[i + c].
+@capabilities(all)
+fn hf_given(m: i64, i: i64, c: i64) -> [i64] {
+    let r: [i64] = []
+    if c <= 0 { return r }
+    let n = ms_at(m, i)
+    let mut at = 1
+    let mut k = 0
+    while k < n and at + 2 < c {
+        let what = ms_at(m, i + at)
+        if what != 1 {
+            // a buffer: length, most, bytes; or a picture: width, height, foreign, pixels
+            let a = ms_at(m, i + at + 1)
+            let b = ms_at(m, i + at + 2)
+            if a < 0 or a > c * 8 or what == 2 and (b < 0 or b > c * 8) { return r }
+            at = at + (if what == 2 { 4 + ((a * b * 4 + 7) >> 3) } else { 3 + ((a + 7) >> 3) })
+        } else { push(r, ms_at(m, i + at + 1) * 2 + (ms_at(m, i + at + 2) & 1))  at = at + 3 }
+        k = k + 1
+    }
+    return r
+}
+fn hf_mark(p: i64) -> i64 { return p << 40 | HP[p].no }
+// The page that has end e now, -1 none.
+fn hf_holder(e: i64) -> i64 {
+    if not contains(HWIRES, e) { return -1 }
+    let v = HWIRES[e]
+    return if HP[v >> 40].no == (v & 1099511627775) { v >> 40 } else { -1 }
+}
+// The ends went from page p to page q.
+@capabilities(all)
+fn hf_wire(p: i64, q: i64, ends: [i64]) {
+    for e in ends {
+        let has = hf_holder(e)
+        if has >= 0 and has != p { continue }
+        HWIRES[e] = hf_mark(q)
+        if not contains(HWIRES, e ^ 1) { HWIRES[e ^ 1] = hf_mark(p) }
+        let mut i = 0
+        let mut to = 0
+        while i < len(HWAIT) {
+            if HWAIT[i][0] == e {
+                let u: [i64] = [e >> 1, e & 1, len(HWAIT[i]) - 2]
+                let mut j = 2
+                while j < len(HWAIT[i]) { push(u, HWAIT[i][j])  j = j + 1 }
+                ho_say(q, PM_PORT, u)
+            } else { if to != i { let x = HWAIT[i]  HWAIT[to] = x }  to = to + 1 }
+            i = i + 1
+        }
+        while len(HWAIT) > to { pop(HWAIT) }
+    }
+}
+// Words for an end: wire, side, how many, they.
+@capabilities(all)
+fn hf_port(p: i64, m: i64, i: i64, n: i64) {
+    let c = ms_at(m, i + 2)
+    if c < 0 or c + 3 > n { return }
+    let e = ms_at(m, i) * 2 + (ms_at(m, i + 1) & 1)
+    let q = hf_holder(e)
+    if q < 0 {
+        // it is on its way, or gone for ever
+        if contains(HWIRES, e) or len(HWAIT) > 2000 { return }
+        let u: [i64] = [e, HP[p].no]
+        let mut j = 0
+        while j < c { push(u, ms_at(m, i + 3 + j))  j = j + 1 }
+        push(HWAIT, u)
+        return
+    }
+    let u: [i64] = [e >> 1, e & 1, c]
+    let mut j = 0
+    while j < c { push(u, ms_at(m, i + 3 + j))  j = j + 1 }
+    ho_say(q, PM_PORT, u)
+    hf_wire(p, q, hf_given(m, i + 3, c))
+}
+@capabilities(all)
+fn hf_portshut(p: i64, e: i64) {
+    let q = hf_holder(e)
+    if hf_holder(e ^ 1) != p { return }
+    if q >= 0 { ho_say(q, PM_PORTSHUT, [e >> 1, e & 1]) }
+    map_delete(HWIRES, e)
+    map_delete(HWIRES, e ^ 1)
+}
+// Page p is gone, and with it all ends it had.
+@capabilities(all)
+fn hf_unwire(p: i64) {
+    let mine: [i64] = []
+    for e in keys(HWIRES) { if HWIRES[e] == hf_mark(p) { push(mine, e) } }
+    for e in mine {
+        let q = hf_holder(e ^ 1)
+        if q >= 0 and q != p { ho_say(q, PM_PORTSHUT, [e >> 1, e & 1 ^ 1]) }
+        map_delete(HWIRES, e)
+        map_delete(HWIRES, e ^ 1)
+    }
+    let mut i = 0
+    let mut to = 0
+    while i < len(HWAIT) { if HWAIT[i][1] != HP[p].no { if to != i { let x = HWAIT[i]  HWAIT[to] = x }  to = to + 1 }  i = i + 1 }
+    while len(HWAIT) > to { pop(HWAIT) }
+}

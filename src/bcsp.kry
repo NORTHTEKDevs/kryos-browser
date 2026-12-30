@@ -1,0 +1,194 @@
+// The web platform for scripts, part 27: what the site allows this page (Content-Security-Policy), and
+// checksums of what it loads (integrity). The rules themselves are in csp.kry. Reports are not sent anywhere:
+// the console and the event securitypolicyviolation tell of them. Prefix cy_.
+use js
+use jsk
+use jval
+use jprop
+use jrun
+use jworld
+use dom
+use url
+use encode
+use hash
+use csp
+use bweb
+use btab
+use bnode
+use bevent
+use bload
+use bwin
+use bpage
+use bfar
+//web show SecurityPolicyViolationEvent
+
+let PG_POLICY = 79             // number * 8 of this window's rules in VRULES, 0 it has none
+let VRULES: [[Rule]] = [[]]
+let VSAID: [[str]] = [[]]      // the policies as they were written
+let VLAST: [str] = [""]        // nonce of the last script that was let in: what it imports may come too
+
+fn cy_on(h: [i64]) -> i64 { return bl_pg(h, PG_POLICY) >> 3 }
+// More rules for the running window. meta: from an element of the page.
+fn cy_add(h: [i64], text: str, meta: bool) {
+    if trim(text) == "" { return }
+    let mut n = cy_on(h)
+    if n == 0 {
+        n = len(VRULES)
+        push(VRULES, [])
+        push(VSAID, [])
+        push(VLAST, "")
+        bl_put(h, PG_POLICY, n * 8)
+    }
+    let r = VRULES[n]
+    pol_read(r, text, meta)
+    VRULES[n] = r
+    push(VSAID[n], if meta { cy_metaonly(text) } else { text })
+    let b = pol_boxof(r)
+    if b != 0 { bl_put(h, PG_BOX, pol_both(bl_pg(h, PG_BOX) >> 3, b) * 8) }
+}
+// What counts of a policy in an element, for windows that take it over.
+fn cy_metaonly(text: str) -> str {
+    let r: [str] = []
+    for d in split(text, ";") { let w = pol_words(to_lower(d))  if len(w) > 0 { if w[0] != "sandbox" and w[0] != "frame-ancestors" { push(r, d) } } }
+    return join(r, ";")
+}
+fn cy_text(h: [i64]) -> str { let n = cy_on(h)  return if n == 0 { "" } else { replace(join(VSAID[n], "\n"), char_from(1), "") } }
+fn cy_me(h: [i64]) -> str { return js_str(h, bw_origin(h)) }
+
+// --- asking -------------------------------------------------------------------------
+
+// May url be loaded for `kind` (img-src and so on)? Says so when not.
+fn cy_url(h: [i64], w: World, kind: str, url: str, e: i64, moved: bool) -> bool {
+    let n = cy_on(h)
+    if n == 0 { return true }
+    // (the megabytes of a data: address need no reading for this)
+    let why = pol_url(VRULES[n], kind, cy_me(h), if starts_with(url, "data:") { "data:," } else { url }, moved)
+    if why == "" { return true }
+    cy_said(h, w, kind, why, cy_short(url), e)
+    return false
+}
+fn cy_short(url: str) -> str { if starts_with(url, "data:") { return "data" }  let u = url_parse(url, "")  return if u.scheme == "http" or u.scheme == "https" or u.scheme == "ws" or u.scheme == "wss" { url_href_no_frag(u) } else { u.scheme } }
+fn cy_kind(ld: i64) -> str { return match ld { 2 => "style-src-elem", 8 => "style-src-elem", 3 => "img-src", 6 => "font-src", 7 => "frame-src", 9 => "connect-src", 11 => "worker-src", _ => "" } }
+fn cy_nonce(h: [i64], e: i64) -> str {
+    let a = dm_attr(h, e, h[K_nonce])
+    return if a == 0 { "" } else { js_str(h, a) }
+}
+// A script element with an address. parser: it stood in the text of the page.
+fn cy_script(h: [i64], w: World, e: i64, url: str, parser: bool, moved: bool) -> bool {
+    let n = cy_on(h)
+    if n == 0 { return true }
+    let sum = dm_attr(h, e, h[K_integrity])
+    let why = pol_script(VRULES[n], cy_me(h), url, cy_nonce(h, e), if sum == 0 { cy_sums("") } else { cy_sums(js_str(h, sum)) }, parser, moved)
+    if why == "" { VLAST[n] = cy_nonce(h, e)  return true }
+    cy_said(h, w, "script-src-elem", why, cy_short(url), e)
+    return false
+}
+// A module another module names: whoever may run may load what it needs when a nonce or strict-dynamic let it in.
+fn cy_module(h: [i64], w: World, url: str) -> bool {
+    let n = cy_on(h)
+    if n == 0 { return true }
+    let none_: [str] = []
+    let why = pol_script(VRULES[n], cy_me(h), url, VLAST[n], none_, false, false)
+    if why == "" { return true }
+    cy_said(h, w, "script-src-elem", why, cy_short(url), 0)
+    return false
+}
+// Text in the page that is a script or style.
+fn cy_inline(h: [i64], w: World, kind: str, text: i64, e: i64) -> bool {
+    let n = cy_on(h)
+    if n == 0 { return true }
+    let sums: [str] = []
+    if pol_wantshash(VRULES[n]) {
+        let b = cy_bytes(h, text)
+        push(sums, "sha256-" + cy_base(sha256(b)))
+        push(sums, "sha384-" + cy_base(sha384(b)))
+        push(sums, "sha512-" + cy_base(sha512(b)))
+    }
+    let why = pol_inline(VRULES[n], kind, if e == 0 or ends_with(kind, "-attr") { "" } else { cy_nonce(h, e) }, sums)
+    if why == "" { if kind == "script-src-elem" and e != 0 { VLAST[n] = cy_nonce(h, e) }  return true }
+    cy_said(h, w, kind, why, "inline", e)
+    return false
+}
+// eval, new Function and timers with a text
+fn cy_eval(h: [i64], w: World) -> bool {
+    let n = cy_on(h)
+    if n == 0 { return true }
+    let why = pol_eval(VRULES[n])
+    if why == "" { return true }
+    cy_said(h, w, "script-src", why, "eval", 0)
+    return false
+}
+fn cy_mayeval(h: [i64], w: World) {
+    if h[H_PAGE] == 0 { return }
+    if not cy_eval(h, w) { jr_err(h, 6, "Refused to evaluate a string as JavaScript because 'unsafe-eval' is not an allowed source of script by the policy of this site.") }
+}
+// Tells the console and the page.
+fn cy_said(h: [i64], w: World, kind: str, rule: str, what: str, e: i64) {
+    bp_console(h, w, 3, js_text(h, "Refused by the policy of this site: " + what + " does not fit \"" + rule + "\""))
+    if not be_wanted(h, js_atomof(h, "securitypolicyviolation")) { return }
+    let sp = h[H_SP]
+    let v = be_new(h, w, IF_SecurityPolicyViolationEvent, js_atomof(h, "securitypolicyviolation"), true, false)
+    j_hold(h, v * 8 + 1)
+    h[v + EV_COMPOSED] = TRUE
+    h[v + EF_SecurityPolicyViolationEvent_documentURI] = h[(h[H_DOC] >> 3) + DN_URL]
+    h[v + EF_SecurityPolicyViolationEvent_referrer] = h[H_BASE]
+    h[v + EF_SecurityPolicyViolationEvent_blockedURI] = js_text(h, what)
+    h[v + EF_SecurityPolicyViolationEvent_violatedDirective] = js_text(h, kind)
+    h[v + EF_SecurityPolicyViolationEvent_effectiveDirective] = js_text(h, kind)
+    h[v + EF_SecurityPolicyViolationEvent_originalPolicy] = js_text(h, join(VSAID[cy_on(h)], ", "))
+    h[v + EF_SecurityPolicyViolationEvent_sourceFile] = h[H_BASE]
+    h[v + EF_SecurityPolicyViolationEvent_sample] = h[H_BASE]
+    h[v + EF_SecurityPolicyViolationEvent_disposition] = js_atomof(h, "enforce")
+    let mut t = h[H_DOC] >> 3
+    if e != 0 { if dm_bit(h, e, DB_IN) and h[e + DN_DOC] == h[H_DOC] { t = e } }
+    bl_task(h, TK_INTERNAL, BT_SEND * 8, v * 8 + 1, t * 8 + 1)
+    h[H_SP] = sp
+}
+// http: becomes https: where the site asks for that.
+fn cy_upgrade(h: [i64], url: str) -> str {
+    let n = cy_on(h)
+    if n == 0 or not starts_with(url, "http:") { return url }
+    return if pol_has(VRULES[n], "upgrade-insecure-requests") { "https:" + substr(url, 5, len(url)) } else { url }
+}
+
+// --- checksums ------------------------------------------------------------------------
+
+fn cy_bytes(h: [i64], text: i64) -> [i64] { let u: [i64] = []  js_units(js_str(h, text), u)  let r: [i64] = []  let n = en_utf8(u, 0, len(u), r)  return r }
+fn cy_base(b: [i64]) -> str {
+    let a = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    let r: [str] = []
+    let mut i = 0
+    while i < len(b) {
+        let x = b[i] << 16 | (if i + 1 < len(b) { b[i + 1] << 8 } else { 0 }) | (if i + 2 < len(b) { b[i + 2] } else { 0 })
+        push(r, substr(a, x >> 18, (x >> 18) + 1))
+        push(r, substr(a, x >> 12 & 63, (x >> 12 & 63) + 1))
+        if i + 1 < len(b) { push(r, substr(a, x >> 6 & 63, (x >> 6 & 63) + 1)) }
+        if i + 2 < len(b) { push(r, substr(a, x & 63, (x & 63) + 1)) }
+        i = i + 3
+    }
+    return join(r, "")
+}
+// The checksums an attribute names, options cut off.
+fn cy_sums(s: str) -> [str] {
+    let r: [str] = []
+    for x in pol_words(s) { let v = split(x, "?")[0]  let l = to_lower(v)  if starts_with(l, "sha256-") or starts_with(l, "sha384-") or starts_with(l, "sha512-") { push(r, pol_hash(v)) } }
+    return r
+}
+// Do the bytes fit what was promised? Only the strongest kind counts; no promise fits always.
+fn cy_fits(s: str, b: [i64]) -> bool {
+    let l = cy_sums(s)
+    if len(l) == 0 { return true }
+    let mut best = ""
+    for x in l { let k = split(x, "-")[0]  if k > best { best = k } }
+    let mine = best + "-" + cy_base(if best == "sha512" { sha512(b) } elif best == "sha384" { sha384(b) } else { sha256(b) })
+    for x in l { if x == mine { return true } }
+    return false
+}
+// The same for what element e loaded. Says so when it does not.
+fn cy_whole(h: [i64], w: World, e: i64, url: str, b: [i64]) -> bool {
+    let a = dm_attr(h, e, h[K_integrity])
+    if a == 0 { return true }
+    if cy_fits(js_str(h, a), b) { return true }
+    bp_console(h, w, 3, js_text(h, "This file is not the one the page expects (integrity), it is not used: " + url))
+    return false
+}
