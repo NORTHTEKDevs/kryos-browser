@@ -26,6 +26,9 @@ class Web:
         self.D = {}
         for l in open(root / "res/webidl.json", encoding="utf8"):
             if l[0] == "{": d = json.loads(l); self.D[d["n"]] = d
+        # the DOM standard says in words that these mirror their attribute
+        for m in self.D["Element"]["m"]:
+            if m.get("n") in ("id", "className", "classList", "slot"): m.setdefault("x", {})["Reflect"] = {"className": "class", "classList": "class"}.get(m["n"], True)
         self.ids, self.impl, self.k, self.show, self.fields, self.enums, self.leave, self.uses = {}, {}, {}, [], {}, {}, set(), []
         for p in sorted(src.glob("b*.kry")):
             if p.name in ("btab.kry", "browser.kry"): continue
@@ -92,7 +95,7 @@ class Web:
             except ValueError: return UNDEF
     def op(self, kind, param, iface, flags, req, name, args, check=None):
         at = len(self.ops); lo, hi = (0, 0) if check is None else (self.no[check], self.last[check])
-        self.ops += [KIND[kind] * 8, param if param < 0 or param & 7 == 7 else param * 8, lo * 8, hi * 8, flags * 8, req * 8, len(args) * 8, self.name(name), self.name(iface)]
+        self.ops += [KIND[kind] * 8, param if param < 0 or (param & 7 == 7 and kind not in ("native", "fieldget", "fieldset", "event", "htmlctor", "replace", "illegal")) else param * 8, lo * 8, hi * 8, flags * 8, req * 8, len(args) * 8, self.name(name), self.name(iface)]
         for a in args: self.ops += [a[0] * 8, a[1] if len(a) > 4 else a[1] * 8, a[2], a[3]]
         return at
     def members(self, n):
@@ -128,7 +131,7 @@ class Web:
         for n in self.order: self.iface(n)
         for n in self.spaces: self.iface(n)
         for key in self.impl:
-            if key not in self.used: raise SystemExit(f"webgen: {key} is in no interface")
+            if key not in self.used and key[0] != "factory": raise SystemExit(f"webgen: {key} is in no interface")
     def isevent(self, n):
         while n: 
             if n == "Event": return True

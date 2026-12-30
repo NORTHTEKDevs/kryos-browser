@@ -11,7 +11,7 @@ protos = sorted(set(re.findall(r"\bP_([A-Za-z0-9_]+)\b", text)) | nat.protos)
 tags = sorted(set(re.findall(r"\bTAG_([A-Za-z0-9_]+)\b", text)))
 vals = sorted(set(re.findall(r"\bV_([a-z0-9][A-Za-z0-9_]*)\b", text)))
 syms = sorted(set(re.findall(r"\bY_([A-Za-z]+)\b", text)) | nat.syms)
-at = 360; out = ["// Made by tools/names.py from the names used in the other files. Do not edit.", "use js", ""]
+at = 400; out = ["// Made by tools/names.py from the names used in the other files. Do not edit.", "use js", ""]
 for n in protos: out.append(f"let P_{n} = {at}"); at += 1
 for n in syms: out.append(f"let Y_{n} = {at}"); at += 1
 first = at
@@ -45,4 +45,8 @@ def put(name, new):
     p = src / name
     if not p.exists() or p.read_text(encoding="utf8") != new: p.write_text(new, encoding="utf8", newline="\n")
 put("jsk.kry", "\n".join(out))
+if (src / "bweb.kry").exists():
+    # the interfaces for scripts
+    import webgen
+    webgen.make(src)
 if nat.ids: put("jtab.kry", nat.code([p.stem for p in files if re.search(r"^//js ", p.read_text(encoding="utf8"), re.M)]))

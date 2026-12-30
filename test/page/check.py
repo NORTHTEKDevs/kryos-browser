@@ -1,0 +1,81 @@
+# Runs pages of web-platform-tests in the page engine without a window.
+#   python test/page/check.py [folder or file ...]     default: dom
+# env: N processes at once (3), MS time per page (8000), SHOW=1 every failure, SAVE=1 keep the result as known
+# A page counts by its tests. test/page/known.txt has the tests that fail and are known to; new ones make this fail.
+import concurrent.futures as cf, json, os, pathlib, re, subprocess, sys, time
+here = pathlib.Path(__file__).resolve().parent; root = here.parent.parent
+wpt = pathlib.Path(os.environ.get("WPT", str(pathlib.Path.home() / "kryos-tools/suites/wpt")))
+exe = pathlib.Path(os.environ.get("PAGE", str(root / "out/page/page.exe"))); gen = root / "out/page/gen"
+HOST = "http://web-platform.test:8000"; MS = int(os.environ.get("MS", 8000)); N = int(os.environ.get("N", 3))
+REPORT = """add_completion_callback(function(tests, status) {
+  var s = function(x) { return JSON.stringify(x === undefined || x === null ? "" : String(x)); };
+  for (var i = 0; i < tests.length; i++) console.log("@T " + tests[i].status + " " + s(tests[i].name) + " " + s(tests[i].message));
+  console.log("@H " + status.status + " " + s(status.message)); console.log("@done");
+}); setup({output: false});
+"""
+def put(p, s):
+    p.parent.mkdir(parents=True, exist_ok=True)
+    if not p.exists() or p.read_text(encoding="utf8") != s: p.write_text(s, encoding="utf8", newline="\n")
+def pages(args):
+    out = []
+    for a in args:
+        p = wpt / a
+        fs = [p] if p.is_file() else sorted(q for q in p.rglob("*") if q.is_file())
+        for f in fs:
+            r = f.relative_to(wpt).as_posix(); parts = r.split("/")
+            if any(x in ("resources", "support", "tools", "crashtests", "reftest") for x in parts[:-1]) or re.search(r"-ref\.|-manual\.|\.tentative|\.https|\.serviceworker|\.sharedworker|\.worker\.|\.headers$", r): continue
+            if r.endswith((".any.js", ".window.js")):
+                t = f.read_text(encoding="utf8", errors="replace"); meta = re.findall(r"^// META: (\w+)=(.*)$", t, re.M)
+                if r.endswith(".any.js") and any(k == "global" and "window" not in v and "!" not in v for k, v in meta): continue
+                h = "<!doctype html>\n<meta charset=utf-8>\n" + "".join(f"<title>{v}</title>\n" for k, v in meta if k == "title")
+                h += '<script>self.GLOBAL={isWindow(){return true},isWorker(){return false},isShadowRealm(){return false}}</script>\n<script src="/resources/testharness.js"></script>\n<script src="/resources/testharnessreport.js"></script>\n'
+                h += "".join(f'<script src="{v}"></script>\n' for k, v in meta if k == "script") + f'<div id=log></div>\n<script src="/{r}"></script>\n'
+                g = r[:-3] + ".html"; put(gen / g, h); variants = [v for k, v in meta if k == "variant"] or [""]
+            elif r.endswith((".html", ".htm")):
+                t = f.read_text(encoding="utf8", errors="replace")
+                if "testharness.js" not in t: continue
+                g = r; variants = re.findall(r'<meta name="?variant"? content="([^"]*)"', t) or [""]
+                if ".sub." in r: put(gen / r, sub(t))
+            else: continue
+            out += [g + v for v in variants]
+    return out
+def sub(t):
+    t = re.sub(r"\{\{(?:host|domains\[\])\}\}", "web-platform.test", t); t = re.sub(r"\{\{ports\[\w+\]\[\d\]\}\}", "8000", t)
+    return re.sub(r"\{\{(?:hosts|domains)\[(\w*)\](?:\[(\w*)\])?\}\}", lambda m: (m[2] or m[1]) + ".web-platform.test", t)
+def run(p):
+    t0 = time.time()
+    try: r = subprocess.run([str(exe), f"{HOST}/{p}", str(MS), str(gen), str(wpt)], capture_output=True, timeout=MS / 1000 + 20, creationflags=0x4000)
+    except subprocess.TimeoutExpired: return p, [], "hangs", [], time.time() - t0
+    s = r.stdout.decode("utf8", "replace").replace("\r", ""); tests, state, other = [], "", []
+    for l in s.split("\n"):
+        m = re.match(r'@T (\d) ("(?:\\.|[^"\\])*") ("(?:\\.|[^"\\])*")', l)
+        if m: tests.append((int(m[1]), json.loads(m[2], strict=False), json.loads(m[3], strict=False)))
+        elif l.startswith("@H "): state = "" if l[3] == "0" else "harness " + l[3:]
+        elif l.startswith(("@timeout", "@missing")): state = l[1:]
+        elif l and l[0] != "@": other.append(l)
+    if r.returncode: state = f"stopped {r.returncode} " + " ".join(r.stderr.decode("utf8", "replace").split())[:200]
+    return p, tests, state, other, time.time() - t0
+def main():
+    put(gen / "resources/testharnessreport.js", REPORT)
+    todo = pages([a.rstrip("/") for a in sys.argv[1:]] or ["dom"]); full = os.environ.get("SHOW"); known = here / "known.txt"
+    old = set(known.read_text(encoding="utf8").split("\n")) if known.exists() else set()
+    good = total = 0; bad = []; lost = []; slow = []; t0 = time.time()
+    with cf.ThreadPoolExecutor(N) as ex:
+        for p, tests, state, other, sec in ex.map(run, todo):
+            g = sum(t[0] == 0 for t in tests); good += g; total += len(tests) or 1; slow.append((sec, p))
+            if state: bad.append((p, "", state)); lost.append((p, state, other[:3]))
+            bad += [(p, n, m) for s, n, m in tests if s != 0]
+            if full and (state or g < len(tests)):
+                print(f"{p}: {g}/{len(tests)} {state}"); [print("   |", o[:300]) for o in other[:4]]
+                for s, n, m in tests:
+                    if s: print(f"   {n[:140]!r}: {m[:220]}")
+    keys = {f"{p} :: {n}".replace("\n", " ")[:300] for p, n, _ in bad}
+    if not full:
+        for p, st, o in lost[:60]: print(f"{p}: {st}" + (f"  | {o[0][:200]}" if o else ""))
+    print(f"{len(todo)} pages, {good}/{total} tests right = {100 * good / max(total, 1):.2f} %, {len(lost)} pages broken, {time.time() - t0:.0f} s; slowest " + ", ".join(f"{p} {s:.1f}" for s, p in sorted(slow)[-3:]))
+    if os.environ.get("SAVE"): known.write_text("\n".join(sorted(keys)), encoding="utf8", newline="\n"); return 0
+    new = sorted(k for k in keys if k not in old)
+    if new: print(f"{len(new)} NEW FAILURES"); [print("  ", k[:200]) for k in new[:20]]
+    else: print("ALL AS KNOWN")
+    return bool(new)
+sys.exit(main())

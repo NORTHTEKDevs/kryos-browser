@@ -11,7 +11,8 @@ if [ "$1" = debug ]; then set -- build . -o browser.exe
 elif [ -n "$2" ]; then set -- build "$1" --release -o "$2"
 else cd "$(dirname "$0")" && set -- build . --release -o browser.exe; fi
 [ -n "$MAP" ] && export _LINK_="-MAP:$MAP"   # MAP=name.map: list of functions for tools/prof.py
+[ "$3" = --release ] && [ -n "$5" ] && rm -f "$5"
 "$K" "$@" >"${TMPDIR:-/tmp}/kb.$$" 2>&1; code=$?
-sed 's/\x1b\[[0-9;]*m//g' "${TMPDIR:-/tmp}/kb.$$" | head -60
+sed 's/\x1b\[[0-9;]*m//g' "${TMPDIR:-/tmp}/kb.$$" | head -${KB_LINES:-60}
 rm -f "${TMPDIR:-/tmp}/kb.$$"
 exit $code

@@ -1,0 +1,542 @@
+// The web platform for scripts, part 10: styles. Sheets of <style> and <link>, element.style,
+// getComputedStyle, selectors, matchMedia. The rules as objects are in bcssom.kry.
+use js
+use jsk
+use jval
+use jprop
+use jrun
+use jgen
+use jnum
+use jworld
+use jbase
+use dom
+use url
+use style
+use csmem
+use cstok
+use cstab
+use csprop
+use cssheet
+use cscomp
+use cshost
+use cscssom
+use csquery
+use bweb
+use btab
+use bnode
+use bevent
+use bload
+use bpage
+use bwin
+use bhtml
+use bcssom
+use bcustom
+use cstext
+
+let C_DECL = 48        // CSSStyleDeclaration: 6 element, 7 number * 8: 0 its own 1 computed 2 of a rule, 8 number * 8: which pseudo element
+let WC = 8             // world: pairs (element, what) whose boxes must be made again or painted again
+let PG_CSSNAMES = 48   // object: name of a style property as scripts write it -> its real name, or FALSE
+let PG_IMPORTS = 49    // list block: number * 8 of the loads for @import, in the order of cs_import_url
+let PG_SHEETOBJ = 50   // list block: number * 8 of a sheet, its object
+let PG_ADOPTED = 51
+
+fn bs_start(h: [i64], w: World) {
+    w[WY] = cs_new(h)
+    cs_env(w[WY], w[WN][WN_WIDTH], w[WN][WN_HEIGHT], w[WN][WN_SCALE], if (w[WN][WN_FLAGS] & 4) != 0 { 1 } else { 0 }, if (w[WN][WN_FLAGS] & 8) != 0 { 1 } else { 0 }, 2, 1)
+}
+// Every style is right after this.
+fn bs_flush(h: [i64], w: World) {
+    let d = h[H_DOC] >> 3
+    if not cs_pending(w[WY]) and not dm_bit(h, d, DB_BELOW) { return }
+    cs_update(h, w[WY], d, w[WC])
+}
+
+// --- selectors ---------------------------------------------------------------
+
+fn bs_query(h: [i64], w: World, root: i64, text: i64, all: bool) -> i64 {
+    let r = cs_query(h, w[WY], root, text, all)
+    if r == -1 { return -1 }
+    if all { return r }
+    return if jl_len(h, r) == 0 { 0 } else { h[r + 2] >> 3 }
+}
+fn bs_matches(h: [i64], w: World, e: i64, text: i64, scope: i64) -> i64 { return cs_matches(h, w[WY], e, text) }
+
+// --- sheets ------------------------------------------------------------------
+
+fn bs_id(h: [i64], e: i64) -> i64 { return bn_extra(h, e, EX_SHEET) >> 3 }
+fn bs_media(h: [i64], e: i64) -> str { let v = dm_attr(h, e, h[K_media])  return if v == 0 { "" } else { js_str(h, v) } }
+// Puts the sheet of e where e stands among the others.
+fn bs_place(h: [i64], w: World, e: i64) {
+    let d = h[H_DOC] >> 3
+    let mut n = dm_walk(h, e, d)
+    while n != 0 {
+        if dm_iselement(h, n) and h[n + 14] != 0 { let id = bs_id(h, n)  if id != 0 { cs_move(w[WY], bs_id(h, e), id)  return } }
+        n = dm_walk(h, n, d)
+    }
+}
+// What a <style> or <link> says now.
+fn bs_inserted(h: [i64], w: World, e: i64) {
+    if h[e + DN_DOC] != h[H_DOC] or bn_isshadow(h, bn_root(h, e, false)) { return }
+    if dm_is(h, e, h[K_link]) { bs_link(h, w, e)  return }
+    let t = dm_attr(h, e, h[K_type])
+    let good = if t == 0 { true } elif js_len(h, t) == 0 { true } else { js_str(h, bx_low(h, t)) == "text/css" }
+    if not good { bs_drop(h, w, e)  return }
+    let text = bn_childtext(h, e)
+    let id = bs_id(h, e)
+    if id != 0 { cs_replace(h, w[WY], id, text) }
+    else {
+        let base = bh_base(h, h[H_DOC] >> 3)
+        let m = bs_media(h, e)
+        let no = cs_sheet(h, w[WY], text, 2, m, base, e)
+        bn_setextra(h, e, EX_SHEET, no * 8)
+        bs_place(h, w, e)
+    }
+    bs_imports(h, w)
+    if be_wanted(h, h[K_load]) and bn_extra(h, e, EX_SHEET) != 0 { bl_fire(h, e, h[K_load]) }
+}
+fn bs_drop(h: [i64], w: World, e: i64) {
+    let id = bs_id(h, e)
+    if id == 0 { return }
+    bn_setextra(h, e, EX_SHEET, 0)
+    cs_remove(w[WY], id)
+}
+fn bs_gone(h: [i64], w: World, e: i64) { bs_drop(h, w, e) }
+fn bs_attr(h: [i64], w: World, e: i64, name: i64) {
+    if name == h[K_media] {
+        let id = bs_id(h, e)
+        if id == 0 { return }
+        bs_setmedia(h, w, id, bs_media(h, e))
+        return
+    }
+    if dm_is(h, e, h[K_link]) {
+        if name == h[K_href] or name == h[K_rel] or name == h[K_type] or name == h[K_disabled] { bs_link(h, w, e) }
+    } elif name == h[K_type] { bs_drop(h, w, e)  bs_inserted(h, w, e) }
+}
+fn bs_setmedia(h: [i64], w: World, id: i64, media: str) {
+    let s = cs_sheetof(w[WY], id)
+    if s == 0 { return }
+    let t: [i64] = []
+    ct_str(h, media, t)
+    let b = if media == "" { 0 } else { cr_tokblock(w[WY], t, 0, len(t)) }
+    w[WY][s + HS_MEDIA] = b
+    ch_dirty(w[WY])
+}
+fn bs_link(h: [i64], w: World, e: i64) {
+    let rel = dm_attr(h, e, h[K_rel])
+    let words = if rel == 0 { "" } else { " " + js_str(h, bx_low(h, rel)) + " " }
+    let href = dm_attr(h, e, h[K_href])
+    let t = dm_attr(h, e, h[K_type])
+    let css = if t == 0 { true } elif js_len(h, t) == 0 { true } else { starts_with(js_str(h, bx_low(h, t)), "text/css") }
+    if not contains(words, " stylesheet ") or href == 0 or not css or dm_hasattr(h, e, h[K_disabled]) { bs_drop(h, w, e)  bm_link(h, w, e, words)  return }
+    if js_len(h, href) == 0 { bs_drop(h, w, e)  return }
+    let u = bx_url(h, e, href)
+    // a sheet nobody chose is there, but off
+    let off = contains(words, " alternate ") and dm_hasattr(h, e, h[K_title])
+    let block = dm_bit(h, e, DB_PARSED) and not off and not bl_bit(h, PB_READY) and bs_mediafits(h, w, bs_media(h, e))
+    bl_hold(h, 1)
+    if block { bl_put(h, PG_SHEETS, bl_pg(h, PG_SHEETS) + 8) }
+    bl_ask(h, w, LD_SHEET, u, e * 8 + 1, dm_attr(h, e, h[K_charset]), (if block { 8 } else { 0 }) | (if off { 16 } else { 0 }), if dm_hasattr(h, e, h[K_crossorigin]) { 4 } else { 1 })
+}
+// The text of the sheet for e, or 0. bits: 8 scripts waited for it, 16 it is off
+fn bs_loaded(h: [i64], w: World, e: i64, text: i64, kind_: str, url: str, bits: i64) {
+    let mut good = text != 0
+    if good and kind_ != "" and kind_ != "text/css" and h[(h[H_DOC] >> 3) + DN_MODE] == 0 { good = false }
+    let href = js_text(h, url)
+    if good and dm_bit(h, e, DB_IN) and h[e + DN_DOC] == h[H_DOC] {
+        bs_drop(h, w, e)
+        let m = bs_media(h, e)
+        let no = cs_sheet(h, w[WY], text, 2, m, href, e)
+        bn_setextra(h, e, EX_SHEET, no * 8)
+        bs_place(h, w, e)
+        if (bits & 16) != 0 { cs_disable(w[WY], no, true) }
+        bs_imports(h, w)
+    }
+    if (bits & 8) != 0 { bl_put(h, PG_SHEETS, bl_pg(h, PG_SHEETS) - 8)  if bl_pg(h, PG_SHEETS) == 0 { bl_unheld(h, w) } }
+    bl_fire(h, e, if good { h[K_load] } else { h[K_error] })
+    bl_hold(h, -1)
+}
+// Asks for the sheets that @import names.
+fn bs_imports(h: [i64], w: World) {
+    let n = cs_import_count(w[WY])
+    let mut l = bl_list(h, PG_IMPORTS)
+    let mut i = jl_len(h, l)
+    while i < n {
+        let name = js_str(h, cs_import_url(w[WY], i))
+        let b = cs_import_base(w[WY], i)
+        let u = url_parse(name, if b == 0 { "" } else { js_str(h, b) })
+        let href = js_text(h, if u.ok { url_href(u) } else { "about:invalid" })
+        bl_hold(h, 1)
+        let no = bl_ask(h, w, LD_IMPORT, href, UNDEF, 0, 0, 1)
+        l = jl_push(h, l, no * 8)
+        i = i + 1
+    }
+    bl_put(h, PG_IMPORTS, j_ref(l))
+}
+fn bs_imported(h: [i64], w: World, no: i64, text: i64, url: str) {
+    let l = bl_list(h, PG_IMPORTS)
+    let n = jl_len(h, l)
+    let mut i = 0
+    while i < n and h[l + 2 + i] != no * 8 { i = i + 1 }
+    bl_hold(h, -1)
+    if i >= n { return }
+    let href = js_text(h, url)
+    cs_import_give(h, w[WY], i, if text == 0 { h[H_BASE] } else { text }, href)
+    bl_cut(h, l, i, 1)
+    bs_imports(h, w)
+}
+fn bs_mediafits(h: [i64], w: World, m: str) -> bool {
+    if m == "" { return true }
+    let t: [i64] = []
+    ct_str(h, m, t)
+    return cq_media(h, w[WY], t, 0, len(t))
+}
+
+//web show StyleSheet CSSStyleSheet StyleSheetList MediaList CSSStyleDeclaration CSSStyleProperties MediaQueryList MediaQueryListEvent
+
+// --- the sheets as objects ---------------------------------------------------
+// StyleSheet: 6 number * 8, 7 owner node or 0, 8 its list of rules, 9 media list, 10 disabled by script, 11 made by script
+
+fn bs_object(h: [i64], id: i64, owner: i64) -> i64 {
+    if id == 0 { return NULL }
+    let mut l = bl_list(h, PG_SHEETOBJ)
+    let n = jl_len(h, l)
+    let mut i = 0
+    while i < n { if h[l + 2 + i] == id * 8 { return h[l + 3 + i] }  i = i + 2 }
+    let o = bx_new(h, IF_CSSStyleSheet, 12)
+    h[o + 6] = id * 8
+    h[o + 7] = if owner == 0 { 0 } else { owner * 8 + 1 }
+    l = jl_push(h, l, id * 8)
+    l = jl_push(h, l, o * 8 + 1)
+    bl_put(h, PG_SHEETOBJ, j_ref(l))
+    return o * 8 + 1
+}
+//web get HTMLStyleElement.sheet
+//web get HTMLLinkElement.sheet
+fn b_sheet(h: [i64], w: World, at: i64, n: i64) -> i64 { let e = h[at - 5] >> 3  return bs_object(h, bs_id(h, e), e) }
+//web get StyleSheet.type
+fn b_sheet_type(h: [i64], w: World, at: i64, n: i64) -> i64 { return js_text(h, "text/css") }
+//web get StyleSheet.ownerNode
+fn b_sheet_owner(h: [i64], w: World, at: i64, n: i64) -> i64 { let v = h[(h[at - 5] >> 3) + 7]  return if v == 0 { NULL } else { v } }
+//web get StyleSheet.href
+fn b_sheet_href(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let v = h[(h[at - 5] >> 3) + 7]
+    if v == 0 { return NULL }
+    if not dm_is(h, v >> 3, h[K_link]) { return NULL }
+    let s = cs_sheetof(w[WY], h[(h[at - 5] >> 3) + 6] >> 3)
+    return if s == 0 { NULL } else { w[WY][s + HS_URL] }
+}
+//web get StyleSheet.title
+fn b_sheet_title(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let v = h[(h[at - 5] >> 3) + 7]
+    if v == 0 { return NULL }
+    let t = dm_attr(h, v >> 3, h[K_title])
+    return if t == 0 { NULL } elif js_len(h, t) == 0 { NULL } else { t }
+}
+//web get StyleSheet.disabled
+//web get HTMLStyleElement.disabled #1
+fn b_sheet_off(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let id = if bx_k(h, at) == 1 { bs_id(h, h[at - 5] >> 3) } else { h[(h[at - 5] >> 3) + 6] >> 3 }
+    let s = cs_sheetof(w[WY], id)
+    return if s == 0 { FALSE } else { j_bool(w[WY][s + HS_OFF] != 0) }
+}
+//web set StyleSheet.disabled
+//web set HTMLStyleElement.disabled #1
+fn b_sheet_setoff(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let id = if bx_k(h, at) == 1 { bs_id(h, h[at - 5] >> 3) } else { h[(h[at - 5] >> 3) + 6] >> 3 }
+    cs_disable(w[WY], id, h[at] == TRUE)
+    return UNDEF
+}
+//web get Document.styleSheets
+fn b_styleSheets(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let d = h[at - 5] >> 3
+    return bn_list(h, d, LK_SHEETS, 0, 0)
+}
+
+// --- element.style -----------------------------------------------------------
+
+//web get ElementCSSInlineStyle.style
+fn b_style(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let e = h[at - 5] >> 3
+    let v = bn_extra(h, e, EX_STYLE)
+    if v != 0 { return v }
+    let o = bx_newas(h, IF_CSSStyleProperties, C_DECL | F_ODD, 9)
+    h[o + 6] = e * 8 + 1
+    bn_setextra(h, e, EX_STYLE, o * 8 + 1)
+    return o * 8 + 1
+}
+// Key of a style object as property name ("backgroundColor" -> background-color), or 0.
+fn bs_cssname(h: [i64], w: World, key: i64) -> i64 {
+    if not j_isstr(key) { return 0 }
+    if bl_pg(h, PG_CSSNAMES) == 0 { let o = jo_new(h, NULL)  bl_put(h, PG_CSSNAMES, o * 8 + 1) }
+    let t = bl_pg(h, PG_CSSNAMES) >> 3
+    let q = sh_find(h, h[t + 2] >> 3, key)
+    if q >= 0 { let v = jo_slot(h, t, q >> 4)  return if v == FALSE { 0 } else { v } }
+    let s = js_str(h, key)
+    let mut name = ""
+    if s == "cssFloat" { name = "float" }
+    elif contains(s, "-") { name = to_lower(s) }
+    else {
+        let out: [str] = []
+        let u = split(s, "")
+        let mut i = 0
+        while i < len(u) {
+            let c = u[i]
+            i = i + 1
+            if c == "" { continue }
+            if c >= "A" and c <= "Z" { push(out, "-")  push(out, to_lower(c)) } else { push(out, c) }
+        }
+        name = join(out, "")
+        if starts_with(name, "webkit-") { name = "-" + name }
+    }
+    let known = ch_get(w[WY], w[WY][cs_root(w[WY]) + R_BYNAME], js_atomof(h, name)) != 0
+    let v = if known { js_atomof(h, name) } else { FALSE }
+    jo_add(h, t, key, v, 7)
+    return if known { v } else { 0 }
+}
+fn bs_declget(h: [i64], w: World, o: i64, name: i64) -> i64 {
+    let kind = h[o + 7] >> 3
+    if kind == 0 { return cs_inline_get(h, w[WY], h[o + 6] >> 3, name) }
+    if kind == 1 { return bs_computed(h, w, o, name) }
+    return bc_ruleget(h, w, o, name)
+}
+fn bs_declset(h: [i64], w: World, o: i64, name: i64, v: i64, prio: str) {
+    let kind = h[o + 7] >> 3
+    let nm = js_str(h, name)
+    if kind == 1 { bx_fail(h, "NoModificationAllowedError", "Failed to set the '" + nm + "' property on 'CSSStyleDeclaration': These styles are computed, and therefore the '" + nm + "' property is read-only.") }
+    if kind == 2 { bc_ruleset(h, w, o, name, v, prio)  return }
+    let e = h[o + 6] >> 3
+    let d = cs_inline(h, e)
+    let before = cs_decl_text(d)
+    let val = trim(js_str(h, v))
+    if val == "" { cs_decl_remove(h, w[WY], d, nm) } else { cs_decl_set(h, w[WY], d, nm, val, prio) }
+    let after = cs_decl_text(d)
+    if after != before { let t = js_text(h, after)  bh_setattr(h, w, e, h[K_style], t) }
+}
+fn bs_computed(h: [i64], w: World, o: i64, name: i64) -> i64 {
+    let e = h[o + 6] >> 3
+    let which = h[o + 8] >> 3
+    if which < 0 or bn_root(h, e, true) != h[H_DOC] >> 3 { return h[H_BASE] }
+    bs_flush(h, w)
+    let mut s = cs_style(h, w[WY], e)
+    if which > 0 { let p = cs_pseudo(h, w[WY], e, which)  if p == 0 { return h[H_BASE] }  s = p }
+    let used = if which == 0 { bm_used(h, w, e, name) } else { bm_nobox() }
+    return cs_text(h, w[WY], s, if which == 0 { e } else { 0 }, name, used)
+}
+//web Window.getComputedStyle
+fn b_getComputedStyle(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let o = bx_newas(h, IF_CSSStyleProperties, C_DECL | F_ODD, 9)
+    h[o + 6] = h[at]
+    h[o + 7] = 8
+    let p = h[at + 1]
+    if p != UNDEF and p != NULL { if js_len(h, p) > 0 { h[o + 8] = bs_pseudono(js_str(h, bx_low(h, p))) * 8 } }
+    return o * 8 + 1
+}
+fn bs_pseudono(s: str) -> i64 {
+    if s == "::before" or s == ":before" { return PE_BEFORE }
+    if s == "::after" or s == ":after" { return PE_AFTER }
+    if s == "::marker" { return PE_MARKER }
+    if s == "::placeholder" { return PE_PLACEHOLDER }
+    if s == "::first-line" or s == ":first-line" { return PE_FIRST_LINE }
+    if s == "::first-letter" or s == ":first-letter" { return PE_FIRST_LETTER }
+    if s == "::selection" { return PE_SELECTION }
+    if s == "::backdrop" { return PE_BACKDROP }
+    return if starts_with(s, ":") { -1 } else { 0 }
+}
+//web get CSSStyleDeclaration.cssText
+fn b_cssText(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let o = h[at - 5] >> 3
+    let kind = h[o + 7] >> 3
+    if kind == 0 { return cs_inline_csstext(h, h[o + 6] >> 3) }
+    if kind == 1 { return h[H_BASE] }
+    return bc_ruletext(h, w, o)
+}
+//web set CSSStyleDeclaration.cssText
+fn b_setcssText(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let o = h[at - 5] >> 3
+    let kind = h[o + 7] >> 3
+    if kind == 1 { bx_error(h, at, "NoModificationAllowedError", "These styles are computed, and the properties are therefore read-only.") }
+    if kind == 2 { bc_rulesettext(h, w, o, h[at])  return UNDEF }
+    let d = cs_decl_parse(h, js_str(h, h[at]))
+    let out: [str] = []
+    let mut i = 0
+    while i + 2 < len(d) { cs_decl_set(h, w[WY], out, d[i], d[i + 1], d[i + 2])  i = i + 3 }
+    let t = js_text(h, cs_decl_text(out))
+    bh_setattr(h, w, h[o + 6] >> 3, h[K_style], t)
+    return UNDEF
+}
+//web get CSSStyleDeclaration.length
+fn b_decl_length(h: [i64], w: World, at: i64, n: i64) -> i64 { return j_int(bs_declcount(h, w, h[at - 5] >> 3)) }
+fn bs_declcount(h: [i64], w: World, o: i64) -> i64 {
+    let kind = h[o + 7] >> 3
+    if kind == 0 { return cs_inline_count(h, h[o + 6] >> 3) }
+    if kind == 1 { let l: [i64] = []  cs_names(h, w[WY], 0, l)  return len(l) }
+    return bc_rulecount(h, w, o)
+}
+fn bs_declitem(h: [i64], w: World, o: i64, i: i64) -> i64 {
+    let kind = h[o + 7] >> 3
+    if kind == 0 { return cs_inline_item(h, h[o + 6] >> 3, i) }
+    if kind == 1 { let l: [i64] = []  cs_names(h, w[WY], 0, l)  return if i >= 0 and i < len(l) { l[i] } else { h[H_BASE] } }
+    return bc_ruleitem(h, w, o, i)
+}
+//web CSSStyleDeclaration.item
+fn b_decl_item(h: [i64], w: World, at: i64, n: i64) -> i64 { let i = j_f64(h[at])  return bs_declitem(h, w, h[at - 5] >> 3, if i > 100000.0 { -1 } else { i as i64 }) }
+fn bs_propname(h: [i64], v: i64) -> i64 { let s = js_str(h, v)  return if starts_with(s, "--") { js_atom(h, v) } else { bx_low(h, v) } }
+//web CSSStyleDeclaration.getPropertyValue
+fn b_decl_get(h: [i64], w: World, at: i64, n: i64) -> i64 { let k = bs_propname(h, h[at])  return bs_declget(h, w, h[at - 5] >> 3, k) }
+//web CSSStyleDeclaration.getPropertyPriority
+fn b_decl_prio(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let o = h[at - 5] >> 3
+    let k = bs_propname(h, h[at])
+    let kind = h[o + 7] >> 3
+    if kind == 0 { return cs_inline_priority(h, w[WY], h[o + 6] >> 3, k) }
+    return if kind == 1 { h[H_BASE] } else { bc_ruleprio(h, w, o, k) }
+}
+//web CSSStyleDeclaration.setProperty
+fn b_decl_set(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let p = to_lower(js_str(h, h[at + 2]))
+    if p != "" and p != "important" { return UNDEF }
+    let k = bs_propname(h, h[at])
+    bs_declset(h, w, h[at - 5] >> 3, k, h[at + 1], p)
+    return UNDEF
+}
+//web CSSStyleDeclaration.removeProperty
+fn b_decl_remove(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let o = h[at - 5] >> 3
+    let k = bs_propname(h, h[at])
+    let old = bs_declget(h, w, o, k)
+    j_hold(h, old)
+    bs_declset(h, w, o, k, h[H_BASE], "")
+    return old
+}
+//web get CSSStyleDeclaration.parentRule
+fn b_decl_parent(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let o = h[at - 5] >> 3
+    return if h[o + 7] >> 3 == 2 { h[o + 6] } else { NULL }
+}
+// For jhost: names of styles as properties of a style object.
+fn bs_declown(h: [i64], w: World, o: i64, key: i64) -> i64 {
+    let i = jk_index(key)
+    if i >= 0 {
+        if i >= bs_declcount(h, w, o) { return 2 }
+        let v = bs_declitem(h, w, o, i)
+        jp_found(h, v, A_E | A_C)
+        return 1
+    }
+    let name = bs_cssname(h, w, key)
+    if name == 0 { return 0 }
+    let v = bs_declget(h, w, o, name)
+    jp_found(h, v, A_W | A_E | A_C)
+    return 1
+}
+fn bs_declsetown(h: [i64], w: World, o: i64, key: i64, v: i64) -> i64 {
+    if jk_index(key) >= 0 { return 2 }
+    let name = bs_cssname(h, w, key)
+    if name == 0 { return 0 }
+    let s = if v == NULL { h[H_BASE] } else { jr_str(h, w, v) }
+    j_hold(h, s)
+    bs_declset(h, w, o, name, s, "")
+    if h[H_CEQ] != 0 { bh_react(h, w) }
+    return 1
+}
+
+// --- CSS, media --------------------------------------------------------------
+
+//web CSS.supports
+fn b_css_supports(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let a = jr_str(h, w, h[at])
+    j_hold(h, a)
+    if n > 1 {
+        let v = js_str(h, jr_str(h, w, h[at + 1]))
+        let name = js_str(h, a)
+        if starts_with(name, "--") { return j_bool(len(name) > 2) }
+        return j_bool(cs_decl_valid(h, w[WY], to_lower(name), v))
+    }
+    let t: [i64] = []
+    ct_str(h, js_str(h, a), t)
+    if bs_supports(h, w, t) { return TRUE }
+    let u: [i64] = []
+    ct_str(h, "(" + js_str(h, a) + ")", u)
+    return j_bool(bs_supports(h, w, u))
+}
+fn bs_supports(h: [i64], w: World, t: [i64]) -> bool {
+    let st: [i64] = []
+    let cx: [i64] = []
+    cr_scratch(w[WY], st, cx)
+    return cq_supports(h, w[WY], st, cx, t, 0, len(t), 0)
+}
+//web CSS.escape
+fn b_css_escape(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let v = h[at]
+    let f = js_flat(h, v)
+    let c = js_len(h, v)
+    let u: [i64] = []
+    let mut i = 0
+    while i < c {
+        let x = js_get(h, f, i)
+        let digit = x >= 48 and x <= 57
+        if x == 0 { push(u, 65533) }
+        elif (x < 32 or x == 127) or (digit and (i == 0 or (i == 1 and js_get(h, f, 0) == 45))) {
+            push(u, 92)
+            let g = bs_hex(x)
+            let mut k = 0
+            while k < len(g) { push(u, g[k])  k = k + 1 }
+            push(u, 32)
+        }
+        elif x == 45 and c == 1 { push(u, 92)  push(u, x) }
+        elif x >= 128 or x == 45 or x == 95 or digit or (x >= 65 and x <= 90) or (x >= 97 and x <= 122) { push(u, x) }
+        else { push(u, 92)  push(u, x) }
+        i = i + 1
+    }
+    return js_from(h, u, 0, len(u))
+}
+fn bs_hex(x: i64) -> [i64] {
+    let out: [i64] = []
+    if x >= 16 { let d = (x >> 4) & 15  push(out, if d < 10 { 48 + d } else { 87 + d }) }
+    let d = x & 15
+    push(out, if d < 10 { 48 + d } else { 87 + d })
+    return out
+}
+// MediaQueryList: 14 what it asks, 15 its answer when it was last looked at
+//web Window.matchMedia
+fn b_matchMedia(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let o = bx_new(h, IF_MediaQueryList, 16)
+    let t: [i64] = []
+    ct_text(h, h[at], t)
+    h[o + 14] = js_text(h, trim(cv_tokens(h, t, 0, len(t))))
+    h[o + 15] = j_bool(bs_mediafits(h, w, js_str(h, h[at])))
+    let l = jl_push(h, bl_list(h, PG_MEDIA), o * 8 + 1)
+    bl_put(h, PG_MEDIA, j_ref(l))
+    return o * 8 + 1
+}
+//web field MediaQueryList media=14
+//web get MediaQueryList.matches
+fn b_media_matches(h: [i64], w: World, at: i64, n: i64) -> i64 { return j_bool(bs_mediafits(h, w, js_str(h, h[(h[at - 5] >> 3) + 14]))) }
+//web MediaQueryList.addListener #1
+//web MediaQueryList.removeListener #0
+fn b_media_listen(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    if not j_isobj(h[at]) { return UNDEF }
+    let t = h[at - 5] >> 3
+    let ls = be_find(h, t, h[K_change], h[at], false)
+    if bx_k(h, at) == 1 { if ls == 0 { be_push(h, t, h[K_change], h[at], 0, 0) } } elif ls != 0 { be_drop(h, t, ls) }
+    return UNDEF
+}
+// The window or the wishes of the person changed: lists whose answer is another one now get their event.
+fn bs_mediachanged(h: [i64], w: World) {
+    cs_env(w[WY], w[WN][WN_WIDTH], w[WN][WN_HEIGHT], w[WN][WN_SCALE], if (w[WN][WN_FLAGS] & 4) != 0 { 1 } else { 0 }, if (w[WN][WN_FLAGS] & 8) != 0 { 1 } else { 0 }, 2, 1)
+    let l = bl_pg(h, PG_MEDIA) >> 3
+    if l == 0 { return }
+    let n = jl_len(h, l)
+    let mut i = 0
+    while i < n {
+        let o = h[l + 2 + i] >> 3
+        i = i + 1
+        let v = j_bool(bs_mediafits(h, w, js_str(h, h[o + 14])))
+        if v == h[o + 15] { continue }
+        h[o + 15] = v
+        let e = be_new(h, w, IF_MediaQueryListEvent, h[K_change], false, false)
+        h[e + EF_MediaQueryListEvent_media] = h[o + 14]
+        h[e + EF_MediaQueryListEvent_matches] = v
+        be_send(h, w, e, o)
+        be_rest(h, w)
+    }
+}

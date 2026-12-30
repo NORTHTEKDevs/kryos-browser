@@ -7,7 +7,7 @@ performance-timeline user-timing resource-timing navigation-timing intersection-
 SVG clipboard-apis websockets requestidlecallback css-transitions css-animations streams compression css-conditional css-font-loading
 screen-orientation beacon fullscreen permissions storage input-device-capabilities svg-animations wai-aria css-pseudo css-cascade css-fonts css-animations-2
 css-transitions-2 web-animations referrer-policy network-information notifications scheduling-apis largest-contentful-paint layout-instability paint-timing
-event-timing longtasks css-counter-styles css-nesting css-contain css-shadow css-parts""".split()
+event-timing longtasks webidl mathml-core css-counter-styles css-nesting css-contain css-shadow css-parts""".split()
 TOK = re.compile(r'\s+|//[^\n]*|/\*.*?\*/|("[^"]*")|(-?(?:0[xX][0-9a-fA-F]+|\d+\.\d*(?:[eE][-+]?\d+)?|\d+[eE][-+]?\d+|\d+))|([_-]?[A-Za-z][\w-]*)|(\.\.\.|.)', re.S)
 def tokens(s): return [m[0] for m in TOK.finditer(s) if m.lastindex]
 class P:
@@ -139,12 +139,14 @@ for f in FILES:
         if d["k"] == "includes": inc.append((d["n"], d["p"]))
         elif part: parts.append(d)
         else: defs[d["n"]] = d
+def window(x): e = (x or {}).get("Exposed", "Window"); return e in ("*", "Window") or isinstance(e, list) and "Window" in e
 for d in parts:
     if d["n"] in defs:
         for m in d["m"]:
-            if d.get("x", {}).get("Exposed") and d["x"]["Exposed"] not in ("Window", "*"): continue
+            if not window(d.get("x")): continue
             defs[d["n"]]["m"].append(m)
-def window(x): e = (x or {}).get("Exposed", "Window"); return e in ("*", "Window") or isinstance(e, list) and "Window" in e
+# browsers have it although no standard does
+defs["HTMLDocument"] = {"k": "interface", "n": "HTMLDocument", "p": "Document", "x": {"Exposed": "Window"}, "m": []}
 out = ["// Interfaces of the web platform. Made by tools/idl.py from the interface descriptions of the W3C and WHATWG standards", "// (as collected in web-platform-tests/interfaces). k kind, n name, p parent, m members, t type, a arguments, x remarks."]
 for n in sorted(defs):
     d = defs[n]

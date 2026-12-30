@@ -1,0 +1,724 @@
+// The web platform for scripts, part 9: values as plain numbers, for structuredClone,
+// messages, history and the disk; message channels; the console.
+//
+// bk_write gives a list of numbers without places in memory, so it can go to another page.
+// Things handed over (transfer) and blobs only make sense in the same page.
+use js
+use jsk
+use jval
+use jprop
+use jrun
+use jgen
+use jnum
+use jworld
+use jbase
+use jbig
+use jtyped
+use jcoll
+use jregexp
+use jdateobj
+use jjson
+use bweb
+use btab
+use bnode
+use bevent
+use bload
+use bpage
+use bwin
+use bhtml
+use dom
+use jgc
+
+let KT_UNDEF = 0
+let KT_NULL = 1
+let KT_TRUE = 2
+let KT_FALSE = 3
+let KT_NUMBER = 4      // the value
+let KT_TEXT = 5        // length, letters
+let KT_BIG = 6         // sign, count, limbs
+let KT_DATE = 7
+let KT_REGEXP = 8      // text, text
+let KT_WRAP = 9        // a value
+let KT_BUFFER = 10     // length, most, words
+let KT_VIEW = 11       // kind (0 a DataView), offset, length or -1, then its buffer
+let KT_MAP = 12        // count, key, value ...
+let KT_SET = 13
+let KT_ARRAY = 14      // length, then key, value ..., KT_END
+let KT_OBJECT = 15
+let KT_ERROR = 16      // kind, has message, message, stack
+let KT_AGAIN = 17      // number of an object that was there before
+let KT_GIVEN = 18      // place in the list of things handed over
+let KT_WEB = 19        // an object of the platform: interface, count, values of its own words from 6 on
+let KT_END = 20
+
+let PG_GIVEN = 44      // list block: what the last bk_write was given to hand over
+let PG_PORTS = 45
+
+fn bk_fail(h: [i64], what: str) { bx_fail(h, "DataCloneError", what) }
+// l: list block of the things to hand over, or 0
+fn bk_write(h: [i64], w: World, v: i64, l: i64) -> [i64] {
+    let u: [i64] = []
+    let sp = h[H_SP]
+    // object -> number of its appearance; a Map of the script engine
+    let seen = jcl_make(h, C_MAP, NULL)
+    j_hold(h, seen * 8 + 1)
+    if l != 0 {
+        j_hold(h, j_ref(l))
+        let n = jl_len(h, l)
+        let mut i = 0
+        while i < n {
+            let o = h[l + 2 + i]
+            if not j_isobj(o) { bk_fail(h, "Value at index {i} does not have a transferable type.") }
+            let c = (h[(o >> 3) + 1] >> 3) & 255
+            if c != C_BUFFER and not bx_is(h, o, IF_MessagePort, IT_MessagePort) and not (bx_iface(h, o >> 3) > 0 and bk_giveable(bx_iface(h, o >> 3))) { bk_fail(h, "Value at index {i} does not have a transferable type.") }
+            if c == C_BUFFER { if jt_isgone(h, o >> 3) { bk_fail(h, "An ArrayBuffer is detached and could not be cloned.") } }
+            if jcl_lookup(h, seen, o) != 0 { bk_fail(h, "Value at index {i} is a duplicate of an earlier one.") }
+            jcl_put(h, seen, o, j_int(-1 - i))
+            i = i + 1
+        }
+    }
+    let count: [i64] = [0]
+    bk_put(h, w, u, v, seen, count, 0)
+    if l != 0 {
+        // buffers leave this page: their content goes on with the message
+        let g = jl_new(h, jl_len(h, l))
+        let n = jl_len(h, l)
+        let mut i = 0
+        while i < n {
+            let o = h[l + 2 + i]
+            if ((h[(o >> 3) + 1] >> 3) & 255) == C_BUFFER {
+                let b = o >> 3
+                let m = h[b + JAB_LEN] >> 3
+                let most = h[b + JAB_MAX] >> 3
+                let d = jt_block(h, m, if most > m { most - m } else { 0 })
+                jt_copy(h, d, 0, (h[b + JAB_DATA] >> 3) + 2, 0, m)
+                let nb = jt_bufobj(h, h[P_ArrayBufferPrototype], d, m, most, 0)
+                jt_detach(h, o)
+                jl_push(h, g, nb)
+            } else { jl_push(h, g, o) }
+            i = i + 1
+        }
+        if h[H_PAGE] != 0 { bl_put(h, PG_GIVEN, j_ref(g)) }
+    }
+    h[H_SP] = sp
+    return u
+}
+fn jt_isgone(h: [i64], b: i64) -> bool { return ((h[b + JAB_FLAGS] >> 3) & JAB_DETACHED) != 0 }
+fn bk_giveable(k: i64) -> bool { return k == IF_MessagePort }
+fn bk_text(h: [i64], u: [i64], v: i64) {
+    let n = js_len(h, v)
+    let f = js_flat(h, v)
+    push(u, KT_TEXT)
+    push(u, n)
+    // four letters in one number
+    let mut i = 0
+    while i < n {
+        push(u, js_get(h, f, i) | ((if i + 1 < n { js_get(h, f, i + 1) } else { 0 }) << 16) | ((if i + 2 < n { js_get(h, f, i + 2) } else { 0 }) << 32) | ((if i + 3 < n { js_get(h, f, i + 3) } else { 0 }) << 48))
+        i = i + 4
+    }
+}
+fn bk_put(h: [i64], w: World, u: [i64], v: i64, seen: i64, count: [i64], depth: i64) {
+    if v == UNDEF { push(u, KT_UNDEF)  return }
+    if v == NULL { push(u, KT_NULL)  return }
+    if v == TRUE { push(u, KT_TRUE)  return }
+    if v == FALSE { push(u, KT_FALSE)  return }
+    if j_isnum(v) { push(u, KT_NUMBER)  push(u, v)  return }
+    if j_isstr(v) { bk_text(h, u, v)  return }
+    if j_isbig(v) {
+        let m = bi_mag(h, v)
+        push(u, KT_BIG)
+        push(u, if bi_isneg(h, v) { 1 } else { 0 })
+        push(u, len(m))
+        let mut i = 0
+        while i < len(m) { push(u, m[i])  i = i + 1 }
+        return
+    }
+    if j_issym(v) { bk_fail(h, jy_text(h, v) + " could not be cloned.")  return }
+    if depth > 2000 { throw "stack" }
+    let p = jcl_lookup(h, seen, v)
+    if p != 0 {
+        let k = j_toint(h[p + 1])
+        push(u, if k < 0 { KT_GIVEN } else { KT_AGAIN })
+        push(u, if k < 0 { -1 - k } else { k })
+        return
+    }
+    let o = v >> 3
+    let cf = h[o + 1] >> 3
+    let class = cf & 255
+    jcl_put(h, seen, v, j_int(count[0]))
+    count[0] = count[0] + 1
+    if class == C_BOOLEAN or class == C_NUMBER or class == C_STRING or class == C_BIGINT { push(u, KT_WRAP)  bk_put(h, w, u, h[o + O_X], seen, count, depth + 1)  return }
+    if class == C_DATE { push(u, KT_DATE)  push(u, h[o + O_X])  return }
+    if class == C_REGEXP { push(u, KT_REGEXP)  bk_text(h, u, h[o + 7])  bk_text(h, u, h[o + 8])  return }
+    if class == C_BUFFER {
+        if jt_isgone(h, o) { bk_fail(h, "An ArrayBuffer is detached and could not be cloned.") }
+        if ((h[o + JAB_FLAGS] >> 3) & JAB_SHARED) != 0 { bk_fail(h, "#<SharedArrayBuffer> could not be cloned.") }
+        let n = h[o + JAB_LEN] >> 3
+        let d = (h[o + JAB_DATA] >> 3) + 2
+        push(u, KT_BUFFER)
+        push(u, n)
+        push(u, h[o + JAB_MAX] >> 3)
+        let mut i = 0
+        while i < (n + 7) >> 3 { push(u, h[d + i])  i = i + 1 }
+        return
+    }
+    if class == C_TYPED or class == C_VIEW {
+        let b = jt_bytes(h, v)
+        if b[0] == 0 { bk_fail(h, "The view is detached or out of bounds and could not be cloned.") }
+        push(u, KT_VIEW)
+        push(u, if class == C_VIEW { 0 } else { h[o + JTA_KIND] >> 3 })
+        push(u, b[1])
+        push(u, if class == C_VIEW { h[o + JDV_LEN] >> 3 } else { h[o + JTA_LEN] >> 3 })
+        bk_put(h, w, u, if class == C_VIEW { h[o + JDV_BUF] } else { h[o + JTA_BUF] }, seen, count, depth + 1)
+        return
+    }
+    if class == C_MAP or class == C_SET {
+        push(u, if class == C_MAP { KT_MAP } else { KT_SET })
+        // what is in it now, before anything else runs
+        let l = jl_new(h, 8)
+        let mut q = l
+        let step = h[o + MX_ITEMS] >> 3
+        let used = h[o + MX_USED] >> 3
+        let mut i = 0
+        while i < used {
+            let e = step + 1 + i * 3
+            if h[e] != 0 { q = jl_push(h, q, h[e])  if class == C_MAP { q = jl_push(h, q, h[e + 1]) } }
+            i = i + 1
+        }
+        let n = jl_len(h, q)
+        push(u, n)
+        let sp = h[H_SP]
+        j_hold(h, j_ref(q))
+        i = 0
+        while i < n { bk_put(h, w, u, h[q + 2 + i], seen, count, depth + 1)  i = i + 1 }
+        h[H_SP] = sp
+        return
+    }
+    if class == C_ERROR and bx_iface(h, o) == 0 {
+        push(u, KT_ERROR)
+        let name = js_str(h, jr_str(h, w, jp_get(h, w, v, h[K_name], v)))
+        push(u, if name == "TypeError" { 1 } elif name == "RangeError" { 2 } elif name == "ReferenceError" { 3 } elif name == "SyntaxError" { 4 } elif name == "URIError" { 5 } elif name == "EvalError" { 6 } else { 0 })
+        let mut k = 0
+        while k < 2 {
+            let key = if k == 0 { h[K_message] } else { h[K_stack] }
+            if jp_own(h, w, o, key) and (h[H_DA] >> 3 & A_ACC) == 0 { let x = jr_str(h, w, h[H_DV])  bk_text(h, u, x) } else { push(u, KT_UNDEF) }
+            k = k + 1
+        }
+        return
+    }
+    let face = bx_iface(h, o)
+    if face != 0 {
+        let n = bk_words(face)
+        if n == 0 { bk_fail(h, bk_name(h, w, v) + " could not be cloned.") }
+        push(u, KT_WEB)
+        push(u, face)
+        push(u, n)
+        let mut i = 0
+        while i < n { bk_put(h, w, u, if h[o + 6 + i] == 0 { UNDEF } else { h[o + 6 + i] }, seen, count, depth + 1)  i = i + 1 }
+        return
+    }
+    if (cf & F_CALL) != 0 { bk_fail(h, jr_show(h, v) + " could not be cloned.") }
+    if class != C_OBJECT and class != C_ARRAY and class != C_ARGS { bk_fail(h, bk_name(h, w, v) + " could not be cloned.") }
+    push(u, if class == C_ARRAY { KT_ARRAY } else { KT_OBJECT })
+    if class == C_ARRAY { push(u, h[o + O_LEN] >> 3) }
+    let sp = h[H_SP]
+    let l = jp_keys(h, w, o, 1)
+    j_hold(h, j_ref(l))
+    let n = jl_len(h, l)
+    let mut i = 0
+    while i < n {
+        let key = h[l + 2 + i]
+        i = i + 1
+        if j_issym(key) { continue }
+        if not jp_own(h, w, o, key) { continue }
+        if (h[H_DA] & (A_E * 8)) == 0 { continue }
+        let x = jp_get(h, w, v, key, v)
+        let sp2 = h[H_SP]
+        j_hold(h, x)
+        if j_isint(key) { push(u, KT_NUMBER)  push(u, key) } else { bk_text(h, u, key) }
+        bk_put(h, w, u, x, seen, count, depth + 1)
+        h[H_SP] = sp2
+    }
+    push(u, KT_END)
+    h[H_SP] = sp
+}
+fn bk_name(h: [i64], w: World, v: i64) -> str {
+    let k = bx_iface(h, v >> 3)
+    if k != 0 { return "#<" + js_str(h, h[bx_if(h, k) + BI_NAME]) + ">" }
+    return jr_show(h, v)
+}
+// How many own words of a platform object are copied (0: it cannot be cloned).
+fn bk_words(k: i64) -> i64 {
+    if k == IF_DOMException { return 3 }
+    return bz_clonewords(k)
+}
+
+// The value again, all new. Letters and blobs as they were.
+fn bk_read(h: [i64], w: World, u: [i64]) -> i64 {
+    if len(u) == 0 { return UNDEF }
+    let sp = h[H_SP]
+    let at: [i64] = [0]
+    let l = jl_new(h, 16)
+    let p = h[H_SP]
+    j_hold(h, j_ref(l))
+    let v = bk_get(h, w, u, at, p)
+    h[H_SP] = sp
+    if h[H_PAGE] != 0 {
+        // ports that were handed over
+        let g = bl_pg(h, PG_GIVEN) >> 3
+        let mut q = jl_new(h, 1)
+        let n = if g == 0 { 0 } else { jl_len(h, g) }
+        let mut i = 0
+        while i < n { if bx_is(h, h[g + 2 + i], IF_MessagePort, IT_MessagePort) { q = jl_push(h, q, h[g + 2 + i]) }  i = i + 1 }
+        bl_put(h, PG_PORTS, be_frozen(h, q))
+        bl_put(h, PG_GIVEN, 0)
+    }
+    return v
+}
+fn bk_ports(h: [i64]) -> i64 {
+    let v = bl_pg(h, PG_PORTS)
+    return if v == 0 { be_frozen(h, jl_new(h, 1)) } else { v }
+}
+fn bk_gettext(h: [i64], u: [i64], at: [i64]) -> i64 {
+    let n = u[at[0]]
+    let v = js_blank(h, n)
+    let mut p = at[0] + 1
+    let mut i = 0
+    while i < n {
+        js_put(h, v >> 3, i, (u[p] >> ((i & 3) * 16)) & 65535)
+        i = i + 1
+        if (i & 3) == 0 { p = p + 1 }
+    }
+    at[0] = at[0] + 1 + ((n + 3) >> 2)
+    return v
+}
+// l: place on the stack of the list of all objects so far
+fn bk_get(h: [i64], w: World, u: [i64], at: [i64], l: i64) -> i64 {
+    let k = u[at[0]]
+    at[0] = at[0] + 1
+    match k {
+        0 => { return UNDEF }
+        1 => { return NULL }
+        2 => { return TRUE }
+        3 => { return FALSE }
+        4 => { at[0] = at[0] + 1  return u[at[0] - 1] }
+        5 => { return bk_gettext(h, u, at) }
+        6 => {
+            let m: [i64] = []
+            let neg = u[at[0]] == 1
+            let n = u[at[0] + 1]
+            let mut i = 0
+            while i < n { push(m, u[at[0] + 2 + i])  i = i + 1 }
+            at[0] = at[0] + 2 + n
+            return bi_make(h, m, neg)
+        }
+        7 => {
+            let o = jo_make(h, C_DATE, sh_root(h, h[P_DatePrototype]), 1, 2)
+            h[o + O_X] = u[at[0]]
+            at[0] = at[0] + 1
+            return bk_new(h, l, o * 8 + 1)
+        }
+        8 => {
+            let no = bk_new(h, l, UNDEF)
+            at[0] = at[0] + 1
+            let p = bk_gettext(h, u, at)
+            at[0] = at[0] + 1
+            let f = bk_gettext(h, u, at)
+            return bk_fix(h, l, no, jrx_create(h, w, p, f))
+        }
+        9 => {
+            let no = bk_new(h, l, UNDEF)
+            let v = bk_get(h, w, u, at, l)
+            return bk_fix(h, l, no, jr_obj(h, v))
+        }
+        10 => {
+            let n = u[at[0]]
+            let most = u[at[0] + 1]
+            let d = jt_block(h, n, if most > n { most - n } else { 0 })
+            let mut i = 0
+            while i < (n + 7) >> 3 { h[d + i] = u[at[0] + 2 + i]  i = i + 1 }
+            at[0] = at[0] + 2 + i
+            return bk_new(h, l, jt_bufobj(h, h[P_ArrayBufferPrototype], d, n, most, 0))
+        }
+        11 => {
+            let no = bk_new(h, l, UNDEF)
+            let kind = u[at[0]]
+            let off = u[at[0] + 1]
+            let n = u[at[0] + 2]
+            at[0] = at[0] + 3
+            let b = bk_get(h, w, u, at, l)
+            if kind > 0 { return bk_fix(h, l, no, jt_newtyped(h, kind, b, off, n)) }
+            let o = jo_make(h, C_VIEW, sh_root(h, h[P_DataViewPrototype]), 3, 1)
+            h[o + JDV_BUF] = b
+            h[o + JDV_OFF] = off * 8
+            h[o + JDV_LEN] = n * 8
+            return bk_fix(h, l, no, o * 8 + 1)
+        }
+        12 | 13 => {
+            let o = jcl_make(h, if k == 12 { C_MAP } else { C_SET }, if k == 12 { h[P_MapPrototype] } else { h[P_SetPrototype] })
+            bk_new(h, l, o * 8 + 1)
+            let n = u[at[0]]
+            at[0] = at[0] + 1
+            let mut i = 0
+            while i < n {
+                let a = bk_get(h, w, u, at, l)
+                if k == 12 { j_hold(h, a)  let b = bk_get(h, w, u, at, l)  jcl_put(h, o, a, b)  i = i + 2 } else { jcl_insert(h, o, a)  i = i + 1 }
+            }
+            return o * 8 + 1
+        }
+        14 | 15 => {
+            let mut o = 0
+            if k == 14 { o = ja_new(h, min(u[at[0]], 4000)) } else { o = jo_new(h, h[P_ObjectPrototype]) }
+            bk_new(h, l, o * 8 + 1)
+            if k == 14 { ja_setlength(h, w, o, j_numi(u[at[0]]), false)  at[0] = at[0] + 1 }
+            while u[at[0]] != KT_END {
+                let sp = h[H_SP]
+                let mut key = bk_get(h, w, u, at, l)
+                if j_isstr(key) { key = js_atom(h, key) }
+                j_hold(h, key)
+                let v = bk_get(h, w, u, at, l)
+                jp_plain(h, w, o, key, jk_index(key), 23, v, 0, A_ALL)
+                h[H_SP] = sp
+            }
+            at[0] = at[0] + 1
+            return o * 8 + 1
+        }
+        16 => {
+            let kind = u[at[0]]
+            at[0] = at[0] + 1
+            let no = bk_new(h, l, UNDEF)
+            let m = bk_get(h, w, u, at, l)
+            j_hold(h, m)
+            let s = bk_get(h, w, u, at, l)
+            let e = jr_error(h, jr_errproto(h, kind), m)
+            if s != UNDEF { jp_plain(h, w, e >> 3, h[K_stack], -1, 23, s, 0, A_W | A_C) }
+            return bk_fix(h, l, no, e)
+        }
+        17 => { at[0] = at[0] + 1  return h[(h[l] >> 3) + 2 + u[at[0] - 1]] }
+        18 => {
+            at[0] = at[0] + 1
+            let g = if h[H_PAGE] == 0 { 0 } else { bl_pg(h, PG_GIVEN) >> 3 }
+            if g == 0 { return NULL }
+            return h[g + 2 + u[at[0] - 1]]
+        }
+        19 => {
+            let face = u[at[0]]
+            let n = u[at[0] + 1]
+            at[0] = at[0] + 2
+            let o = if face == IF_DOMException { bx_newas(h, face, C_ERROR, 9) } else { bx_new(h, face, max(n + 6, ET_WORDS)) }
+            bk_new(h, l, o * 8 + 1)
+            let mut i = 0
+            while i < n { let v = bk_get(h, w, u, at, l)  h[o + 6 + i] = if v == UNDEF { 0 } else { v }  i = i + 1 }
+            return o * 8 + 1
+        }
+        _ => { return UNDEF }
+    }
+    return UNDEF
+}
+fn bk_new(h: [i64], l: i64, v: i64) -> i64 {
+    let q = jl_push(h, h[l] >> 3, v)
+    h[l] = j_ref(q)
+    return if v == UNDEF { jl_len(h, q) - 1 } else { v }
+}
+fn bk_fix(h: [i64], l: i64, no: i64, v: i64) -> i64 { h[(h[l] >> 3) + 2 + no] = v  return v }
+
+// --- message channels --------------------------------------------------------
+// MessagePort: 14 the other port, 15 list block of messages that wait (value, ports ...), 16 number * 8: 1 started, 2 closed
+
+let MP_OTHER = 14
+let MP_WAIT = 15
+let MP_BITS = 16
+//web new MessageChannel
+fn b_newChannel(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let c = bx_made(h, w, at, IF_MessageChannel, 8)
+    let a = bx_new(h, IF_MessagePort, 17)
+    let b = bx_new(h, IF_MessagePort, 17)
+    h[a + MP_OTHER] = b * 8 + 1
+    h[b + MP_OTHER] = a * 8 + 1
+    h[c + 6] = a * 8 + 1
+    h[c + 7] = b * 8 + 1
+    return c * 8 + 1
+}
+//web field MessageChannel port1=6 port2=7
+//web MessagePort.postMessage
+fn b_port_post(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let p = h[at - 5] >> 3
+    let mut t = h[at + 1]
+    if j_isobj(t) { let it = jp_get(h, w, t, h[Y_iterator], t)  if it == UNDEF or it == NULL { t = bd_get(h, w, t, h[K_transfer]) } } else { t = UNDEF }
+    let l = if t == UNDEF { 0 } else { bx_list(h, w, t) >> 3 }
+    if l != 0 { if bn_tokenhas(h, l, h[at - 5]) { bk_fail(h, "Port at index 0 contains the source port.") } }
+    let u = bk_write(h, w, h[at], l)
+    let o = h[p + MP_OTHER] >> 3
+    if o == 0 { return UNDEF }
+    let v = bk_read(h, w, u)
+    let mut q = if h[o + MP_WAIT] == 0 { jl_new(h, 4) } else { h[o + MP_WAIT] >> 3 }
+    q = jl_push(h, q, v)
+    q = jl_push(h, q, bk_ports(h))
+    h[o + MP_WAIT] = j_ref(q)
+    if (h[o + MP_BITS] & 8) != 0 { bl_task(h, TK_INTERNAL, BT_PORT * 8, o * 8 + 1, 0) }
+    return UNDEF
+}
+let BT_PORT = 7
+// One message for port o.
+fn bk_deliver(h: [i64], w: World, o: i64) {
+    let q = h[o + MP_WAIT] >> 3
+    if q == 0 or (h[o + MP_BITS] & 16) != 0 { return }
+    if jl_len(h, q) == 0 { return }
+    let v = h[q + 2]
+    let ports = h[q + 3]
+    bl_cut(h, q, 0, 2)
+    let e = be_new(h, w, IF_MessageEvent, h[K_message], false, false)
+    h[e + EF_MessageEvent_data] = v
+    h[e + EF_MessageEvent_ports] = ports
+    be_send(h, w, e, o)
+}
+//web MessagePort.start
+fn b_port_start(h: [i64], w: World, at: i64, n: i64) -> i64 { bk_start(h, h[at - 5] >> 3)  return UNDEF }
+fn bk_start(h: [i64], p: i64) {
+    if (h[p + MP_BITS] & 8) != 0 { return }
+    h[p + MP_BITS] = h[p + MP_BITS] | 8
+    let q = h[p + MP_WAIT] >> 3
+    let mut c = if q == 0 { 0 } else { jl_len(h, q) >> 1 }
+    while c > 0 { bl_task(h, TK_INTERNAL, BT_PORT * 8, p * 8 + 1, 0)  c = c - 1 }
+}
+//web MessagePort.close
+fn b_port_close(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let p = h[at - 5] >> 3
+    let o = h[p + MP_OTHER] >> 3
+    if o != 0 { h[o + MP_OTHER] = 0  h[p + MP_OTHER] = 0  bl_fire(h, o, h[K_close]) }
+    return UNDEF
+}
+//web set MessagePort.onmessage
+fn b_port_on(h: [i64], w: World, at: i64, n: i64) -> i64 { bh_onset(h, w, h[at - 5] >> 3, h[K_message], h[at])  bk_start(h, h[at - 5] >> 3)  return UNDEF }
+//web get MessagePort.onmessage
+fn b_port_geton(h: [i64], w: World, at: i64, n: i64) -> i64 { return bh_onget(h, w, h[at - 5] >> 3, h[K_message]) }
+
+//web new BroadcastChannel
+fn b_newBroadcast(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let c = bx_made(h, w, at, IF_BroadcastChannel, 16)
+    h[c + 14] = h[at]
+    let l = jl_push(h, bl_list(h, PG_CASTS), c * 8 + 1)
+    bl_put(h, PG_CASTS, j_ref(l))
+    return c * 8 + 1
+}
+let PG_CASTS = 46
+//web field BroadcastChannel name=14
+//web BroadcastChannel.postMessage
+fn b_cast(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let c = h[at - 5] >> 3
+    if h[c + 15] != 0 { bx_error(h, at, "InvalidStateError", "Channel is closed") }
+    let u = bk_write(h, w, h[at], 0)
+    let l = bl_list(h, PG_CASTS)
+    let m = jl_len(h, l)
+    let mut i = 0
+    while i < m {
+        let o = h[l + 2 + i] >> 3
+        if o != c { if js_same(h, h[o + 14], h[c + 14]) {
+            let v = bk_read(h, w, u)
+            j_hold(h, v)
+            let e = be_new(h, w, IF_MessageEvent, h[K_message], false, false)
+            h[e + EF_MessageEvent_data] = v
+            h[e + EF_MessageEvent_origin] = bw_origin(h)
+            bl_task(h, TK_INTERNAL, BT_SEND * 8, e * 8 + 1, o * 8 + 1)
+        } }
+        i = i + 1
+    }
+    let k: [i64] = [js_len(h, h[c + 14])]
+    let f = js_flat(h, h[c + 14])
+    i = 0
+    while i < js_len(h, h[c + 14]) { push(k, js_get(h, f, i))  i = i + 1 }
+    i = 0
+    while i < len(u) { push(k, u[i])  i = i + 1 }
+    bq_say(h, w, QM_CAST, k, 0)
+    return UNDEF
+}
+let QM_CAST = 20       // length of the name, name, words: for the other pages of this origin
+//web BroadcastChannel.close
+fn b_cast_close(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let c = h[at - 5] >> 3
+    h[c + 15] = TRUE
+    let l = bl_list(h, PG_CASTS)
+    let mut i = 0
+    while i < jl_len(h, l) { if h[l + 2 + i] == c * 8 + 1 { bl_cut(h, l, i, 1) } else { i = i + 1 } }
+    return UNDEF
+}
+
+// --- the console -------------------------------------------------------------
+
+//web console.log #0
+//web console.info #1
+//web console.warn #2
+//web console.error #3
+//web console.debug #4
+//web console.trace #5
+//web console.dirxml #0
+//web console.group #6
+//web console.groupCollapsed #6
+fn b_console(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let k = bx_k(h, at)
+    let mut s = bk_lines(h, w, at, 0, n)
+    if k == 5 { s = "Trace" + (if s == "" { "" } else { ": " + s }) }
+    let t = js_text(h, bk_gap(h) + s)
+    bp_console(h, w, if k == 5 or k == 6 { 0 } else { k }, t)
+    if k == 6 { bl_put(h, PG_GROUPS, bl_pg(h, PG_GROUPS) + 8) }
+    return UNDEF
+}
+let PG_GROUPS = 47
+fn bk_gap(h: [i64]) -> str {
+    let mut s = ""
+    let mut i = bl_pg(h, PG_GROUPS) >> 3
+    while i > 0 and len(s) < 40 { s = s + "  "  i = i - 1 }
+    return s
+}
+//web console.groupEnd
+fn b_groupEnd(h: [i64], w: World, at: i64, n: i64) -> i64 { if bl_pg(h, PG_GROUPS) > 0 { bl_put(h, PG_GROUPS, bl_pg(h, PG_GROUPS) - 8) }  return UNDEF }
+//web console.clear
+fn b_consoleclear(h: [i64], w: World, at: i64, n: i64) -> i64 { bl_put(h, PG_GROUPS, 0)  return UNDEF }
+//web console.dir
+//web console.table
+fn b_consoledir(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let s = bk_show(h, w, h[at], 0, 3)
+    let t = js_text(h, bk_gap(h) + s)
+    bp_console(h, w, 0, t)
+    return UNDEF
+}
+//web console.assert
+fn b_assert(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    if n > 0 and h[at] == TRUE { return UNDEF }
+    let s = if n > 1 { ": " + bk_lines(h, w, at, 1, n) } else { "" }
+    let t = js_text(h, "Assertion failed" + s)
+    bp_console(h, w, 3, t)
+    return UNDEF
+}
+fn bk_table(h: [i64]) -> i64 {
+    if bl_pg(h, PG_COUNTS) == 0 { let o = jo_new(h, NULL)  bl_put(h, PG_COUNTS, o * 8 + 1) }
+    return bl_pg(h, PG_COUNTS)
+}
+//web console.count #0
+//web console.countReset #1
+//web console.time #2
+//web console.timeLog #3
+//web console.timeEnd #4
+fn b_counts(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let k = bx_k(h, at)
+    let name = if h[at] == UNDEF { js_text(h, "default") } else { h[at] }
+    let key = js_atom(h, js_join(h, js_text(h, if k < 2 { "c" } else { "t" }), name))
+    let t = bk_table(h)
+    let old = jp_get(h, w, t, key, t)
+    let s = js_str(h, name)
+    if k == 0 {
+        let c = if old == UNDEF { 1 } else { j_toint(old) + 1 }
+        jp_put(h, w, t, key, j_int(c))
+        let x = js_text(h, bk_gap(h) + s + ": {c}")
+        bp_console(h, w, 0, x)
+        return UNDEF
+    }
+    if k == 1 { jp_put(h, w, t, key, JZERO)  return UNDEF }
+    if k == 2 { if old == UNDEF { jp_put(h, w, t, key, j_num(be_now(w))) }  return UNDEF }
+    if old == UNDEF { let x = js_text(h, "Timer '" + s + "' does not exist")  bp_console(h, w, 2, x)  return UNDEF }
+    let ms = js_str(h, js_ofnum(h, j_num(jn_round((be_now(w) - j_f64(old)) * 1000.0) / 1000.0)))
+    let more = if k == 3 and n > 1 { " " + bk_lines(h, w, at, 1, n) } else { "" }
+    let x = js_text(h, bk_gap(h) + s + ": " + ms + " ms" + more)
+    bp_console(h, w, 0, x)
+    if k == 4 { jp_delete(h, w, t >> 3, key) }
+    return UNDEF
+}
+// The arguments from `from` on as one line, with %s and the others filled in.
+fn bk_lines(h: [i64], w: World, at: i64, from: i64, n: i64) -> str {
+    let out: [str] = []
+    let mut i = from
+    if n > from and j_isstr(h[at + from]) {
+        let f = js_str(h, h[at + from])
+        i = from + 1
+        if contains(f, "%") and n > from + 1 {
+            let p = split(f, "%")
+            let mut s = p[0]
+            let mut k = 1
+            while k < len(p) {
+                let c = if len(p[k]) > 0 { substr(p[k], 0, 1) } else { "" }
+                let rest = if len(p[k]) > 0 { substr(p[k], 1, len(p[k])) } else { "" }
+                if c == "" { s = s + "%"  k = k + 1  if k < len(p) { s = s + p[k] } }
+                elif i < n and contains("sdifoOc", c) {
+                    let v = h[at + i]
+                    i = i + 1
+                    if c == "s" { s = s + (if j_isstr(v) { js_str(h, v) } else { bk_show(h, w, v, 0, 1) }) }
+                    elif c == "d" or c == "i" { s = s + (if j_isnum(v) { js_str(h, js_ofnum(h, j_num(jn_trunc(j_f64(v))))) } else { "NaN" }) }
+                    elif c == "f" { s = s + (if j_isnum(v) { js_str(h, js_ofnum(h, v)) } else { "NaN" }) }
+                    elif c != "c" { s = s + bk_show(h, w, v, 0, 2) }
+                    s = s + rest
+                } else { s = s + "%" + p[k] }
+                k = k + 1
+            }
+            push(out, s)
+        } else { push(out, f) }
+    }
+    while i < n { push(out, if j_isstr(h[at + i]) { js_str(h, h[at + i]) } else { bk_show(h, w, h[at + i], 0, 2) })  i = i + 1 }
+    return join(out, " ")
+}
+// A value for people to read. Runs no script code.
+fn bk_show(h: [i64], w: World, v: i64, depth: i64, most: i64) -> str {
+    if j_isstr(v) { return if depth == 0 { js_str(h, v) } else { "'" + js_str(h, js_part(h, v, 0, min(js_len(h, v), 200))) + "'" } }
+    if j_isbig(v) { return jr_show(h, v) + "n" }
+    if not j_isobj(v) { return jr_show(h, v) }
+    let o = v >> 3
+    let cf = h[o + 1] >> 3
+    let class = cf & 255
+    if (cf & F_CALL) != 0 {
+        let q = sh_find(h, h[o + 2] >> 3, h[K_name])
+        let nm = if q >= 0 and (q & A_ACC) == 0 { jo_slot(h, o, q >> 4) } else { 0 }
+        return "function " + (if nm != 0 and j_isstr(nm) { js_str(h, nm) } else { "" }) + "()"
+    }
+    if class == C_ERROR {
+        let sp = h[H_SP]
+        let mut s = ""
+        try { s = js_str(h, jr_errtext(h, w, v)) } catch e { s = "Error" }
+        h[H_SP] = sp
+        return s
+    }
+    if class == C_ELEMENT { let t = bn_outhtml(h, o, true)  return js_str(h, js_part(h, t, 0, min(js_len(h, t), 300))) }
+    if class == C_DATE { return js_str(h, jr_str(h, w, v)) }
+    if class == C_REGEXP { return "/" + js_str(h, h[o + 7]) + "/" + js_str(h, h[o + 8]) }
+    let face = bx_iface(h, o)
+    if depth >= most { return if class == C_ARRAY { "Array({h[o + O_LEN] >> 3})" } elif face != 0 { bk_name(h, w, v) } else { "\{...\}" } }
+    let out: [str] = []
+    if class == C_ARRAY {
+        let n = h[o + O_LEN] >> 3
+        let mut i = 0
+        while i < n and i < 100 { let x = je_get(h, o, i)  push(out, if x == 0 { "empty" } else { bk_show(h, w, x, depth + 1, most) })  i = i + 1 }
+        if n > 100 { push(out, "...") }
+        return "[" + join(out, ", ") + "]"
+    }
+    if class == C_MAP or class == C_SET {
+        let t = h[o + MX_ITEMS] >> 3
+        let used = h[o + MX_USED] >> 3
+        let mut i = 0
+        while i < used and i < 100 {
+            let e = t + 1 + i * 3
+            if h[e] != 0 { push(out, bk_show(h, w, h[e], depth + 1, most) + (if class == C_MAP { " => " + bk_show(h, w, h[e + 1], depth + 1, most) } else { "" })) }
+            i = i + 1
+        }
+        return (if class == C_MAP { "Map(" } else { "Set(" }) + "{h[o + MX_COUNT] >> 3}) \{" + join(out, ", ") + "\}"
+    }
+    if class == C_PROXY { return "Proxy" }
+    let s = h[o + 2] >> 3
+    let c = h[s + S_COUNT] >> 3
+    let e = h[o + 4] >> 3
+    if e != 0 {
+        let n = (h[e] >> 8) - 1
+        let mut i = 0
+        while i < n and i < 100 { if h[e + 1 + i] != 0 { push(out, "{i}: " + bk_show(h, w, h[e + 1 + i], depth + 1, most)) }  i = i + 1 }
+    }
+    let l = h[(h[s + S_DESC] >> 3) + D_PAIRS] >> 3
+    let mut i = 0
+    while i < c and i < 100 {
+        let key = h[l + 1 + i * 2]
+        let at = h[l + 2 + i * 2] >> 3
+        if key != 0 and (at & A_E) != 0 {
+            let x = jo_slot(h, o, i)
+            push(out, jr_showkey(h, key) + ": " + (if (at & A_ACC) != 0 { "[Getter]" } elif x == 0 { "undefined" } else { bk_show(h, w, x, depth + 1, most) }))
+        }
+        i = i + 1
+    }
+    let name = if face != 0 { js_str(h, h[bx_if(h, face) + BI_NAME]) + " " } else { "" }
+    return name + (if len(out) == 0 { "\{\}" } else { "\{ " + join(out, ", ") + " \}" })
+}
