@@ -391,7 +391,7 @@ fn nx_connect_to(addrs: [i64], port: i64, limit: i64) -> i64 {
 
 // Opens the job's connection; "" or the reason. code goes into slot 0 of `bad`.
 @capabilities(all)
-fn nx_open(w: [Work], line: [Line], trust: [Trust], j: Job, bad: [i64]) -> str {
+fn nx_open(w: [Work], line: [Line], trust: [Trust], kept: [Session], j: Job, bad: [i64]) -> str {
     nx_drop(w, line)
     bad[0] = 1
     let target = if len(j.map) > 0 { j.map } else { j.host }
@@ -417,7 +417,9 @@ fn nx_open(w: [Work], line: [Line], trust: [Trust], j: Job, bad: [i64]) -> str {
             kryos_socket_close(fd)
         }
         if len(trust) == 0 { push(trust, nx_trust()) }
-        let t = tls_open(j.host, j.port, trust[0])
+        // a session from before saves half of the greeting
+        let usual = tls_limits()
+        let t = tls_open_limited(j.host, j.port, trust[0], kept, TlsLimits { connect: usual.connect, handshake: usual.handshake, read: usual.read, stop: w[0].s + NX_CANCEL + w[0].me * 8, stop_id: w[0].id })
         if not t[0].open {
             bad[0] = if t[0].why == "The site cannot be reached." { 1 } else { 2 }
             return t[0].why
@@ -705,7 +707,7 @@ fn nx_answer_read(w: [Work], line: [Line], j: Job, buf: i64, dead: [i64]) -> Got
 
 // Connect (or reuse), send, receive; one more try when a kept connection was dead.
 @capabilities(all)
-fn nx_run(w: [Work], line: [Line], trust: [Trust], j: Job) -> Got {
+fn nx_run(w: [Work], line: [Line], trust: [Trust], kept: [Session], j: Job) -> Got {
     let now = kryos_time_steady_millis()
     let again = j.method != "POST" and j.method != "PATCH"
     let mut reuse = w[0].fd >= 0 and w[0].key == j.key and now - w[0].since < (if again { 60000 } else { 4000 })
@@ -729,7 +731,7 @@ fn nx_run(w: [Work], line: [Line], trust: [Trust], j: Job) -> Got {
         tries = tries + 1
         if nx_stopped(w) { return nx_fail(3, "Stopped.") }
         if not reuse {
-            let why = nx_open(w, line, trust, j, bad)
+            let why = nx_open(w, line, trust, kept, j, bad)
             if len(why) > 0 { return nx_fail(bad[0], why) }
         }
         let g = nx_exchange(w, line, j, head, dead)
@@ -785,6 +787,7 @@ fn nx_worker(s: i64, me: i64) {
     let w = [Work { s: s, me: me, fd: -1, key: "", tls: false, since: 0, private: false, names: names, ages: ages, id: 0, told: 0 }]
     let mut line: [Line] = []
     let mut trust: [Trust] = []
+    let kept: [Session] = []
     let dict: [i64] = []
     let jobs = read_i64(s + NX_JOBS + me * 8)
     let boss = read_i64(s + NX_CMD)
@@ -808,7 +811,8 @@ fn nx_worker(s: i64, me: i64) {
         rd_end(r)
         let j = Job { slot: slot, id: id, tls: tls, host: host, port: port, key: key, method: method, head: head, body: body, bodyn: bodyn, flags: flags, file: file, most: most, map: mapped }
         w[0].id = id
-        let mut g = nx_run(w, line, trust, j)
+        let mut g = nx_run(w, line, trust, kept, j)
+        if w[0].tls and len(line) > 0 { tls_keep(line, kept) }
         if g.code == 0 { g = nx_unpack(g, most, dict) }
         let m: [i64] = []
         pk_int(m, 3)
