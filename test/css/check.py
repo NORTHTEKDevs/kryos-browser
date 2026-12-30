@@ -4,7 +4,7 @@ import pathlib, shutil, sys, tempfile
 
 HERE = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
-import run, cases, large
+import run, cases, large, dyn, dyncases
 
 fails = 0
 
@@ -83,6 +83,24 @@ def extra(exe, work):
     except subprocess.TimeoutExpired:
         ok, note = False, "did not end in 150 s"
     print("%s speed run %s" % ("ok  " if ok else "FAIL", note.strip()))
+    fails += not ok
+
+
+# The same 3,000 elements restyled 1,000 times: the style memory stops growing.
+def memory_check(exe, work):
+    global fails
+    import random, subprocess
+    f = work / "rules.css"
+    if not f.exists():
+        f.write_text(rule_css(random.Random(7), 5000), newline="\n")
+    try:
+        r = subprocess.run([str(exe), "memory", str(f), "1000"], capture_output=True, encoding="utf8", errors="replace", timeout=900)
+        seen = {int(w[1]): (int(w[3]), int(w[5]), int(w[7])) for w in (l.split() for l in r.stdout.split("\n")) if w[:1] == ["memory"]}
+        ok = 100 in seen and 1000 in seen and seen[1000][0] <= seen[100][0] and seen[1000][2] >= 2900 * 1000
+        note = "after 100: %s, after 1000: %s (styles, document, computed)" % (seen.get(100), seen.get(1000)) + r.stderr[-400:]
+    except subprocess.TimeoutExpired:
+        ok, note = False, "did not end in 900 s"
+    print("%s memory of 1000 restyles %s" % ("ok  " if ok else "FAIL", note))
     fails += not ok
 
 
@@ -184,14 +202,8 @@ def query_check(exe, work, fresh):
         print("     %-28s ours %s Edge %s" % (s, g[:60], w[:60]))
 
 
-def main():
+def values_check(exe, work, fresh, verbose, only):
     global fails
-    fresh = "--fresh" in sys.argv
-    verbose = "-v" in sys.argv
-    only = sys.argv[sys.argv.index("--only") + 1] if "--only" in sys.argv else ""
-    keep = "--work" in sys.argv
-    work = pathlib.Path(sys.argv[sys.argv.index("--work") + 1]) if keep else pathlib.Path(tempfile.mkdtemp(prefix="kb-css-"))
-    exe = run.build(work)
     props = run.names(exe)
     pages = [p for p in cases.pages() + large.pages() if p[0].startswith(only)]
     cache = HERE / "data" / "edge.json.gz" if not only else work / "part.json.gz"
@@ -207,9 +219,35 @@ def main():
     for p, l in sorted(bad.items(), key=lambda x: -len(x[1]))[: None if verbose else 25]:
         name, tag, w, have, want = l[0]
         print("     %-28s %5d  e.g. %s <%s>%s ours %r Edge %r" % (p, len(l), name, tag, ["", "::before", "::after"][w], have, want))
-    anim_check(exe, work, fresh, verbose)
-    query_check(exe, work, fresh)
-    extra(exe, work)
+
+
+# one turn at a time can run one group: --group build,values
+GROUPS = "build values anim query extra dyn memory".split()
+
+
+def main():
+    global fails
+    fresh = "--fresh" in sys.argv
+    verbose = "-v" in sys.argv
+    only = sys.argv[sys.argv.index("--only") + 1] if "--only" in sys.argv else ""
+    keep = "--work" in sys.argv
+    work = pathlib.Path(sys.argv[sys.argv.index("--work") + 1]) if keep else pathlib.Path(tempfile.mkdtemp(prefix="kb-css-"))
+    groups = sys.argv[sys.argv.index("--group") + 1].split(",") if "--group" in sys.argv else GROUPS
+    exe = work / "t.exe"
+    if "build" in groups or not exe.exists():
+        exe = run.build(work)
+    if "values" in groups:
+        values_check(exe, work, fresh, verbose, only)
+    if "anim" in groups:
+        anim_check(exe, work, fresh, verbose)
+    if "query" in groups:
+        query_check(exe, work, fresh)
+    if "extra" in groups:
+        extra(exe, work)
+    if "dyn" in groups:
+        fails += dyn.check(exe, work, dyncases.cases(), HERE / "data" / "dyn.json.gz", fresh, verbose)
+    if "memory" in groups:
+        memory_check(exe, work)
     if not keep:
         shutil.rmtree(work, ignore_errors=True)
     print("ALL GOOD" if not fails else "%d FAILED" % fails)
