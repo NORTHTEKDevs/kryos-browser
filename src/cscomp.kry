@@ -33,6 +33,7 @@ let ER_INLINE = 10       // inline declarations read from the attribute
 let ER_IHASH = 11
 let ER_BASE = 12         // style without running animations, 0 when none runs
 let ER_PSEUDO = 13       // styles of pseudo elements, PE_ 1..12
+let ER_FROM = 26         // the style it took its inherited values from
 let ER_SIZE = 28
 let ER_M = 20823
 
@@ -65,6 +66,43 @@ fn cw_new() -> Cw {
     let state: map<i64, i64> = {}
     let pending: map<i64, i64> = {}
     return Cw { cx: cx, st: st, tk: [], mm: [], order: [], win: win, seen: seen, ids: [0, 0, 0], bloom: bloom, parts: parts, cache: cache, cust: cust, names: [], state: state, pm: [], pending: pending }
+}
+
+// a shadow tree: its root, its sheets' index (shared with others that have the
+// same sheets), and what was there when it was last looked at
+let TR_ROOT = 0
+let TR_SHARED = 1
+let TR_KEY = 2
+let TR_KIDH = 3
+let TR_EXPORT = 4
+let TR_SIZE = 6
+let SX_IX = 0
+let SX_REFS = 1
+let SX_KEY = 2
+let SX_N = 3
+let SX_SEEN = 4          // a mark while the indexes are gone through
+let SX_SHEETS = 5        // per sheet: number, version
+
+// the index of the sheets of a shadow tree, 0 when it has none
+fn ce_treeix(y: [i64], tree: i64) -> i64 {
+    if tree == 0 { return 0 }
+    let rec = ch_get(y, y[cs_root(y) + R_TREES], tree)
+    if rec == 0 or y[rec + TR_SHARED] == 0 { return 0 }
+    return y[y[rec + TR_SHARED] + SX_IX]
+}
+// @keyframes by name: the tree of the element, then its own shadow tree (:host)
+fn ce_keyframes(h: [i64], y: [i64], e: i64, name: i64) -> i64 {
+    let root = cs_root(y)
+    if h[CT_SHADOWS] == 0 { return ch_get(y, y[root + R_KEYF], name) }
+    // as Edge does: an element of a shadow tree knows the names of that tree only
+    let tree = sel_treeof(h, e)
+    if tree != 0 {
+        let ix = ce_treeix(y, tree)
+        if ix != 0 and y[ix + IX_KEYF] != 0 { let got = ch_get(y, y[ix + IX_KEYF], name)  if got != 0 { return got } }
+    } else { let got = ch_get(y, y[root + R_KEYF], name)  if got != 0 { return got } }
+    let ix = ce_treeix(y, sel_shadowof(h, e))
+    if ix != 0 and y[ix + IX_KEYF] != 0 { return ch_get(y, y[ix + IX_KEYF], name) }
+    return 0
 }
 
 fn ce_rec(h: [i64], y: [i64], e: i64) -> i64 {
@@ -162,51 +200,85 @@ fn ce_scoped(h: [i64], y: [i64], e: i64, s: i64, scope: i64) -> i64 {
     }
     return -1
 }
+// ::slotted and ::part reach out of their tree: the rule is about another
+// element than the one at hand.
+fn ce_outside(h: [i64], y: [i64], e: i64, s: i64, kind: i64) -> bool {
+    let root = cs_root(y)
+    if (kind & SK_SLOTTED) != 0 {
+        let slot = y[root + R_SLOT]
+        if slot == 0 { return false }
+        let host = y[root + R_HOST]
+        y[root + R_HOST] = 0
+        let fits = sm_list(h, y, e, y[s + SL_ARG], 0) >= 0
+        y[root + R_HOST] = host
+        return fits and sm_match(h, y, slot, s, 0)
+    }
+    let outer = y[root + R_PARTH]
+    if outer == 0 { return false }
+    let v = y[s + SL_ARG]
+    let have = y[root + R_PARTV]
+    let states = y[v]
+    let mut i = 0
+    while i < y[v + 1] {
+        let name = y[v + 2 + states + i]
+        let mut k = 0
+        while k < cv_len(y, have) and cv_at(y, have, k) != name { k = k + 1 }
+        if k >= cv_len(y, have) { return false }
+        i = i + 1
+    }
+    i = 0
+    while i < states { if not sm_state(h, y, e, y[v + 2 + i], 0, 0) { return false }  i = i + 1 }
+    return sm_match(h, y, outer, s, 0)
+}
 fn ce_try(h: [i64], y: [i64], cx: [i64], mm: [i64], pm: [i64], e: i64, en: i64, s: i64) {
     let c = y[en + EN_CONT]
     let mut near = -1
     let mut scoped = false
-    let mut r = c
-    while r != 0 and not scoped {
-        if y[r + RL_TYPE] == RT_SCOPE { scoped = true  near = ce_scoped(h, y, e, s, r) }
-        r = y[r + RL_PARENT]
+    let kind = y[s + SL_KIND]
+    if (kind & (SK_SLOTTED | SK_PART)) != 0 { if not ce_outside(h, y, e, s, kind) { return } }
+    else {
+        let mut r = c
+        while r != 0 and not scoped {
+            if y[r + RL_TYPE] == RT_SCOPE { scoped = true  near = ce_scoped(h, y, e, s, r) }
+            r = y[r + RL_PARENT]
+        }
+        if scoped { if near < 0 { return } }
+        elif not sm_match(h, y, e, s, 0) { return }
     }
-    if scoped { if near < 0 { return } }
-    elif not sm_match(h, y, e, s, 0) { return }
     if c != 0 and not ce_container(h, y, cx, e, c) { return }
     let pe = y[s + SL_PE]
-        let rule = y[en + EN_RULE]
+    let rule = y[en + EN_RULE]
     let d = y[rule + RL_DECLS]
     if d == 0 { return }
-    let ix = y[cs_root(y) + R_INDEX]
     let level = y[en + EN_LEVEL]
     // between equal specificity the nearer scope root wins, before the order
     let order = if scoped { (1000 - min(near, 999)) * 4294967296 + y[en + EN_ORDER] } else { y[en + EN_ORDER] }
-    if pe == 0 { ce_record4(mm, y, level, ix, s, order, d, rule, pe) } else { ce_record4(pm, y, level, ix, s, order, d, rule, pe) }
+    if pe == 0 { ce_record4(mm, y, level, s, order, d, rule, pe) } else { ce_record4(pm, y, level, s, order, d, rule, pe) }
 }
-fn ce_record4(out: [i64], y: [i64], level: i64, ix: i64, s: i64, order: i64, d: i64, rule: i64, pe: i64) {
-    push(out, level * 16777216 + y[s + SL_SPEC])
+// The cascade, lowest first: browser, user, presentation attributes, the page's
+// rules, animations, the page's !important, the user's, the browser's. Among
+// the page's rules the tree counts before layers: normal declarations of an
+// outer tree win, !important ones of an inner tree.
+fn ce_record4(out: [i64], y: [i64], level: i64, s: i64, order: i64, d: i64, rule: i64, pe: i64) {
+    let depth = y[cs_root(y) + R_CTX]
+    let normal = if level < 10 { level } else { (64 - depth) * 4096 + level }
+    push(out, normal * 16777216 + y[s + SL_SPEC])
     push(out, order)
     push(out, d)
     push(out, pe)
     if y[rule + RL_EXTRA] == 1 {
-        push(out, ce_important(y, level, ix) * 16777216 + y[s + SL_SPEC])
+        push(out, ce_important(y, level, depth) * 16777216 + y[s + SL_SPEC])
         push(out, order)
         push(out, 0 - d)
         push(out, pe)
     }
 }
 // the level of the !important declarations of a rule at a level
-fn ce_important(y: [i64], level: i64, ix: i64) -> i64 {
-    let layers = y[ix + IX_LAYERS]
-    if level == 0 { return 3000 }
-    if level == 1 { return 2000 }
-    if level >= 10 and level <= 10 + layers + 1 {
-        let rank = level - 10
-        if rank >= layers { return 1000 }
-        return 1000 + layers - rank
-    }
-    return 1000
+fn ce_important(y: [i64], level: i64, depth: i64) -> i64 {
+    if level == 0 { return 3000000 }
+    if level == 1 { return 2000000 }
+    let layers = y[cs_root(y) + R_LAYERS]
+    return 1000000 + depth * 4096 + max(0, layers - (level - 10))
 }
 fn ce_chain(h: [i64], y: [i64], cx: [i64], bloom: [i64], mm: [i64], pm: [i64], e: i64, head: i64) {
     let mut en = head
@@ -223,21 +295,109 @@ fn ce_chain(h: [i64], y: [i64], cx: [i64], bloom: [i64], mm: [i64], pm: [i64], e
     }
     if tried != 0 { let root = cs_root(y)  y[root + R_MATCHES] = y[root + R_MATCHES] + tried }
 }
-fn ce_collect(h: [i64], y: [i64], w: Cw, e: i64) {
-    ce_empty(w.mm)
-    ce_empty(w.pm)
-    let ix = y[cs_root(y) + R_INDEX]
-    // lists, not w: a function handed the whole record pays for a new one on every call
-    if h[e + DN_ID] != 0 { ce_chain(h, y, w.cx, w.bloom, w.mm, w.pm, e, ch_get(y, y[ix + IX_ID], h[e + DN_ID])) }
+// the rules of one index that are filed under what the element is
+fn ce_index(h: [i64], y: [i64], cx: [i64], bloom: [i64], mm: [i64], pm: [i64], e: i64, ix: i64, depth: i64) {
+    if ix == 0 { return }
+    let root = cs_root(y)
+    y[root + R_CTX] = depth
+    y[root + R_LAYERS] = y[ix + IX_LAYERS]
+    if h[e + DN_ID] != 0 { ce_chain(h, y, cx, bloom, mm, pm, e, ch_get(y, y[ix + IX_ID], h[e + DN_ID])) }
     let l = h[e + DN_CLASS] >> 3
     if l != 0 {
         let end = l + 2 + (h[l + 1] >> 3)
         let mut i = l + 2
-        while i < end { ce_chain(h, y, w.cx, w.bloom, w.mm, w.pm, e, ch_get(y, y[ix + IX_CLASS], h[i]))  i = i + 1 }
+        while i < end { ce_chain(h, y, cx, bloom, mm, pm, e, ch_get(y, y[ix + IX_CLASS], h[i]))  i = i + 1 }
     }
-    ce_chain(h, y, w.cx, w.bloom, w.mm, w.pm, e, ch_get(y, y[ix + IX_TAG], h[e + DN_NAME]))
-    ce_chain(h, y, w.cx, w.bloom, w.mm, w.pm, e, y[ix + IX_ANY])
-    ce_sort(w.mm)
+    ce_chain(h, y, cx, bloom, mm, pm, e, ch_get(y, y[ix + IX_TAG], h[e + DN_NAME]))
+    ce_chain(h, y, cx, bloom, mm, pm, e, y[ix + IX_ANY])
+}
+// one of the chains that are not filed by name (which: IX_HOSTR, IX_SLOTR, IX_PARTR)
+fn ce_special(h: [i64], y: [i64], cx: [i64], bloom: [i64], mm: [i64], pm: [i64], e: i64, ix: i64, depth: i64, which: i64) {
+    if ix == 0 or y[ix + which] == 0 { return }
+    let root = cs_root(y)
+    y[root + R_CTX] = depth
+    y[root + R_LAYERS] = y[ix + IX_LAYERS]
+    ce_chain(h, y, cx, bloom, mm, pm, e, y[ix + which])
+}
+// Rules of other trees than the element's own: :host, ::slotted, ::part.
+fn ce_crossing(h: [i64], y: [i64], cx: [i64], bloom: [i64], mm: [i64], pm: [i64], e: i64, tree: i64, depth: i64) {
+    let root = cs_root(y)
+    let shadow = sel_shadowof(h, e)
+    if shadow != 0 {
+        y[root + R_HOST] = e
+        ce_special(h, y, cx, bloom, mm, pm, e, ce_treeix(y, shadow), depth + 1, IX_HOSTR)
+    }
+    let mut slot = sel_slotof(h, e)
+    let mut k = 1
+    while slot != 0 and k < 32 {
+        let t = sel_treeof(h, slot)
+        if t != 0 {
+            y[root + R_HOST] = h[t + 17] >> 3
+            y[root + R_SLOT] = slot
+            ce_special(h, y, cx, bloom, mm, pm, e, ce_treeix(y, t), depth + k, IX_SLOTR)
+        }
+        slot = sel_slotof(h, slot)
+        k = k + 1
+    }
+    y[root + R_SLOT] = 0
+    if tree == 0 { return }
+    let attr = sm_attrs(h, e, "part")
+    if attr == 0 { return }
+    let mut names: [i64] = []
+    sel_words(h, attr, names)
+    if len(names) == 0 { return }
+    let mut host = h[tree + 17] >> 3
+    // :host::part(x) styles the parts of the tree it is written in
+    ce_partnames(y, names)
+    y[root + R_PARTH] = host
+    y[root + R_HOST] = host
+    ce_special(h, y, cx, bloom, mm, pm, e, ce_treeix(y, tree), depth, IX_PARTR)
+    let mut t = sel_treeof(h, host)
+    let mut d = depth - 1
+    let mut n = 0
+    while n < 32 {
+        ce_partnames(y, names)
+        y[root + R_PARTH] = host
+        y[root + R_HOST] = if t == 0 { 0 } else { h[t + 17] >> 3 }
+        ce_special(h, y, cx, bloom, mm, pm, e, if t == 0 { y[root + R_INDEX] } else { ce_treeix(y, t) }, d, IX_PARTR)
+        if t == 0 { break }
+        let out: [i64] = []
+        sel_export(h, host, names, out)
+        if len(out) == 0 { break }
+        names = out
+        host = h[t + 17] >> 3
+        t = sel_treeof(h, host)
+        d = d - 1
+        n = n + 1
+    }
+    y[root + R_PARTH] = 0
+}
+fn ce_partnames(y: [i64], names: [i64]) {
+    let v = y[cs_root(y) + R_PARTV]
+    y[v] = 0
+    let mut i = 0
+    while i < len(names) { cv_push(y, v, names[i])  i = i + 1 }
+}
+fn ce_collect(h: [i64], y: [i64], w: [Cw], e: i64) {
+    ce_empty(w[0].mm)
+    ce_empty(w[0].pm)
+    let root = cs_root(y)
+    let tree = sel_treeof(h, e)
+    let mut depth = 0
+    y[root + R_HOST] = 0
+    // lists, not w: a function handed the whole record pays for a new one on every call
+    if tree == 0 { ce_index(h, y, w[0].cx, w[0].bloom, w[0].mm, w[0].pm, e, y[root + R_INDEX], 0) }
+    else {
+        let mut t = tree
+        while t != 0 and depth < 60 { depth = depth + 1  t = sel_treeof(h, h[t + 17] >> 3) }
+        ce_index(h, y, w[0].cx, w[0].bloom, w[0].mm, w[0].pm, e, y[root + R_UAIX], depth)
+        y[root + R_HOST] = h[tree + 17] >> 3
+        ce_index(h, y, w[0].cx, w[0].bloom, w[0].mm, w[0].pm, e, ce_treeix(y, tree), depth)
+    }
+    y[root + R_EDEPTH] = depth
+    if h[CT_SHADOWS] != 0 { ce_crossing(h, y, w[0].cx, w[0].bloom, w[0].mm, w[0].pm, e, tree, depth) }
+    y[root + R_HOST] = 0
+    ce_sort(w[0].mm)
 }
 // records of 4 words, by the first two
 fn ce_sort(m: [i64]) {
@@ -297,9 +457,9 @@ fn ce_tokens_make(y: [i64], t: [i64]) -> i64 {
     return cs_make(y, w, kids)
 }
 // value of name for this element while its declarations are being worked out
-fn ce_resolve(h: [i64], y: [i64], w: Cw, name: i64, parent: i64, depth: i64) -> i64 {
-    let key = w.ids[1] * 4294967296 + name
-    if not contains(w.cust, key) {
+fn ce_resolve(h: [i64], y: [i64], w: [Cw], name: i64, parent: i64, depth: i64) -> i64 {
+    let key = w[0].ids[1] * 4294967296 + name
+    if not contains(w[0].cust, key) {
         let have = ce_cust_get(y, parent, name)
         let reg = ch_get(y, y[cs_root(y) + R_REGS], name)
         if reg != 0 {
@@ -309,15 +469,15 @@ fn ce_resolve(h: [i64], y: [i64], w: Cw, name: i64, parent: i64, depth: i64) -> 
         }
         return have
     }
-    if contains(w.state, key) {
-        let s = w.state[key]
-        if s == -1 { w.state[key] = -2  return 0 }
+    if contains(w[0].state, key) {
+        let s = w[0].state[key]
+        if s == -1 { w[0].state[key] = -2  return 0 }
         if s == -2 { return 0 }
         return s
     }
     if depth > 30 { return 0 }
-    let en = w.cust[key]
-    w.state[key] = -1
+    let en = w[0].cust[key]
+    w[0].state[key] = -1
     let flags = y[en + 1]
     let block = y[en + 2]
     let mut result = 0
@@ -329,7 +489,7 @@ fn ce_resolve(h: [i64], y: [i64], w: Cw, name: i64, parent: i64, depth: i64) -> 
         elif reg != 0 { result = ce_regvalue(h, y, w, y[y[reg + RL_EXTRA]], y[y[reg + RL_EXTRA] + 2]) }
     } else {
         let out: [i64] = []
-        if ce_subst(h, y, w, y, block + 1, block + 1 + y[block] * 3, parent, out, depth + 1) and w.state[key] != -2 {
+        if ce_subst(h, y, w, y, block + 1, block + 1 + y[block] * 3, parent, out, depth + 1) and w[0].state[key] != -2 {
             result = ce_tokens_make(y, out)
             if reg != 0 {
                 let x = y[reg + RL_EXTRA]
@@ -339,11 +499,11 @@ fn ce_resolve(h: [i64], y: [i64], w: Cw, name: i64, parent: i64, depth: i64) -> 
             }
         }
     }
-    if w.state[key] == -2 { result = 0 }
-    w.state[key] = result
+    if w[0].state[key] == -2 { result = 0 }
+    w[0].state[key] = result
     return result
 }
-fn ce_regvalue(h: [i64], y: [i64], w: Cw, syntax: i64, initial: i64) -> i64 {
+fn ce_regvalue(h: [i64], y: [i64], w: [Cw], syntax: i64, initial: i64) -> i64 {
     if initial == 0 { return 0 }
     let t: [i64] = []
     ct_copy(y, initial + 1, initial + 1 + y[initial] * 3, t)
@@ -352,29 +512,29 @@ fn ce_regvalue(h: [i64], y: [i64], w: Cw, syntax: i64, initial: i64) -> i64 {
     return ce_tokens_make(y, t)
 }
 // a registered property with a length or number syntax is computed
-fn ce_typed(h: [i64], y: [i64], w: Cw, syntax: i64, t: [i64]) -> i64 {
+fn ce_typed(h: [i64], y: [i64], w: [Cw], syntax: i64, t: [i64]) -> i64 {
     let s = cn_name(h, syntax)
     if len(t) == 0 { return 0 }
     let one = ct_next(t, 0, len(t)) == len(t)
     if s == "<length>" or s == "<length-percentage>" or s == "<percentage>" {
         if not one { return 0 }
-        let v = pk_len(h, y, w.cx, t, 0, len(t), LF_NEG | (if s == "<length>" { 0 } else { LF_PCT }))
+        let v = pk_len(h, y, w[0].cx, t, 0, len(t), LF_NEG | (if s == "<length>" { 0 } else { LF_PCT }))
         if v == CBAD { return 0 }
         if (v & 15) == LK_PX { let o: [i64] = [CSK_DIM, js_keep(h, js_text(h, "px")), (v >> 4) * 1000000 / 64]  return ce_tokens_make(y, o) }
         return ce_tokens_make(y, t)
     }
     if s == "<number>" or s == "<integer>" {
-        let v = pk_num(h, y, w.cx, t, 0, len(t), false)
+        let v = pk_num(h, y, w[0].cx, t, 0, len(t), false)
         if not one or v == NONUM or (s == "<integer>" and v % 1000 != 0) { return 0 }
         return ce_tokens_make(y, t)
     }
-    if s == "<color>" { if not one or pk_color(h, y, w.cx, t, 0, len(t)) < 0 { return 0 }  return ce_tokens_make(y, t) }
-    if s == "<angle>" { if not one or pk_angle(h, y, w.cx, t, 0, len(t)) == NONUM { return 0 }  return ce_tokens_make(y, t) }
-    if s == "<time>" { if not one or pk_time(h, y, w.cx, t, 0, len(t)) == NONUM { return 0 }  return ce_tokens_make(y, t) }
+    if s == "<color>" { if not one or pk_color(h, y, w[0].cx, t, 0, len(t)) < 0 { return 0 }  return ce_tokens_make(y, t) }
+    if s == "<angle>" { if not one or pk_angle(h, y, w[0].cx, t, 0, len(t)) == NONUM { return 0 }  return ce_tokens_make(y, t) }
+    if s == "<time>" { if not one or pk_time(h, y, w[0].cx, t, 0, len(t)) == NONUM { return 0 }  return ce_tokens_make(y, t) }
     return 0
 }
 // Copies t[a..z) to out with var() and env() replaced. False: invalid.
-fn ce_subst(h: [i64], y: [i64], w: Cw, t: [i64], a: i64, z: i64, parent: i64, out: [i64], depth: i64) -> bool {
+fn ce_subst(h: [i64], y: [i64], w: [Cw], t: [i64], a: i64, z: i64, parent: i64, out: [i64], depth: i64) -> bool {
     if depth > 30 { return false }
     let mut i = a
     while i < z {
@@ -441,8 +601,8 @@ fn ce_subst(h: [i64], y: [i64], w: Cw, t: [i64], a: i64, z: i64, parent: i64, ou
     return true
 }
 // The element's list of custom properties.
-fn ce_customs(h: [i64], y: [i64], w: Cw, m: [i64], parent: i64) -> i64 {
-    while len(w.names) > 0 { pop(w.names) }
+fn ce_customs(h: [i64], y: [i64], w: [Cw], m: [i64], parent: i64) -> i64 {
+    while len(w[0].names) > 0 { pop(w[0].names) }
     let mut i = 0
     while i < len(m) {
         let d = m[i + 2]
@@ -455,35 +615,35 @@ fn ce_customs(h: [i64], y: [i64], w: Cw, m: [i64], parent: i64) -> i64 {
             let flags = y[en + 1]
             if (flags & DF_CUSTOM) != 0 and ((flags & DF_IMPORTANT) != 0) == imp {
                 let name = y[en + 3]
-                let key = w.ids[1] * 4294967296 + name
-                if not contains(w.cust, key) { push(w.names, name) }
-                w.cust[key] = en
+                let key = w[0].ids[1] * 4294967296 + name
+                if not contains(w[0].cust, key) { push(w[0].names, name) }
+                w[0].cust[key] = en
             }
             k = k + 1
         }
         i = i + 4
     }
     let regs = y[cs_root(y) + R_REGS]
-    if len(w.names) == 0 and y[regs] == 0 { return parent }
+    if len(w[0].names) == 0 and y[regs] == 0 { return parent }
     // every name the element may have
     let all: [i64] = []
     if parent != 0 {
         i = 0
         while i < y[parent] {
             let name = y[parent + 1 + i * 2]
-            if not contains(w.cust, w.ids[1] * 4294967296 + name) { push(all, name) }
+            if not contains(w[0].cust, w[0].ids[1] * 4294967296 + name) { push(all, name) }
             i = i + 1
         }
     }
     i = 0
-    while i < len(w.names) { push(all, w.names[i])  i = i + 1 }
+    while i < len(w[0].names) { push(all, w[0].names[i])  i = i + 1 }
     if y[regs] != 0 {
         let room = y[regs + 1]
         let p = y[regs + 2]
         i = 0
         while i < room {
             let name = y[p + i * 2]
-            if name != 0 and y[p + i * 2 + 1] != 0 and not contains(w.cust, w.ids[1] * 4294967296 + name) and ce_cust_get(y, parent, name) == 0 { push(all, name) }
+            if name != 0 and y[p + i * 2 + 1] != 0 and not contains(w[0].cust, w[0].ids[1] * 4294967296 + name) and ce_cust_get(y, parent, name) == 0 { push(all, name) }
             i = i + 1
         }
     }
@@ -556,7 +716,7 @@ fn ce_below(y: [i64], m: [i64], prop: i64, limit: i64, wm: i64, dir: i64) -> i64
     }
     if found == 0 { return 0 }
     // the level goes along, for a revert that leads on to another
-    return found * 4096 + flevel
+    return found * 16777216 + flevel
 }
 // --- values that need no context ---------------------------------------------
 // Do the tokens t[a..z) give id the same value on every element? Only the forms
@@ -629,11 +789,11 @@ fn ce_quick(y: [i64], st: [i64], win: [i64], pending: map<i64, i64>, id: i64) ->
     return true
 }
 // Applies the winner of prop. ps: parent style, init: the initial style.
-fn ce_apply(h: [i64], y: [i64], w: Cw, id: i64, ps: i64, wm: i64, dir: i64) {
+fn ce_apply(h: [i64], y: [i64], w: [Cw], id: i64, ps: i64, wm: i64, dir: i64) {
     let init = y[cs_root(y) + R_INITIAL]
     let par = if ps == 0 { init } else { ps }
-    let mut en = w.win[id * 2]
-    let mut level = w.win[id * 2 + 1]
+    let mut en = w[0].win[id * 2]
+    let mut level = w[0].win[id * 2 + 1]
     let mut hops = 0
     while hops < 40 {
         hops = hops + 1
@@ -641,44 +801,44 @@ fn ce_apply(h: [i64], y: [i64], w: Cw, id: i64, ps: i64, wm: i64, dir: i64) {
         if (flags & DF_WIDE) != 0 {
             let code = (flags >> 8) & 255
             if code == WK_REVERT or code == WK_LAYER {
-                let limit = if code == WK_LAYER { level } elif level >= 3000 { 0 } elif level >= 2000 { 1 } elif level >= 1000 { 2 } elif level >= 2 { 2 } else { level }
-                let f = ce_below(y, w.mm, id, limit, wm, dir)
-                if f != 0 { en = f / 4096  level = f % 4096  continue }
+                let limit = if code == WK_LAYER { level } elif level >= 3000000 { 0 } elif level >= 2000000 { 1 } elif level >= 2 { 2 } else { level }
+                let f = ce_below(y, w[0].mm, id, limit, wm, dir)
+                if f != 0 { en = f / 16777216  level = f % 16777216  continue }
             }
             let inherit = code == WK_INHERIT or (code != WK_INITIAL and ce_inherited(id))
-            ce_copy(y, w.st, if inherit { par } else { init }, id)
-            if code == WK_INHERIT and not ce_inherited(id) { ce_set(w.st, SP_flags, w.st[SP_flags] | 2) }
+            ce_copy(y, w[0].st, if inherit { par } else { init }, id)
+            if code == WK_INHERIT and not ce_inherited(id) { ce_set(w[0].st, SP_flags, w[0].st[SP_flags] | 2) }
             return
         }
         if (flags & DF_PENDING) != 0 {
             // the same declaration with the same custom properties: the same value
-            let pkey = en * 4294967296 + w.st[SP_customs]
-            if contains(w.pending, pkey) { ce_recall(y, w.st, id, w.pending[pkey])  return }
+            let pkey = en * 4294967296 + w[0].st[SP_customs]
+            if contains(w[0].pending, pkey) { ce_recall(y, w[0].st, id, w[0].pending[pkey])  return }
             let out: [i64] = []
             let block = y[en + 2]
-            let mut ok = ce_subst(h, y, w, y, block + 1, block + 1 + y[block] * 3, w.st[SP_customs], out, 0) and len(out) > 0
+            let mut ok = ce_subst(h, y, w, y, block + 1, block + 1 + y[block] * 3, w[0].st[SP_customs], out, 0) and len(out) > 0
             let short = flags >> 16
             if ok {
                 let wide = cr_wide(h, out, 0, len(out))
                 if wide != 0 {
                     let inherit = wide == WK_INHERIT or (wide != WK_INITIAL and ce_inherited(id))
-                    ce_copy(y, w.st, if inherit { par } else { init }, id)
+                    ce_copy(y, w[0].st, if inherit { par } else { init }, id)
                     return
                 }
                 if short != 0 {
                     let res: [i64] = []
                     let tmp: [i64] = []
-                    ok = sx_expand(h, y, w.cx, out, 0, len(out), short, res, tmp)
+                    ok = sx_expand(h, y, w[0].cx, out, 0, len(out), short, res, tmp)
                     if ok {
                         let mut i = 0
                         let mut found = false
                         while i < len(res) {
                             if res[i] == y[en] {
                                 found = true
-                                if res[i + 1] < 0 { ce_copy(y, w.st, init, id) }
+                                if res[i + 1] < 0 { ce_copy(y, w[0].st, init, id) }
                                 else {
-                                    ok = cp_apply(h, y, w.cx, tmp, res[i + 1], res[i + 2], id, w.st, par)
-                                    if ok and ce_static(h, y, tmp, res[i + 1], res[i + 2], id) { ce_pendput(w.pending, pkey, ce_keep(w.st, id)) }
+                                    ok = cp_apply(h, y, w[0].cx, tmp, res[i + 1], res[i + 2], id, w[0].st, par)
+                                    if ok and ce_static(h, y, tmp, res[i + 1], res[i + 2], id) { ce_pendput(w[0].pending, pkey, ce_keep(w[0].st, id)) }
                                 }
                                 break
                             }
@@ -687,34 +847,34 @@ fn ce_apply(h: [i64], y: [i64], w: Cw, id: i64, ps: i64, wm: i64, dir: i64) {
                         ok = ok and found
                     }
                 } else {
-                    ok = cp_apply(h, y, w.cx, out, 0, len(out), id, w.st, par)
-                    if ok and ce_static(h, y, out, 0, len(out), id) { ce_pendput(w.pending, pkey, ce_keep(w.st, id)) }
+                    ok = cp_apply(h, y, w[0].cx, out, 0, len(out), id, w[0].st, par)
+                    if ok and ce_static(h, y, out, 0, len(out), id) { ce_pendput(w[0].pending, pkey, ce_keep(w[0].st, id)) }
                 }
             }
-            if not ok { ce_copy(y, w.st, if ce_inherited(id) { par } else { init }, id) }
+            if not ok { ce_copy(y, w[0].st, if ce_inherited(id) { par } else { init }, id) }
             return
         }
         let block = y[en + 2]
         let memo = block + 1 + y[block] * 3
-        if y[memo] == id + 1 { ce_recall(y, w.st, id, y[memo + 1])  return }
+        if y[memo] == id + 1 { ce_recall(y, w[0].st, id, y[memo + 1])  return }
         // a family is a shared list, kept for this update only; a keyword font
         // size changes with it, so then it is worked out again
-        let family = id == SP_font_family and (w.st[SP_flags] & 1) == 0
-        if family and contains(w.pending, en * 4294967296) { ce_recall(y, w.st, id, w.pending[en * 4294967296])  return }
-        if not cp_apply(h, y, w.cx, y, block + 1, memo, id, w.st, par) {
-            ce_copy(y, w.st, if ce_inherited(id) { par } else { init }, id)
+        let family = id == SP_font_family and (w[0].st[SP_flags] & 1) == 0
+        if family and contains(w[0].pending, en * 4294967296) { ce_recall(y, w[0].st, id, w[0].pending[en * 4294967296])  return }
+        if not cp_apply(h, y, w[0].cx, y, block + 1, memo, id, w[0].st, par) {
+            ce_copy(y, w[0].st, if ce_inherited(id) { par } else { init }, id)
         } elif ce_static(h, y, y, block + 1, memo, id) {
             y[memo] = id + 1
-            y[memo + 1] = ce_keep(w.st, id)
-        } elif family { ce_pendput(w.pending, en * 4294967296, w.st[id]) }
+            y[memo + 1] = ce_keep(w[0].st, id)
+        } elif family { ce_pendput(w[0].pending, en * 4294967296, w[0].st[id]) }
         return
     }
 }
-// The tokens of a part's winner into w.parts.
-fn ce_partwin(h: [i64], y: [i64], w: Cw, id: i64, ps: i64, wm: i64, dir: i64) {
+// The tokens of a part's winner into w[0].parts.
+fn ce_partwin(h: [i64], y: [i64], w: [Cw], id: i64, ps: i64, wm: i64, dir: i64) {
     let at = ((id / 10) - 30) * 27 + (id % 10) * 3
-    let mut en = w.win[id * 2]
-    let mut level = w.win[id * 2 + 1]
+    let mut en = w[0].win[id * 2]
+    let mut level = w[0].win[id * 2 + 1]
     let mut hops = 0
     while hops < 40 {
         hops = hops + 1
@@ -722,35 +882,35 @@ fn ce_partwin(h: [i64], y: [i64], w: Cw, id: i64, ps: i64, wm: i64, dir: i64) {
         if (flags & DF_WIDE) != 0 {
             let code = (flags >> 8) & 255
             if code == WK_REVERT or code == WK_LAYER {
-                let f = ce_below(y, w.mm, id, if code == WK_LAYER { level } elif level >= 2 { 2 } else { level }, wm, dir)
-                if f != 0 { en = f / 4096  level = f % 4096  continue }
+                let f = ce_below(y, w[0].mm, id, if code == WK_LAYER { level } elif level >= 2 { 2 } else { level }, wm, dir)
+                if f != 0 { en = f / 16777216  level = f % 16777216  continue }
             }
-            w.parts[at] = if code == WK_INHERIT { 2 } else { 0 }
+            w[0].parts[at] = if code == WK_INHERIT { 2 } else { 0 }
             return
         }
         if (flags & DF_PENDING) != 0 {
             let out: [i64] = []
             let block = y[en + 2]
-            if not ce_subst(h, y, w, y, block + 1, block + 1 + y[block] * 3, w.st[SP_customs], out, 0) { return }
+            if not ce_subst(h, y, w, y, block + 1, block + 1 + y[block] * 3, w[0].st[SP_customs], out, 0) { return }
             let short = flags >> 16
-            let from = len(w.tk)
+            let from = len(w[0].tk)
             if short != 0 {
                 let res: [i64] = []
                 let tmp: [i64] = []
-                if not sx_expand(h, y, w.cx, out, 0, len(out), short, res, tmp) { return }
+                if not sx_expand(h, y, w[0].cx, out, 0, len(out), short, res, tmp) { return }
                 let mut i = 0
                 while i < len(res) {
-                    if res[i] == y[en] and res[i + 1] >= 0 { ct_copy(tmp, res[i + 1], res[i + 2], w.tk) }
+                    if res[i] == y[en] and res[i + 1] >= 0 { ct_copy(tmp, res[i + 1], res[i + 2], w[0].tk) }
                     i = i + 3
                 }
-            } else { ct_copy(out, 0, len(out), w.tk) }
-            if len(w.tk) > from { w.parts[at] = 3  w.parts[at + 1] = from  w.parts[at + 2] = len(w.tk) }
+            } else { ct_copy(out, 0, len(out), w[0].tk) }
+            if len(w[0].tk) > from { w[0].parts[at] = 3  w[0].parts[at + 1] = from  w[0].parts[at + 2] = len(w[0].tk) }
             return
         }
         let block = y[en + 2]
-        w.parts[at] = 1
-        w.parts[at + 1] = block + 1
-        w.parts[at + 2] = block + 1 + y[block] * 3
+        w[0].parts[at] = 1
+        w[0].parts[at + 1] = block + 1
+        w[0].parts[at + 2] = block + 1 + y[block] * 3
         return
     }
 }
@@ -897,65 +1057,65 @@ fn ce_fixup(y: [i64], cx: [i64], st: [i64], ps: i64, par: i64) {
     if st[SP_justify_items] == V_legacy { st[SP_justify_items] = V_normal }
     if (cx[CX_FLAGS] & 1) != 0 { st[SP_flags] = st[SP_flags] | 4 }
 }
-fn ce_compute(h: [i64], y: [i64], w: Cw, e: i64, ps: i64, pe: i64, quirks: bool) -> i64 {
+fn ce_compute(h: [i64], y: [i64], w: [Cw], e: i64, ps: i64, pe: i64, quirks: bool) -> i64 {
     let root = cs_root(y)
     let init = y[root + R_INITIAL]
     let env = y[root + R_ENV]
     let par = if ps == 0 { init } else { ps }
     let mut i = 0
-    ce_start(y, w.st, init, ps)
-    ce_context(h, y, w.cx, w.st, e, ps, pe, quirks)
+    ce_start(y, w[0].st, init, ps)
+    ce_context(h, y, w[0].cx, w[0].st, e, ps, pe, quirks)
 
     // custom properties first; a new generation forgets the last element's names
-    ce_bump(w.ids, 1)
-    let customs = ce_customs(h, y, w, w.mm, if ps == 0 { 0 } else { y[ps + SP_customs] })
-    ce_set(w.st, SP_customs, customs)
+    ce_bump(w[0].ids, 1)
+    let customs = ce_customs(h, y, w, w[0].mm, if ps == 0 { 0 } else { y[ps + SP_customs] })
+    ce_set(w[0].st, SP_customs, customs)
 
     // winners: writing mode and direction first, they decide what logical means
-    ce_bump(w.ids, 0)
-    ce_empty(w.order)
-    ce_zero(w.parts, 27 * 5)
-    ce_empty(w.tk)
+    ce_bump(w[0].ids, 0)
+    ce_empty(w[0].order)
+    ce_zero(w[0].parts, 27 * 5)
+    ce_empty(w[0].tk)
     let mut pass = 0
-    let mut wm = w.st[SP_writing_mode]
-    let mut dir = w.st[SP_direction]
+    let mut wm = w[0].st[SP_writing_mode]
+    let mut dir = w[0].st[SP_direction]
     while pass < 2 {
-        ce_winners(y, w.mm, w.win, w.seen, w.order, w.ids[0], pass, wm, dir)
+        ce_winners(y, w[0].mm, w[0].win, w[0].seen, w[0].order, w[0].ids[0], pass, wm, dir)
         if pass == 0 {
-            if w.seen[SP_writing_mode] == w.ids[0] { ce_apply(h, y, w, SP_writing_mode, ps, wm, dir) }
-            if w.seen[SP_direction] == w.ids[0] { ce_apply(h, y, w, SP_direction, ps, wm, dir) }
-            wm = w.st[SP_writing_mode]
-            dir = w.st[SP_direction]
+            if w[0].seen[SP_writing_mode] == w[0].ids[0] { ce_apply(h, y, w, SP_writing_mode, ps, wm, dir) }
+            if w[0].seen[SP_direction] == w[0].ids[0] { ce_apply(h, y, w, SP_direction, ps, wm, dir) }
+            wm = w[0].st[SP_writing_mode]
+            dir = w[0].st[SP_direction]
         }
         pass = pass + 1
     }
-    let stamp = w.ids[0]
+    let stamp = w[0].ids[0]
     // the font decides em; the colour decides currentcolor
-    if w.seen[SP_font_family] == stamp { if not ce_quick(y, w.st, w.win, w.pending, SP_font_family) { ce_apply(h, y, w, SP_font_family, ps, wm, dir) } }
-    if w.seen[SP_font_size] == stamp { if not ce_quick(y, w.st, w.win, w.pending, SP_font_size) { ce_apply(h, y, w, SP_font_size, ps, wm, dir) } }
-    ce_emset(w.cx, w.st[SP_font_size] >> 4, ps == 0)
-    ce_metrics(h, y, w.cx, w.st)
-    if w.seen[SP_line_height] == stamp { if not ce_quick(y, w.st, w.win, w.pending, SP_line_height) { ce_apply(h, y, w, SP_line_height, ps, wm, dir) } }
-    ce_lhset(w.cx, w.st[SP_line_height], ps == 0)
-    if w.seen[SP_color_scheme] == stamp {
+    if w[0].seen[SP_font_family] == stamp { if not ce_quick(y, w[0].st, w[0].win, w[0].pending, SP_font_family) { ce_apply(h, y, w, SP_font_family, ps, wm, dir) } }
+    if w[0].seen[SP_font_size] == stamp { if not ce_quick(y, w[0].st, w[0].win, w[0].pending, SP_font_size) { ce_apply(h, y, w, SP_font_size, ps, wm, dir) } }
+    ce_emset(w[0].cx, w[0].st[SP_font_size] >> 4, ps == 0)
+    ce_metrics(h, y, w[0].cx, w[0].st)
+    if w[0].seen[SP_line_height] == stamp { if not ce_quick(y, w[0].st, w[0].win, w[0].pending, SP_line_height) { ce_apply(h, y, w, SP_line_height, ps, wm, dir) } }
+    ce_lhset(w[0].cx, w[0].st[SP_line_height], ps == 0)
+    if w[0].seen[SP_color_scheme] == stamp {
         ce_apply(h, y, w, SP_color_scheme, ps, wm, dir)
-        ce_set(w.cx, CX_DARK, ce_isdark(y, w.st[SP_color_scheme]))
+        ce_set(w[0].cx, CX_DARK, ce_isdark(y, w[0].st[SP_color_scheme]))
     }
-    if w.seen[SP_color] == stamp { if not ce_quick(y, w.st, w.win, w.pending, SP_color) { ce_apply(h, y, w, SP_color, ps, wm, dir) } }
-    elif ps == 0 and w.cx[CX_DARK] != 0 { ce_set(w.st, SP_color, 4294967295) }
-    let color = w.st[SP_color]
-    ce_set(w.cx, CX_COLOR, color)
-    ce_current(w.st, color)
+    if w[0].seen[SP_color] == stamp { if not ce_quick(y, w[0].st, w[0].win, w[0].pending, SP_color) { ce_apply(h, y, w, SP_color, ps, wm, dir) } }
+    elif ps == 0 and w[0].cx[CX_DARK] != 0 { ce_set(w[0].st, SP_color, 4294967295) }
+    let color = w[0].st[SP_color]
+    ce_set(w[0].cx, CX_COLOR, color)
+    ce_current(w[0].st, color)
 
     let mut parts = 0
-    let n = len(w.order)
+    let n = len(w[0].order)
     i = 0
     while i < n {
-        let id = w.order[i]
+        let id = w[0].order[i]
         i = i + 1
         if id == SP_writing_mode or id == SP_direction or id == SP_font_family or id == SP_font_size or id == SP_line_height or id == SP_color_scheme or id == SP_color or id >= CPN { continue }
         if ce_part(id) { ce_partwin(h, y, w, id, ps, wm, dir)  parts = parts | (1 << (id / 10 - 30))  continue }
-        if not ce_quick(y, w.st, w.win, w.pending, id) { ce_apply(h, y, w, id, ps, wm, dir) }
+        if not ce_quick(y, w[0].st, w[0].win, w[0].pending, id) { ce_apply(h, y, w, id, ps, wm, dir) }
     }
     if parts != 0 {
         let mut g = 0
@@ -963,18 +1123,18 @@ fn ce_compute(h: [i64], y: [i64], w: Cw, e: i64, ps: i64, pe: i64, quirks: bool)
             if (parts & (1 << g)) != 0 {
                 let win: [i64] = []
                 let mut k = 0
-                while k < 27 { push(win, w.parts[g * 27 + k])  k = k + 1 }
+                while k < 27 { push(win, w[0].parts[g * 27 + k])  k = k + 1 }
                 let group = 30 + g
                 let slot = if group == 30 { SP_background } elif group == 31 { SP_mask } elif group == 32 { SP_border_image } elif group == 33 { SP_transition } else { SP_animation }
-                let made = cs_compose(h, y, w.cx, w.tk, group, win, ps)
-                ce_set(w.st, slot, made)
+                let made = cs_compose(h, y, w[0].cx, w[0].tk, group, win, ps)
+                ce_set(w[0].st, slot, made)
             }
             g = g + 1
         }
     }
 
-    ce_fixup(y, w.cx, w.st, ps, par)
-    return ci_make(y, y[root + R_DEFCUSTOM], w.st)
+    ce_fixup(y, w[0].cx, w[0].st, ps, par)
+    return ci_make(y, y[root + R_DEFCUSTOM], w[0].st)
 }
 fn ce_metrics(h: [i64], y: [i64], cx: [i64], st: [i64]) {
     let v = y[cs_root(y) + R_METRICS]
@@ -1008,7 +1168,7 @@ fn ce_contsize(h: [i64], y: [i64], cx: [i64], e: i64, pe: i64) {
 }
 
 // --- one element -------------------------------------------------------------
-fn ce_inline(h: [i64], y: [i64], w: Cw, e: i64) -> i64 {
+fn ce_inline(h: [i64], y: [i64], w: [Cw], e: i64) -> i64 {
     let v = dm_attr(h, e, h[K_style])
     let rec = ce_rec(h, y, e)
     if v == 0 {
@@ -1050,7 +1210,7 @@ fn cs_parse_inline(h: [i64], y: [i64], v: i64) -> i64 {
     }
     return cr_declblock(y, dl)
 }
-fn ce_addblock(y: [i64], m: [i64], level: i64, order: i64, block: i64, ix: i64, pe: i64) {
+fn ce_addblock(y: [i64], m: [i64], level: i64, strong: i64, order: i64, block: i64, pe: i64) {
     if block == 0 { return }
     push(m, level * 16777216)
     push(m, order)
@@ -1059,7 +1219,7 @@ fn ce_addblock(y: [i64], m: [i64], level: i64, order: i64, block: i64, ix: i64, 
     let mut i = 0
     while i < y[block] {
         if (y[block + 2 + i * 4] & DF_IMPORTANT) != 0 {
-            push(m, ce_important(y, level, ix) * 16777216)
+            push(m, strong * 16777216)
             push(m, order)
             push(m, 0 - block)
             push(m, pe)
@@ -1069,7 +1229,7 @@ fn ce_addblock(y: [i64], m: [i64], level: i64, order: i64, block: i64, ix: i64, 
     }
 }
 // The style of element e under parent style ps, and its pseudo elements'.
-fn ce_element(h: [i64], y: [i64], w: Cw, e: i64, ps: i64, store: bool) -> i64 {
+fn ce_element(h: [i64], y: [i64], w: [Cw], e: i64, ps: i64, store: bool) -> i64 {
     let root = cs_root(y)
     let ix = y[root + R_INDEX]
     let env = y[root + R_ENV]
@@ -1079,51 +1239,51 @@ fn ce_element(h: [i64], y: [i64], w: Cw, e: i64, ps: i64, store: bool) -> i64 {
     ce_collect(h, y, w, e)
     let inline = ce_inline(h, y, w, e)
     let hints = cs_hints(h, y, e)
-    let layers = y[ix + IX_LAYERS]
+    let depth = y[root + R_EDEPTH]
     // a keyframe's declarations, when the style of a frame is wanted
-    let frame = w.ids[2]
+    let frame = w[0].ids[2]
     if hints != 0 or inline != 0 or frame != 0 {
-        ce_addblock(y, w.mm, 2, 0, hints, ix, 0)
-        ce_addblock(y, w.mm, 11 + layers, 2000000000, inline, ix, 0)
-        ce_addblock(y, w.mm, 12 + layers, 2000000001, frame, ix, 0)
-        ce_sort(w.mm)
+        ce_addblock(y, w[0].mm, 2, 2, 0, hints, 0)
+        ce_addblock(y, w[0].mm, (64 - depth) * 4096 + 4000, 1000000 + depth * 4096 + 4000, 2000000000, inline, 0)
+        ce_addblock(y, w[0].mm, 900000, 900000, 2000000001, frame, 0)
+        ce_sort(w[0].mm)
     }
     // the same declarations under the same parent give the same style
     let isroot = ps == 0
     let mut key = cm_mix(cm_mix(2166136261, ps), if quirks { 3 } else { 5 })
     let mut i = 0
-    while i < len(w.mm) {
-        key = cm_mix(cm_mix(cm_mix(key, w.mm[i + 2]), w.mm[i]), w.mm[i + 1] >> 32)
+    while i < len(w[0].mm) {
+        key = cm_mix(cm_mix(cm_mix(key, w[0].mm[i + 2]), w[0].mm[i]), w[0].mm[i + 1] >> 32)
         i = i + 4
     }
-    let cacheable = inline == 0 and frame == 0 and len(w.pm) == 0 and not isroot
+    let cacheable = inline == 0 and frame == 0 and len(w[0].pm) == 0 and not isroot
     let mut s = 0
-    if cacheable and contains(w.cache, key) { s = w.cache[key] }
+    if cacheable and contains(w[0].cache, key) { s = w[0].cache[key] }
     if s == 0 {
         s = ce_compute(h, y, w, e, ps, 0, quirks)
-        if cacheable and (y[s + SP_flags] & 4) == 0 and y[y[root + R_ENV] + EV_SIZE - 1] == 0 { ce_pendput(w.cache, key, s) }
+        if cacheable and (y[s + SP_flags] & 4) == 0 and y[y[root + R_ENV] + EV_SIZE - 1] == 0 { ce_pendput(w[0].cache, key, s) }
     }
     if isroot { y[root + R_ROOTFONT] = y[s + SP_font_size] >> 4 }
     if store { ce_pseudos(h, y, w, e, s, quirks) }
     return s
 }
-fn ce_pseudos(h: [i64], y: [i64], w: Cw, e: i64, s: i64, quirks: bool) {
+fn ce_pseudos(h: [i64], y: [i64], w: [Cw], e: i64, s: i64, quirks: bool) {
     let rec0 = ce_rec(h, y, e)
     if rec0 != 0 { let mut k = 0  while k < 13 { y[rec0 + ER_PSEUDO + k] = 0  k = k + 1 } }
-    if len(w.pm) == 0 { return }
-    ce_sort(w.pm)
+    if len(w[0].pm) == 0 { return }
+    ce_sort(w[0].pm)
     let all: [i64] = []
     let mut i = 0
-    while i < len(w.pm) { push(all, w.pm[i])  i = i + 1 }
+    while i < len(w[0].pm) { push(all, w[0].pm[i])  i = i + 1 }
     let mut pe = 1
     while pe <= 12 {
-        while len(w.mm) > 0 { pop(w.mm) }
+        while len(w[0].mm) > 0 { pop(w[0].mm) }
         i = 0
         while i < len(all) {
-            if all[i + 3] == pe { push(w.mm, all[i])  push(w.mm, all[i + 1])  push(w.mm, all[i + 2])  push(w.mm, pe) }
+            if all[i + 3] == pe { push(w[0].mm, all[i])  push(w[0].mm, all[i + 1])  push(w[0].mm, all[i + 2])  push(w[0].mm, pe) }
             i = i + 4
         }
-        if len(w.mm) > 0 {
+        if len(w[0].mm) > 0 {
             let q = ce_compute(h, y, w, e, s, pe, quirks)
             let empty = (pe == PE_BEFORE or pe == PE_AFTER) and (y[q + SP_content] == 0 or y[y[q + SP_content]] == 0 or y[q + SP_display] == V_none)
             if not empty {
@@ -1137,9 +1297,39 @@ fn ce_pseudos(h: [i64], y: [i64], w: Cw, e: i64, s: i64, quirks: bool) {
 
 // what of the sheets' watched compounds the element matches
 fn ce_sig(h: [i64], y: [i64], e: i64, group: i64) -> i64 {
-    let ix = y[cs_root(y) + R_INDEX]
-    let base = ix + IX_WATCH + group * 4
+    let root = cs_root(y)
+    let ix = y[root + R_INDEX]
+    if h[CT_SHADOWS] == 0 { return ce_sigix(h, y, e, ix, group, 0) }
+    let tree = sel_treeof(h, e)
     let mut sig = 0
+    y[root + R_HOST] = 0
+    if tree == 0 { sig = ce_sigix(h, y, e, ix, group, 0) }
+    else {
+        sig = ce_sigix(h, y, e, y[root + R_UAIX], group, 0)
+        y[root + R_HOST] = h[tree + 17] >> 3
+        sig = ce_sigix(h, y, e, ce_treeix(y, tree), group, sig)
+    }
+    let shadow = sel_shadowof(h, e)
+    if shadow != 0 {
+        y[root + R_HOST] = e
+        sig = ce_sigix(h, y, e, ce_treeix(y, shadow), group, sig)
+    }
+    y[root + R_HOST] = 0
+    if group == 0 {
+        let v = y[root + R_CTXW]
+        let mut i = 0
+        while i < cv_len(y, v) {
+            let list = cv_at(y, v, i)
+            if sm_list(h, y, e, list, 0) >= 0 { sig = wrapping_add(sig, cm_mix(1469598103, list)) }
+            i = i + 1
+        }
+    }
+    return sig
+}
+fn ce_sigix(h: [i64], y: [i64], e: i64, ix: i64, group: i64, from: i64) -> i64 {
+    if ix == 0 { return from }
+    let base = ix + IX_WATCH + group * 4
+    let mut sig = from
     if h[e + DN_ID] != 0 { sig = ce_sigchain(h, y, e, ch_get(y, y[base], h[e + DN_ID]), sig) }
     let l = h[e + DN_CLASS] >> 3
     if l != 0 {

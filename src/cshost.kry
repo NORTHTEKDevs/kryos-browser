@@ -63,22 +63,18 @@ fn cs_new(h: [i64]) -> [i64] {
     ci_initial(h, y, st)
     y[r + R_INITIAL] = ci_make(y, y[r + R_DEFCUSTOM], st)
     y[r + R_ROOTFONT] = 16 * 64
-    let ix = cs_alloc(y, IX_SIZE)
-    y[r + R_INDEX] = ix
-    y[ix + IX_ID] = ch_new(y)
-    y[ix + IX_CLASS] = ch_new(y)
-    y[ix + IX_TAG] = ch_new(y)
-    let mut g = 0
-    while g < 3 {
-        y[ix + IX_WATCH + g * 4] = ch_new(y)
-        y[ix + IX_WATCH + g * 4 + 1] = ch_new(y)
-        y[ix + IX_WATCH + g * 4 + 2] = ch_new(y)
-        g = g + 1
-    }
-    y[ix + IX_ENTRIES] = cv_new(y)
-    y[ix + IX_SEEN] = ch_new(y)
-    y[ix + IX_RANKS] = ch_new(y)
-    y[r + R_DIRTY] = 1
+    y[r + R_INDEX] = ci_new(y)
+    y[r + R_TREES] = ch_new(y)
+    y[r + R_TLIST] = cv_new(y)
+    y[r + R_SHARE] = ch_new(y)
+    y[r + R_ADOPT] = ch_new(y)
+    y[r + R_DADOPT] = cv_new(y)
+    y[r + R_OWN] = ch_new(y)
+    y[r + R_TOUCH] = cv_new(y)
+    y[r + R_CTXW] = cv_new(y)
+    y[r + R_PARTV] = cv_new(y)
+    y[r + R_TQ] = cv_new(y)
+    ch_dirty(y)
     cs_sheet(h, y, js_text(h, cs_ua_text()), 0, "", 0, 0)
     return y
 }
@@ -147,6 +143,8 @@ fn cs_newsheet(h: [i64], y: [i64], origin: i64, media: str, url: i64, node: i64)
     y[s + HS_RULES] = cv_new(y)
     y[s + HS_URL] = if url == 0 { 0 } else { js_keep(h, url) }
     y[s + HS_NODE] = node
+    y[s + HS_TREE] = if node == 0 or origin != 2 { 0 } else { sel_treeof(h, node) }
+    y[s + HS_VER] = y[s + HS_ID]
     if media != "" {
         let t: [i64] = []
         ct_str(h, media, t)
@@ -161,7 +159,14 @@ fn cs_sheet(h: [i64], y: [i64], text: i64, origin: i64, media: str, url: i64, no
     let s = cs_newsheet(h, y, origin, media, url, node)
     cs_fill(h, y, s, text, 0)
     cv_push(y, y[cs_root(y) + R_SHEETS], s)
-    ch_dirty(y)
+    // a constructed sheet does nothing until a tree adopts it
+    if origin == 3 { return y[s + HS_ID] }
+    if origin < 2 { ch_dirty(y) }
+    else {
+        if y[s + HS_TREE] != 0 { ct_ownadd(y, s) }
+        ct_touchsheet(y, s)
+        ct_change(y, s, true)
+    }
     return y[s + HS_ID]
 }
 fn cs_dropimports(y: [i64], r: i64) {
@@ -193,19 +198,28 @@ fn cs_replace(h: [i64], y: [i64], id: i64, text: i64) {
     let s = cs_sheetof(y, id)
     if s == 0 { return }
     let v = y[s + HS_RULES]
+    ct_touchsheet(y, s)
     let mut i = 0
     while i < cv_len(y, v) { cs_droprule(y, cv_at(y, v, i), 0)  i = i + 1 }
     y[v] = 0
     let p = y[s + HS_PARENT]
     cs_fill(h, y, s, text, if p == 0 { 0 } else { y[p + RL_LAYER] })
-    ch_dirty(y)
+    ct_touchsheet(y, s)
+    ct_change(y, s, false)
 }
 fn cs_remove(y: [i64], id: i64) {
     let v = y[cs_root(y) + R_SHEETS]
     let mut i = 0
     while i < cv_len(y, v) {
         let s = cv_at(y, v, i)
-        if y[s + HS_ID] == id { cv_remove(y, v, i)  cs_dropsheet(y, s)  ch_dirty(y)  return }
+        if y[s + HS_ID] == id {
+            ct_touchsheet(y, s)
+            ct_change(y, s, false)
+            if y[s + HS_TREE] != 0 { ct_owndrop(y, s) }
+            cv_remove(y, v, i)
+            cs_dropsheet(y, s)
+            return
+        }
         i = i + 1
     }
 }
@@ -213,7 +227,7 @@ fn cs_disable(y: [i64], id: i64, off: bool) {
     let s = cs_sheetof(y, id)
     if s == 0 { return }
     let v = if off { 1 } else { 0 }
-    if y[s + HS_OFF] != v { y[s + HS_OFF] = v  ch_dirty(y) }
+    if y[s + HS_OFF] != v { y[s + HS_OFF] = v  ct_touchsheet(y, s)  ct_change(y, s, false) }
 }
 // the media list of a sheet was changed ("" : all media)
 @capabilities(compute)
@@ -227,25 +241,28 @@ fn cs_setmedia(h: [i64], y: [i64], id: i64, media: str) {
         ct_str(h, media, t)
         y[s + HS_MEDIA] = cr_tokblock(y, t, 0, len(t))
     }
-    ch_dirty(y)
+    ct_touchsheet(y, s)
+    ct_change(y, s, false)
 }
 // Puts sheet id in front of sheet before (0: at the end).
 fn cs_move(y: [i64], id: i64, before: i64) {
     let v = y[cs_root(y) + R_SHEETS]
     let mut i = 0
     let mut s = 0
+    let mut was = 0
     while i < cv_len(y, v) {
-        if y[cv_at(y, v, i) + HS_ID] == id { s = cv_at(y, v, i)  cv_remove(y, v, i)  break }
+        if y[cv_at(y, v, i) + HS_ID] == id { s = cv_at(y, v, i)  was = i  cv_remove(y, v, i)  break }
         i = i + 1
     }
     if s == 0 { return }
     i = 0
     while i < cv_len(y, v) and y[cv_at(y, v, i) + HS_ID] != before { i = i + 1 }
     cv_insert(y, v, i, s)
-    ch_dirty(y)
+    if i == was { return }
+    if y[s + HS_TREE] != 0 { ct_ownsort(y, y[s + HS_TREE]) }
+    ct_touchsheet(y, s)
+    ct_change(y, s, false)
 }
-// The sheets made by scripts that count for a tree (document or shadow root), after its own ones.
-fn cs_adopt(h: [i64], y: [i64], root: i64, ids: [i64]) { ch_dirty(y) }
 fn cs_rule_count(y: [i64], id: i64) -> i64 {
     let s = cs_sheetof(y, id)
     return if s == 0 { 0 } else { cv_len(y, y[s + HS_RULES]) }
@@ -269,19 +286,25 @@ fn cs_rule_insert(h: [i64], y: [i64], id: i64, index: i64, text: i64) -> bool {
     cr_rules(h, y, st, cx, t, 0, len(t), tmp, s, 0, 0, 0, 0)
     let ok = cv_len(y, tmp) == 1
     let mut i = 0
-    if ok { cv_insert(y, y[s + HS_RULES], index, cv_at(y, tmp, 0)) }
+    if ok {
+        let rule = cv_at(y, tmp, 0)
+        cv_insert(y, y[s + HS_RULES], index, rule)
+        if ct_inmain(y, s) { ct_touch(y, rule, 0) }
+        ct_change(y, s, true)
+    }
     else { while i < cv_len(y, tmp) { cs_droprule(y, cv_at(y, tmp, i), 0)  i = i + 1 } }
     cv_free(y, tmp)
-    if ok { ch_dirty(y) }
     return ok
 }
 fn cs_rule_delete(y: [i64], id: i64, index: i64) -> bool {
     let r = cs_rule_at(y, id, index)
     if r == 0 { return false }
-    cv_remove(y, y[cs_sheetof(y, id) + HS_RULES], index)
+    let s = cs_sheetof(y, id)
+    if ct_inmain(y, s) { ct_touch(y, r, 0) }
+    cv_remove(y, y[s + HS_RULES], index)
     // a script still holds it: it stays, on its own
     if y[r + RL_OBJ] != 0 { y[r + RL_SHEET] = 0  y[r + RL_PARENT] = 0  cs_dropimports(y, r) } else { cs_droprule(y, r, 0) }
-    ch_dirty(y)
+    ct_change(y, s, false)
     return true
 }
 // @import: the host fetches each address and hands the text back.
@@ -306,7 +329,8 @@ fn cs_import_give(h: [i64], y: [i64], i: i64, text: i64, url: i64) -> i64 {
     y[s + HS_PARENT] = r
     y[r + RL_EXTRA] = s
     cs_fill(h, y, s, text, y[r + RL_LAYER])
-    ch_dirty(y)
+    y[cs_root(y) + R_ALL] = 1
+    ct_change(y, s, false)
     return y[s + HS_ID]
 }
 // @font-face rules in use (after cs_update or cs_reindex)
@@ -339,17 +363,31 @@ fn cs_metrics(h: [i64], y: [i64], family: i64, ex: i64, ch: i64) {
 }
 
 // --- the index ---------------------------------------------------------------
-fn ci_sheetlist(h: [i64], y: [i64], out: [i64]) {
+// does a sheet take part at all
+fn ci_on(h: [i64], y: [i64], s: i64) -> bool { return y[s + HS_OFF] == 0 and cq_block(h, y, y[s + HS_MEDIA]) }
+// The sheets of the document in cascade order: browser, user, page, then the
+// adopted ones. upto: 2 for the browser's and the user's alone.
+fn ci_sheetlist(h: [i64], y: [i64], out: [i64], upto: i64) {
     let v = y[cs_root(y) + R_SHEETS]
     let mut origin = 0
-    while origin < 3 {
+    while origin < upto {
         let mut i = 0
         while i < cv_len(y, v) {
             let s = cv_at(y, v, i)
-            if y[s + HS_ORIGIN] == origin and y[s + HS_OFF] == 0 and cq_block(h, y, y[s + HS_MEDIA]) { push(out, s) }
+            if y[s + HS_ORIGIN] == origin and y[s + HS_TREE] == 0 and ci_on(h, y, s) { push(out, s) }
             i = i + 1
         }
         origin = origin + 1
+    }
+    if upto > 2 { ci_adopted(h, y, y[cs_root(y) + R_DADOPT], out) }
+}
+fn ci_adopted(h: [i64], y: [i64], ids: i64, out: [i64]) {
+    if ids == 0 { return }
+    let mut i = 0
+    while i < cv_len(y, ids) {
+        let s = cs_sheetof(y, cv_at(y, ids, i))
+        if s != 0 and ci_on(h, y, s) { push(out, s) }
+        i = i + 1
     }
 }
 fn ci_layername(y: [i64], names: [i64], name: i64) {
@@ -436,10 +474,10 @@ fn ci_watch(y: [i64], ix: i64, group: i64, p: i64) {
     let out: [i64] = [0, 0, 0]
     ci_key(y, p, out)
     let base = ix + IX_WATCH + group * 4
-    if out[0] == 4 { y[base + 3] = ci_entry(y, ix, p, 0, 0, 0, 0, y[base + 3]) }
+    if out[0] == 4 { y[base + 3] = ci_entry(y, ix, p, 0, 0, group + 1, 0, y[base + 3]) }
     else {
-        ci_chainput(y, ix, y[base + out[0] - 1], out[1], p, 0, 0, 0, 0)
-        if out[2] != 0 and out[2] != out[1] { ci_chainput(y, ix, y[base + out[0] - 1], out[2], p, 0, 0, 0, 0) }
+        ci_chainput(y, ix, y[base + out[0] - 1], out[1], p, 0, 0, group + 1, 0)
+        if out[2] != 0 and out[2] != out[1] { ci_chainput(y, ix, y[base + out[0] - 1], out[2], p, 0, 0, group + 1, 0) }
     }
 }
 // Looks through a selector for everything that decides what has to be watched.
@@ -462,6 +500,11 @@ fn ci_scan(y: [i64], ix: i64, s: i64, outer: i64, depth: i64) {
             let q = p + 2 + k * 4
             let op = y[q] & 15
             if op == SS_IS or op == SS_NOT or op == SS_WHERE { ci_scanlist(y, ix, y[q + 1], group, depth + 1) }
+            elif op == SS_HOST {
+                if y[q + 1] == 0 { }
+                elif y[q + 2] == 1 { cv_push(y, y[ix + IX_CTX], y[q + 1]) }
+                else { ci_scanlist(y, ix, y[q + 1], group, depth + 1) }
+            }
             elif op == SS_HAS { y[ix + IX_USES] = y[ix + IX_USES] | SU_HAS | SU_STRUCT  ci_scanlist(y, ix, y[q + 1], 2, depth + 1) }
             elif op == SS_NTH { y[ix + IX_USES] = y[ix + IX_USES] | SU_STRUCT  ci_scanlist(y, ix, y[q + 3], 1, depth + 1) }
             elif op == SS_PSEUDO {
@@ -494,6 +537,12 @@ fn ci_watchlist(y: [i64], ix: i64, list: i64) {
         i = i + 1
     }
 }
+// does the compound name the host itself (not inside :is)
+fn ci_onlyhost(y: [i64], p: i64) -> bool {
+    let mut k = 0
+    while k < y[p + 1] { if (y[p + 2 + k * 4] & 15) == SS_HOST { return true }  k = k + 1 }
+    return false
+}
 fn ci_addrule(h: [i64], y: [i64], ix: i64, r: i64, level: i64, cont: i64, order: [i64]) {
     let list = y[r + RL_SEL]
     if list == 0 or y[r + RL_DECLS] == 0 {
@@ -511,11 +560,21 @@ fn ci_addrule(h: [i64], y: [i64], ix: i64, r: i64, level: i64, cont: i64, order:
         let s = y[list + 1 + i]
         i = i + 1
         if y[s + SL_PE] == 100 { continue }
-        ci_scan(y, ix, s, -1, 0)
+        let kind = y[s + SL_KIND]
+        // what a ::part rule says about the host reaches into its shadow tree
+        ci_scan(y, ix, s, if (kind & SK_PART) != 0 { 0 } else { -1 }, 0)
         ci_key(y, s + SL_BODY, out)
         order[0] = order[0] + 1
         if y[s + SL_PE] != 0 { y[ix + IX_PSEUDO] = y[ix + IX_PSEUDO] | (1 << y[s + SL_PE]) }
-        if out[0] == 4 { y[ix + IX_ANY] = ci_entry(y, ix, s, r, order[0], level, cont, y[ix + IX_ANY]) }
+        if (kind & SK_SLOTTED) != 0 { y[ix + IX_SLOTR] = ci_entry(y, ix, s, r, order[0], level, cont, y[ix + IX_SLOTR]) }
+        elif (kind & SK_PART) != 0 { y[ix + IX_PARTR] = ci_entry(y, ix, s, r, order[0], level, cont, y[ix + IX_PARTR]) }
+        elif (kind & SK_SUBHOST) != 0 and ci_onlyhost(y, s + SL_BODY) { y[ix + IX_HOSTR] = ci_entry(y, ix, s, r, order[0], level, cont, y[ix + IX_HOSTR]) }
+        elif (kind & SK_SUBHOST) != 0 {
+            // ":is(:host, .a)" is about the host and about others
+            y[ix + IX_HOSTR] = ci_entry(y, ix, s, r, order[0], level, cont, y[ix + IX_HOSTR])
+            y[ix + IX_ANY] = ci_entry(y, ix, s, r, order[0], level, cont, y[ix + IX_ANY])
+        }
+        elif out[0] == 4 { y[ix + IX_ANY] = ci_entry(y, ix, s, r, order[0], level, cont, y[ix + IX_ANY]) }
         else {
             let t = if out[0] == 1 { y[ix + IX_ID] } elif out[0] == 2 { y[ix + IX_CLASS] } else { y[ix + IX_TAG] }
             ci_chainput(y, ix, t, out[1], s, r, order[0], level, cont)
@@ -523,9 +582,11 @@ fn ci_addrule(h: [i64], y: [i64], ix: i64, r: i64, level: i64, cont: i64, order:
         }
     }
 }
-fn ci_walk(h: [i64], y: [i64], ix: i64, rules: i64, origin: i64, cont: i64, order: [i64], depth: i64) {
+fn ci_walk(h: [i64], y: [i64], ix: i64, rules: i64, origin: i64, cont: i64, order: [i64], depth: i64, from: i64) {
     let root = cs_root(y)
-    let mut i = 0
+    // names that only count in the document
+    let main = ix == y[root + R_INDEX]
+    let mut i = from
     while i < cv_len(y, rules) {
         let r = cv_at(y, rules, i)
         let k = y[r + RL_TYPE]
@@ -534,35 +595,55 @@ fn ci_walk(h: [i64], y: [i64], ix: i64, rules: i64, origin: i64, cont: i64, orde
             let layer = y[r + RL_LAYER]
             let rank = if layer == 0 { y[ix + IX_LAYERS] } else { ch_get(y, y[ix + IX_RANKS], layer) - 1 }
             ci_addrule(h, y, ix, r, if origin < 2 { origin } else { 10 + max(0, rank) }, cont, order)
-            if y[r + RL_KIDS] != 0 { ci_walk(h, y, ix, y[r + RL_KIDS], origin, cont, order, depth + 1) }
-        } elif k == RT_MEDIA { if cq_block(h, y, y[r + RL_PRE]) { ci_walk(h, y, ix, y[r + RL_KIDS], origin, cont, order, depth + 1) } }
-        elif k == RT_SUPPORTS { if y[r + RL_EXTRA] == 1 { ci_walk(h, y, ix, y[r + RL_KIDS], origin, cont, order, depth + 1) } }
-        elif k == RT_LAYER { ci_walk(h, y, ix, y[r + RL_KIDS], origin, cont, order, depth + 1) }
-        elif k == RT_CONTAINER { y[ix + IX_CONTAINER] = 1  ci_walk(h, y, ix, y[r + RL_KIDS], origin, r, order, depth + 1) }
+            if y[r + RL_KIDS] != 0 { ci_walk(h, y, ix, y[r + RL_KIDS], origin, cont, order, depth + 1, 0) }
+        } elif k == RT_MEDIA { if cq_block(h, y, y[r + RL_PRE]) { ci_walk(h, y, ix, y[r + RL_KIDS], origin, cont, order, depth + 1, 0) } }
+        elif k == RT_SUPPORTS { if y[r + RL_EXTRA] == 1 { ci_walk(h, y, ix, y[r + RL_KIDS], origin, cont, order, depth + 1, 0) } }
+        elif k == RT_LAYER { ci_walk(h, y, ix, y[r + RL_KIDS], origin, cont, order, depth + 1, 0) }
+        elif k == RT_CONTAINER { y[ix + IX_CONTAINER] = 1  ci_walk(h, y, ix, y[r + RL_KIDS], origin, r, order, depth + 1, 0) }
         elif k == RT_SCOPE {
             // a change at a root or a limit reaches everything below it
             ci_watchlist(y, ix, y[r + RL_NAME])
             ci_watchlist(y, ix, y[r + RL_EXTRA])
-            ci_walk(h, y, ix, y[r + RL_KIDS], origin, r, order, depth + 1)
+            ci_walk(h, y, ix, y[r + RL_KIDS], origin, r, order, depth + 1, 0)
         }
-        elif k == RT_KEYFRAMES { ch_put(y, y[root + R_KEYF], y[r + RL_NAME], r) }
-        elif k == RT_FONTFACE { cv_push(y, y[root + R_FACES], r) }
-        elif k == RT_PROPERTY { ch_put(y, y[root + R_REGS], y[r + RL_NAME], r) }
+        elif k == RT_KEYFRAMES {
+            if main { ch_put(y, y[root + R_KEYF], y[r + RL_NAME], r) }
+            else {
+                if y[ix + IX_KEYF] == 0 { y[ix + IX_KEYF] = ch_new(y) }
+                ch_put(y, y[ix + IX_KEYF], y[r + RL_NAME], r)
+            }
+        }
+        elif k == RT_FONTFACE { if main { cv_push(y, y[root + R_FACES], r) } }
+        elif k == RT_PROPERTY { if main { ch_put(y, y[root + R_REGS], y[r + RL_NAME], r) } }
         elif k == RT_IMPORT {
             if y[r + RL_EXTRA] != 0 and depth < 24 and cq_block(h, y, y[r + RL_PRE]) {
                 let s = y[r + RL_EXTRA]
-                if y[s + HS_OFF] == 0 { ci_walk(h, y, ix, y[s + HS_RULES], origin, cont, order, depth + 8) }
+                if y[s + HS_OFF] == 0 { ci_walk(h, y, ix, y[s + HS_RULES], origin, cont, order, depth + 8, 0) }
             }
         }
     }
 }
-// Builds the rule index again when sheets or the window changed.
-@capabilities(compute)
-fn cs_reindex(h: [i64], y: [i64]) {
-    let root = cs_root(y)
-    if y[root + R_DIRTY] == 0 { return }
-    y[root + R_DIRTY] = 0
-    let ix = y[root + R_INDEX]
+// --- indexes -----------------------------------------------------------------
+fn ci_new(y: [i64]) -> i64 {
+    let ix = cs_alloc(y, IX_SIZE)
+    y[ix + IX_ID] = ch_new(y)
+    y[ix + IX_CLASS] = ch_new(y)
+    y[ix + IX_TAG] = ch_new(y)
+    let mut g = 0
+    while g < 3 {
+        y[ix + IX_WATCH + g * 4] = ch_new(y)
+        y[ix + IX_WATCH + g * 4 + 1] = ch_new(y)
+        y[ix + IX_WATCH + g * 4 + 2] = ch_new(y)
+        g = g + 1
+    }
+    y[ix + IX_ENTRIES] = cv_new(y)
+    y[ix + IX_SEEN] = ch_new(y)
+    y[ix + IX_RANKS] = ch_new(y)
+    y[ix + IX_SNAP] = cv_new(y)
+    y[ix + IX_CTX] = cv_new(y)
+    return ix
+}
+fn ci_clear(y: [i64], ix: i64) {
     let e = y[ix + IX_ENTRIES]
     let mut i = 0
     while i < cv_len(y, e) { cs_free(y, cv_at(y, e, i))  i = i + 1 }
@@ -573,10 +654,7 @@ fn cs_reindex(h: [i64], y: [i64]) {
     ch_clear(y, y[ix + IX_TAG])
     ch_clear(y, y[ix + IX_SEEN])
     ch_clear(y, y[ix + IX_RANKS])
-    ch_clear(y, y[root + R_KEYF])
-    ch_clear(y, y[root + R_REGS])
-    let faces = cv_len(y, y[root + R_FACES])
-    y[y[root + R_FACES]] = 0
+    if y[ix + IX_KEYF] != 0 { ch_clear(y, y[ix + IX_KEYF]) }
     let mut g = 0
     while g < 3 {
         ch_clear(y, y[ix + IX_WATCH + g * 4])
@@ -586,15 +664,32 @@ fn cs_reindex(h: [i64], y: [i64]) {
         g = g + 1
     }
     y[ix + IX_ANY] = 0
+    y[ix + IX_HOSTR] = 0
+    y[ix + IX_SLOTR] = 0
+    y[ix + IX_PARTR] = 0
     y[ix + IX_USES] = 0
     y[ix + IX_STATES] = 0
     y[ix + IX_CONTAINER] = 0
-    let sheets: [i64] = []
-    ci_sheetlist(h, y, sheets)
+    y[ix + IX_ORDER] = 0
+    y[y[ix + IX_CTX]] = 0
+    y[y[ix + IX_SNAP]] = 0
+}
+fn ci_dropindex(y: [i64], ix: i64) {
+    ci_clear(y, ix)
+    let tables: [i64] = [IX_ID, IX_CLASS, IX_TAG, IX_SEEN, IX_RANKS, IX_WATCH, IX_WATCH + 1, IX_WATCH + 2, IX_WATCH + 4, IX_WATCH + 5, IX_WATCH + 6, IX_WATCH + 8, IX_WATCH + 9, IX_WATCH + 10, IX_KEYF]
+    let mut i = 0
+    while i < len(tables) { if y[ix + tables[i]] != 0 { cs_free(y, y[ix + tables[i]]) }  i = i + 1 }
+    cv_free(y, y[ix + IX_ENTRIES])
+    cv_free(y, y[ix + IX_SNAP])
+    cv_free(y, y[ix + IX_CTX])
+    cs_free(y, ix)
+}
+// Fills an empty index with the rules of the sheets, in this order.
+fn ci_fill(h: [i64], y: [i64], ix: i64, sheets: [i64]) {
     let names: [i64] = []
-    i = 0
+    let mut i = 0
     while i < len(sheets) {
-        if y[sheets[i] + HS_ORIGIN] == 2 { ci_layers(h, y, y[sheets[i] + HS_RULES], names, 0) }
+        if y[sheets[i] + HS_ORIGIN] >= 2 { ci_layers(h, y, y[sheets[i] + HS_RULES], names, 0) }
         i = i + 1
     }
     let texts: [str] = []
@@ -603,15 +698,576 @@ fn cs_reindex(h: [i64], y: [i64]) {
     let next: [i64] = [0]
     ci_rank(h, y, texts, names, "", y[ix + IX_RANKS], next, 0)
     y[ix + IX_LAYERS] = next[0]
+    let mut sig = 7
+    i = 0
+    while i < len(names) { sig = cm_mix(cm_mix(sig, names[i]), ch_get(y, y[ix + IX_RANKS], names[i]))  i = i + 1 }
+    y[ix + IX_LSIG] = sig
     let order: [i64] = [0]
     i = 0
     while i < len(sheets) {
         let s = sheets[i]
-        ci_walk(h, y, ix, y[s + HS_RULES], y[s + HS_ORIGIN], 0, order, 0)
+        ci_walk(h, y, ix, y[s + HS_RULES], min(y[s + HS_ORIGIN], 2), 0, order, 0, 0)
         i = i + 1
     }
+    y[ix + IX_ORDER] = order[0]
+    ci_snap(y, ix, sheets)
+}
+// what the index was made from, to see whether rules were only added at the end
+fn ci_snap(y: [i64], ix: i64, sheets: [i64]) {
+    let v = y[ix + IX_SNAP]
+    y[v] = 0
+    let mut i = 0
+    while i < len(sheets) {
+        let rules = y[sheets[i] + HS_RULES]
+        let n = cv_len(y, rules)
+        cv_push(y, v, y[sheets[i] + HS_ID])
+        cv_push(y, v, n)
+        cv_push(y, v, if n == 0 { 0 } else { cv_at(y, rules, n - 1) })
+        i = i + 1
+    }
+}
+// Adds what came after the last build at the end. False: something else changed.
+fn ci_extend(h: [i64], y: [i64], ix: i64, sheets: [i64]) -> bool {
+    let v = y[ix + IX_SNAP]
+    let n = cv_len(y, v) / 3
+    if len(sheets) < n { return false }
+    let mut i = 0
+    while i < n {
+        let s = sheets[i]
+        let rules = y[s + HS_RULES]
+        let count = cv_at(y, v, i * 3 + 1)
+        if y[s + HS_ID] != cv_at(y, v, i * 3) or cv_len(y, rules) < count { return false }
+        if i + 1 < n and cv_len(y, rules) != count { return false }
+        if count > 0 and cv_at(y, rules, count - 1) != cv_at(y, v, i * 3 + 2) { return false }
+        i = i + 1
+    }
+    let order: [i64] = [y[ix + IX_ORDER]]
+    i = max(0, n - 1)
+    while i < len(sheets) {
+        let s = sheets[i]
+        ci_walk(h, y, ix, y[s + HS_RULES], min(y[s + HS_ORIGIN], 2), 0, order, 0, if i < n { cv_at(y, v, i * 3 + 1) } else { 0 })
+        i = i + 1
+    }
+    y[ix + IX_ORDER] = order[0]
+    ci_snap(y, ix, sheets)
+    return true
+}
+// The document's index is asked what kinds of things the sheets use: what the
+// indexes of shadow trees use counts too.
+fn ct_merge(y: [i64], from: i64) {
+    let main = y[cs_root(y) + R_INDEX]
+    y[main + IX_USES] = y[main + IX_USES] | y[from + IX_USES]
+    y[main + IX_STATES] = y[main + IX_STATES] | y[from + IX_STATES]
+    y[main + IX_PSEUDO] = y[main + IX_PSEUDO] | y[from + IX_PSEUDO]
+    y[main + IX_CONTAINER] = y[main + IX_CONTAINER] | y[from + IX_CONTAINER]
+    let w = y[cs_root(y) + R_CTXW]
+    let v = y[from + IX_CTX]
+    let mut i = 0
+    while i < cv_len(y, v) { cv_push(y, w, cv_at(y, v, i))  i = i + 1 }
+}
+
+// --- the sheets of shadow trees ------------------------------------------------
+fn ct_ownadd(y: [i64], s: i64) {
+    let t = y[cs_root(y) + R_OWN]
+    let mut v = ch_get(y, t, y[s + HS_TREE])
+    if v == 0 { v = cv_new(y)  ch_put(y, t, y[s + HS_TREE], v) }
+    cv_push(y, v, s)
+}
+fn ct_owndrop(y: [i64], s: i64) {
+    let v = ch_get(y, y[cs_root(y) + R_OWN], y[s + HS_TREE])
+    let mut i = cv_len(y, v) - 1
+    while i >= 0 { if cv_at(y, v, i) == s { cv_remove(y, v, i) }  i = i - 1 }
+}
+// the sheets of one tree in the order of the list of all sheets
+fn ct_ownsort(y: [i64], tree: i64) {
+    let v = ch_get(y, y[cs_root(y) + R_OWN], tree)
+    if v == 0 { return }
+    y[v] = 0
+    let all = y[cs_root(y) + R_SHEETS]
+    let mut i = 0
+    while i < cv_len(y, all) {
+        let s = cv_at(y, all, i)
+        if y[s + HS_TREE] == tree { cv_push(y, v, s) }
+        i = i + 1
+    }
+}
+fn ct_uaindex(h: [i64], y: [i64]) {
+    let root = cs_root(y)
+    if y[root + R_UAIX] != 0 { return }
+    let ix = ci_new(y)
+    y[root + R_UAIX] = ix
+    let sheets: [i64] = []
+    ci_sheetlist(h, y, sheets, 2)
+    ci_fill(h, y, ix, sheets)
+    ct_merge(y, ix)
+}
+// The index for a list of sheets: one for all trees that have the same list.
+fn ct_share(h: [i64], y: [i64], sheets: [i64], first: i64) -> i64 {
+    let table = y[cs_root(y) + R_SHARE]
+    let mut key = first
+    let mut tries = 0
+    while tries < 64 {
+        let have = ch_get(y, table, key)
+        if have == 0 { break }
+        let mut same = y[have + SX_N] == len(sheets)
+        let mut i = 0
+        while same and i < len(sheets) { same = y[have + SX_SHEETS + i * 2] == y[sheets[i] + HS_ID] and y[have + SX_SHEETS + 1 + i * 2] == y[sheets[i] + HS_VER]  i = i + 1 }
+        if same { y[have + SX_REFS] = y[have + SX_REFS] + 1  return have }
+        key = key + 1
+        tries = tries + 1
+    }
+    let sx = cs_alloc(y, SX_SHEETS + len(sheets) * 2)
+    y[sx + SX_N] = len(sheets)
+    let mut i = 0
+    while i < len(sheets) {
+        y[sx + SX_SHEETS + i * 2] = y[sheets[i] + HS_ID]
+        y[sx + SX_SHEETS + 1 + i * 2] = y[sheets[i] + HS_VER]
+        i = i + 1
+    }
+    let ix = ci_new(y)
+    y[sx + SX_IX] = ix
+    y[sx + SX_KEY] = key
+    y[sx + SX_REFS] = 1
+    ci_fill(h, y, ix, sheets)
+    ct_merge(y, ix)
+    ch_put(y, table, key, sx)
+    return sx
+}
+fn ct_release(y: [i64], sx: i64) {
+    if sx == 0 { return }
+    y[sx + SX_REFS] = y[sx + SX_REFS] - 1
+    if y[sx + SX_REFS] > 0 { return }
+    ch_put(y, y[cs_root(y) + R_SHARE], y[sx + SX_KEY], 0)
+    ci_dropindex(y, y[sx + SX_IX])
+    cs_free(y, sx)
+}
+// Looks at the sheets of a tree again. True when they are others than before.
+fn ct_resolve(h: [i64], y: [i64], rec: i64) -> bool {
+    let root = cs_root(y)
+    let tree = y[rec + TR_ROOT]
+    let sheets: [i64] = []
+    let own = ch_get(y, y[root + R_OWN], tree)
+    let mut i = 0
+    while i < cv_len(y, own) {
+        let s = cv_at(y, own, i)
+        if ci_on(h, y, s) { push(sheets, s) }
+        i = i + 1
+    }
+    ci_adopted(h, y, ch_get(y, y[root + R_ADOPT], tree), sheets)
+    let mut key = 0
+    if len(sheets) > 0 {
+        key = cm_mix(2166136261, y[root + R_EGEN])
+        i = 0
+        while i < len(sheets) { key = cm_mix(cm_mix(key, y[sheets[i] + HS_ID]), y[sheets[i] + HS_VER])  i = i + 1 }
+        key = (key & 1152921504606846975) | 1
+    }
+    if key == y[rec + TR_KEY] { return false }
+    let old = y[rec + TR_SHARED]
+    y[rec + TR_SHARED] = if key == 0 { 0 } else { ct_share(h, y, sheets, key) }
+    y[rec + TR_KEY] = key
+    ct_release(y, old)
+    return true
+}
+// The record of a shadow tree, made and filled when it is new.
+fn ct_register(h: [i64], y: [i64], tree: i64) -> i64 {
+    let root = cs_root(y)
+    let have = ch_get(y, y[root + R_TREES], tree)
+    if have != 0 { return have }
+    ct_uaindex(h, y)
+    let rec = cs_alloc(y, TR_SIZE)
+    y[rec + TR_ROOT] = tree
+    ch_put(y, y[root + R_TREES], tree, rec)
+    cv_push(y, y[root + R_TLIST], rec)
+    ct_resolve(h, y, rec)
+    return rec
+}
+fn ct_forget(y: [i64], rec: i64) {
+    ch_put(y, y[cs_root(y) + R_TREES], y[rec + TR_ROOT], 0)
+    ct_release(y, y[rec + TR_SHARED])
+    cs_free(y, rec)
+}
+fn ct_drop(y: [i64], rec: i64) {
+    let v = y[cs_root(y) + R_TLIST]
+    let mut i = cv_len(y, v) - 1
+    while i >= 0 { if cv_at(y, v, i) == rec { cv_remove(y, v, i)  break }  i = i - 1 }
+    ct_forget(y, rec)
+}
+// Forgets the trees whose host is not in the document.
+fn ct_prune(h: [i64], y: [i64]) {
+    let root = cs_root(y)
+    let v = y[root + R_TLIST]
+    let mut i = 0
+    let mut kept = 0
+    while i < cv_len(y, v) {
+        let rec = cv_at(y, v, i)
+        let tree = y[rec + TR_ROOT]
+        if sel_isshadow(h, tree) and dm_bit(h, h[tree + 17] >> 3, DB_IN) {
+            y[y[v + 2] + kept] = rec
+            kept = kept + 1
+        } else { ct_forget(y, rec) }
+        i = i + 1
+    }
+    y[v] = kept
+}
+// everything above n has something below to do; past shadow roots too
+fn ct_climb(h: [i64], n: i64) {
+    let mut u = n
+    let mut k = 0
+    while k < 100000 {
+        let mut p = dm_parent(h, u)
+        if p == 0 {
+            if not sel_isshadow(h, u) { return }
+            p = h[u + 17] >> 3
+        }
+        dm_setbit(h, p, DB_BELOW)
+        u = p
+        k = k + 1
+    }
+}
+// Changes inside shadow trees mark nothing above their roots: this does.
+fn cs_dirtytrees(h: [i64], y: [i64]) {
+    let v = y[cs_root(y) + R_TLIST]
+    let mut i = 0
+    while i < cv_len(y, v) {
+        let tree = y[cv_at(y, v, i) + TR_ROOT]
+        if (h[tree + DN_BITS] & ((DB_STYLE | DB_BELOW) * 8)) != 0 and sel_isshadow(h, tree) { ct_climb(h, tree) }
+        i = i + 1
+    }
+}
+// a host and everything in and below it is styled again
+fn ct_markhost(h: [i64], y: [i64], tree: i64) {
+    if not sel_isshadow(h, tree) { return }
+    let host = h[tree + 17] >> 3
+    if not dm_bit(h, host, DB_IN) { return }
+    dm_setbit(h, host, DB_STYLE | DB_CSSUB)
+    ct_climb(h, host)
+    y[cs_root(y) + R_PARTIAL] = 1
+}
+
+// The lists inside :host-context() of all indexes that are in use. They point
+// into rules, so they are gathered again whenever rules may have gone.
+fn ct_contexts(y: [i64]) {
+    let root = cs_root(y)
+    let w = y[root + R_CTXW]
+    y[w] = 0
+    ct_addcontexts(y, y[root + R_INDEX])
+    ct_addcontexts(y, y[root + R_UAIX])
+    y[root + R_SERIAL] = y[root + R_SERIAL] + 1
+    let mark = y[root + R_SERIAL]
+    let v = y[root + R_TLIST]
+    let mut i = 0
+    while i < cv_len(y, v) {
+        let sx = y[cv_at(y, v, i) + TR_SHARED]
+        // a shared index once is enough
+        if sx != 0 and y[sx + SX_SEEN] != mark { y[sx + SX_SEEN] = mark  ct_addcontexts(y, y[sx + SX_IX]) }
+        i = i + 1
+    }
+}
+fn ct_addcontexts(y: [i64], ix: i64) {
+    if ix == 0 { return }
+    let w = y[cs_root(y) + R_CTXW]
+    let v = y[ix + IX_CTX]
+    let mut i = 0
+    while i < cv_len(y, v) { cv_push(y, w, cv_at(y, v, i))  i = i + 1 }
+}
+
+// --- what changed --------------------------------------------------------------
+fn ct_queue(y: [i64], tree: i64) {
+    let v = y[cs_root(y) + R_TQ]
+    let n = cv_len(y, v)
+    if n > 0 and cv_at(y, v, n - 1) == tree { return }
+    cv_push(y, v, tree)
+}
+// the sheet an @import chain starts at
+fn ct_top(y: [i64], s: i64) -> i64 {
+    let mut u = s
+    let mut n = 0
+    while y[u + HS_PARENT] != 0 and n < 32 { u = y[y[u + HS_PARENT] + RL_SHEET]  n = n + 1 }
+    return u
+}
+// is the sheet part of the document's index
+fn ct_inmain(y: [i64], s: i64) -> bool {
+    let top = ct_top(y, s)
+    if y[top + HS_ORIGIN] != 3 { return y[top + HS_TREE] == 0 }
+    let v = y[cs_root(y) + R_DADOPT]
+    let mut i = 0
+    while i < cv_len(y, v) { if cv_at(y, v, i) == y[top + HS_ID] { return true }  i = i + 1 }
+    return false
+}
+// The rules of sheet s are other ones. added: nothing was taken away.
+fn ct_change(y: [i64], s: i64, added: bool) {
+    let root = cs_root(y)
+    let mut u = s
+    let mut n = 0
+    while n < 32 {
+        y[root + R_SERIAL] = y[root + R_SERIAL] + 1
+        y[u + HS_VER] = y[root + R_SERIAL]
+        if y[u + HS_PARENT] == 0 { break }
+        u = y[y[u + HS_PARENT] + RL_SHEET]
+        n = n + 1
+    }
+    if y[u + HS_ORIGIN] < 2 { ch_dirty(y)  return }
+    let main = ct_inmain(y, u)
+    if y[u + HS_ORIGIN] == 3 {
+        if cv_len(y, y[root + R_TLIST]) > 0 { y[root + R_TDIRTY] = 1  y[root + R_DIRTY] = 1 }
+    } elif y[u + HS_TREE] != 0 { ct_queue(y, y[u + HS_TREE])  y[root + R_DIRTY] = 1 }
+    if main {
+        y[root + R_MDIRTY] = y[root + R_MDIRTY] | (if added { 1 } else { 2 })
+        y[root + R_DIRTY] = 1
+    }
+}
+fn ct_touchsheet(y: [i64], s: i64) {
+    if not ct_inmain(y, s) { return }
+    let v = y[s + HS_RULES]
+    let mut i = 0
+    while i < cv_len(y, v) and y[cs_root(y) + R_ALL] == 0 { ct_touch(y, cv_at(y, v, i), 0)  i = i + 1 }
+}
+// Notes what the subjects of a rule of the document are, so that only such
+// elements are styled again. Anything less plain: everything.
+fn ct_touch(y: [i64], r: i64, depth: i64) {
+    let root = cs_root(y)
+    if y[root + R_ALL] != 0 { return }
+    let k = y[r + RL_TYPE]
+    let touch = y[root + R_TOUCH]
+    if depth > 8 or cv_len(y, touch) > 1800 { y[root + R_ALL] = 1  return }
+    if k == RT_STYLE or k == RT_NESTED {
+        let list = y[r + RL_SEL]
+        let out: [i64] = [0, 0, 0]
+        let mut i = 0
+        while list != 0 and y[r + RL_DECLS] != 0 and i < y[list] {
+            let s = y[list + 1 + i]
+            i = i + 1
+            if y[s + SL_PE] == 100 { continue }
+            ci_key(y, s + SL_BODY, out)
+            if out[0] == 4 or (y[s + SL_KIND] & SK_PART) != 0 or i > 900 { y[root + R_ALL] = 1  return }
+            cv_push(y, touch, out[0])
+            cv_push(y, touch, out[1])
+            cv_push(y, touch, out[2])
+            cv_push(y, touch, y[s + SL_HASH])
+            cv_push(y, touch, y[s + SL_HASH + 1])
+            cv_push(y, touch, y[s + SL_HASH + 2])
+        }
+    } elif k != RT_MEDIA and k != RT_SUPPORTS { y[root + R_ALL] = 1  return }
+    let kids = y[r + RL_KIDS]
+    let mut i = 0
+    while i < cv_len(y, kids) { ct_touch(y, cv_at(y, kids, i), depth + 1)  i = i + 1 }
+}
+// which names, ids and classes some element of the document has (hashed as selectors do)
+fn ct_present(h: [i64], y: [i64]) -> [i64] {
+    let bits: [i64] = []
+    let mut i = 0
+    while i < 4097 { push(bits, 0)  i = i + 1 }
+    bits[0] = 1
+    let doc = y[cs_root(y) + R_DOC]
+    let mut n = if doc == 0 { 0 } else { dm_walk(h, doc, doc) }
+    while n != 0 {
+        if dm_iselement(h, n) { ce_bloomkeys(h, n, bits, 1) }
+        n = dm_walk(h, n, doc)
+    }
+    return bits
+}
+fn ct_has(bits: [i64], kind: i64, key: i64) -> bool {
+    if kind == 4 { return true }
+    return bits[sel_hash(key, if kind == 1 { SS_ID } elif kind == 2 { SS_CLASS } else { SS_TAG })] > 0
+}
+// marks the elements of the document that the noted subjects can be
+fn ct_marktouched(h: [i64], y: [i64], present: [i64]) {
+    let root = cs_root(y)
+    let doc = y[root + R_DOC]
+    let touch = y[root + R_TOUCH]
+    if doc == 0 or cv_len(y, touch) == 0 { return }
+    let keys: map<i64, i64> = {}
+    let mut any = false
+    let mut i = 0
+    while i < cv_len(y, touch) {
+        let kind = cv_at(y, touch, i)
+        let key = cv_at(y, touch, i + 1)
+        let more = cv_at(y, touch, i + 2)
+        // a rule that asks for an ancestor nothing is cannot fit any element
+        if present[cv_at(y, touch, i + 3)] > 0 and present[cv_at(y, touch, i + 4)] > 0 and present[cv_at(y, touch, i + 5)] > 0 {
+            if ct_has(present, kind, key) { keys[key * 4 + kind] = 1  any = true }
+            if more != 0 and ct_has(present, kind, more) { keys[more * 4 + kind] = 1  any = true }
+        }
+        i = i + 6
+    }
+    if not any { return }
+    let mut n = dm_walk(h, doc, doc)
+    while n != 0 {
+        if dm_iselement(h, n) {
+            let mut hit = contains(keys, h[n + DN_NAME] * 4 + 3) or (h[n + DN_ID] != 0 and contains(keys, h[n + DN_ID] * 4 + 1))
+            let l = h[n + DN_CLASS] >> 3
+            if not hit and l != 0 {
+                let end = l + 2 + (h[l + 1] >> 3)
+                let mut c = l + 2
+                while c < end and not hit { hit = contains(keys, h[c] * 4 + 2)  c = c + 1 }
+            }
+            if hit { dm_restyle(h, n)  y[root + R_PARTIAL] = 1 }
+        }
+        n = dm_walk(h, n, doc)
+    }
+}
+// Compounds that are watched since the rules were added at the end (entries
+// from number `from` on): what elements match of them is added to what is noted.
+fn ct_newwatch(h: [i64], y: [i64], from: i64, present: [i64]) {
+    let ix = y[cs_root(y) + R_INDEX]
+    let entries = y[ix + IX_ENTRIES]
+    let out: [i64] = [0, 0, 0]
+    let v = y[cs_root(y) + R_RECS]
+    let mut k = from
+    while k < cv_len(y, entries) {
+        let en = cv_at(y, entries, k)
+        k = k + 1
+        let group = y[en + EN_LEVEL] - 1
+        if y[en + EN_RULE] != 0 or group < 0 or group > 1 { continue }
+        let p = y[en + EN_SEL]
+        ci_key(y, p, out)
+        if not ct_has(present, out[0], out[1]) and (out[2] == 0 or not ct_has(present, out[0], out[2])) { continue }
+        // a compound filed under two names is one
+        if out[2] != 0 and out[2] != out[1] and k < cv_len(y, entries) and y[cv_at(y, entries, k) + EN_SEL] == p { continue }
+        let slot = if group == 0 { ER_SIGA } else { ER_SIGS }
+        let mut i = 0
+        while i < cv_len(y, v) {
+            let rec = cv_at(y, v, i)
+            let e = y[rec + ER_NODE]
+            i = i + 1
+            if h[e + DN_CSREC] != rec * 8 or not dm_iselement(h, e) or not dm_bit(h, e, DB_IN) or dm_bit(h, e, DB_STYLE) { continue }
+            if sm_compound(h, y, e, p, 0) { y[rec + slot] = wrapping_add(y[rec + slot], cm_mix(1469598103, p)) }
+        }
+    }
+}
+// after the watched compounds changed, what each element matches of them is noted anew
+fn ct_resig(h: [i64], y: [i64]) {
+    let v = y[cs_root(y) + R_RECS]
+    let mut i = 0
+    while i < cv_len(y, v) {
+        let rec = cv_at(y, v, i)
+        let e = y[rec + ER_NODE]
+        i = i + 1
+        if h[e + DN_CSREC] != rec * 8 or not dm_iselement(h, e) or not dm_bit(h, e, DB_IN) or dm_bit(h, e, DB_STYLE) { continue }
+        y[rec + ER_SIGA] = ce_sig(h, y, e, 0)
+        y[rec + ER_SIGS] = ce_sig(h, y, e, 1)
+    }
+}
+// The document's own index. all: from nothing, every element is styled again after.
+fn ci_main(h: [i64], y: [i64], all: bool) {
+    let root = cs_root(y)
+    let ix = y[root + R_INDEX]
+    let sheets: [i64] = []
+    ci_sheetlist(h, y, sheets, 3)
+    let uses = y[ix + IX_USES]
+    let layers = y[ix + IX_LSIG]
+    let container = y[ix + IX_CONTAINER]
+    let watched = y[y[ix + IX_SEEN]]
+    let faces = cv_len(y, y[root + R_FACES])
+    let vague = y[root + R_ALL] != 0
+    let had = cv_len(y, y[ix + IX_ENTRIES])
+    let extended = not all and not vague and y[root + R_MDIRTY] == 1 and ci_extend(h, y, ix, sheets)
+    if not extended {
+        ci_clear(y, ix)
+        ch_clear(y, y[root + R_KEYF])
+        ch_clear(y, y[root + R_REGS])
+        y[y[root + R_FACES]] = 0
+        ci_fill(h, y, ix, sheets)
+        // what the trees' indexes use counts too
+        ct_merge(y, ix)
+        if y[root + R_UAIX] != 0 { ct_merge(y, y[root + R_UAIX]) }
+        let v = y[root + R_TLIST]
+        let mut i = 0
+        while i < cv_len(y, v) {
+            let sx = y[cv_at(y, v, i) + TR_SHARED]
+            if sx != 0 and not all { ct_merge(y, y[sx + SX_IX]) }
+            i = i + 1
+        }
+        if faces > 0 or cv_len(y, y[root + R_FACES]) > 0 { y[root + R_FACEGEN] = y[root + R_FACEGEN] + 1 }
+    }
     y[y[root + R_ENV] + EV_SIZE - 1] = y[ix + IX_CONTAINER]
-    if faces > 0 or cv_len(y, y[root + R_FACES]) > 0 { y[root + R_FACEGEN] = y[root + R_FACEGEN] + 1 }
+    if all { return }
+    if vague or (y[ix + IX_USES] & ~uses) != 0 or y[ix + IX_LSIG] != layers or y[ix + IX_CONTAINER] != container { y[root + R_FULL] = 1  return }
+    // signatures are read through the :host-context lists: none may point into rules that are gone
+    ct_contexts(y)
+    let present = ct_present(h, y)
+    if not extended { ct_resig(h, y) }
+    elif y[y[ix + IX_SEEN]] != watched { ct_newwatch(h, y, had, present) }
+    ct_marktouched(h, y, present)
+}
+// Brings the rule indexes up to date after sheets or the window changed.
+@capabilities(compute)
+fn cs_reindex(h: [i64], y: [i64]) {
+    let root = cs_root(y)
+    if y[root + R_DIRTY] == 0 { return }
+    y[root + R_DIRTY] = 0
+    let all = y[root + R_FULL] != 0
+    if all {
+        y[root + R_EGEN] = y[root + R_EGEN] + 1
+        if y[root + R_UAIX] != 0 { ci_dropindex(y, y[root + R_UAIX])  y[root + R_UAIX] = 0 }
+        ci_main(h, y, true)
+        y[root + R_TDIRTY] = 1
+    }
+    let trees = y[root + R_TLIST]
+    if y[root + R_TDIRTY] != 0 {
+        ct_prune(h, y)
+        if cv_len(y, trees) > 0 { ct_uaindex(h, y) }
+        let mut i = 0
+        while i < cv_len(y, trees) {
+            let rec = cv_at(y, trees, i)
+            if ct_resolve(h, y, rec) and not all { ct_markhost(h, y, y[rec + TR_ROOT]) }
+            i = i + 1
+        }
+    }
+    let q = y[root + R_TQ]
+    let mut i = 0
+    while i < cv_len(y, q) {
+        let tree = cv_at(y, q, i)
+        i = i + 1
+        let have = ch_get(y, y[root + R_TREES], tree)
+        // a tree that is gone must not keep an index of rules that are not there
+        if not sel_isshadow(h, tree) or not dm_bit(h, h[tree + 17] >> 3, DB_IN) { if have != 0 { ct_drop(y, have) }  continue }
+        if have == 0 { ct_register(h, y, tree)  ct_markhost(h, y, tree) }
+        elif ct_resolve(h, y, have) { ct_markhost(h, y, tree) }
+    }
+    y[q] = 0
+    if not all and y[root + R_MDIRTY] != 0 { ci_main(h, y, false) }
+    ct_contexts(y)
+    y[root + R_TDIRTY] = 0
+    y[root + R_MDIRTY] = 0
+    y[root + R_ALL] = 0
+    y[y[root + R_TOUCH]] = 0
+}
+// The adopted sheets of a tree (the document or a shadow root), by number, in
+// this order, after the tree's own sheets. An empty list takes them away.
+@capabilities(compute)
+fn cs_adopt(h: [i64], y: [i64], tree: i64, ids: [i64]) {
+    let root = cs_root(y)
+    if tree == 0 or len(ids) > 10000 { return }
+    if ((h[tree + 1] >> 3) & 255) == C_DOC {
+        let v = y[root + R_DADOPT]
+        let was: [i64] = []
+        let mut i = 0
+        while i < cv_len(y, v) { push(was, cv_at(y, v, i))  i = i + 1 }
+        let mut kept = 0
+        while kept < len(was) and kept < len(ids) and was[kept] == ids[kept] { kept = kept + 1 }
+        if kept == len(was) and kept == len(ids) { return }
+        // the subjects of what goes and of what comes
+        i = kept
+        while i < len(was) { let s = cs_sheetof(y, was[i])  if s != 0 { ct_touchsheet(y, s) }  i = i + 1 }
+        y[v] = 0
+        i = 0
+        while i < len(ids) { cv_push(y, v, ids[i])  i = i + 1 }
+        i = kept
+        while i < len(ids) { let s = cs_sheetof(y, ids[i])  if s != 0 { ct_touchsheet(y, s) }  i = i + 1 }
+        y[root + R_MDIRTY] = y[root + R_MDIRTY] | (if kept == len(was) { 1 } else { 2 })
+        y[root + R_DIRTY] = 1
+        return
+    }
+    if not sel_isshadow(h, tree) { return }
+    let t = y[root + R_ADOPT]
+    let mut v = ch_get(y, t, tree)
+    if v == 0 { if len(ids) == 0 { return }  v = cv_new(y)  ch_put(y, t, tree, v) }
+    y[v] = 0
+    let mut i = 0
+    while i < len(ids) { cv_push(y, v, ids[i])  i = i + 1 }
+    ct_queue(y, tree)
+    y[root + R_DIRTY] = 1
 }
 
 // --- freeing -----------------------------------------------------------------
@@ -643,6 +1299,7 @@ fn cu_sweep(h: [i64], y: [i64]) {
         i = i + 1
     }
     y[v] = kept
+    ct_prune(h, y)
     cm_sweep(y)
 }
 
@@ -669,7 +1326,7 @@ fn cs_diff(y: [i64], a: i64, b: i64) -> i64 {
     }
     return paint
 }
-fn cu_one(h: [i64], y: [i64], w: Cw, e: i64, ps: i64, changed: [i64]) -> bool {
+fn cu_one(h: [i64], y: [i64], w: [Cw], e: i64, ps: i64, changed: [i64]) -> bool {
     let old = h[e + DN_STYLE] >> 3
     let rec = ce_record(h, y, e)
     // the pseudo element styles of before, when any sheet makes such things
@@ -689,12 +1346,36 @@ fn cu_one(h: [i64], y: [i64], w: Cw, e: i64, ps: i64, changed: [i64]) -> bool {
         k = k + 1
     }
     h[e + DN_STYLE] = s * 8
+    y[rec + ER_FROM] = ps
     if how != 0 {
         push(changed, e)
         push(changed, how)
-        if how == 1 { dm_touch(h, e) }
+        if how == 1 { dm_touch(h, e)  ct_relayout(h, e) }
     }
     return old != s
+}
+// the boxes of a shadow tree belong below its host
+fn ct_relayout(h: [i64], e: i64) {
+    if h[CT_SHADOWS] == 0 { return }
+    let mut tree = sel_treeof(h, e)
+    let mut n = 0
+    while tree != 0 and n < 100 {
+        let mut u = h[tree + 17] >> 3
+        let host = u
+        while u != 0 and not dm_bit(h, u, DB_LAYBELOW) { dm_setbit(h, u, DB_LAYBELOW)  u = dm_parent(h, u) }
+        tree = sel_treeof(h, host)
+        n = n + 1
+    }
+}
+// the element children of e, and of its shadow root
+fn ct_kids(h: [i64], e: i64, out: [i64]) {
+    let mut c = dm_first(h, e)
+    while c != 0 { if dm_iselement(h, c) { push(out, c) }  c = dm_next(h, c) }
+    let sr = sel_shadowof(h, e)
+    if sr != 0 {
+        c = dm_first(h, sr)
+        while c != 0 { if dm_iselement(h, c) { push(out, c) }  c = dm_next(h, c) }
+    }
 }
 // Every ancestor of a changed element, and the earlier neighbours of each, may
 // answer :has differently now.
@@ -704,10 +1385,7 @@ fn cu_hasmarks(h: [i64], doc: i64) {
     while len(todo) > 0 {
         let n = pop(todo)
         if dm_bit(h, n, DB_STYLE) { push(dirty, n) }
-        if dm_bit(h, n, DB_BELOW) or n == doc {
-            let mut c = dm_first(h, n)
-            while c != 0 { if dm_iselement(h, c) { push(todo, c) }  c = dm_next(h, c) }
-        }
+        if dm_bit(h, n, DB_BELOW) or n == doc { ct_kids(h, n, todo) }
     }
     let mut i = 0
     while i < len(dirty) and i < 2000 {
@@ -732,8 +1410,7 @@ fn cu_textscan(h: [i64], y: [i64], doc: i64) {
             let rec = ce_rec(h, y, n)
             if rec != 0 and y[rec + ER_KIDS] != 0 and y[rec + ER_KIDS] != ce_kidhash(h, n) { dm_restyle(h, n) }
         }
-        let mut c = dm_first(h, n)
-        while c != 0 { if dm_iselement(h, c) { push(todo, c) }  c = dm_next(h, c) }
+        ct_kids(h, n, todo)
     }
 }
 // Works out the styles that are out of date. changed gets pairs (element,
@@ -742,7 +1419,11 @@ fn cu_textscan(h: [i64], y: [i64], doc: i64) {
 @capabilities(compute)
 fn cs_update(h: [i64], y: [i64], doc: i64, changed: [i64]) -> i64 {
     let root = cs_root(y)
+    y[root + R_DOC] = doc
+    let shadows = h[CT_SHADOWS] != 0
+    if shadows { cs_dirtytrees(h, y) }
     cs_reindex(h, y)
+    y[root + R_PARTIAL] = 0
     if y[CY_ICOUNT] > y[CY_LIMIT] { cu_sweep(h, y) }
     let ix = y[root + R_INDEX]
     let uses = y[ix + IX_USES]
@@ -753,7 +1434,7 @@ fn cs_update(h: [i64], y: [i64], doc: i64, changed: [i64]) -> i64 {
     if (uses & SU_EMPTY) != 0 and y[root + R_TREE] != h[H_TREECHANGED] and not full { cu_textscan(h, y, doc) }
     y[root + R_TREE] = h[H_TREECHANGED]
     if (uses & SU_HAS) != 0 and not full and dm_bit(h, doc, DB_BELOW) { cu_hasmarks(h, doc) }
-    let w = cw_new()
+    let w: [Cw] = [cw_new()]
     let mut done = 0
 
     // elements still to visit, and how: 1 compute it, 2 and everything below
@@ -762,14 +1443,20 @@ fn cs_update(h: [i64], y: [i64], doc: i64, changed: [i64]) -> i64 {
     // the ancestors of the element at hand, counted in the filter
     let deep: [i64] = []
     let path: [i64] = []
+    // and the element each takes its inherited values from
+    let from: [i64] = []
     let mut c = dm_first(h, doc)
-    while c != 0 { if dm_iselement(h, c) { push(todo, c)  push(how, if full { 2 } else { 0 })  push(deep, 0) }  c = dm_next(h, c) }
+    while c != 0 { if dm_iselement(h, c) { push(todo, c)  push(how, if full { 2 } else { 0 })  push(deep, 0)  push(from, 0) }  c = dm_next(h, c) }
     let kids: [i64] = []
     while len(todo) > 0 {
         let e = pop(todo)
         let force = pop(how)
         let level = pop(deep)
-        while len(path) > level { ce_bloomkeys(h, pop(path), w.bloom, 0 - 1) }
+        let source = pop(from)
+        let shadow = if shadows { sel_shadowof(h, e) } else { 0 }
+        // its sheets must be known before the host can be styled
+        let tree = if shadow != 0 { ct_register(h, y, shadow) } else { 0 }
+        while len(path) > level { ce_bloomkeys(h, pop(path), w[0].bloom, 0 - 1) }
         let old = h[e + DN_STYLE] >> 3
         let mut sub = force == 2 or dm_bit(h, e, DB_CSSUB)
         let mut need = force > 0 or dm_bit(h, e, DB_STYLE) or old == 0 or sub
@@ -785,9 +1472,10 @@ fn cs_update(h: [i64], y: [i64], doc: i64, changed: [i64]) -> i64 {
             }
         }
         let mut styled = false
+        let ps = if source != 0 { h[source + DN_STYLE] >> 3 } else { 0 }
+        // shown in a slot: the slot may have changed, or what its tree says about it
+        if shadows and not need and source != 0 and source != dm_parent(h, e) and rec != 0 and y[rec + ER_FROM] != ps { need = true }
         if need {
-            let up = dm_parent(h, e)
-            let ps = if up != 0 and dm_iselement(h, up) { h[up + DN_STYLE] >> 3 } else { 0 }
             styled = cu_one(h, y, w, e, ps, changed)
             done = done + 1
             rec = ce_rec(h, y, e)
@@ -805,20 +1493,54 @@ fn cs_update(h: [i64], y: [i64], doc: i64, changed: [i64]) -> i64 {
         }
         dm_clearbit(h, e, DB_STYLE | DB_BELOW | DB_CSSUB)
         let childhow = if sub { 2 } elif styled or all { 1 } else { 0 }
-        if childhow > 0 or below or (need and (uses & SU_STRUCT) != 0) {
-            ce_bloomkeys(h, e, w.bloom, 1)
-            push(path, e)
+        let descend = childhow > 0 or below or (need and (uses & SU_STRUCT) != 0)
+        if shadow == 0 {
+            if descend {
+                ce_bloomkeys(h, e, w[0].bloom, 1)
+                push(path, e)
+                while len(kids) > 0 { pop(kids) }
+                let mut k = dm_first(h, e)
+                while k != 0 { if dm_iselement(h, k) { push(kids, k) }  k = dm_next(h, k) }
+                let mut i = len(kids) - 1
+                while i >= 0 { push(todo, kids[i])  push(how, childhow)  push(deep, len(path))  push(from, e)  i = i - 1 }
+            }
+            continue
+        }
+        // A host: its shadow tree first (the slots), then its own children,
+        // which take their style from the slot they are shown in.
+        ce_bloomkeys(h, e, w[0].bloom, 1)
+        push(path, e)
+        let mut inner = childhow
+        if (uses & (SU_STRUCT | SU_EMPTY | SU_HAS)) != 0 {
+            let kh = ce_kidhash(h, shadow)
+            if y[tree + TR_KIDH] != kh { if y[tree + TR_KIDH] != 0 { inner = max(inner, 1) }  y[tree + TR_KIDH] = kh }
+        }
+        // exportparts decides which rules outside reach in
+        let export = sm_attrs(h, e, "exportparts")
+        let eh = if export == 0 { 0 } else { js_hash(h, js_flat(h, export)) + 1 }
+        if y[tree + TR_EXPORT] != eh { y[tree + TR_EXPORT] = eh  inner = 2 }
+        if descend or inner > 0 {
+            let ix = ce_treeix(y, shadow)
+            let slotted = ix != 0 and y[ix + IX_SLOTR] != 0
             while len(kids) > 0 { pop(kids) }
             let mut k = dm_first(h, e)
             while k != 0 { if dm_iselement(h, k) { push(kids, k) }  k = dm_next(h, k) }
             let mut i = len(kids) - 1
-            while i >= 0 { push(todo, kids[i])  push(how, childhow)  push(deep, len(path))  i = i - 1 }
-        }
-        // shadow trees take their style from the host
-        let sr = h[e + DN_SHADOW] >> 3
-        if sr != 0 and h[e + DN_NAME] != h[K_template] {
-            let mut k = dm_first(h, sr)
-            while k != 0 { if dm_iselement(h, k) { push(todo, k)  push(how, childhow)  push(deep, len(path)) }  k = dm_next(h, k) }
+            while i >= 0 {
+                let slot = sel_slotof(h, kids[i])
+                // pushed first: popped after the whole shadow tree
+                push(todo, kids[i])
+                push(how, if slotted and slot != 0 { max(childhow, 1) } else { childhow })
+                push(deep, len(path))
+                push(from, if slot != 0 { slot } else { e })
+                i = i - 1
+            }
+            while len(kids) > 0 { pop(kids) }
+            k = dm_first(h, shadow)
+            while k != 0 { if dm_iselement(h, k) { push(kids, k) }  k = dm_next(h, k) }
+            i = len(kids) - 1
+            while i >= 0 { push(todo, kids[i])  push(how, inner)  push(deep, len(path))  push(from, e)  i = i - 1 }
+            dm_clearbit(h, shadow, DB_STYLE | DB_BELOW | DB_CSSUB)
         }
     }
     dm_clearbit(h, doc, DB_STYLE | DB_BELOW)
@@ -855,8 +1577,18 @@ fn cs_tick(h: [i64], y: [i64], changed: [i64]) -> i64 {
         let mut k = 1
         while k < SP_OWN and y[old + k] == y[s + k] { k = k + 1 }
         if k < SP_OWN {
-            let mut c = dm_first(h, e)
-            while c != 0 { if dm_iselement(h, c) { dm_restyle(h, c)  dm_setbit(h, c, DB_CSSUB) }  c = dm_next(h, c) }
+            let kids: [i64] = []
+            ct_kids(h, e, kids)
+            let mut n = 0
+            while n < len(kids) { dm_restyle(h, kids[n])  dm_setbit(h, kids[n], DB_CSSUB)  n = n + 1 }
+            // what a slot shows inherits from it
+            if h[CT_SHADOWS] != 0 and sm_tagis(h, e, "slot") {
+                let tree = sel_treeof(h, e)
+                if tree != 0 {
+                    let mut d = dm_first(h, h[tree + 17] >> 3)
+                    while d != 0 { if dm_iselement(h, d) { dm_restyle(h, d)  dm_setbit(h, d, DB_CSSUB) }  d = dm_next(h, d) }
+                }
+            }
         }
     }
     return cv_len(y, v)
@@ -897,14 +1629,22 @@ fn cs_container(h: [i64], y: [i64], e: i64, width: i64, height: i64) {
 fn cs_style(h: [i64], y: [i64], e: i64) -> i64 {
     cs_reindex(h, y)
     let have = h[e + DN_STYLE] >> 3
-    if have != 0 and dm_bit(h, e, DB_IN) and not dm_bit(h, e, DB_STYLE) and y[cs_root(y) + R_FULL] == 0 { return have }
+    if have != 0 and dm_bit(h, e, DB_IN) and not dm_bit(h, e, DB_STYLE) and y[cs_root(y) + R_FULL] == 0 and y[cs_root(y) + R_PARTIAL] == 0 { return have }
     let chain: [i64] = []
     let mut u = e
-    while u != 0 and dm_iselement(h, u) and len(chain) < 2000 { push(chain, u)  u = dm_parent(h, u) }
-    let w = cw_new()
+    while u != 0 and dm_iselement(h, u) and len(chain) < 2000 { push(chain, u)  u = sel_flatup(h, u) }
+    if h[CT_SHADOWS] != 0 {
+        let mut k = len(chain) - 1
+        while k >= 0 {
+            let sr = sel_shadowof(h, chain[k])
+            if sr != 0 { ct_register(h, y, sr) }
+            k = k - 1
+        }
+    }
+    let w: [Cw] = [cw_new()]
     let mut ps = 0
     let mut i = len(chain) - 1
-    while i >= 0 { ps = ce_element(h, y, w, chain[i], ps, i == 0 and have == 0)  ce_bloomkeys(h, chain[i], w.bloom, 1)  i = i - 1 }
+    while i >= 0 { ps = ce_element(h, y, w, chain[i], ps, i == 0 and have == 0)  ce_bloomkeys(h, chain[i], w[0].bloom, 1)  i = i - 1 }
     return ps
 }
 // The style of a pseudo element (PE_ number of style.kry) of e, 0 when it has

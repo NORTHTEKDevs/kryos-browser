@@ -1,4 +1,5 @@
 # The style system against Edge.  python test/css/check.py [--fresh] [-v] [--only PREFIX]
+import subprocess
 import hashlib, gzip, json
 import pathlib, shutil, sys, tempfile
 
@@ -222,7 +223,7 @@ def values_check(exe, work, fresh, verbose, only):
 
 
 # one turn at a time can run one group: --group build,values
-GROUPS = "build values anim query extra dyn memory".split()
+GROUPS = "build values anim query extra dyn shadow inc memory".split()
 
 
 def main():
@@ -246,6 +247,13 @@ def main():
         extra(exe, work)
     if "dyn" in groups:
         fails += dyn.check(exe, work, dyncases.cases(), HERE / "data" / "dyn.json.gz", fresh, verbose)
+    # shadow trees: against Edge, and partial restyle against full restyle
+    for name, args in (("shadow", ["shadow.py"]), ("inc", ["inc.py", "--runs", "600"])):
+        if name not in groups:
+            continue
+        r = subprocess.run([sys.executable, str(HERE / args[0]), "--work", str(work)] + args[1:] + (["--fresh"] if fresh and name == "shadow" else []), capture_output=True, encoding="utf8", errors="replace", timeout=900)
+        print("\n".join(l for l in r.stdout.split("\n") if l and l not in ("ALL GOOD",) and not l.endswith(" FAILED")))
+        fails += r.returncode != 0
     if "memory" in groups:
         memory_check(exe, work)
     if not keep:

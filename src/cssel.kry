@@ -10,13 +10,24 @@ use style
 use csmem
 use cstok
 use field
+use cstab
+
+let CT_SHADOWS = 357    // H_ word of the script memory: how many shadow trees there are
+let CT_EXREFS = 14      // bnode's EX_REFS
 
 let SL_SPEC = 0
 let SL_PE = 1
 let SL_NCOMP = 2
 let SL_HASH = 3
 let SL_WORDS = 6
-let SL_BODY = 7
+let SL_KIND = 7      // SK_ bits
+let SL_ARG = 8       // ::slotted: its list; ::part: [states, n, states..., names...]
+let SL_BODY = 9
+
+let SK_HOST = 1      // :host or :host-context somewhere
+let SK_SLOTTED = 2
+let SK_PART = 4
+let SK_SUBHOST = 8   // the subject is the host
 
 let CB_NONE = 0
 let CB_DESC = 1
@@ -36,6 +47,7 @@ let SS_HAS = 9
 let SS_NTH = 10
 let SS_ANY = 11
 let SS_NEVER = 12
+let SS_HOST = 13     // a: the list inside (or 0), b: 1 for :host-context
 
 // sheet-wide things the selectors need watched
 let SU_STRUCT = 1    // neighbours and positions matter
@@ -116,11 +128,14 @@ fn sel_free(y: [i64], list: i64) {
                 let op = y[q] & 15
                 if op >= SS_IS and op <= SS_HAS { sel_free(y, y[q + 1]) }
                 if op == SS_NTH { sel_free(y, y[q + 3]) }
+                if op == SS_HOST { sel_free(y, y[q + 1]) }
                 k = k + 1
             }
             p = p + 2 + ns * 4
             c = c + 1
         }
+        if (y[s + SL_KIND] & SK_SLOTTED) != 0 { sel_free(y, y[s + SL_ARG]) }
+        elif (y[s + SL_KIND] & SK_PART) != 0 { cs_free(y, y[s + SL_ARG]) }
         cs_free(y, s)
         i = i + 1
     }
@@ -148,10 +163,20 @@ fn sel_clone(y: [i64], list: i64) -> i64 {
                 let op = y[at] & 15
                 if op >= SS_IS and op <= SS_HAS { y[at + 1] = sel_clone(y, y[at + 1]) }
                 if op == SS_NTH { y[at + 3] = sel_clone(y, y[at + 3]) }
+                if op == SS_HOST { y[at + 1] = sel_clone(y, y[at + 1]) }
                 j = j + 1
             }
             p = p + 2 + ns * 4
             c = c + 1
+        }
+        if (y[d + SL_KIND] & SK_SLOTTED) != 0 { y[d + SL_ARG] = sel_clone(y, y[d + SL_ARG]) }
+        elif (y[d + SL_KIND] & SK_PART) != 0 {
+            let old = y[d + SL_ARG]
+            let size = 2 + y[old] + y[old + 1]
+            let copy = cs_alloc(y, size)
+            let mut j = 0
+            while j < size { y[copy + j] = y[old + j]  j = j + 1 }
+            y[d + SL_ARG] = copy
         }
         y[q + 1 + i] = d
         i = i + 1
@@ -217,6 +242,10 @@ fn sel_one(h: [i64], y: [i64], t: [i64], a: i64, z: i64, mode: i64, parent: i64,
     let mut open = false
     let mut hasamp = false
     let mut bad = false
+    let mut kind = 0
+    let mut arg = 0
+    let pstates: [i64] = []
+    let pnames: [i64] = []
     while p < z and not bad {
         let w = t[p]
         let k = w & 255
@@ -235,7 +264,7 @@ fn sel_one(h: [i64], y: [i64], t: [i64], a: i64, z: i64, mode: i64, parent: i64,
         }
         if open and space and pending == 0 { pending = CB_DESC  open = false }
         if not open {
-            if len(start) >= 40 or pe != 0 { bad = true  break }
+            if len(start) >= 40 or pe != 0 or (kind & (SK_SLOTTED | SK_PART)) != 0 { bad = true  break }
             push(start, len(simple) / 4)
             push(comb, if len(start) == 1 { 0 } elif pending == 0 { CB_DESC } else { pending })
             pending = 0
@@ -243,7 +272,7 @@ fn sel_one(h: [i64], y: [i64], t: [i64], a: i64, z: i64, mode: i64, parent: i64,
         }
         let n = len(simple)
         if len(simple) > 800 { bad = true  break }
-        if pe != 0 and k != CSK_COLON { bad = true  break }
+        if (pe != 0 or (kind & (SK_SLOTTED | SK_PART)) != 0) and k != CSK_COLON { bad = true  break }
         if k == CSK_IDENT {
             if n / 4 != start[len(start) - 1] { bad = true  break }
             sel_push(simple, SS_TAG, t[p + 2], t[p + 1], 0)
@@ -329,6 +358,27 @@ fn sel_one(h: [i64], y: [i64], t: [i64], a: i64, z: i64, mode: i64, parent: i64,
             let tk = t[q] & 255
             if tk != CSK_IDENT and tk != CSK_FUNC { bad = true  break }
             let name = js_str(h, t[q + 2])
+            if element and tk == CSK_FUNC and (name == "slotted" or name == "part") {
+                let end = ct_next(t, q, z)
+                let inner = if (t[q] >> 16) != 0 and end <= z { end - 3 } else { end }
+                if pe != 0 or (kind & (SK_SLOTTED | SK_PART)) != 0 or (mode & 3) != 0 { bad = true  break }
+                if name == "slotted" {
+                    let l = sel_list(h, y, t, q + 3, inner, 0, 0, depth + 1)
+                    if l == 0 { bad = true  break }
+                    if y[l] != 1 or y[y[l + 1] + SL_NCOMP] != 1 or y[y[l + 1] + SL_PE] != 0 or y[y[l + 1] + SL_KIND] != 0 { sel_free(y, l)  bad = true  break }
+                    arg = l
+                    kind = kind | SK_SLOTTED
+                    spec = sel_addspec(spec, sel_addspec(1, sel_maxspec(y, l)))
+                } else {
+                    let mut a2 = q + 3
+                    while a2 < inner and (t[a2] & 255) == CSK_IDENT and len(pnames) < 16 { push(pnames, t[a2 + 1])  a2 = a2 + 3 }
+                    if a2 < inner or len(pnames) == 0 { bad = true  break }
+                    kind = kind | SK_PART
+                    spec = sel_addspec(spec, 1)
+                }
+                p = end
+                continue
+            }
             let e = sel_element(name)
             if element or (tk == CSK_IDENT and (e == PE_BEFORE or e == PE_AFTER or e == PE_FIRST_LINE or e == PE_FIRST_LETTER)) {
                 if pe != 0 {
@@ -342,12 +392,29 @@ fn sel_one(h: [i64], y: [i64], t: [i64], a: i64, z: i64, mode: i64, parent: i64,
                 p = ct_next(t, q, z)
                 continue
             }
+            if (kind & SK_SLOTTED) != 0 { bad = true  break }
             if tk == CSK_IDENT {
                 let c = sel_pseudo(name)
                 if c == 34 and (mode & 8) != 0 { hasamp = true }
                 if c == 0 { bad = true  break }
                 // states after a pseudo element are read and never match
+                if (kind & SK_SLOTTED) != 0 { bad = true  break }
+                if (kind & SK_PART) != 0 and pe == 0 {
+                    // a state of the part itself; what looks at the tree is not allowed there
+                    if c < 9 or c == 34 or len(pstates) >= 8 { bad = true  break }
+                    push(pstates, if c == 35 or c == 10 { 0 } else { c })
+                    spec = sel_addspec(spec, 1 << 10)
+                    p = q + 3
+                    continue
+                }
                 if pe != 0 { pe = 100 }
+                if tk == CSK_IDENT and name == "host" {
+                    sel_push(simple, SS_HOST, 0, 0, 0)
+                    kind = kind | SK_HOST
+                    spec = sel_addspec(spec, 1 << 10)
+                    p = q + 3
+                    continue
+                }
                 if c == 35 or c == 10 { sel_push(simple, SS_NEVER, 0, 0, 0) } else { sel_push(simple, SS_PSEUDO, c, 0, 0) }
                 spec = sel_addspec(spec, 1 << 10)
                 p = q + 3
@@ -359,6 +426,8 @@ fn sel_one(h: [i64], y: [i64], t: [i64], a: i64, z: i64, mode: i64, parent: i64,
             if name == "is" or name == "where" or name == "-webkit-any" or name == "matches" {
                 let l = sel_list(h, y, t, from, inner, 1, parent, depth + 1)
                 if l == 0 { bad = true  break }
+                let mut i2 = 0
+                while i2 < y[l] { kind = kind | (y[y[l + 1 + i2] + SL_KIND] & SK_HOST)  i2 = i2 + 1 }
                 sel_push(simple, if name == "where" { SS_WHERE } else { SS_IS }, l, 0, 0)
                 if name != "where" { spec = sel_addspec(spec, sel_maxspec(y, l)) }
             } elif name == "not" {
@@ -390,10 +459,17 @@ fn sel_one(h: [i64], y: [i64], t: [i64], a: i64, z: i64, mode: i64, parent: i64,
                 if from >= inner or ((t[from] & 255) != CSK_IDENT and (t[from] & 255) != CSK_STR) { bad = true  break }
                 sel_push(simple, SS_PSEUDO, if name == "lang" { 29 } else { 30 }, if (t[from] & 255) == CSK_IDENT { t[from + 2] } else { t[from + 1] }, 0)
                 spec = sel_addspec(spec, 1 << 10)
-            } elif name == "host" or name == "host-context" or name == "state" or name == "current" {
+            } elif name == "host" or name == "host-context" {
+                let l = sel_list(h, y, t, from, inner, 0, 0, depth + 1)
+                if l == 0 { bad = true  break }
+                if y[l] != 1 or y[y[l + 1] + SL_NCOMP] != 1 or y[y[l + 1] + SL_PE] != 0 or y[y[l + 1] + SL_KIND] != 0 { sel_free(y, l)  bad = true  break }
+                sel_push(simple, SS_HOST, l, if name == "host" { 0 } else { 1 }, 0)
+                kind = kind | SK_HOST
+                spec = sel_addspec(spec, sel_addspec(1 << 10, sel_maxspec(y, l)))
+            } elif name == "state" or name == "current" {
                 sel_push(simple, SS_NEVER, 0, 0, 0)
                 spec = sel_addspec(spec, 1 << 10)
-            } elif name == "slotted" or name == "part" { sel_push(simple, SS_NEVER, 0, 0, 0) }
+            }
             else { bad = true  break }
             p = end
         } else { bad = true }
@@ -432,6 +508,18 @@ fn sel_one(h: [i64], y: [i64], t: [i64], a: i64, z: i64, mode: i64, parent: i64,
     y[s + SL_PE] = pe
     y[s + SL_NCOMP] = nc
     y[s + SL_WORDS] = words
+    y[s + SL_KIND] = kind
+    y[s + SL_ARG] = arg
+    if (kind & SK_PART) != 0 {
+        let v = cs_alloc(y, 2 + len(pstates) + len(pnames))
+        y[v] = len(pstates)
+        y[v + 1] = len(pnames)
+        let mut j = 0
+        while j < len(pstates) { y[v + 2 + j] = pstates[j]  j = j + 1 }
+        j = 0
+        while j < len(pnames) { y[v + 2 + len(pstates) + j] = pnames[j]  j = j + 1 }
+        y[s + SL_ARG] = v
+    }
     let mut q = s + SL_BODY
     let mut c = nc - 1
     let mut hn = 0
@@ -456,10 +544,13 @@ fn sel_one(h: [i64], y: [i64], t: [i64], a: i64, z: i64, mode: i64, parent: i64,
             o = o + 1
             i = i + 1
         }
+        if c == nc - 1 and (kind & SK_HOST) != 0 and sel_hashost(y, q) { y[s + SL_KIND] = y[s + SL_KIND] | SK_SUBHOST }
         q = o
         if comb[c] == CB_DESC or comb[c] == CB_CHILD { above = true } else { above = false }
         c = c - 1
     }
+    // what stands above a slot or a host is no ancestor of the element
+    if (kind & (SK_SLOTTED | SK_PART)) != 0 { y[s + SL_HASH] = 0  y[s + SL_HASH + 1] = 0  y[s + SL_HASH + 2] = 0 }
     if bad {
         let l = cs_alloc(y, 2)
         y[l] = 1
@@ -468,6 +559,39 @@ fn sel_one(h: [i64], y: [i64], t: [i64], a: i64, z: i64, mode: i64, parent: i64,
         return 0
     }
     return s
+}
+// does the compound at p ask for the host
+fn sel_hashost(y: [i64], p: i64) -> bool {
+    let n = y[p + 1]
+    let mut k = 0
+    while k < n {
+        let q = p + 2 + k * 4
+        let op = y[q] & 15
+        if op == SS_HOST { return true }
+        if op == SS_IS or op == SS_WHERE {
+            let l = y[q + 1]
+            let mut i = 0
+            while i < y[l] {
+                let s = y[l + 1 + i]
+                if sel_hashost(y, s + SL_BODY) { return true }
+                i = i + 1
+            }
+        }
+        k = k + 1
+    }
+    return false
+}
+// The host is seen from inside only through :host: nothing else of a compound may describe it.
+fn sel_hostfits(y: [i64], p: i64) -> bool {
+    if not sel_hashost(y, p) { return false }
+    let n = y[p + 1]
+    let mut k = 0
+    while k < n {
+        let op = y[p + 2 + k * 4] & 15
+        if op == SS_TAG or op == SS_ID or op == SS_CLASS or op == SS_ATTR or op == SS_ANY { return false }
+        k = k + 1
+    }
+    return true
 }
 fn sel_push(s: [i64], a: i64, b: i64, c: i64, d: i64) { push(s, a)  push(s, b)  push(s, c)  push(s, d) }
 
@@ -760,6 +884,8 @@ fn sm_compound(h: [i64], y: [i64], e: i64, p: i64, scope: i64) -> bool {
     let n = y[p + 1]
     let mut k = 0
     let mut q = p + 2
+    let host = y[y[CY_ROOT] + R_HOST]
+    if host == e and host != 0 and not sel_hostfits(y, p) { return false }
     while k < n {
         let w = y[q]
         let op = w & 15
@@ -796,10 +922,31 @@ fn sm_compound(h: [i64], y: [i64], e: i64, p: i64, scope: i64) -> bool {
             if ma == 0 { if d != 0 { return false } }
             else { if d % ma != 0 or d / ma < 0 { return false } }
         } elif op == 12 { return false }
+        elif op == 13 { if not sm_host(h, y, e, a, y[q + 2], scope) { return false } }
         k = k + 1
         q = q + 4
     }
     return true
+}
+fn sm_host(h: [i64], y: [i64], e: i64, list: i64, context: i64, scope: i64) -> bool {
+    let root = y[CY_ROOT]
+    let host = y[root + R_HOST]
+    if e != host or e == 0 { return false }
+    if list == 0 { return true }
+    // what stands in the brackets is about the trees outside
+    y[root + R_HOST] = 0
+    let mut hit = false
+    let mut u = e
+    let mut n = 0
+    while u != 0 and not hit and n < 1000 {
+        if dm_iselement(h, u) { hit = sm_list(h, y, u, list, 0) >= 0  u = dm_parent(h, u) }
+        elif sel_isshadow(h, u) { u = h[u + 17] >> 3 }
+        else { u = 0 }
+        if context == 0 { break }
+        n = n + 1
+    }
+    y[root + R_HOST] = host
+    return hit
 }
 // attribute values that HTML compares without case
 fn sm_cistring(h: [i64], name: i64) -> bool {
@@ -826,15 +973,15 @@ fn sm_from(h: [i64], y: [i64], e: i64, p: i64, left: i64, scope: i64, anchor: i6
     budget[0] = budget[0] - 1
     if budget[0] <= 0 { return false }
     if comb == CB_CHILD {
-        let u = dm_parent(h, e)
+        let u = sel_up(h, y, e)
         return u != 0 and dm_iselement(h, u) and sm_from(h, y, u, next, left - 1, scope, anchor, budget)
     }
     if comb == CB_DESC {
-        let mut u = dm_parent(h, e)
+        let mut u = sel_up(h, y, e)
         while u != 0 and dm_iselement(h, u) {
             if sm_from(h, y, u, next, left - 1, scope, anchor, budget) { return true }
             if budget[0] <= 0 { return false }
-            u = dm_parent(h, u)
+            u = sel_up(h, y, u)
         }
         return false
     }
@@ -903,4 +1050,160 @@ fn sm_has(h: [i64], y: [i64], e: i64, list: i64) -> bool {
         }
     }
     return false
+}
+
+// --- trees --------------------------------------------------------------------
+// A shadow root is a fragment that its host names (a template's content is one too, and is none).
+fn sel_isshadow(h: [i64], r: i64) -> bool {
+    if ((h[r + 1] >> 3) & 255) != C_FRAGMENT { return false }
+    let host = h[r + 17] >> 3
+    return host != 0 and dm_iselement(h, host) and h[host + DN_SHADOW] >> 3 == r and not sm_tagis(h, host, "template")
+}
+// the shadow root n is in (or is), 0 for the document and loose things
+fn sel_treeof(h: [i64], n: i64) -> i64 {
+    if h[CT_SHADOWS] == 0 or n == 0 { return 0 }
+    let mut u = n
+    let mut k = 0
+    while k < 100000 {
+        let p = dm_parent(h, u)
+        if p == 0 { break }
+        u = p
+        k = k + 1
+    }
+    return if sel_isshadow(h, u) { u } else { 0 }
+}
+// the shadow root of an element, or 0
+fn sel_shadowof(h: [i64], e: i64) -> i64 {
+    if h[CT_SHADOWS] == 0 { return 0 }
+    let s = h[e + DN_SHADOW] >> 3
+    if s == 0 or not sel_isshadow(h, s) { return 0 }
+    return s
+}
+// the parent as selectors see it: at the top of a shadow tree it is the host
+fn sel_up(h: [i64], y: [i64], e: i64) -> i64 {
+    let host = y[y[CY_ROOT] + R_HOST]
+    let p = dm_parent(h, e)
+    if host == 0 { return p }
+    if e == host { return 0 }
+    if p != 0 and not dm_iselement(h, p) and h[host + DN_SHADOW] >> 3 == p { return host }
+    return p
+}
+fn sel_attrsame(h: [i64], a: i64, b: i64) -> bool {
+    let n = if a == 0 { 0 } else { js_len(h, a) }
+    let m = if b == 0 { 0 } else { js_len(h, b) }
+    if n != m { return false }
+    return n == 0 or js_same(h, a, b)
+}
+// The slot a child of a host is shown in, 0 when it is in none.
+fn sel_slotof(h: [i64], n: i64) -> i64 {
+    if h[CT_SHADOWS] == 0 { return 0 }
+    let p = dm_parent(h, n)
+    if p == 0 or not dm_iselement(h, p) { return 0 }
+    let s = sel_shadowof(h, p)
+    if s == 0 { return 0 }
+    let name = if dm_iselement(h, n) { sm_attrs(h, n, "slot") } else { 0 }
+    let hand = (h[s + 18] & 32) != 0
+    let mut c = dm_walk(h, s, s)
+    while c != 0 {
+        if dm_iselement(h, c) and h[c + DN_SPACE] == 0 and sm_tagis(h, c, "slot") {
+            if hand { if sel_byhand(h, c, n) { return c } }
+            elif sel_attrsame(h, sm_attrs(h, c, "name"), name) { return c }
+        }
+        c = dm_walk(h, c, s)
+    }
+    return 0
+}
+// slot.assign(...): the list bnode keeps with the slot (EX_REFS)
+fn sel_byhand(h: [i64], slot: i64, n: i64) -> bool {
+    let x = h[slot + DN_EXTRA] >> 3
+    if x == 0 { return false }
+    let end = x + 2 + (h[x + 1] >> 3)
+    let mut i = x + 2
+    while i < end {
+        if h[i] == CT_EXREFS * 8 {
+            let l = h[i + 1] >> 3
+            if l == 0 { return false }
+            let k = h[l + 1] >> 3
+            let mut j = 0
+            while j < k { if h[l + 2 + j] == n * 8 + 1 { return true }  j = j + 1 }
+            return false
+        }
+        i = i + 2
+    }
+    return false
+}
+// Is the element shown at all: every child of a host on the way up is in a slot.
+// getComputedStyle answers nothing for one that is not.
+fn sel_inflat(h: [i64], n: i64) -> bool {
+    if h[CT_SHADOWS] == 0 { return true }
+    let mut u = n
+    let mut k = 0
+    while u != 0 and k < 5000 {
+        let p = dm_parent(h, u)
+        if p == 0 { if sel_isshadow(h, u) { u = h[u + 17] >> 3  continue }  return true }
+        if dm_iselement(h, p) and sel_shadowof(h, p) != 0 {
+            u = sel_slotof(h, u)
+            if u == 0 { return false }
+        } else { u = p }
+        k = k + 1
+    }
+    return true
+}
+// the element n takes its inherited values from: parent in the flat tree
+fn sel_flatup(h: [i64], e: i64) -> i64 {
+    let p = dm_parent(h, e)
+    if p == 0 or h[CT_SHADOWS] == 0 { return if p != 0 and dm_iselement(h, p) { p } else { 0 } }
+    if dm_iselement(h, p) {
+        let s = sel_slotof(h, e)
+        return if s != 0 { s } else { p }
+    }
+    return if sel_isshadow(h, p) { h[p + 17] >> 3 } else { 0 }
+}
+// The words of an attribute as atoms (part="a b").
+fn sel_words(h: [i64], v: i64, out: [i64]) {
+    if v == 0 { return }
+    let n = js_len(h, v)
+    if n == 0 or n > 4000 { return }
+    let f = js_flat(h, v)
+    let mut i = 0
+    while i < n and len(out) < 64 {
+        while i < n and dm_blank(js_get(h, f, i)) { i = i + 1 }
+        let from = i
+        while i < n and not dm_blank(js_get(h, f, i)) { i = i + 1 }
+        if i > from { let a = js_atom_at(h, f, from, i)  push(out, a) }
+    }
+}
+// The names under which the parts called `names` inside host are known outside it:
+// exportparts="inner, inner2: outer".
+fn sel_export(h: [i64], host: i64, names: [i64], out: [i64]) {
+    let v = sm_attrs(h, host, "exportparts")
+    if v == 0 { return }
+    let n = js_len(h, v)
+    if n == 0 or n > 4000 { return }
+    let f = js_flat(h, v)
+    let mut i = 0
+    while i < n {
+        let mut z = i
+        while z < n and js_get(h, f, z) != 44 { z = z + 1 }
+        // one entry: word, or word : word
+        let w: [i64] = []
+        let mut colons = 0
+        let mut bad = false
+        let mut k = i
+        while k < z {
+            let c = js_get(h, f, k)
+            if dm_blank(c) { k = k + 1  continue }
+            if c == 58 { colons = colons + 1  if len(w) != 1 { bad = true }  k = k + 1  continue }
+            let from = k
+            while k < z and not dm_blank(js_get(h, f, k)) and js_get(h, f, k) != 58 { k = k + 1 }
+            if len(w) > colons { bad = true }
+            let a = js_atom_at(h, f, from, k)
+            push(w, a)
+        }
+        if not bad and colons <= 1 and len(w) == colons + 1 and contains(names, w[0]) {
+            let outer = w[len(w) - 1]
+            if not contains(out, outer) and len(out) < 64 { push(out, outer) }
+        }
+        i = z + 1
+    }
 }

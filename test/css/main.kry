@@ -246,7 +246,9 @@ fn tx_page(h: [i64], lines: [str], from: i64, quirks: bool) -> Page {
         let depth = parse_int(w[1])
         while len(stack) > depth + 1 { pop(stack) }
         let parent = stack[len(stack) - 1]
-        if w[0] == "E" {
+        if w[0] == "S" {
+            push(stack, tx_attach(h, doc, parent))
+        } elif w[0] == "E" {
             let ns = parse_int(w[2])
             let n = dm_element(h, doc, js_keep(h, js_text(h, w[3])), ns)
             let mut k = 4
@@ -264,6 +266,184 @@ fn tx_page(h: [i64], lines: [str], from: i64, quirks: bool) -> Page {
         i = i + 1
     }
     return Page { doc: doc, els: els, sheets: sheets }
+}
+
+// a shadow root as bnode makes one
+fn tx_attach(h: [i64], doc: i64, host: i64) -> i64 {
+    let s = dm_fragment(h, doc)
+    h[s + 17] = host * 8 + 1
+    h[host + DN_SHADOW] = s * 8 + 1
+    h[357] = h[357] + 8
+    if dm_bit(h, host, DB_IN) { dm_enter(h, s) }
+    dm_restyle(h, host)
+    dm_touch(h, host)
+    return s
+}
+// elements in the order a reader meets them, shadow trees before the children
+fn tx_all(h: [i64], n: i64, out: [i64], depth: i64) {
+    if depth > 200 { return }
+    if dm_iselement(h, n) {
+        let t = js_str(h, h[n + DN_NAME])
+        if t == "style" or t == "script" or t == "head" or t == "template" { return }
+        push(out, n)
+        let sr = h[n + DN_SHADOW] >> 3
+        if sr != 0 { let mut k = dm_first(h, sr)  while k != 0 { tx_all(h, k, out, depth + 1)  k = dm_next(h, k) } }
+    }
+    let mut c = dm_first(h, n)
+    while c != 0 { tx_all(h, c, out, depth + 1)  c = dm_next(h, c) }
+}
+// the sheets of a test: of <style> elements (node, number) and constructed ones (name, number)
+struct Sheets { nodes: [i64], ids: [i64], names: [str], made: [i64] }
+fn tx_styleadd(h: [i64], y: [i64], sh: Sheets, n: i64) {
+    let t = dm_first(h, n)
+    let mname = js_atom(h, js_text(h, "media"))
+    let media = dm_attr(h, n, mname)
+    let m = if media != 0 { js_str(h, media) } else { "" }
+    let text = if t != 0 { h[t + DN_DATA] } else { js_text(h, "") }
+    let id = cs_sheet(h, y, text, 2, m, 0, n)
+    let mut k = 0
+    while k < len(sh.nodes) { if sh.nodes[k] == n { sh.ids[k] = id  return }  k = k + 1 }
+    push(sh.nodes, n)
+    push(sh.ids, id)
+}
+// sheets of the <style>s in a subtree that goes (or has come back)
+fn tx_moved(h: [i64], y: [i64], sh: Sheets, top: i64, back: bool) {
+    let mut k = 0
+    while k < len(sh.nodes) {
+        let n = sh.nodes[k]
+        let mut u = n
+        while u != 0 and u != top {
+            let mut p = dm_parent(h, u)
+            if p == 0 and ((h[u + 1] >> 3) & 255) == C_FRAGMENT { p = h[u + 17] >> 3 }
+            u = p
+        }
+        if u == top {
+            if back { if dm_bit(h, n, DB_IN) and sh.ids[k] == 0 { tx_styleadd(h, y, sh, n) } }
+            elif sh.ids[k] != 0 { cs_remove(y, sh.ids[k])  sh.ids[k] = 0 }
+        }
+        k = k + 1
+    }
+}
+fn tx_made(sh: Sheets, name: str) -> i64 {
+    let mut i = 0
+    while i < len(sh.names) { if sh.names[i] == name { return sh.made[i] }  i = i + 1 }
+    return 0
+}
+// an element by id, "^id" the shadow root of one
+fn tx_place(h: [i64], els: [i64], name: str) -> i64 {
+    if starts_with(name, "^") { return h[tx_find(h, els, substr(name, 1, len(name))) + DN_SHADOW] >> 3 }
+    return tx_find(h, els, name)
+}
+// what an element (or its ::before / ::after) says about each property
+fn tx_values(h: [i64], y: [i64], e: i64, which: i64, props: [str]) -> str {
+    let s = if which == 0 { h[e + DN_STYLE] >> 3 } else { cs_pseudo(h, y, e, which) }
+    if which == 0 and not sel_inflat(h, e) {
+        let mut empty: [str] = []
+        let mut k = 0
+        while k < len(props) { push(empty, "")  k = k + 1 }
+        return join(empty, "\t")
+    }
+    if s == 0 { return "none" }
+    let nousd: [i64] = []
+    let mut out: [str] = []
+    let mut p = 0
+    while p < len(props) { push(out, tx_line(cs_value(h, y, s, e, props[p], nousd)))  p = p + 1 }
+    return join(out, "\t")
+}
+fn tx_snapshot(h: [i64], y: [i64], doc: i64, props: [str]) -> [str] {
+    let all: [i64] = []
+    tx_all(h, doc, all, 0)
+    let out: [str] = []
+    let mut i = 0
+    while i < len(all) {
+        push(out, tx_values(h, y, all[i], 0, props))
+        push(out, tx_values(h, y, all[i], 1, props))
+        i = i + 1
+    }
+    return out
+}
+
+// shadow speed: 1000 hosts with one adopted sheet, and 1000 insertRule calls
+fn tx_hosts(h: [i64], y: [i64], doc: i64, body: i64, n: i64) -> [i64] {
+    let roots: [i64] = []
+    let mut i = 0
+    while i < n {
+        let host = tx_tag(h, doc, body, "div", "h{i % 10}", "")
+        tx_tag(h, doc, host, "b", "l", "")
+        let s = tx_attach(h, doc, host)
+        let w = tx_tag(h, doc, s, "div", "a", "")
+        tx_tag(h, doc, w, "span", "b", "")
+        tx_tag(h, doc, w, "slot", "", "")
+        tx_tag(h, doc, w, "i", "c", "")
+        push(roots, s)
+        i = i + 1
+    }
+    return roots
+}
+fn tx_component() -> str {
+    let mut out: [str] = [":host \{ display: block; padding: 2px \} ::slotted(b) \{ color: red \} .a > .b \{ margin-left: 3px \} :host(.h3) .a \{ color: blue \}"]
+    let mut i = 0
+    while i < 40 { push(out, ".a .k{i} \{ width: {i}px \} .b:hover, .c.k{i} \{ height: 1px \}")  i = i + 1 }
+    return join(out, " ")
+}
+fn tx_shadowspeed(h: [i64]) {
+    let y = cs_new(h)
+    let doc = dm_document(h, js_text(h, "about:blank"))
+    let root = tx_tag(h, doc, doc, "html", "", "")
+    let body = tx_tag(h, doc, root, "body", "", "")
+    let changed: [i64] = []
+    cs_update(h, y, doc, changed)
+    let roots = tx_hosts(h, y, doc, body, 1000)
+    let comp = cs_sheet(h, y, js_text(h, tx_component()), 3, "", 0, 0)
+    let list: [i64] = [comp]
+    let mut i = 0
+    while i < len(roots) { cs_adopt(h, y, roots[i], list)  i = i + 1 }
+    let mut from = raw_ms()
+    let mut done = cs_update(h, y, doc, changed)
+    println("shadow first style of 1000 hosts, one adopted sheet ({done} elements): {raw_ms() - from} ms")
+    while len(changed) > 0 { pop(changed) }
+    i = 0
+    from = raw_ms()
+    while i < 20 {
+        cs_rule_insert(h, y, comp, 0, js_text(h, ".b \{ max-width: {i}px \}"))
+        done = cs_update(h, y, doc, changed)
+        while len(changed) > 0 { pop(changed) }
+        i = i + 1
+    }
+    println("shadow one insertRule into the adopted sheet and restyle: {(raw_ms() - from) / 20} ms ({done} elements)")
+    from = raw_ms()
+    i = 0
+    while i < 100 {
+        dm_setattr(h, dm_parent(h, dm_parent(h, dm_first(h, dm_first(h, roots[i * 7])))), h[K_id], js_text(h, "x{i}"))
+        dm_setattr(h, dm_first(h, dm_first(h, roots[i * 7])), h[K_class], js_text(h, "b k{i % 40}"))
+        cs_update(h, y, doc, changed)
+        while len(changed) > 0 { pop(changed) }
+        i = i + 1
+    }
+    println("shadow a change inside one of the 1000: {(raw_ms() - from) * 10} us")
+}
+fn tx_insertspeed(h: [i64], each: bool) {
+    let y = cs_new(h)
+    let page = tx_bigpage(h, 3000)
+    let changed: [i64] = []
+    let id = cs_sheet(h, y, js_text(h, ".wrap \{ margin-left: 1px \} .row > .item \{ padding-left: 1px \}"), 2, "", 0, 0)
+    cs_update(h, y, page.doc, changed)
+    let texts: [i64] = []
+    let mut i = 0
+    while i < 1000 { push(texts, js_keep(h, js_text(h, if i % 3 == 0 { ".css-{i} .x{i} \{ width: {i % 90}px \}" } elif i % 3 == 1 { ".c{i % 500} \{ color: rgb({i % 250}, 0, 0) \}" } else { ".css-{i}:hover \{ height: 2px \}" })))  i = i + 1 }
+    let from = raw_ms()
+    let mut done = 0
+    i = 0
+    while i < 1000 {
+        cs_rule_insert(h, y, id, cs_rule_count(y, id), texts[i])
+        if each {
+            while len(changed) > 0 { pop(changed) }
+            done = done + cs_update(h, y, page.doc, changed)
+        }
+        i = i + 1
+    }
+    if not each { done = cs_update(h, y, page.doc, changed) }
+    println("shadow 1000 insertRule, {if each { "style read after each" } else { "one style read after all" }}, 3000 elements: {raw_ms() - from} ms ({done} elements computed)")
 }
 
 // Pages that change. After a page: one operation a line, "." ends the case.
@@ -301,17 +481,9 @@ fn tx_dyn(h: [i64], lines: [str]) {
         let page = tx_page(h, lines, i, false)
         while i < len(lines) and lines[i] != "END" { i = i + 1 }
         i = i + 1
-        let ids: [i64] = []
+        let sh = Sheets { nodes: [], ids: [], names: [], made: [] }
         let mut k = 0
-        while k < len(page.sheets) {
-            let n = page.sheets[k]
-            let t = dm_first(h, n)
-            let mname = js_atom(h, js_text(h, "media"))
-            let media = dm_attr(h, n, mname)
-            let m = if media != 0 { js_str(h, media) } else { "" }
-            if t != 0 { push(ids, cs_sheet(h, y, h[t + DN_DATA], 2, m, 0, n)) } else { push(ids, cs_sheet(h, y, js_text(h, ""), 2, m, 0, n)) }
-            k = k + 1
-        }
+        while k < len(page.sheets) { tx_styleadd(h, y, sh, page.sheets[k])  k = k + 1 }
         let els = page.els
         let changed: [i64] = []
         tx_imports(h, y)
@@ -327,15 +499,65 @@ fn tx_dyn(h: [i64], lines: [str]) {
                 let n = dm_element(h, page.doc, js_keep(h, js_text(h, o[3])), 0)
                 dm_setattr(h, n, js_keep(h, js_text(h, "id")), js_keep(h, js_text(h, o[2])))
                 dm_setattr(h, n, js_keep(h, js_text(h, "class")), tx_word(h, o[4]))
-                dm_append(h, tx_find(h, els, o[1]), n)
+                dm_append(h, tx_place(h, els, o[1]), n)
                 push(els, n)
             }
-            elif op == "rm" { dm_remove(h, tx_find(h, els, o[1])) }
-            elif op == "ins" { let ok = cs_rule_insert(h, y, ids[parse_int(o[1])], parse_int(o[2]), tx_word(h, o[3]))  if not ok { println("V insert failed") } }
-            elif op == "delr" { cs_rule_delete(y, ids[parse_int(o[1])], parse_int(o[2])) }
-            elif op == "repl" { cs_replace(h, y, ids[parse_int(o[1])], tx_word(h, o[2])) }
-            elif op == "dis" { cs_disable(y, ids[parse_int(o[1])], o[2] == "1") }
-            elif op == "med" { cs_setmedia(h, y, ids[parse_int(o[1])], js_str(h, tx_word(h, o[2]))) }
+            elif op == "rm" { let n = tx_find(h, els, o[1])  tx_moved(h, y, sh, n, false)  dm_remove(h, n) }
+            elif op == "move" { let n = tx_find(h, els, o[1])  tx_moved(h, y, sh, n, false)  dm_remove(h, n)  dm_append(h, tx_place(h, els, o[2]), n)  tx_moved(h, y, sh, n, true) }
+            elif op == "attach" { tx_attach(h, page.doc, tx_find(h, els, o[1])) }
+            elif op == "style" {
+                let n = dm_element(h, page.doc, js_keep(h, js_text(h, "style")), 0)
+                dm_append(h, n, dm_text(h, page.doc, tx_word(h, o[2])))
+                dm_append(h, tx_place(h, els, o[1]), n)
+                tx_styleadd(h, y, sh, n)
+            }
+            elif op == "mk" { push(sh.names, o[1])  push(sh.made, cs_sheet(h, y, tx_word(h, o[2]), 3, "", 0, 0)) }
+            elif op == "adopt" {
+                let list: [i64] = []
+                let mut a = 2
+                while a < len(o) { if len(o[a]) > 0 { push(list, tx_made(sh, o[a])) }  a = a + 1 }
+                cs_adopt(h, y, if o[1] == "doc" { page.doc } else { tx_place(h, els, o[1]) }, list)
+            }
+            elif op == "sins" { let ok = cs_rule_insert(h, y, tx_made(sh, o[1]), parse_int(o[2]), tx_word(h, o[3]))  if not ok { println("V insert failed") } }
+            elif op == "sdel" { cs_rule_delete(y, tx_made(sh, o[1]), parse_int(o[2])) }
+            elif op == "srepl" { cs_replace(h, y, tx_made(sh, o[1]), tx_word(h, o[2])) }
+            elif op == "all" {
+                let props: [str] = []
+                let mut p = 1
+                while p < len(o) { push(props, o[p])  p = p + 1 }
+                let all: [i64] = []
+                tx_all(h, page.doc, all, 0)
+                let mut i2 = 0
+                let mut out: [str] = ["V all"]
+                while i2 < len(all) {
+                    let iname = js_atom(h, js_text(h, "id"))
+                    let v = dm_attr(h, all[i2], iname)
+                    push(out, if v == 0 { "-" } else { js_str(h, v) })
+                    push(out, tx_values(h, y, all[i2], 0, props))
+                    i2 = i2 + 1
+                }
+                println(join(out, "\t"))
+            }
+            elif op == "check" {
+                // what the marks and the partial indexes gave, against everything from nothing
+                let props = split("color background-color margin-left padding-left max-width max-height font-size content --v", " ")
+                let got = tx_snapshot(h, y, page.doc, props)
+                ch_dirty(y)
+                while len(changed) > 0 { pop(changed) }
+                cs_update(h, y, page.doc, changed)
+                let want = tx_snapshot(h, y, page.doc, props)
+                let mut bad = 0
+                let mut first = -1
+                let mut i2 = 0
+                while i2 < len(want) { if i2 >= len(got) or got[i2] != want[i2] { bad = bad + 1  if first < 0 { first = i2 } }  i2 = i2 + 1 }
+                if bad == 0 { println("V same {len(want)}") }
+                else { println("V differs {bad} of {len(want)} first {first}: {got[first]} / {want[first]}") }
+            }
+            elif op == "ins" { let ok = cs_rule_insert(h, y, sh.ids[parse_int(o[1])], parse_int(o[2]), tx_word(h, o[3]))  if not ok { println("V insert failed") } }
+            elif op == "delr" { cs_rule_delete(y, sh.ids[parse_int(o[1])], parse_int(o[2])) }
+            elif op == "repl" { cs_replace(h, y, sh.ids[parse_int(o[1])], tx_word(h, o[2])) }
+            elif op == "dis" { cs_disable(y, sh.ids[parse_int(o[1])], o[2] == "1") }
+            elif op == "med" { cs_setmedia(h, y, sh.ids[parse_int(o[1])], js_str(h, tx_word(h, o[2]))) }
             elif op == "cq" { cs_container(h, y, tx_find(h, els, o[1]), parse_int(o[2]) * 64, parse_int(o[3]) * 64) }
             elif op == "time" { cs_time(y, parse_int(o[1]))  cs_tick(h, y, changed) }
             elif op == "events" {
@@ -364,12 +586,15 @@ fn tx_dyn(h: [i64], lines: [str]) {
                 }
             }
             elif op == "dump" {
-                let e = tx_find(h, els, o[1])
-                let s = h[e + DN_STYLE] >> 3
+                let mut name = o[1]
+                let mut which = 0
+                if ends_with(name, "::before") { name = substr(name, 0, len(name) - 8)  which = 1 }
+                let e = tx_find(h, els, name)
+                let s = if which == 0 { h[e + DN_STYLE] >> 3 } else { cs_pseudo(h, y, e, which) }
                 let mut out: [str] = ["V {o[1]}"]
                 let mut p = 2
                 let nousd: [i64] = []
-                while p < len(o) { push(out, tx_line(cs_value(h, y, s, e, o[p], nousd)))  p = p + 1 }
+                while p < len(o) { push(out, if s == 0 { "none" } else { tx_line(cs_value(h, y, s, e, o[p], nousd)) })  p = p + 1 }
                 println(join(out, "\t"))
             }
             tx_imports(h, y)
@@ -396,6 +621,13 @@ fn main() {
         let mut i = 0
         while i < len(out) { push(parts, js_str(h, out[i]))  i = i + 1 }
         println(join(parts, " "))
+        return
+    }
+    if a[1] == "shadowspeed" {
+        tx_shadowspeed(h)
+        tx_insertspeed(h, false)
+        tx_insertspeed(h, true)
+        println("DONE")
         return
     }
     if a[1] == "memory" { tx_memory(h, raw_text(raw_load(a[2])), parse_int(a[3])) return }
