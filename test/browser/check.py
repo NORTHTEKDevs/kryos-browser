@@ -4,7 +4,7 @@ A list is what src/htest.kry understands. A line `= text` says what the program 
 `~ pattern` the same as a regular expression, `! text` what must appear nowhere. $P is the port of the
 local server, $O a folder for what the case writes, $T this folder. name.1.txt, name.2.txt run one after
 the other with one folder for what the browser keeps. A first line `# proof`: every picture put together from
-parts is compared with one painted at once."""
+parts is compared with one painted at once, and every layout that kept something with one made from nothing."""
 import concurrent.futures as cf, os, pathlib, re, shutil, subprocess, sys, tempfile, time
 here = pathlib.Path(__file__).resolve().parent; root = here.parents[1]
 sys.path.insert(0, str(here)); sys.dont_write_bytecode = True
@@ -35,9 +35,9 @@ def one(name, parts):
         if tail != "done" or r.returncode: bad.append(f"{f.name}: ended with {r.returncode}, last line {tail!r} {r.stderr.decode('utf-8', 'replace')[-300:]}")
         got = [l for l in got if not l.startswith("time ")]
         if proof:
-            bad += [f"{f.name}: {l}"[:400] for l in got if "proof WRONG" in l][:6]
+            bad += [f"{f.name}: {l}"[:400] for l in got if "proof WRONG" in l or "layout WRONG" in l][:6]
             if sum("proof good" in l for l in got) < 5: bad.append(f"{f.name}: hardly any picture was compared")
-            got = [l for l in got if "proof " not in l]
+            got = [l for l in got if "proof " not in l and not re.search(r"layout (good|WRONG)", l)]
         for i in range(max(len(want), len(got))):
             w, g = want[i] if i < len(want) else ("", None), got[i] if i < len(got) else None
             ok = g is not None and w[1] is not None and (g == w[1].rstrip() if w[0] == "=" else re.search(w[1], g) is not None)

@@ -38,6 +38,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if p == "/deny": return self.give("<!doctype html><title>Denied</title>secret", more=[("X-Frame-Options", "DENY")])
         if p == "/csp": return self.give("<!doctype html><title>Csp</title><p id=p>quiet</p><script>p.textContent='inline ran'</script><script src=/title.js></script>", more=[("Content-Security-Policy", q["p"])])
         if p == "/page": return self.give("<!doctype html><title>" + q.get("t", "Page") + "</title>" + q.get("b", ""))
+        if p.startswith("/mem/"): b, t, more = self.server.mem[up.unquote(p[5:])]; return self.give(b, type_=t, more=more)
+        if p == "/endless":    # an answer that never ends
+            self.send_response(200); self.send_header("Content-Type", "text/html"); self.send_header("Connection", "close"); self.end_headers(); self.close_connection = True
+            try:
+                while True: self.wfile.write(b"<p>more and more " * 4000); time.sleep(0.005)
+            except OSError: return
         f = here / p.lstrip("/")
         if ".." in p or not f.is_file(): return self.give("<!doctype html><title>Not found</title>No such page.", 404)
         self.give(f.read_bytes(), type_=q.get("ct") or types.get(f.suffix, "application/octet-stream"), more=cors + ([("Cache-Control", "max-age=60")] if q.get("keep") else []))
@@ -57,7 +63,7 @@ class Server(http.server.ThreadingHTTPServer):
 
 def start(port=0):
     s = Server(("127.0.0.1", port), Handler)
-    s.lock = threading.Lock(); s.log = []
+    s.lock = threading.Lock(); s.log = []; s.mem = {}
     threading.Thread(target=s.serve_forever, daemon=True).start()
     return s
 
