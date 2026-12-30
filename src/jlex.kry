@@ -1,0 +1,657 @@
+// The script language, part 1: from letters to words, and the tables both
+// halves of the reader share. Everything the reader knows is in one list, a:
+// its state in the first 256 places, then the tree it builds.
+use js
+use jstub
+
+let A_TOP = 0        // next free place
+let A_POS = 1        // where the next word starts to be looked for
+let A_TOK = 2        // the word in front of us: a letter code, or a number below
+let A_VAL = 3        // name, text or number
+let A_START = 4      // its first letter
+let A_NL = 5         // a line ended before it
+let A_ESC = 6        // written with \u or \x
+let A_LAST = 7       // end of the word before
+let A_SRC = 8        // the source text (flat block)
+let A_LEN = 9
+let A_SCOPE = 10
+let A_STRICT = 11
+let A_FLAGS = 12     // of the function being read
+let A_LABELS = 13
+let A_YIELDPOS = 14
+let A_AWAITPOS = 15
+let A_COVER = 16     // {a = 1} seen: fine only if this becomes a pattern
+let A_ARROW = 17     // an arrow function may start at this letter
+let A_OCTAL = 18     // old octal number or escape seen here
+let A_NOIN = 19      // inside the head of a for: "in" is not an operator
+let A_LOOP = 20      // number of loops around us
+let A_BREAK = 21     // loops and switches around us
+let A_RECS = 22      // list of functions already read (heap)
+let A_IDX = 23       // their places sorted by start (heap block), 0 at first reading
+let A_IDXAT = 24
+let A_DEPTH = 25
+let A_GOAL = 26      // 0 script, 1 module, 2 eval, 3 function
+let A_ERRPOS = 27
+let A_WORD = 28      // number of a name that means something in some places
+let A_EVALOK = 29    // bits: what an eval may use (super, new.target, ...)
+let A_PRIVOK = 30    // unknown #names are looked up later
+let A_SAID = 31      // the text "use strict" was there
+let A_CLASS = 64     // class of each letter below 128
+
+let TK_EOF = 0
+let TK_NAME = 1
+let TK_NUM = 2
+let TK_STR = 3
+let TK_TPL = 4
+let TK_PRIV = 5
+let TK_BIG = 6
+let TK_ARROW = 256
+let TK_DOTS = 257
+let TK_OPT = 258     // ?.
+let TK_NULLISH = 259
+let TK_AND = 260
+let TK_OR = 261
+let TK_EQ = 262
+let TK_NE = 263
+let TK_SAME = 264
+let TK_NSAME = 265
+let TK_LE = 266
+let TK_GE = 267
+let TK_SHL = 268
+let TK_SAR = 269
+let TK_SHR = 270
+let TK_POW = 271
+let TK_INC = 272
+let TK_DEC = 273
+let TK_SET = 280     // 280.. += -= *= /= %= **= <<= >>= >>>= &= |= ^= &&= ||= ??=
+
+let W_break = 300
+let W_case = 301
+let W_catch = 302
+let W_class = 303
+let W_const = 304
+let W_continue = 305
+let W_debugger = 306
+let W_default = 307
+let W_delete = 308
+let W_do = 309
+let W_else = 310
+let W_export = 311
+let W_extends = 312
+let W_finally = 313
+let W_for = 314
+let W_function = 315
+let W_if = 316
+let W_import = 317
+let W_in = 318
+let W_instanceof = 319
+let W_new = 320
+let W_return = 321
+let W_super = 322
+let W_switch = 323
+let W_this = 324
+let W_throw = 325
+let W_try = 326
+let W_typeof = 327
+let W_var = 328
+let W_void = 329
+let W_while = 330
+let W_with = 331
+let W_null = 332
+let W_true = 333
+let W_false = 334
+let W_enum = 335
+let W_yield = 400
+let W_let = 401
+let W_static = 402
+let W_public = 408
+let W_await = 409
+let W_eval = 410
+let W_arguments = 411
+let W_async = 412
+let W_of = 413
+let W_get = 414
+let W_set = 415
+
+fn p_new() -> [i64] {
+    let a: [i64] = []
+    let mut i = 0
+    while i < 32768 { push(a, 0)  i = i + 1 }
+    a[A_TOP] = 256
+    i = 0
+    while i < 128 {
+        let mut k = 0
+        if (i >= 97 and i <= 122) or (i >= 65 and i <= 90) or i == 36 or i == 95 { k = 1 }
+        if i >= 48 and i <= 57 { k = 2 }
+        a[A_CLASS + i] = k
+        i = i + 1
+    }
+    return a
+}
+
+// Stops the reading. The message waits in H_TMP, the place in A_ERRPOS.
+fn p_fail(h: [i64], a: [i64], why: str, pos: i64) -> i64 {
+    a[A_ERRPOS] = pos
+    h[H_TMP] = js_text(h, why)
+    throw "syntax"
+}
+fn p_odd(h: [i64], a: [i64]) -> i64 {
+    let t = a[A_TOK]
+    if t == 0 { return p_fail(h, a, "Unexpected end of input", a[A_START]) }
+    if t == TK_STR { return p_fail(h, a, "Unexpected string", a[A_START]) }
+    if t == TK_NUM or t == TK_BIG { return p_fail(h, a, "Unexpected number", a[A_START]) }
+    if t == TK_NAME { return p_fail(h, a, "Unexpected identifier '" + js_str(h, a[A_VAL]) + "'", a[A_START]) }
+    let z = max(a[A_START] + 1, min(a[A_POS], a[A_START] + 20))
+    return p_fail(h, a, "Unexpected token '" + js_str(h, js_part(h, a[A_SRC] * 8 + 2, a[A_START], z)) + "'", a[A_START])
+}
+
+fn px_at(h: [i64], a: [i64], i: i64) -> i64 {
+    if i >= a[9] { return -1 }
+    return (h[a[8] + 3 + (i >> 2)] >> ((i & 3) * 16)) & 65535
+}
+fn px_line(c: i64) -> bool { return c == 10 or c == 13 or c == 8232 or c == 8233 }
+fn px_blank(c: i64) -> bool {
+    if c == 32 or c == 9 or c == 11 or c == 12 or c == 160 { return true }
+    if c < 5760 { return false }
+    return c == 65279 or c == 5760 or (c >= 8192 and c <= 8202) or c == 8239 or c == 8287 or c == 12288
+}
+// A whole letter: pairs of halves are put together. Second number: how many places.
+fn px_code(h: [i64], a: [i64], i: i64) -> i64 {
+    let c = px_at(h, a, i)
+    if c >= 55296 and c < 56320 {
+        let d = px_at(h, a, i + 1)
+        if d >= 56320 and d < 57344 { return 65536 + ((c - 55296) << 10) + d - 56320 }
+    }
+    return c
+}
+
+fn px_skip(h: [i64], a: [i64]) {
+    let mut i = a[A_POS]
+    let mut nl = 0
+    if i == 0 { nl = 1 }
+    while true {
+        let c = px_at(h, a, i)
+        if c == 32 or c == 9 { i = i + 1  continue }
+        if c == 10 or c == 13 { nl = 1  i = i + 1  continue }
+        if c == 47 {
+            let d = px_at(h, a, i + 1)
+            if d == 47 { i = px_to_line(h, a, i + 2)  continue }
+            if d == 42 {
+                let from = i
+                i = i + 2
+                while true {
+                    let e = px_at(h, a, i)
+                    if e < 0 { p_fail(h, a, "Unterminated comment", from) }
+                    if e == 42 { if px_at(h, a, i + 1) == 47 { break } }
+                    if px_line(e) { nl = 1 }
+                    i = i + 1
+                }
+                i = i + 2
+                continue
+            }
+            break
+        }
+        if c == 60 and a[A_GOAL] != 1 {
+            if px_at(h, a, i + 1) == 33 and px_at(h, a, i + 2) == 45 and px_at(h, a, i + 3) == 45 { i = px_to_line(h, a, i + 4)  continue }
+            break
+        }
+        if c == 45 and nl == 1 and a[A_GOAL] != 1 {
+            if px_at(h, a, i + 1) == 45 and px_at(h, a, i + 2) == 62 { i = px_to_line(h, a, i + 3)  continue }
+            break
+        }
+        if c > 32 and c < 160 { break }
+        if px_line(c) { nl = 1  i = i + 1  continue }
+        if px_blank(c) { i = i + 1  continue }
+        break
+    }
+    a[A_NL] = nl
+    a[A_POS] = i
+}
+fn px_to_line(h: [i64], a: [i64], from: i64) -> i64 {
+    let mut i = from
+    while true {
+        let c = px_at(h, a, i)
+        if c < 0 { return i }
+        if px_line(c) { return i }
+        i = i + 1
+    }
+    return i
+}
+
+// The next word.
+fn px_next(h: [i64], a: [i64]) {
+    a[A_LAST] = a[A_POS]
+    px_skip(h, a)
+    let i = a[A_POS]
+    a[A_START] = i
+    a[A_ESC] = 0
+    a[A_WORD] = 0
+    let c = px_at(h, a, i)
+    if c < 0 { a[A_TOK] = 0  return }
+    if c < 128 {
+        let k = a[A_CLASS + c]
+        if k == 1 { px_name(h, a, i)  return }
+        if k == 2 { px_number(h, a, i)  return }
+        if c == 34 or c == 39 { px_string(h, a, i, c)  return }
+        px_sign(h, a, i, c)
+        return
+    }
+    px_name_odd(h, a, i, 1)
+}
+fn px_set(a: [i64], tok: i64, n: i64) {
+    a[A_TOK] = tok
+    a[A_POS] = a[A_POS] + n
+}
+fn px_sign(h: [i64], a: [i64], i: i64, c: i64) {
+    let d = px_at(h, a, i + 1)
+    match c {
+        40 | 41 | 44 | 58 | 59 | 91 | 93 | 123 | 125 | 126 => { px_set(a, c, 1) }
+        96 => { px_set(a, TK_TPL, 1) }
+        46 => {
+            if d >= 48 and d <= 57 { px_number(h, a, i)  return }
+            if d == 46 { if px_at(h, a, i + 2) == 46 { px_set(a, TK_DOTS, 3)  return } }
+            px_set(a, 46, 1)
+        }
+        61 => {
+            if d == 61 { if px_at(h, a, i + 2) == 61 { px_set(a, TK_SAME, 3) } else { px_set(a, TK_EQ, 2) }  return }
+            if d == 62 { px_set(a, TK_ARROW, 2)  return }
+            px_set(a, 61, 1)
+        }
+        33 => {
+            if d == 61 { if px_at(h, a, i + 2) == 61 { px_set(a, TK_NSAME, 3) } else { px_set(a, TK_NE, 2) }  return }
+            px_set(a, 33, 1)
+        }
+        43 => {
+            if d == 43 { px_set(a, TK_INC, 2)  return }
+            if d == 61 { px_set(a, 280, 2)  return }
+            px_set(a, 43, 1)
+        }
+        45 => {
+            if d == 45 { px_set(a, TK_DEC, 2)  return }
+            if d == 61 { px_set(a, 281, 2)  return }
+            px_set(a, 45, 1)
+        }
+        42 => {
+            if d == 42 { if px_at(h, a, i + 2) == 61 { px_set(a, 285, 3) } else { px_set(a, TK_POW, 2) }  return }
+            if d == 61 { px_set(a, 282, 2)  return }
+            px_set(a, 42, 1)
+        }
+        47 => { if d == 61 { px_set(a, 283, 2) } else { px_set(a, 47, 1) } }
+        37 => { if d == 61 { px_set(a, 284, 2) } else { px_set(a, 37, 1) } }
+        94 => { if d == 61 { px_set(a, 291, 2) } else { px_set(a, 94, 1) } }
+        60 => {
+            if d == 60 { if px_at(h, a, i + 2) == 61 { px_set(a, 286, 3) } else { px_set(a, TK_SHL, 2) }  return }
+            if d == 61 { px_set(a, TK_LE, 2)  return }
+            px_set(a, 60, 1)
+        }
+        62 => {
+            if d == 62 {
+                let e = px_at(h, a, i + 2)
+                if e == 62 { if px_at(h, a, i + 3) == 61 { px_set(a, 288, 4) } else { px_set(a, TK_SHR, 3) }  return }
+                if e == 61 { px_set(a, 287, 3) } else { px_set(a, TK_SAR, 2) }
+                return
+            }
+            if d == 61 { px_set(a, TK_GE, 2)  return }
+            px_set(a, 62, 1)
+        }
+        38 => {
+            if d == 38 { if px_at(h, a, i + 2) == 61 { px_set(a, 292, 3) } else { px_set(a, TK_AND, 2) }  return }
+            if d == 61 { px_set(a, 289, 2) } else { px_set(a, 38, 1) }
+        }
+        124 => {
+            if d == 124 { if px_at(h, a, i + 2) == 61 { px_set(a, 293, 3) } else { px_set(a, TK_OR, 2) }  return }
+            if d == 61 { px_set(a, 290, 2) } else { px_set(a, 124, 1) }
+        }
+        63 => {
+            if d == 63 { if px_at(h, a, i + 2) == 61 { px_set(a, 294, 3) } else { px_set(a, TK_NULLISH, 2) }  return }
+            if d == 46 {
+                let e = px_at(h, a, i + 2)
+                if e < 48 or e > 57 { px_set(a, TK_OPT, 2)  return }
+            }
+            px_set(a, 63, 1)
+        }
+        35 => {
+            let e = px_at(h, a, i + 1)
+            if e < 0 { p_fail(h, a, "Invalid or unexpected token", i) }
+            // the name of a private field keeps its #
+            px_name_odd(h, a, i + 1, 0)
+            a[A_TOK] = TK_PRIV
+        }
+        92 => { px_name_odd(h, a, i, 1) }
+        _ => {
+            p_fail(h, a, "Invalid or unexpected token", i)
+            return
+        }
+    }
+}
+
+fn px_name(h: [i64], a: [i64], start: i64) {
+    let mut i = start + 1
+    let z = a[A_LEN]
+    let src = a[A_SRC] + 3
+    while i < z {
+        let c = (h[src + (i >> 2)] >> ((i & 3) * 16)) & 65535
+        if c >= 128 or c == 92 { px_name_odd(h, a, start, 1)  return }
+        if a[A_CLASS + c] == 0 { break }
+        i = i + 1
+    }
+    a[A_POS] = i
+    let v = js_atom_at(h, a[A_SRC], start, i)
+    a[A_VAL] = v
+    let f = v >> 3
+    if (h[f + 1] & 128) != 0 {
+        let w = h[f + (h[f] >> 8) - 1]
+        if w < 400 { a[A_TOK] = w  return }
+        a[A_WORD] = w
+    }
+    a[A_TOK] = TK_NAME
+}
+fn px_letter(c: i64) -> bool {
+    if c < 128 { return (c >= 97 and c <= 122) or (c >= 65 and c <= 90) or c == 36 or c == 95 }
+    return uni_id_start(c)
+}
+fn px_letter_in(c: i64) -> bool {
+    if c < 128 { return (c >= 97 and c <= 122) or (c >= 65 and c <= 90) or c == 36 or c == 95 or (c >= 48 and c <= 57) }
+    return c == 8204 or c == 8205 or uni_id_part(c)
+}
+// Names with letters outside a-z or written with \u. plain 0: a #name.
+fn px_name_odd(h: [i64], a: [i64], start: i64, plain: i64) {
+    let u: [i64] = []
+    if plain == 0 { push(u, 35) }
+    let mut i = start
+    let mut first = true
+    while true {
+        let mut c = px_code(h, a, i)
+        if c < 0 { break }
+        let mut n = if c > 65535 { 2 } else { 1 }
+        if c == 92 {
+            if px_at(h, a, i + 1) != 117 { p_fail(h, a, "Invalid Unicode escape sequence", i) }
+            a[A_POS] = i + 2
+            c = px_hexcode(h, a)
+            if c < 0 { p_fail(h, a, "Invalid Unicode escape sequence", i) }
+            n = a[A_POS] - i
+            a[A_ESC] = 1
+            let ok = if first { px_letter(c) } else { px_letter_in(c) }
+            if not ok { p_fail(h, a, "Invalid Unicode escape sequence", i) }
+        } else {
+            let ok = if first { px_letter(c) } else { px_letter_in(c) }
+            if not ok { break }
+        }
+        if c > 65535 { push(u, 55296 + ((c - 65536) >> 10))  push(u, 56320 + ((c - 65536) & 1023)) } else { push(u, c) }
+        first = false
+        i = i + n
+    }
+    if first { p_fail(h, a, "Invalid or unexpected token", start) }
+    a[A_POS] = i
+    let v = js_atom(h, js_from(h, u, 0, len(u)))
+    a[A_VAL] = v
+    a[A_TOK] = TK_NAME
+    let w = js_word(h, v)
+    if w >= 400 { a[A_WORD] = w } elif w > 0 and a[A_ESC] == 1 { a[A_WORD] = w } elif w > 0 { a[A_TOK] = w }
+}
+fn px_hex(c: i64) -> i64 {
+    if c >= 48 and c <= 57 { return c - 48 }
+    if c >= 97 and c <= 102 { return c - 87 }
+    if c >= 65 and c <= 70 { return c - 55 }
+    return -1
+}
+// After "\u": four digits or {...}. -1 when wrong. Moves A_POS.
+fn px_hexcode(h: [i64], a: [i64]) -> i64 {
+    let mut i = a[A_POS]
+    let mut v = 0
+    if px_at(h, a, i) == 123 {
+        i = i + 1
+        let from = i
+        while true {
+            let d = px_hex(px_at(h, a, i))
+            if d < 0 { break }
+            v = v * 16 + d
+            if v > 1114111 { return -1 }
+            i = i + 1
+        }
+        if i == from or px_at(h, a, i) != 125 { return -1 }
+        a[A_POS] = i + 1
+        return v
+    }
+    let mut k = 0
+    while k < 4 {
+        let d = px_hex(px_at(h, a, i + k))
+        if d < 0 { return -1 }
+        v = v * 16 + d
+        k = k + 1
+    }
+    a[A_POS] = i + 4
+    return v
+}
+
+fn px_number(h: [i64], a: [i64], start: i64) {
+    let mut i = start
+    let c = px_at(h, a, i)
+    let d = px_at(h, a, i + 1) | 32
+    a[A_TOK] = TK_NUM
+    let mut old = 0
+    if c == 48 and (d == 120 or d == 111 or d == 98) {
+        let base = if d == 120 { 16 } elif d == 111 { 8 } else { 2 }
+        let f = px_digits(h, a, i + 2, base)
+        i = a[A_POS]
+        if px_at(h, a, i) == 110 { px_big(h, a, start, i)  return }
+        a[A_VAL] = j_num(f)
+        px_number_end(h, a, i)
+        return
+    }
+    if c == 48 and px_at(h, a, i + 1) >= 48 and px_at(h, a, i + 1) <= 57 {
+        // 017 is octal, 018 is not
+        let mut k = i + 1
+        let mut base = 8
+        while px_at(h, a, k) >= 48 and px_at(h, a, k) <= 57 { if px_at(h, a, k) > 55 { base = 10 }  k = k + 1 }
+        if a[A_STRICT] == 1 { p_fail(h, a, "Octal literals are not allowed in strict mode.", start) }
+        a[A_OCTAL] = start + 1
+        if px_at(h, a, k) == 95 { p_fail(h, a, "Numeric separator can not be used after leading 0.", k) }
+        if base == 8 {
+            a[A_VAL] = j_num(px_digits(h, a, i + 1, 8))
+            px_number_end(h, a, a[A_POS])
+            return
+        }
+        old = 1
+    }
+    let mut v = 0
+    let mut whole = true
+    let mut e = px_at(h, a, i)
+    if e != 46 {
+        while true {
+            e = px_at(h, a, i)
+            if e == 95 {
+                let g = px_at(h, a, i + 1)
+                if g < 48 or g > 57 or i == start or (i == start + 1 and c == 48) { p_fail(h, a, "Numeric separators are not allowed here", i) }
+                i = i + 1
+                continue
+            }
+            if e < 48 or e > 57 { break }
+            if v < 100000000000000000 { v = v * 10 + e - 48 }
+            i = i + 1
+        }
+        if e == 110 and old == 0 {
+            if c == 48 and i > start + 1 { p_fail(h, a, "Invalid BigInt syntax", start) }
+            px_big(h, a, start, i)
+            return
+        }
+    }
+    if e == 46 {
+        whole = false
+        i = i + 1
+        let from = i
+        while true {
+            e = px_at(h, a, i)
+            if e == 95 {
+                let g = px_at(h, a, i + 1)
+                if g < 48 or g > 57 or i == from { p_fail(h, a, "Numeric separators are not allowed here", i) }
+                i = i + 1
+                continue
+            }
+            if e < 48 or e > 57 { break }
+            i = i + 1
+        }
+    }
+    if e == 101 or e == 69 {
+        whole = false
+        i = i + 1
+        e = px_at(h, a, i)
+        if e == 43 or e == 45 { i = i + 1 }
+        let from = i
+        while true {
+            e = px_at(h, a, i)
+            if e == 95 {
+                let g = px_at(h, a, i + 1)
+                if g < 48 or g > 57 or i == from { p_fail(h, a, "Numeric separators are not allowed here", i) }
+                i = i + 1
+                continue
+            }
+            if e < 48 or e > 57 { break }
+            i = i + 1
+        }
+        if i == from { p_fail(h, a, "Invalid or unexpected token", start) }
+    }
+    if whole and v < 9007199254740992 { a[A_VAL] = j_numi(v) } else { a[A_VAL] = j_num(px_decimal(h, a, start, i)) }
+    px_number_end(h, a, i)
+}
+fn px_number_end(h: [i64], a: [i64], i: i64) {
+    a[A_POS] = i
+    let c = px_code(h, a, i)
+    if c >= 48 and c <= 57 { p_fail(h, a, "Invalid or unexpected token", i) }
+    if c == 92 { p_fail(h, a, "Invalid or unexpected token", i) }
+    if c > 0 { if px_letter(c) { p_fail(h, a, "Identifier starts immediately after numeric literal", i) } }
+}
+fn px_digits(h: [i64], a: [i64], from: i64, base: i64) -> f64 {
+    let mut i = from
+    let mut v = 0.0
+    let mut big = 0
+    let mut n = 0
+    // exact while it fits; beyond that the rounding is done on the kept bits
+    let mut kept = 0
+    let mut bits = 0
+    let mut rest = 0
+    let step = if base == 16 { 4 } elif base == 8 { 3 } else { 1 }
+    while true {
+        let c = px_at(h, a, i)
+        if c == 95 {
+            let g = px_hex(px_at(h, a, i + 1))
+            if g < 0 or g >= base or i == from { p_fail(h, a, "Numeric separators are not allowed here", i) }
+            i = i + 1
+            continue
+        }
+        let d = px_hex(c)
+        if d < 0 or d >= base { break }
+        n = n + 1
+        i = i + 1
+        if kept < 144115188075855872 { kept = (kept << step) | d } else { bits = bits + step  if d != 0 { rest = 1 } }
+    }
+    if n == 0 { p_fail(h, a, "Invalid or unexpected token", from) }
+    a[A_POS] = i
+    if bits == 0 and kept < 9007199254740992 { return kept as f64 }
+    v = (kept | rest) as f64
+    while bits > 0 { v = v * 2.0  bits = bits - 1 }
+    return v
+}
+fn px_decimal(h: [i64], a: [i64], from: i64, z: i64) -> f64 {
+    let t: [str] = []
+    let mut i = from
+    while i < z {
+        let c = px_at(h, a, i)
+        if c != 95 { push(t, char_from(c)) }
+        i = i + 1
+    }
+    return parse_float("0" + join(t, "") + (if px_at(h, a, z - 1) == 46 { "0" } else { "" }))
+}
+fn px_big(h: [i64], a: [i64], from: i64, z: i64) {
+    let u: [i64] = []
+    let mut i = from
+    while i < z { let c = px_at(h, a, i)  if c != 95 { push(u, c) }  i = i + 1 }
+    a[A_TOK] = TK_BIG
+    a[A_VAL] = js_from(h, u, 0, len(u))
+    px_number_end(h, a, z + 1)
+}
+
+fn px_string(h: [i64], a: [i64], start: i64, quote: i64) {
+    let mut i = start + 1
+    a[A_TOK] = TK_STR
+    while true {
+        let c = px_at(h, a, i)
+        if c == quote {
+            a[A_VAL] = js_part(h, a[A_SRC] * 8 + 2, start + 1, i)
+            a[A_POS] = i + 1
+            return
+        }
+        if c < 0 or c == 10 or c == 13 { p_fail(h, a, "Invalid or unexpected token", start) }
+        if c == 92 { break }
+        i = i + 1
+    }
+    let u: [i64] = []
+    let mut k = start + 1
+    while k < i { push(u, px_at(h, a, k))  k = k + 1 }
+    a[A_ESC] = 1
+    while true {
+        let c = px_at(h, a, i)
+        if c == quote { break }
+        if c < 0 or c == 10 or c == 13 { p_fail(h, a, "Invalid or unexpected token", start) }
+        if c == 92 {
+            a[A_POS] = i + 1
+            if not px_escape(h, a, u, false) { p_fail(h, a, "Invalid escape sequence", i) }
+            i = a[A_POS]
+            continue
+        }
+        push(u, c)
+        i = i + 1
+    }
+    a[A_VAL] = js_from(h, u, 0, len(u))
+    a[A_POS] = i + 1
+}
+// A_POS is behind the \. false: wrong. In templates old octal escapes are wrong too.
+fn px_escape(h: [i64], a: [i64], u: [i64], tpl: bool) -> bool {
+    let i = a[A_POS]
+    let c = px_at(h, a, i)
+    a[A_POS] = i + 1
+    match c {
+        110 => { px_add(u, 10) }
+        116 => { px_add(u, 9) }
+        114 => { px_add(u, 13) }
+        98 => { px_add(u, 8) }
+        118 => { px_add(u, 11) }
+        102 => { px_add(u, 12) }
+        13 => { if px_at(h, a, i + 1) == 10 { a[A_POS] = i + 2 } }
+        10 | 8232 | 8233 => { }
+        120 => {
+            let x = px_hex(px_at(h, a, i + 1))
+            let y = px_hex(px_at(h, a, i + 2))
+            if x < 0 or y < 0 { return false }
+            px_add(u, x * 16 + y)
+            a[A_POS] = i + 3
+        }
+        117 => {
+            let v = px_hexcode(h, a)
+            if v < 0 { return false }
+            if v > 65535 { px_add(u, 55296 + ((v - 65536) >> 10))  px_add(u, 56320 + ((v - 65536) & 1023)) } else { px_add(u, v) }
+        }
+        48 | 49 | 50 | 51 | 52 | 53 | 54 | 55 | 56 | 57 => {
+            let d = px_at(h, a, i + 1)
+            if c == 48 and (d < 48 or d > 57) { px_add(u, 0)  return true }
+            if tpl { return false }
+            if a[A_STRICT] == 1 { p_fail(h, a, "Octal escape sequences are not allowed in strict mode.", i) }
+            a[A_OCTAL] = i + 1
+            if c >= 56 { px_add(u, c)  return true }
+            let mut v = c - 48
+            let mut k = i + 1
+            while k < i + 3 {
+                let g = px_at(h, a, k)
+                if g < 48 or g > 55 or v * 8 + g - 48 > 255 { break }
+                v = v * 8 + g - 48
+                k = k + 1
+            }
+            px_add(u, v)
+            a[A_POS] = k
+        }
+        -1 => { return false }
+        _ => { px_add(u, c) }
+    }
+    return true
+}
+fn px_add(u: [i64], c: i64) { push(u, c) }

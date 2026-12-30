@@ -1,0 +1,2674 @@
+// The script language, part 2: from words to a tree, with every name already
+// tied to its declaration. Functions inside the one being read are checked and
+// then thrown away; what stays is a short record (where it is, which outer
+// names it uses). They are read again when they are first called.
+use js
+use jlex
+use jstub
+
+// tree: [kind + 128 if in brackets | place << 8, next, fields...]
+let N_NUM = 1        // value
+let N_STR = 2        // value (also used for keys: a key)
+let N_CONST = 3      // value
+let N_BIG = 4        // text
+let N_REGEX = 5      // pattern, flags
+let N_ID = 6         // name, next name, declaration, bits (1 from an inner function, 2 look up while running)
+let N_THIS = 7       // as N_ID
+let N_NEWT = 8       // as N_ID
+let N_FNREF = 9      // as N_ID: the running function, for super
+let N_HOLE = 10
+let N_ARRAY = 11     // list, comma after ...
+let N_OBJECT = 12    // list of N_PROP, comma after ...
+let N_PROP = 13      // kind (0 value 1 get 2 set 3 ... 4 method 5 __proto__ 6 {a = 1}), key, value, computed
+let N_FUNC = 14      // start, end, flags, length, name, from, place of the record
+let N_CLASS = 15     // name, parent, members, scope, constructor, from, end, own name (N_ID)
+let N_MEMBER = 16    // kind (0 method 1 get 2 set 3 field 4 static block), key, value, bits (1 computed 2 static 4 private)
+let N_UNARY = 17     // word, value
+let N_UPDATE = 18    // word, value, in front
+let N_BIN = 19       // word, left, right
+let N_LOGIC = 20     // word, left, right
+let N_COND = 21      // test, yes, no
+let N_ASSIGN = 22    // word, target, value
+let N_SEQ = 23       // list
+let N_DOT = 24       // object, key, ?.
+let N_INDEX = 25     // object, value, ?.
+let N_PRIVATE = 26   // object, name (N_ID), ?.
+let N_CALL = 27      // function, list, ?., may be eval
+let N_NEW = 28       // function, list
+let N_CHAIN = 29     // value
+let N_SPREAD = 30    // value
+let N_YIELD = 31     // value, all
+let N_AWAIT = 32     // value
+let N_TPL = 33       // list: text, value, text, ...
+let N_TAGGED = 34    // function, list of N_QUASI, list of values, place
+let N_QUASI = 35     // text or UNDEF, raw text
+let N_META = 36
+let N_IMPORTCALL = 37 // value, options
+let N_PRIVIN = 38    // name (N_ID), right
+let N_SUPERDOT = 39  // key, value, this, function
+let N_SUPERCALL = 40 // list, this, function, new.target
+let N_ARRPAT = 41    // as N_ARRAY
+let N_OBJPAT = 42    // as N_OBJECT
+let N_DEFAULT = 43   // -, target, value
+
+let N_VAR = 50       // kind, list of N_DECLR
+let N_DECLR = 51     // target, value
+let N_EXPR = 52      // value
+let N_IF = 53        // test, yes, no
+let N_FOR = 54       // start, test, step, body, scope
+let N_FORIN = 55     // left, right, body, scope, kind of declaration, initial value
+let N_FOROF = 56     // the same, last: await
+let N_WHILE = 57     // test, body
+let N_DO = 58        // body, test
+let N_RETURN = 59
+let N_BREAK = 60     // label
+let N_CONTINUE = 61  // label
+let N_THROW = 62
+let N_TRY = 63       // block, catch scope, catch target, catch block, finally block
+let N_SWITCH = 64    // value, cases, scope
+let N_CASE = 65      // test or 0, list
+let N_LABEL = 66     // name, statement
+let N_BLOCK = 67     // list, scope
+let N_EMPTY = 68
+let N_DEBUGGER = 69
+let N_WITH = 70      // object, body, scope
+let N_FUNCDECL = 71  // name (N_ID), function, name in the outer function (N_ID)
+let N_CLASSDECL = 72 // target (N_ID), class
+let N_IMPORT = 73    // from, list of N_SPEC, kind of file
+let N_EXPORT = 74    // from or 0, list of N_SPEC, declaration, default value, kind of file
+let N_SPEC = 75      // name there, name here, declaration or N_ID
+
+let N_SCOPE = 80     // outer, names, declarations, last, vars, bits, functions, last, place, room, own name, function start
+let N_DECL = 81      // name, kind, bits, place, node, saved, scope
+let N_BODY = 82      // scope, parameters, list, inner scope, flags, length, name
+let N_LABELS = 83    // name, loop
+let N_SAVE = 84
+
+let SK_FUNC = 1
+let SK_ARROW = 2
+let SK_BODY = 4
+let SK_CLASS = 8
+let SK_CATCH = 16
+let SK_SWITCH = 32
+let SK_EVAL = 64      // eval( inside
+let SK_WITH = 128
+let SK_TOP = 256
+let SK_LOOSE = 512    // eval( that can add names to this function
+let SK_NOARGS = 1024
+let SK_MODULE = 2048
+
+let KD_VAR = 1
+let KD_PARAM = 2
+let KD_LET = 3
+let KD_CONST = 4
+let KD_CLASS = 5
+let KD_FUNC = 6
+let KD_CATCH = 7
+let KD_IMPL = 8
+let KD_FNNAME = 9
+let KD_PRIV = 10
+let KD_IMPORT = 11
+
+let DF_OUT = 1        // used by an inner function: must outlive the call
+let DF_ANNEX = 2      // function in a block that may also be a var
+let DF_PLAIN = 4
+let DF_COPY = 8       // var of the same name as a parameter
+let DF_SET = 16
+let DF_EARLY = 32     // may be read before it is set
+
+let FN_STRICT = 1
+let FN_ARROW = 2
+let FN_ASYNC = 4
+let FN_GEN = 8
+let FN_METHOD = 16
+let FN_CTOR = 32
+let FN_DERIVED = 64
+let FN_EXPR = 128      // body is one value
+let FN_SUPERP = 256
+let FN_SUPERC = 512
+let FN_NEWT = 1024
+let FN_FIELD = 2048
+let FN_EVAL = 4096
+let FN_NOARGS = 8192
+let FN_STATICB = 16384
+let FN_OWNNAME = 32768 // function expression that can call itself by name
+let FN_LOOSE = 65536
+let FN_GET = 131072
+let FN_SET = 262144
+let FN_NOSIMPLE = 524288
+let FN_MODULE = 1048576
+
+// n places for a new part of the tree.
+fn pn(a: [i64], kind: i64, pos: i64, n: i64) -> i64 {
+    let at = a[0]
+    let end = at + n
+    while end > len(a) { let mut k = 0  while k < 32768 { push(a, 0)  k = k + 1 } }
+    let mut i = at + 1
+    while i < end { a[i] = 0  i = i + 1 }
+    a[at] = kind | (pos << 8)
+    a[0] = end
+    return at
+}
+fn pn1(a: [i64], kind: i64, pos: i64, x: i64) -> i64 { let n = pn(a, kind, pos, 3)  a[n + 2] = x  return n }
+fn pn2(a: [i64], kind: i64, pos: i64, x: i64, y: i64) -> i64 { let n = pn(a, kind, pos, 4)  a[n + 2] = x  a[n + 3] = y  return n }
+fn pn3(a: [i64], kind: i64, pos: i64, x: i64, y: i64, z: i64) -> i64 { let n = pn(a, kind, pos, 5)  a[n + 2] = x  a[n + 3] = y  a[n + 4] = z  return n }
+fn p_kind(a: [i64], n: i64) -> i64 { return a[n] & 127 }
+fn p_turn(a: [i64], n: i64, kind: i64) { a[n] = (a[n] & ~255) | kind }
+fn p_eat(h: [i64], a: [i64], tok: i64) -> bool {
+    if a[A_TOK] != tok { return false }
+    px_next(h, a)
+    return true
+}
+fn p_want(h: [i64], a: [i64], tok: i64) {
+    if a[A_TOK] != tok { p_odd(h, a) }
+    px_next(h, a)
+}
+fn p_isword(a: [i64], w: i64) -> bool { return a[A_TOK] == 1 and a[A_WORD] == w and a[A_ESC] == 0 }
+fn p_semi(h: [i64], a: [i64]) {
+    if a[A_TOK] == 59 { px_next(h, a)  return }
+    if a[A_TOK] == 125 or a[A_TOK] == 0 or a[A_NL] == 1 { return }
+    p_odd(h, a)
+}
+// Looks one word further without moving. Gives its kind; bits 16.. say: line ended before it.
+fn p_peek(h: [i64], a: [i64]) -> i64 {
+    let s1 = a[1]  let s2 = a[2]  let s3 = a[3]  let s4 = a[4]
+    let s5 = a[5]  let s6 = a[6]  let s7 = a[7]  let s28 = a[28]  let oct = a[A_OCTAL]
+    px_next(h, a)
+    let mut t = a[A_TOK] | (a[A_NL] << 16)
+    if a[A_TOK] == 1 { t = t | (a[A_WORD] << 20) }
+    a[1] = s1  a[2] = s2  a[3] = s3  a[4] = s4  a[5] = s5  a[6] = s6  a[7] = s7  a[28] = s28  a[A_OCTAL] = oct
+    return t
+}
+// The word after the next one.
+fn p_peek2(h: [i64], a: [i64]) -> i64 {
+    let s1 = a[1]  let s2 = a[2]  let s3 = a[3]  let s4 = a[4]
+    let s5 = a[5]  let s6 = a[6]  let s7 = a[7]  let s28 = a[28]
+    px_next(h, a)
+    let t = p_peek(h, a)
+    a[1] = s1  a[2] = s2  a[3] = s3  a[4] = s4  a[5] = s5  a[6] = s6  a[7] = s7  a[28] = s28
+    return t
+}
+fn p_deep(h: [i64], a: [i64]) {
+    a[A_DEPTH] = a[A_DEPTH] + 1
+    if a[A_DEPTH] > 1500 { p_fail(h, a, "This script is nested too deeply", a[A_START]) }
+}
+
+// --- names -------------------------------------------------------------------
+
+fn p_open(a: [i64], bits: i64, pos: i64) -> i64 {
+    let s = pn(a, N_SCOPE, pos, 15)
+    a[s + 2] = a[A_SCOPE]
+    a[s + 7] = bits
+    a[A_SCOPE] = s
+    return s
+}
+fn p_ref(a: [i64], kind: i64, name: i64, pos: i64) -> i64 {
+    let n = pn(a, kind, pos, 6)
+    let s = a[A_SCOPE]
+    a[n + 2] = name
+    a[n + 3] = a[s + 3]
+    a[s + 3] = n
+    return n
+}
+fn p_declare(a: [i64], name: i64, kind: i64, pos: i64) -> i64 {
+    let s = a[A_SCOPE]
+    let d = pn(a, N_DECL, pos, 9)
+    a[d + 2] = name
+    a[d + 3] = kind
+    a[d + 8] = s
+    if kind == KD_VAR {
+        a[d + 1] = a[s + 6]
+        a[s + 6] = d
+    } else { p_decl_link(a, s, d) }
+    return d
+}
+fn p_decl_link(a: [i64], s: i64, d: i64) {
+    a[d + 1] = 0
+    if a[s + 5] == 0 { a[s + 4] = d } else { a[a[s + 5] + 1] = d }
+    a[s + 5] = d
+}
+
+// Closes a scope: ties the names used in it to its declarations, hands the rest
+// to the scope around it. While this runs, the text block of each declared name
+// carries -declaration in its hash word.
+fn p_close(h: [i64], a: [i64], s: i64) {
+    let up = a[s + 2]
+    let bits = a[s + 7]
+    let level = (bits & 261) != 0
+    let mut bad = 0
+    let mut d = a[s + 4]
+    while d != 0 {
+        let f = a[d + 2] >> 3
+        let m = h[f + 2]
+        if m < 0 {
+            let o = 0 - m
+            let twice = (a[d + 3] == KD_PARAM and a[o + 3] == KD_PARAM) or (a[d + 3] == KD_FUNC and a[o + 3] == KD_FUNC and (a[d + 4] & a[o + 4] & DF_PLAIN) != 0 and a[A_STRICT] == 0)
+            if not twice and bad == 0 { bad = d }
+            a[d + 7] = a[o + 7]
+            a[o + 7] = 0
+        } else { a[d + 7] = m }
+        h[f + 2] = 0 - d
+        d = a[d + 1]
+    }
+    if (bits & SK_BODY) != 0 {
+        let mut p = a[up + 4]
+        while p != 0 {
+            let m = h[(a[p + 2] >> 3) + 2]
+            if m < 0 and a[p + 3] == KD_PARAM { if bad == 0 { bad = 0 - m } }
+            p = a[p + 1]
+        }
+    }
+    // oldest first
+    let mut v = 0
+    let mut w = a[s + 6]
+    while w != 0 { let nx = a[w + 1]  a[w + 1] = v  v = w  w = nx }
+    a[s + 6] = 0
+    while v != 0 {
+        let nx = a[v + 1]
+        let f = a[v + 2] >> 3
+        let m = h[f + 2]
+        let annex = (a[v + 4] & DF_ANNEX) != 0
+        let mut pass = not level
+        if m < 0 {
+            let o = 0 - m
+            let k = a[o + 3]
+            if level {
+                if k == KD_PARAM or k == KD_VAR or k == KD_IMPL {
+                    if annex and k != KD_PARAM { p_annex(a, v, o) }
+                    if a[v + 6] != 0 and not annex { a[o + 6] = a[v + 6] }
+                } elif not annex and bad == 0 { bad = v }
+            } elif k == KD_CATCH and (bits & SK_CATCH) != 0 {
+            } elif annex and a[v + 8] == s {
+            } else {
+                pass = false
+                if not annex and bad == 0 { bad = v }
+            }
+        } elif level {
+            let mut skip = false
+            if (bits & SK_BODY) != 0 {
+                let mut p = a[up + 4]
+                while p != 0 { if a[p + 2] == a[v + 2] { if annex { skip = true } else { a[v + 4] = a[v + 4] | DF_COPY  a[v + 6] = p } }  p = a[p + 1] }
+            }
+            if not skip {
+                p_decl_link(a, s, v)
+                a[v + 7] = m
+                h[f + 2] = 0 - v
+                if annex { p_annex(a, v, v) }
+            }
+        }
+        if pass { a[v + 1] = a[up + 6]  a[up + 6] = v }
+        v = nx
+    }
+    let fun = (bits & 3) == 1
+    let mut r = a[s + 3]
+    a[s + 3] = 0
+    while r != 0 {
+        let nx = a[r + 3]
+        let f = a[r + 2] >> 3
+        let mut m = h[f + 2]
+        if m >= 0 and fun { if p_builtin(h, a, s, a[r + 2]) {
+            let i = pn(a, N_DECL, a[r] >> 8, 9)
+            a[i + 2] = a[r + 2]
+            a[i + 3] = if a[r + 2] == a[s + 12] { KD_FNNAME } else { KD_IMPL }
+            a[i + 8] = s
+            p_decl_link(a, s, i)
+            a[i + 7] = m
+            h[f + 2] = 0 - i
+            m = 0 - i
+        } }
+        if m < 0 {
+            a[r + 4] = 0 - m
+            if (a[r + 5] & 3) != 0 { a[4 - m] = a[4 - m] | DF_OUT }
+            if (a[r] >> 8) < (a[0 - m] >> 8) or (bits & SK_SWITCH) != 0 { a[4 - m] = a[4 - m] | DF_EARLY }
+        } else {
+            if (bits & (SK_WITH | SK_LOOSE)) != 0 { a[r + 5] = a[r + 5] | 2 }
+            let to = if up != 0 and (bits & SK_FUNC) == 0 { up } else { s }
+            a[r + 3] = a[to + 3]
+            a[to + 3] = r
+        }
+        r = nx
+    }
+    d = a[s + 4]
+    while d != 0 {
+        if a[d + 7] != 0 { h[(a[d + 2] >> 3) + 2] = a[d + 7]  a[d + 7] = 0 }
+        if (bits & SK_EVAL) != 0 { a[d + 4] = a[d + 4] | DF_OUT }
+        d = a[d + 1]
+    }
+    if up != 0 {
+        a[up + 7] = a[up + 7] | (bits & SK_EVAL)
+        if (bits & SK_FUNC) == 0 or (bits & SK_ARROW) != 0 { if (bits & SK_BODY) == 0 or a[A_STRICT] == 0 { a[up + 7] = a[up + 7] | (bits & SK_LOOSE) } }
+    }
+    a[A_SCOPE] = up
+    if bad != 0 { p_fail(h, a, "Identifier '" + js_str(h, a[bad + 2]) + "' has already been declared", a[bad] >> 8) }
+}
+// The function in a block may also be seen in the whole function.
+fn p_annex(a: [i64], v: i64, d: i64) {
+    let n = pn(a, N_ID, a[v] >> 8, 6)
+    a[n + 2] = a[v + 2]
+    a[n + 4] = d
+    a[a[v + 6] + 4] = n
+    a[v + 6] = 0
+    if d == v { a[v + 4] = a[v + 4] & ~DF_ANNEX }
+}
+// Names every ordinary function has without declaring them.
+fn p_builtin(h: [i64], a: [i64], s: i64, name: i64) -> bool {
+    if name == h[K_this] or name == h[K_newtarget] or name == h[K_ownfunction] { return true }
+    if name == h[K_arguments] { return (a[s + 7] & SK_NOARGS) == 0 }
+    return name == a[s + 12]
+}
+
+// --- functions ---------------------------------------------------------------
+
+// Keeps the state of the function around while an inner one is read.
+fn p_enter(h: [i64], a: [i64], flags: i64, pos: i64) -> i64 {
+    p_deep(h, a)
+    let v = pn(a, N_SAVE, pos, 16)
+    a[v + 2] = a[A_STRICT]
+    a[v + 3] = a[A_FLAGS]
+    a[v + 4] = a[A_LABELS]
+    a[v + 5] = a[A_YIELDPOS]
+    a[v + 6] = a[A_AWAITPOS]
+    a[v + 7] = a[A_COVER]
+    a[v + 8] = a[A_SCOPE]
+    a[v + 9] = a[A_LOOP]
+    a[v + 10] = a[A_BREAK]
+    a[v + 11] = a[A_NOIN]
+    a[v + 12] = a[A_ARROW]
+    let f = if a[A_STRICT] == 1 { flags | FN_STRICT } else { flags }
+    a[A_FLAGS] = f
+    if (f & FN_STRICT) != 0 { a[A_STRICT] = 1 }
+    a[A_LABELS] = 0
+    a[A_YIELDPOS] = 0
+    a[A_AWAITPOS] = 0
+    a[A_COVER] = 0
+    a[A_LOOP] = 0
+    a[A_BREAK] = 0
+    a[A_NOIN] = 0
+    return v
+}
+fn p_restore(a: [i64], v: i64) {
+    a[A_STRICT] = a[v + 2]
+    a[A_FLAGS] = a[v + 3]
+    a[A_LABELS] = a[v + 4]
+    a[A_YIELDPOS] = a[v + 5]
+    a[A_AWAITPOS] = a[v + 6]
+    a[A_COVER] = a[v + 7]
+    a[A_SCOPE] = a[v + 8]
+    a[A_LOOP] = a[v + 9]
+    a[A_BREAK] = a[v + 10]
+    a[A_NOIN] = a[v + 11]
+    a[A_ARROW] = a[v + 12]
+    a[A_DEPTH] = a[A_DEPTH] - 1
+}
+fn p_note(h: [i64], a: [i64], v: i64) { a[A_RECS] = jl_push(h, a[A_RECS] >> 3, v) * 8 + 5 }
+
+// Writes the record, throws the tree of the function away, leaves an N_FUNC.
+fn p_leave(h: [i64], a: [i64], v: i64, b: i64, start: i64, from: i64) -> i64 {
+    let s = a[b + 2]
+    let end = a[A_LAST]
+    let rec = jl_len(h, a[A_RECS] >> 3)
+    let flags = a[b + 6]
+    p_note(h, a, start * 8)
+    p_note(h, a, end * 8)
+    p_note(h, a, flags * 8)
+    p_note(h, a, a[b + 7] * 8)
+    p_note(h, a, a[b + 8])
+    p_note(h, a, from * 8)
+    p_note(h, a, 0)
+    let mut r = a[s + 3]
+    let mut n = 0
+    while r != 0 {
+        let f = a[r + 2] >> 3
+        a[r + 4] = 0
+        if h[f + 2] != -1 {
+            a[r + 4] = h[f + 2]
+            h[f + 2] = -1
+            n = n + 1
+        }
+        r = a[r + 3]
+    }
+    r = a[s + 3]
+    while r != 0 { if a[r + 4] != 0 { h[(a[r + 2] >> 3) + 2] = a[r + 4]  p_note(h, a, a[r + 2]) }  r = a[r + 3] }
+    h[(a[A_RECS] >> 3) + 2 + rec + 6] = n * 8
+    p_restore(a, v)
+    a[0] = v
+    return p_known(h, a, rec, start)
+}
+// An N_FUNC from a record.
+fn p_known(h: [i64], a: [i64], rec: i64, pos: i64) -> i64 {
+    let r = (a[A_RECS] >> 3) + 2 + rec
+    let n = pn(a, N_FUNC, pos, 9)
+    let mut i = 0
+    while i < 6 { a[n + 2 + i] = if i == 4 { h[r + 4] } else { h[r + i] >> 3 }  i = i + 1 }
+    a[n + 8] = rec
+    let k = h[r + 6] >> 3
+    i = 0
+    while i < k {
+        let q = p_ref(a, N_ID, h[r + 7 + i], pos)
+        a[q + 5] = 1
+        i = i + 1
+    }
+    if (a[n + 4] & FN_EVAL) != 0 { let s = a[A_SCOPE]  a[s + 7] = a[s + 7] | SK_EVAL }
+    return n
+}
+// Second reading: a function that starts here and was read before is jumped over.
+fn p_skip(h: [i64], a: [i64], start: i64, mask: i64, want: i64) -> i64 {
+    let x = a[A_IDX] >> 3
+    if x == 0 { return 0 }
+    let n = (h[x] >> 8) - 1
+    let mut i = a[A_IDXAT]
+    while i < n { if (h[x + 1 + i] >> 32) >= start { break }  i = i + 1 }
+    a[A_IDXAT] = i
+    while i < n {
+        let w = h[x + 1 + i]
+        if (w >> 32) != start { return 0 }
+        let rec = w & 4294967295
+        if ((h[(a[A_RECS] >> 3) + 2 + rec + 2] >> 3) & mask) == want {
+            let f = p_known(h, a, rec, start)
+            a[A_POS] = a[f + 3]
+            px_next(h, a)
+            return f
+        }
+        i = i + 1
+    }
+    return 0
+}
+
+fn p_strictname(h: [i64], a: [i64], name: i64, pos: i64) {
+    let w = js_word(h, name)
+    if w == W_eval or w == W_arguments { p_fail(h, a, "Unexpected eval or arguments in strict mode", pos) }
+    if w >= 400 and w <= 408 { p_fail(h, a, "Unexpected strict mode reserved word", pos) }
+}
+// May this name stand here as a variable? bind: it is being declared or set.
+fn p_nameok(h: [i64], a: [i64], name: i64, pos: i64, bind: bool) {
+    let w = js_word(h, name)
+    if w == 0 { return }
+    if w < 400 { p_fail(h, a, "Keyword must not contain escaped characters", pos) }
+    if a[A_STRICT] == 1 {
+        if w <= 408 { p_fail(h, a, "Unexpected strict mode reserved word", pos) }
+        if bind and (w == W_eval or w == W_arguments) { p_fail(h, a, "Unexpected eval or arguments in strict mode", pos) }
+    }
+    if w == W_yield and (a[A_FLAGS] & FN_GEN) != 0 { p_fail(h, a, "Unexpected identifier 'yield'", pos) }
+    if w == W_await {
+        if (a[A_FLAGS] & (FN_ASYNC | FN_STATICB)) != 0 or a[A_GOAL] == 1 { p_fail(h, a, "Unexpected reserved word", pos) }
+        if a[A_AWAITPOS] == 0 { a[A_AWAITPOS] = 0 - pos - 1 }
+    }
+    if w == W_arguments and (a[A_FLAGS] & FN_NOARGS) != 0 { p_fail(h, a, "'arguments' is not allowed in class field initializer or static initialization block", pos) }
+}
+// A name being declared.
+fn p_bindname(h: [i64], a: [i64], kind: i64) -> i64 {
+    if a[A_TOK] != TK_NAME { p_odd(h, a) }
+    let name = a[A_VAL]
+    let pos = a[A_START]
+    p_nameok(h, a, name, pos, true)
+    if a[A_WORD] == W_let and (kind == KD_LET or kind == KD_CONST or kind == KD_CLASS) { p_fail(h, a, "let is disallowed as a lexically bound name", pos) }
+    px_next(h, a)
+    let n = p_ref(a, N_ID, name, pos)
+    p_declare(a, name, kind, pos)
+    return n
+}
+fn p_bindtarget(h: [i64], a: [i64], kind: i64) -> i64 {
+    let pos = a[A_START]
+    if a[A_TOK] == 91 {
+        p_deep(h, a)
+        px_next(h, a)
+        let n = pn2(a, N_ARRPAT, pos, 0, 0)
+        let mut last = 0
+        while a[A_TOK] != 93 {
+            let mut e = 0
+            if a[A_TOK] == 44 { e = pn(a, N_HOLE, a[A_START], 2) } elif a[A_TOK] == TK_DOTS {
+                px_next(h, a)
+                e = pn1(a, N_SPREAD, pos, 0)
+                let t = p_bindtarget(h, a, kind)
+                a[e + 2] = t
+                if a[A_TOK] != 93 { p_fail(h, a, "Rest element must be last element", a[A_START]) }
+            } else { e = p_bindelem(h, a, kind) }
+            if last == 0 { a[n + 2] = e } else { a[last + 1] = e }
+            last = e
+            if a[A_TOK] != 93 { p_want(h, a, 44) }
+        }
+        px_next(h, a)
+        a[A_DEPTH] = a[A_DEPTH] - 1
+        return n
+    }
+    if a[A_TOK] == 123 {
+        p_deep(h, a)
+        px_next(h, a)
+        let n = pn2(a, N_OBJPAT, pos, 0, 0)
+        let mut last = 0
+        while a[A_TOK] != 125 {
+            let p = pn(a, N_PROP, a[A_START], 6)
+            if a[A_TOK] == TK_DOTS {
+                px_next(h, a)
+                a[p + 2] = 3
+                let t = p_bindname(h, a, kind)
+                a[p + 4] = t
+                if a[A_TOK] != 125 { p_fail(h, a, "Rest element must be last element", a[A_START]) }
+            } else {
+                let plain = a[A_TOK] == TK_NAME
+                let name = a[A_VAL]
+                let word = a[A_WORD]
+                let at = a[A_START]
+                let k = p_key(h, a, p)
+                a[p + 3] = k
+                if a[A_TOK] == 58 {
+                    px_next(h, a)
+                    let e = p_bindelem(h, a, kind)
+                    a[p + 4] = e
+                } else {
+                    if not plain { p_odd(h, a) }
+                    p_nameok(h, a, name, at, true)
+                    if word == W_let and (kind == KD_LET or kind == KD_CONST) { p_fail(h, a, "let is disallowed as a lexically bound name", at) }
+                    let t = p_ref(a, N_ID, name, at)
+                    p_declare(a, name, kind, at)
+                    a[p + 4] = t
+                    if a[A_TOK] == 61 {
+                        px_next(h, a)
+                        let e = p_assign(h, a, false)
+                        a[p + 4] = pn3(a, N_DEFAULT, at, 0, t, e)
+                    }
+                }
+            }
+            if last == 0 { a[n + 2] = p } else { a[last + 1] = p }
+            last = p
+            if a[A_TOK] != 125 { p_want(h, a, 44) }
+        }
+        px_next(h, a)
+        a[A_DEPTH] = a[A_DEPTH] - 1
+        return n
+    }
+    return p_bindname(h, a, kind)
+}
+// Declarations made since mark only count from here on: let x = x is an error.
+fn p_settle(a: [i64], mark: i64, pos: i64) {
+    let s = a[A_SCOPE]
+    let mut d = if mark == 0 { a[s + 4] } else { a[mark + 1] }
+    while d != 0 { a[d] = (a[d] & 255) | (pos << 8)  d = a[d + 1] }
+}
+fn p_bindelem(h: [i64], a: [i64], kind: i64) -> i64 {
+    let pos = a[A_START]
+    let mark = a[a[A_SCOPE] + 5]
+    let t = p_bindtarget(h, a, kind)
+    if a[A_TOK] != 61 { return t }
+    px_next(h, a)
+    let old = a[A_NOIN]
+    a[A_NOIN] = 0
+    let e = p_assign(h, a, false)
+    a[A_NOIN] = old
+    if kind != KD_VAR { p_settle(a, mark, a[A_LAST]) }
+    return pn3(a, N_DEFAULT, pos, 0, t, e)
+}
+
+// "(" parameters ")". Gives the list; b gets length and whether they are plain names.
+fn p_params(h: [i64], a: [i64], b: i64) -> i64 {
+    p_want(h, a, 40)
+    let mut first = 0
+    let mut last = 0
+    let mut count = 0
+    let mut open = true
+    while a[A_TOK] != 41 {
+        let mut e = 0
+        if a[A_TOK] == TK_DOTS {
+            let pos = a[A_START]
+            px_next(h, a)
+            e = pn1(a, N_SPREAD, pos, 0)
+            let t = p_bindtarget(h, a, KD_PARAM)
+            a[e + 2] = t
+            if a[A_TOK] != 41 { p_fail(h, a, "Rest parameter must be last formal parameter", a[A_START]) }
+            open = false
+            a[b + 6] = a[b + 6] | FN_NOSIMPLE
+        } else {
+            e = p_bindelem(h, a, KD_PARAM)
+            if p_kind(a, e) != N_ID { a[b + 6] = a[b + 6] | FN_NOSIMPLE }
+            if p_kind(a, e) == N_DEFAULT { open = false }
+        }
+        if open { count = count + 1 }
+        if last == 0 { first = e } else { a[last + 1] = e }
+        last = e
+        if a[A_TOK] != 41 { p_want(h, a, 44) }
+    }
+    px_next(h, a)
+    a[b + 7] = count
+    if a[A_YIELDPOS] != 0 { p_fail(h, a, "Yield expression not allowed in formal parameter", a[A_YIELDPOS] - 1) }
+    if a[A_AWAITPOS] > 0 { p_fail(h, a, "Illegal await-expression in formal parameters of async function", a[A_AWAITPOS] - 1) }
+    return first
+}
+// The body in braces, after the parameters. from is where a body starts.
+fn p_body(h: [i64], a: [i64], b: i64) {
+    let s = a[b + 2]
+    let complex = (a[b + 6] & FN_NOSIMPLE) != 0
+    let mut inner = 0
+    if complex { inner = p_open(a, SK_BODY, a[A_START])  a[b + 5] = inner }
+    let from = a[0]
+    if (a[A_FLAGS] & FN_EXPR) != 0 {
+        let old = a[A_NOIN]
+        let e = p_assign(h, a, false)
+        a[A_NOIN] = old
+        a[b + 4] = pn1(a, N_RETURN, a[e] >> 8, e)
+    } else {
+        if a[A_TOK] != 123 { p_odd(h, a) }
+        let strict = a[A_STRICT]
+        a[A_OCTAL] = 0
+        a[A_SAID] = 0
+        px_next(h, a)
+        let l = p_directives(h, a)
+        if a[A_SAID] == 1 and complex { p_fail(h, a, "Illegal 'use strict' directive in function with non-simple parameter list", a[b] >> 8) }
+        if a[A_STRICT] == 1 and strict == 0 {
+            a[A_FLAGS] = a[A_FLAGS] | FN_STRICT
+            a[b + 6] = a[b + 6] | FN_STRICT
+            if a[b + 8] != 0 and j_isstr(a[b + 8]) and (a[b + 6] & FN_METHOD) == 0 { p_strictname(h, a, a[b + 8], a[b] >> 8) }
+        }
+        let rest = p_list(h, a, 125, l)
+        a[b + 4] = rest
+    }
+    let mut d = a[s + 4]
+    if a[A_STRICT] == 1 { while d != 0 { p_strictname(h, a, a[d + 2], a[d] >> 8)  d = a[d + 1] } }
+    if a[A_STRICT] == 1 or complex or (a[b + 6] & (FN_ARROW | FN_METHOD)) != 0 {
+        d = a[s + 4]
+        let mut n = 0
+        while d != 0 {
+            if h[(a[d + 2] >> 3) + 2] == -1 { n = d } else { a[d + 7] = h[(a[d + 2] >> 3) + 2]  h[(a[d + 2] >> 3) + 2] = -1 }
+            d = a[d + 1]
+        }
+        d = a[s + 4]
+        while d != 0 { if a[d + 7] != 0 { h[(a[d + 2] >> 3) + 2] = a[d + 7]  a[d + 7] = 0 }  d = a[d + 1] }
+        if n != 0 { p_fail(h, a, "Duplicate parameter name not allowed in this context", a[n] >> 8) }
+    }
+    if inner != 0 { p_close(h, a, inner) }
+    p_close(h, a, s)
+    if (a[s + 7] & SK_EVAL) != 0 { a[b + 6] = a[b + 6] | FN_EVAL }
+    if (a[s + 7] & SK_LOOSE) != 0 { a[b + 6] = a[b + 6] | FN_LOOSE }
+    if (a[A_FLAGS] & FN_EXPR) == 0 {
+        if a[A_TOK] != 125 { p_odd(h, a) }
+        // what follows belongs to the function around
+        a[A_LAST] = a[A_POS]
+    }
+}
+fn p_funcscope(h: [i64], a: [i64], flags: i64, name: i64, pos: i64) -> i64 {
+    let mut bits = SK_FUNC
+    if (flags & FN_ARROW) != 0 { bits = bits | SK_ARROW }
+    if (flags & FN_NOARGS) != 0 { bits = bits | SK_NOARGS }
+    let s = p_open(a, bits, pos)
+    if (flags & FN_OWNNAME) != 0 { a[s + 12] = name }
+    let b = pn(a, N_BODY, pos, 9)
+    a[b + 2] = s
+    a[b + 6] = a[A_FLAGS]
+    a[b + 8] = name
+    return b
+}
+// Parameters and body of a function; the word in front of us is "(".
+fn p_func(h: [i64], a: [i64], flags: i64, name: i64, from: i64) -> i64 {
+    let start = a[A_START]
+    let known = p_skip(h, a, start, FN_ARROW | FN_FIELD, 0)
+    if known != 0 { return known }
+    let v = p_enter(h, a, flags, start)
+    let b = p_funcscope(h, a, flags, name, start)
+    let l = p_params(h, a, b)
+    a[b + 3] = l
+    if (flags & FN_GET) != 0 and l != 0 { p_fail(h, a, "Getter must not have any formal parameters.", start) }
+    if (flags & FN_SET) != 0 { if l == 0 or a[l + 1] != 0 or p_kind(a, l) == N_SPREAD { p_fail(h, a, "Setter must have exactly one formal parameter.", start) } }
+    p_body(h, a, b)
+    let n = p_leave(h, a, v, b, start, from)
+    px_next(h, a)
+    return n
+}
+// An arrow function whose parameters were read as values (l, linked by next).
+// mark: the last name used before them.
+fn p_arrow(h: [i64], a: [i64], l: i64, mark: i64, late: bool, start: i64) -> i64 {
+    // "=>" is in front of us
+    let outer = a[A_FLAGS]
+    let mut flags = FN_ARROW | (outer & (FN_SUPERP | FN_SUPERC | FN_NEWT | FN_NOARGS))
+    if late { flags = flags | FN_ASYNC }
+    let up = a[A_SCOPE]
+    let v = p_enter(h, a, flags, start)
+    let b = p_funcscope(h, a, flags, 0, start)
+    let s = a[b + 2]
+    // names used in the parameters belong to the new function
+    let mut r = a[up + 3]
+    if r != mark {
+        a[s + 3] = r
+        while a[r + 3] != mark { r = a[r + 3] }
+        a[r + 3] = 0
+        a[up + 3] = mark
+    }
+    a[s + 7] = a[s + 7] | (a[up + 7] & (SK_EVAL | SK_LOOSE))
+    let mut count = 0
+    let mut open = true
+    let mut p = l
+    while p != 0 {
+        let k = p_kind(a, p)
+        if k == N_SPREAD {
+            open = false
+            p_target(h, a, a[p + 2], true)
+        } else { p_target(h, a, p, true) }
+        if p_kind(a, p) == N_DEFAULT { open = false }
+        if p_kind(a, p) != N_ID { a[b + 6] = a[b + 6] | FN_NOSIMPLE }
+        if open { count = count + 1 }
+        p = a[p + 1]
+    }
+    a[b + 3] = l
+    a[b + 7] = count
+    return p_arrowbody(h, a, v, b, start)
+}
+fn p_arrowbody(h: [i64], a: [i64], v: i64, b: i64, start: i64) -> i64 {
+    if a[A_TOK] != TK_ARROW or a[A_NL] == 1 { p_odd(h, a) }
+    a[A_NOIN] = a[v + 11]
+    px_next(h, a)
+    let whole = a[A_TOK] != 123
+    if whole { a[A_FLAGS] = a[A_FLAGS] | FN_EXPR  a[b + 6] = a[b + 6] | FN_EXPR } else { a[A_NOIN] = 0 }
+    p_body(h, a, b)
+    let n = p_leave(h, a, v, b, start, start)
+    if not whole { px_next(h, a) }
+    return n
+}
+// "x => ..." and "(...) => ..." when we know that it is one: second reading.
+fn p_arrow_again(h: [i64], a: [i64], b: i64) {
+    if (a[A_FLAGS] & FN_ASYNC) != 0 { px_next(h, a) }
+    if a[A_TOK] == 40 { let l = p_params(h, a, b)  a[b + 3] = l } else {
+        let l = p_bindname(h, a, KD_PARAM)
+        a[b + 3] = l
+        a[b + 7] = 1
+    }
+    px_next(h, a)
+    p_body(h, a, b)
+}
+
+// --- values ------------------------------------------------------------------
+
+fn p_expr(h: [i64], a: [i64]) -> i64 {
+    let pos = a[A_START]
+    let e = p_assign(h, a, false)
+    if a[A_TOK] != 44 { return e }
+    let n = pn1(a, N_SEQ, pos, e)
+    let mut last = e
+    while a[A_TOK] == 44 {
+        px_next(h, a)
+        let x = p_assign(h, a, false)
+        a[last + 1] = x
+        last = x
+    }
+    return n
+}
+// "in" is an operator again inside brackets.
+fn p_expr_in(h: [i64], a: [i64]) -> i64 {
+    let old = a[A_NOIN]
+    a[A_NOIN] = 0
+    let e = p_expr(h, a)
+    a[A_NOIN] = old
+    return e
+}
+
+// cover: the caller may still turn this into a pattern.
+fn p_assign(h: [i64], a: [i64], cover: bool) -> i64 {
+    let pos = a[A_START]
+    if a[A_IDX] != 0 { if a[A_TOK] == TK_NAME or a[A_TOK] == 40 {
+        let known = p_skip(h, a, pos, FN_ARROW, FN_ARROW)
+        if known != 0 { return known }
+    } }
+    if a[A_WORD] == W_yield and a[A_TOK] == TK_NAME and (a[A_FLAGS] & FN_GEN) != 0 { return p_yield(h, a) }
+    p_deep(h, a)
+    let old = a[A_COVER]
+    a[A_COVER] = 0
+    a[A_ARROW] = pos
+    let mut left = p_cond(h, a)
+    let t = a[A_TOK]
+    if t == 61 {
+        if not p_callset(a, left) { p_target(h, a, left, false) }
+        a[A_COVER] = old
+        px_next(h, a)
+        let v = p_assign(h, a, false)
+        left = pn3(a, N_ASSIGN, pos, 61, left, v)
+    } elif t >= 280 and t <= 294 {
+        let k = p_kind(a, left)
+        if k == N_ARRAY or k == N_OBJECT { p_fail(h, a, "Invalid left-hand side in assignment", pos) }
+        if t >= 292 or not p_callset(a, left) { p_target(h, a, left, false) }
+        a[A_COVER] = old
+        px_next(h, a)
+        let v = p_assign(h, a, false)
+        left = pn3(a, N_ASSIGN, pos, t, left, v)
+    } elif a[A_COVER] != 0 {
+        if not cover { p_fail(h, a, "Invalid shorthand property initializer", a[A_COVER] - 1) }
+        if old != 0 { a[A_COVER] = old }
+    } else { a[A_COVER] = old }
+    a[A_DEPTH] = a[A_DEPTH] - 1
+    return left
+}
+// f() = 1 in old scripts is an error only when it runs.
+fn p_callset(a: [i64], n: i64) -> bool { return p_kind(a, n) == N_CALL and a[A_STRICT] == 0 and a[n + 4] == 0 }
+fn p_yield(h: [i64], a: [i64]) -> i64 {
+    let pos = a[A_START]
+    if a[A_ESC] == 1 { p_fail(h, a, "Keyword must not contain escaped characters", pos) }
+    if a[A_YIELDPOS] == 0 { a[A_YIELDPOS] = pos + 1 }
+    px_next(h, a)
+    let n = pn2(a, N_YIELD, pos, 0, 0)
+    if a[A_NL] == 1 { return n }
+    if a[A_TOK] == 42 {
+        px_next(h, a)
+        a[n + 3] = 1
+        let e = p_assign(h, a, false)
+        a[n + 2] = e
+        return n
+    }
+    let t = a[A_TOK]
+    if t == 41 or t == 93 or t == 125 or t == 44 or t == 59 or t == 58 or t == 0 or t == W_in { return n }
+    if t == TK_NAME and a[A_WORD] == W_of { return n }
+    let e = p_assign(h, a, false)
+    a[n + 2] = e
+    return n
+}
+fn p_cond(h: [i64], a: [i64]) -> i64 {
+    let pos = a[A_START]
+    let t = p_binary(h, a, 0)
+    if a[A_TOK] != 63 or a[A_COVER] != 0 { return t }
+    if (a[t] & 255) == N_FUNC and (a[t + 4] & FN_ARROW) != 0 { return t }
+    px_next(h, a)
+    let old = a[A_NOIN]
+    a[A_NOIN] = 0
+    let y = p_assign(h, a, false)
+    a[A_NOIN] = old
+    p_want(h, a, 58)
+    let n = p_assign(h, a, false)
+    return pn3(a, N_COND, pos, t, y, n)
+}
+fn p_rank(a: [i64], t: i64) -> i64 {
+    match t {
+        259 => 1,
+        261 => 2,
+        260 => 3,
+        124 => 4,
+        94 => 5,
+        38 => 6,
+        262 | 263 | 264 | 265 => 7,
+        60 | 62 | 266 | 267 | 319 => 8,
+        318 => if a[A_NOIN] == 1 { 0 } else { 8 },
+        268 | 269 | 270 => 9,
+        43 | 45 => 10,
+        42 | 47 | 37 => 11,
+        271 => 12,
+        _ => 0,
+    }
+}
+fn p_binary(h: [i64], a: [i64], over: i64) -> i64 {
+    let pos = a[A_START]
+    let mut left = 0
+    if a[A_TOK] == TK_PRIV {
+        // #name in object
+        let r = p_ref(a, N_ID, a[A_VAL], pos)
+        px_next(h, a)
+        if a[A_TOK] != W_in or a[A_NOIN] == 1 or over >= 8 { p_odd(h, a) }
+        px_next(h, a)
+        let right = p_binary(h, a, 8)
+        left = pn2(a, N_PRIVIN, pos, r, right)
+    } else {
+        left = p_unary(h, a)
+        if a[A_COVER] != 0 { return left }
+        if (a[left] & 255) == N_FUNC and (a[left + 4] & FN_ARROW) != 0 { return left }
+    }
+    let mut mixed = 0
+    while true {
+        let t = a[A_TOK]
+        let r = p_rank(a, t)
+        if r == 0 or r <= over { return left }
+        if t == TK_POW {
+            let k = a[left] & 255
+            if k == N_UNARY or k == N_AWAIT { p_fail(h, a, "Unary operator used immediately before exponentiation expression. Parenthesis must be used to disambiguate operator precedence", pos) }
+            px_next(h, a)
+            let right = p_binary(h, a, 11)
+            left = pn3(a, N_BIN, pos, t, left, right)
+            continue
+        }
+        px_next(h, a)
+        let right = p_binary(h, a, r)
+        if r <= 3 {
+            // a ?? b || c needs brackets
+            let k1 = if (a[left] & 255) == N_LOGIC { a[left + 2] } else { 0 }
+            let k2 = if (a[right] & 255) == N_LOGIC { a[right + 2] } else { 0 }
+            if (t == TK_NULLISH and (k1 == TK_AND or k1 == TK_OR or k2 == TK_AND or k2 == TK_OR)) or (t != TK_NULLISH and (k1 == TK_NULLISH or k2 == TK_NULLISH)) { p_odd(h, a) }
+            left = pn3(a, N_LOGIC, pos, t, left, right)
+        } else { left = pn3(a, N_BIN, pos, t, left, right) }
+    }
+    return left
+}
+fn p_unary(h: [i64], a: [i64]) -> i64 {
+    let pos = a[A_START]
+    let t = a[A_TOK]
+    if t == 33 or t == 126 or t == 43 or t == 45 or t == W_typeof or t == W_void or t == W_delete {
+        p_deep(h, a)
+        px_next(h, a)
+        let e = p_unary(h, a)
+        a[A_DEPTH] = a[A_DEPTH] - 1
+        p_nocover(h, a)
+        if t == W_delete {
+            let mut k = e
+            if a[A_STRICT] == 1 and p_kind(a, e) == N_ID { p_fail(h, a, "Delete of an unqualified identifier in strict mode.", pos) }
+            if p_kind(a, k) == N_CHAIN { k = a[k + 2] }
+            if p_kind(a, k) == N_PRIVATE { p_fail(h, a, "Private fields can not be deleted", pos) }
+        }
+        return pn2(a, N_UNARY, pos, t, e)
+    }
+    if t == TK_INC or t == TK_DEC {
+        px_next(h, a)
+        let e = p_unary(h, a)
+        p_nocover(h, a)
+        p_simple(h, a, e, "Invalid left-hand side expression in prefix operation")
+        return pn3(a, N_UPDATE, pos, t, e, 1)
+    }
+    if a[A_WORD] == W_await and t == TK_NAME {
+        if (a[A_FLAGS] & FN_ASYNC) != 0 or (a[A_GOAL] == 1 and (a[A_FLAGS] & FN_MODULE) != 0) {
+            if (a[A_FLAGS] & (FN_FIELD | FN_STATICB)) != 0 { p_fail(h, a, "Unexpected reserved word", pos) }
+            if a[A_ESC] == 1 { p_fail(h, a, "Keyword must not contain escaped characters", pos) }
+            if a[A_AWAITPOS] <= 0 { a[A_AWAITPOS] = pos + 1 }
+            p_deep(h, a)
+            px_next(h, a)
+            let e = p_unary(h, a)
+            a[A_DEPTH] = a[A_DEPTH] - 1
+            p_nocover(h, a)
+            return pn1(a, N_AWAIT, pos, e)
+        }
+    }
+    let e = p_member(h, a)
+    if (a[A_TOK] == TK_INC or a[A_TOK] == TK_DEC) and a[A_NL] == 0 and a[A_COVER] == 0 {
+        p_simple(h, a, e, "Invalid left-hand side expression in postfix operation")
+        let w = a[A_TOK]
+        px_next(h, a)
+        return pn3(a, N_UPDATE, pos, w, e, 0)
+    }
+    return e
+}
+fn p_nocover(h: [i64], a: [i64]) { if a[A_COVER] != 0 { p_fail(h, a, "Invalid shorthand property initializer", a[A_COVER] - 1) } }
+
+// Something that ++ and += can change.
+fn p_simple(h: [i64], a: [i64], n: i64, why: str) {
+    let k = p_kind(a, n)
+    if k == N_ID { p_nameok(h, a, a[n + 2], a[n] >> 8, true)  return }
+    if k == N_DOT or k == N_INDEX or k == N_PRIVATE or k == N_SUPERDOT or p_callset(a, n) { return }
+    p_fail(h, a, why, a[n] >> 8)
+}
+// Turns a value that was read into something that can be set. bind: parameters of an arrow function.
+fn p_target(h: [i64], a: [i64], n: i64, bind: bool) {
+    let k = p_kind(a, n)
+    let pos = a[n] >> 8
+    let wrapped = (a[n] & 128) != 0
+    if k == N_ID {
+        if bind and wrapped { p_fail(h, a, "Invalid destructuring assignment target", pos) }
+        p_nameok(h, a, a[n + 2], pos, true)
+        if bind { p_declare(a, a[n + 2], KD_PARAM, pos) }
+        return
+    }
+    if (k == N_DOT or k == N_INDEX or k == N_PRIVATE or k == N_SUPERDOT) and not bind { return }
+    if wrapped and k != N_DEFAULT { p_fail(h, a, "Invalid destructuring assignment target", pos) }
+    if k == N_ARRAY or k == N_ARRPAT {
+        p_turn(a, n, N_ARRPAT)
+        let mut e = a[n + 2]
+        while e != 0 {
+            if p_kind(a, e) == N_SPREAD {
+                if a[e + 1] != 0 or a[n + 3] != 0 { p_fail(h, a, "Rest element must be last element", a[e] >> 8) }
+                if p_kind(a, a[e + 2]) == N_ASSIGN { p_fail(h, a, "Invalid destructuring assignment target", a[e] >> 8) }
+                p_target(h, a, a[e + 2], bind)
+            } elif p_kind(a, e) != N_HOLE { p_target(h, a, e, bind) }
+            e = a[e + 1]
+        }
+        return
+    }
+    if k == N_OBJECT or k == N_OBJPAT {
+        p_turn(a, n, N_OBJPAT)
+        let mut e = a[n + 2]
+        while e != 0 {
+            let w = a[e + 2]
+            if w == 3 {
+                if a[e + 1] != 0 or a[n + 3] != 0 { p_fail(h, a, "Rest element must be last element", a[e] >> 8) }
+                let q = p_kind(a, a[e + 4])
+                if q != N_ID and (bind or not (q == N_DOT or q == N_INDEX or q == N_PRIVATE or q == N_SUPERDOT)) { p_fail(h, a, "`...` must be followed by an assignable reference in assignment contexts", a[e] >> 8) }
+            } elif w == 1 or w == 2 or w == 4 { p_fail(h, a, "Invalid destructuring assignment target", a[e] >> 8) }
+            p_target(h, a, a[e + 4], bind)
+            e = a[e + 1]
+        }
+        return
+    }
+    if (k == N_ASSIGN and a[n + 2] == 61) or k == N_DEFAULT {
+        if wrapped { p_fail(h, a, "Invalid destructuring assignment target", pos) }
+        p_turn(a, n, N_DEFAULT)
+        if bind or k == N_DEFAULT { p_target(h, a, a[n + 3], bind) }
+        return
+    }
+    p_fail(h, a, "Invalid left-hand side in assignment", pos)
+}
+
+fn p_member(h: [i64], a: [i64]) -> i64 {
+    let e = p_primary(h, a)
+    if a[A_COVER] != 0 { return e }
+    if (a[e] & 255) == N_FUNC and (a[e + 4] & FN_ARROW) != 0 { return e }
+    return p_after(h, a, e, true)
+}
+// .name [value] (list) `text` behind a value.
+fn p_after(h: [i64], a: [i64], base: i64, calls: bool) -> i64 {
+    let pos = a[base] >> 8
+    let mut e = base
+    let mut chain = false
+    while true {
+        let t = a[A_TOK]
+        let mut opt = 0
+        let mut u = t
+        if t == TK_OPT {
+            if not calls { p_fail(h, a, "Invalid optional chain from new expression", a[A_START]) }
+            px_next(h, a)
+            opt = 1
+            chain = true
+            u = a[A_TOK]
+            if u == TK_TPL { p_fail(h, a, "Invalid tagged template on optional chain", a[A_START]) }
+        }
+        if t == 46 or (opt == 1 and u != 40 and u != 91) {
+            if t == 46 { px_next(h, a) }
+            if a[A_TOK] == TK_PRIV {
+                let r = p_ref(a, N_ID, a[A_VAL], a[A_START])
+                e = pn3(a, N_PRIVATE, a[A_START], e, r, opt)
+            } else {
+                if a[A_TOK] != 1 and a[A_TOK] < 300 { p_odd(h, a) }
+                e = pn3(a, N_DOT, a[A_START], e, a[A_VAL], opt)
+            }
+            px_next(h, a)
+            continue
+        }
+        if u == 91 {
+            let at = a[A_START]
+            px_next(h, a)
+            let i = p_expr_in(h, a)
+            p_want(h, a, 93)
+            e = pn3(a, N_INDEX, at, e, i, opt)
+            continue
+        }
+        if u == 40 and calls {
+            let k = a[e] & 255
+            let late = k == N_ID and a[e + 2] == h[K_async] and e == base and a[A_NL] == 0 and a[A_ARROW] == pos and a[A_LAST] - pos == 5 and opt == 0
+            let mark = a[a[A_SCOPE] + 3]
+            let at = a[A_START]
+            let oldy = a[A_YIELDPOS]
+            let olda = a[A_AWAITPOS]
+            let oldc = a[A_COVER]
+            if late { a[A_YIELDPOS] = 0  a[A_AWAITPOS] = 0 }
+            let l = p_args(h, a, late)
+            if late {
+                if a[A_TOK] == TK_ARROW and a[A_NL] == 0 {
+                    if a[A_YIELDPOS] != 0 { p_fail(h, a, "Yield expression not allowed in formal parameter", a[A_YIELDPOS] - 1) }
+                    if a[A_AWAITPOS] != 0 { p_fail(h, a, "Illegal await-expression in formal parameters of async function", at) }
+                    a[A_COVER] = 0
+                    return p_arrow(h, a, l, mark, true, pos)
+                }
+                p_nocover(h, a)
+                a[A_COVER] = oldc
+                if a[A_YIELDPOS] == 0 { a[A_YIELDPOS] = oldy }
+                if a[A_AWAITPOS] == 0 { a[A_AWAITPOS] = olda }
+            }
+            let c = pn(a, N_CALL, if k == N_DOT or k == N_ID { a[e] >> 8 } else { at }, 6)
+            a[c + 2] = e
+            a[c + 3] = l
+            a[c + 4] = opt
+            if k == N_ID and opt == 0 { if a[e + 2] == h[K_eval] {
+                a[c + 5] = 1
+                let s = a[A_SCOPE]
+                a[s + 7] = a[s + 7] | SK_EVAL
+                if a[A_STRICT] == 0 { a[s + 7] = a[s + 7] | SK_LOOSE }
+                p_ref(a, N_THIS, h[K_this], at)
+                p_ref(a, N_NEWT, h[K_newtarget], at)
+                p_ref(a, N_FNREF, h[K_ownfunction], at)
+                if (a[A_FLAGS] & FN_NOARGS) == 0 { p_ref(a, N_ID, h[K_arguments], at) }
+            } }
+            e = c
+            continue
+        }
+        if t == TK_TPL {
+            if chain { p_fail(h, a, "Invalid tagged template on optional chain", a[A_START]) }
+            e = p_template(h, a, e)
+            continue
+        }
+        break
+    }
+    if chain { return pn1(a, N_CHAIN, pos, e) }
+    return e
+}
+fn p_args(h: [i64], a: [i64], cover: bool) -> i64 {
+    px_next(h, a)
+    let old = a[A_NOIN]
+    a[A_NOIN] = 0
+    let mut first = 0
+    let mut last = 0
+    while a[A_TOK] != 41 {
+        let mut e = 0
+        if a[A_TOK] == TK_DOTS {
+            let pos = a[A_START]
+            px_next(h, a)
+            let v = p_assign(h, a, cover)
+            e = pn1(a, N_SPREAD, pos, v)
+            if cover and a[A_TOK] == 44 { if a[A_COVER] == 0 { a[A_COVER] = 0 } }
+        } else { e = p_assign(h, a, cover) }
+        if last == 0 { first = e } else { a[last + 1] = e }
+        last = e
+        if a[A_TOK] != 41 { p_want(h, a, 44) }
+    }
+    a[A_NOIN] = old
+    px_next(h, a)
+    return first
+}
+fn p_brackets(h: [i64], a: [i64]) -> i64 {
+    // "(" in front of us: a value in brackets or the parameters of an arrow function
+    let pos = a[A_START]
+    let can = a[A_ARROW] == pos
+    let mark = a[a[A_SCOPE] + 3]
+    let oldy = a[A_YIELDPOS]
+    let olda = a[A_AWAITPOS]
+    let oldc = a[A_COVER]
+    let oldi = a[A_NOIN]
+    a[A_YIELDPOS] = 0
+    a[A_AWAITPOS] = 0
+    a[A_COVER] = 0
+    a[A_NOIN] = 0
+    px_next(h, a)
+    let mut first = 0
+    let mut last = 0
+    let mut n = 0
+    let mut only = 0         // place of something only parameters may have
+    while a[A_TOK] != 41 {
+        let at = a[A_START]
+        let mut e = 0
+        if a[A_TOK] == TK_DOTS {
+            only = at + 1
+            px_next(h, a)
+            let v = p_bindrest(h, a)
+            e = pn1(a, N_SPREAD, at, v)
+            if a[A_TOK] != 41 { p_fail(h, a, "Rest parameter must be last formal parameter", a[A_START]) }
+        } else { e = p_assign(h, a, true) }
+        if last == 0 { first = e } else { a[last + 1] = e }
+        last = e
+        n = n + 1
+        if a[A_TOK] != 41 {
+            let c = a[A_START]
+            p_want(h, a, 44)
+            if a[A_TOK] == 41 { only = c + 1 }
+        }
+    }
+    px_next(h, a)
+    a[A_NOIN] = oldi
+    if can and a[A_TOK] == TK_ARROW and a[A_NL] == 0 {
+        if a[A_YIELDPOS] != 0 { p_fail(h, a, "Yield expression not allowed in formal parameter", a[A_YIELDPOS] - 1) }
+        if a[A_AWAITPOS] > 0 { p_fail(h, a, "Illegal await-expression in formal parameters of async function", a[A_AWAITPOS] - 1) }
+        a[A_YIELDPOS] = oldy
+        if a[A_AWAITPOS] == 0 { a[A_AWAITPOS] = olda }
+        a[A_COVER] = oldc
+        return p_arrow(h, a, first, mark, false, pos)
+    }
+    if n == 0 { p_odd(h, a) }
+    if only != 0 { p_fail(h, a, "Unexpected token", only - 1) }
+    p_nocover(h, a)
+    a[A_COVER] = oldc
+    if a[A_YIELDPOS] == 0 { a[A_YIELDPOS] = oldy }
+    if a[A_AWAITPOS] == 0 { a[A_AWAITPOS] = olda }
+    if n > 1 { first = pn1(a, N_SEQ, a[first] >> 8, first) }
+    a[first] = a[first] | 128
+    return first
+}
+// What may follow ... in brackets: read as a value, turned into a pattern later.
+fn p_bindrest(h: [i64], a: [i64]) -> i64 {
+    if a[A_TOK] != TK_NAME and a[A_TOK] != 91 and a[A_TOK] != 123 { p_odd(h, a) }
+    let e = p_primary(h, a)
+    if a[A_TOK] == 61 { p_fail(h, a, "Rest parameter may not have a default initializer", a[A_START]) }
+    return e
+}
+
+fn p_primary(h: [i64], a: [i64]) -> i64 {
+    let pos = a[A_START]
+    let t = a[A_TOK]
+    match t {
+        1 => {
+            let name = a[A_VAL]
+            let w = a[A_WORD]
+            if w == W_async and a[A_ESC] == 0 {
+                let p = p_peek(h, a)
+                if p == W_function {
+                    px_next(h, a)
+                    return p_funcexpr(h, a, pos, true)
+                }
+                if (p & 131071) == TK_NAME and a[A_ARROW] == pos and ((p >> 20) != W_of or p_peek2(h, a) == TK_ARROW) {
+                    // async x => ...
+                    px_next(h, a)
+                    let v = p_enter(h, a, FN_ASYNC | FN_ARROW | (a[A_FLAGS] & (FN_SUPERP | FN_SUPERC | FN_NEWT | FN_NOARGS)), pos)
+                    let b = p_funcscope(h, a, a[A_FLAGS], 0, pos)
+                    let l = p_bindname(h, a, KD_PARAM)
+                    a[b + 3] = l
+                    a[b + 7] = 1
+                    return p_arrowbody(h, a, v, b, pos)
+                }
+            }
+            if a[A_ARROW] == pos {
+                let q = px_at(h, a, a[A_POS])
+                if q == 61 or q <= 32 or q == 47 { if p_peek(h, a) == TK_ARROW {
+                    let v = p_enter(h, a, FN_ARROW | (a[A_FLAGS] & (FN_SUPERP | FN_SUPERC | FN_NEWT | FN_NOARGS)), pos)
+                    if w == W_await { if (a[v + 3] & (FN_ASYNC | FN_STATICB)) != 0 { p_odd(h, a) } elif a[v + 6] == 0 { a[v + 6] = 0 - pos - 1 } }
+                    let b = p_funcscope(h, a, a[A_FLAGS], 0, pos)
+                    if (a[v + 3] & FN_GEN) != 0 and w == W_yield { p_odd(h, a) }
+                    let l = p_bindname(h, a, KD_PARAM)
+                    a[b + 3] = l
+                    a[b + 7] = 1
+                    return p_arrowbody(h, a, v, b, pos)
+                } }
+            }
+            p_nameok(h, a, name, pos, false)
+            px_next(h, a)
+            return p_ref(a, N_ID, name, pos)
+        }
+        2 => { let v = a[A_VAL]  px_next(h, a)  return pn1(a, N_NUM, pos, v) }
+        3 => { let v = a[A_VAL]  px_next(h, a)  return pn1(a, N_STR, pos, v) }
+        6 => { let v = a[A_VAL]  px_next(h, a)  return pn1(a, N_BIG, pos, v) }
+        4 => { return p_template(h, a, 0) }
+        40 => { return p_brackets(h, a) }
+        91 => { return p_array(h, a) }
+        123 => { return p_object(h, a) }
+        47 | 283 => { return p_regex(h, a) }
+        324 => { px_next(h, a)  return p_ref(a, N_THIS, h[K_this], pos) }
+        332 => { px_next(h, a)  return pn1(a, N_CONST, pos, NULL) }
+        333 => { px_next(h, a)  return pn1(a, N_CONST, pos, TRUE) }
+        334 => { px_next(h, a)  return pn1(a, N_CONST, pos, FALSE) }
+        315 => { return p_funcexpr(h, a, pos, false) }
+        303 => { return p_class(h, a, false) }
+        320 => { return p_new_value(h, a) }
+        322 => { return p_super(h, a) }
+        317 => {
+            px_next(h, a)
+            if a[A_TOK] == 46 {
+                px_next(h, a)
+                if a[A_TOK] != TK_NAME or a[A_VAL] != h[K_meta] or a[A_ESC] == 1 { p_odd(h, a) }
+                if a[A_GOAL] != 1 { p_fail(h, a, "Cannot use 'import.meta' outside a module", pos) }
+                px_next(h, a)
+                return pn(a, N_META, pos, 2)
+            }
+            if a[A_TOK] != 40 { p_fail(h, a, "Cannot use import statement outside a module", pos) }
+            px_next(h, a)
+            let old = a[A_NOIN]
+            a[A_NOIN] = 0
+            let e = p_assign(h, a, false)
+            let mut o = 0
+            if a[A_TOK] == 44 {
+                px_next(h, a)
+                if a[A_TOK] != 41 { o = p_assign(h, a, false)  if a[A_TOK] == 44 { px_next(h, a) } }
+            }
+            a[A_NOIN] = old
+            p_want(h, a, 41)
+            return pn2(a, N_IMPORTCALL, pos, e, o)
+        }
+        _ => { return p_odd(h, a) }
+    }
+    return 0
+}
+fn p_regex(h: [i64], a: [i64]) -> i64 {
+    let pos = a[A_START]
+    let mut i = pos + 1
+    let mut set = false
+    while true {
+        let c = px_at(h, a, i)
+        if c < 0 or px_line(c) { p_fail(h, a, "Invalid regular expression: missing /", pos) }
+        if c == 92 { i = i + 1  if px_line(px_at(h, a, i)) or px_at(h, a, i) < 0 { p_fail(h, a, "Invalid regular expression: missing /", pos) } } elif c == 91 { set = true } elif c == 93 { set = false } elif c == 47 and not set { break }
+        i = i + 1
+    }
+    let pat = js_part(h, a[A_SRC] * 8 + 2, pos + 1, i)
+    let from = i + 1
+    i = from
+    while true {
+        let c = px_code(h, a, i)
+        if c < 0 { break }
+        if c == 92 { p_fail(h, a, "Invalid regular expression flags", i) }
+        if not px_letter_in(c) { break }
+        i = i + 1
+    }
+    let fl = js_part(h, a[A_SRC] * 8 + 2, from, i)
+    let why = re_check(h, pat, fl)
+    if len(why) > 0 { p_fail(h, a, "Invalid regular expression: " + why, pos) }
+    a[A_POS] = i
+    px_next(h, a)
+    return pn2(a, N_REGEX, pos, pat, fl)
+}
+// `text${value}text`, tag: the function in front of it or 0.
+fn p_template(h: [i64], a: [i64], tag: i64) -> i64 {
+    let pos = a[A_START]
+    let mut i = a[A_POS]
+    let mut first = 0
+    let mut last = 0
+    let mut vals = 0
+    let mut vlast = 0
+    p_deep(h, a)
+    while true {
+        let u: [i64] = []
+        let raw: [i64] = []
+        let mut good = true
+        let from = i
+        let mut c = 0
+        while true {
+            c = px_at(h, a, i)
+            if c < 0 { p_fail(h, a, "Unterminated template literal", pos) }
+            if c == 96 { break }
+            if c == 36 { if px_at(h, a, i + 1) == 123 { break } }
+            if c == 92 {
+                a[A_POS] = i + 1
+                if not px_escape(h, a, u, true) {
+                    good = false
+                    if tag == 0 { p_fail(h, a, "Invalid escape sequence in template", i) }
+                    a[A_POS] = i + 2
+                }
+                let mut k = i
+                while k < a[A_POS] {
+                    let q = px_at(h, a, k)
+                    if q == 13 { push(raw, 10)  if px_at(h, a, k + 1) == 10 { k = k + 1 } } else { push(raw, q) }
+                    k = k + 1
+                }
+                i = a[A_POS]
+                continue
+            }
+            if c == 13 {
+                c = 10
+                if px_at(h, a, i + 1) == 10 { i = i + 1 }
+            }
+            push(u, c)
+            push(raw, c)
+            i = i + 1
+        }
+        let text = js_from(h, u, 0, len(u))
+        let q = if tag == 0 { pn1(a, N_STR, from, text) } else { pn2(a, N_QUASI, from, if good { text } else { UNDEF }, js_from(h, raw, 0, len(raw))) }
+        if last == 0 { first = q } else { a[last + 1] = q }
+        last = q
+        if c == 96 { break }
+        a[A_POS] = i + 2
+        px_next(h, a)
+        let e = p_expr_in(h, a)
+        if a[A_TOK] != 125 { p_odd(h, a) }
+        i = a[A_POS]
+        if tag == 0 { a[last + 1] = e  last = e } else {
+            if vlast == 0 { vals = e } else { a[vlast + 1] = e }
+            vlast = e
+        }
+    }
+    a[A_DEPTH] = a[A_DEPTH] - 1
+    a[A_POS] = i + 1
+    px_next(h, a)
+    if tag == 0 { return pn1(a, N_TPL, pos, first) }
+    let n = pn(a, N_TAGGED, pos, 6)
+    a[n + 2] = tag
+    a[n + 3] = first
+    a[n + 4] = vals
+    a[n + 5] = pos
+    return n
+}
+fn p_array(h: [i64], a: [i64]) -> i64 {
+    let pos = a[A_START]
+    let old = a[A_NOIN]
+    a[A_NOIN] = 0
+    px_next(h, a)
+    let n = pn2(a, N_ARRAY, pos, 0, 0)
+    let mut last = 0
+    while a[A_TOK] != 93 {
+        let at = a[A_START]
+        let mut e = 0
+        let mut spread = false
+        if a[A_TOK] == 44 { e = pn(a, N_HOLE, at, 2) } elif a[A_TOK] == TK_DOTS {
+            px_next(h, a)
+            let v = p_assign(h, a, true)
+            e = pn1(a, N_SPREAD, at, v)
+            spread = true
+        } else { e = p_assign(h, a, true) }
+        if last == 0 { a[n + 2] = e } else { a[last + 1] = e }
+        last = e
+        if a[A_TOK] != 93 {
+            if spread { a[n + 3] = a[A_START] }
+            p_want(h, a, 44)
+        }
+    }
+    a[A_NOIN] = old
+    px_next(h, a)
+    return n
+}
+// The key of a property. Sets "computed" in p.
+fn p_key(h: [i64], a: [i64], p: i64) -> i64 {
+    let pos = a[A_START]
+    let t = a[A_TOK]
+    if t == 91 {
+        px_next(h, a)
+        let old = a[A_NOIN]
+        a[A_NOIN] = 0
+        let e = p_assign(h, a, false)
+        a[A_NOIN] = old
+        p_want(h, a, 93)
+        a[p + 5] = a[p + 5] | 1
+        return e
+    }
+    let mut k = 0
+    if t == 1 or t >= 300 { k = a[A_VAL] } elif t == TK_STR { k = jk_str(h, a[A_VAL]) } elif t == TK_NUM { k = jk_str(h, js_ofnum(h, a[A_VAL])) } elif t == TK_BIG { k = jk_str(h, big_plain(h, a[A_VAL])) } else { p_odd(h, a) }
+    px_next(h, a)
+    return pn1(a, N_STR, pos, k)
+}
+// Does the word in front of us end a property name (so that "get" is itself the name)?
+fn p_keyend(a: [i64]) -> bool {
+    let t = a[A_TOK]
+    return t == 44 or t == 58 or t == 40 or t == 125 or t == 61 or t == 59 or t == 0
+}
+fn p_object(h: [i64], a: [i64]) -> i64 {
+    let pos = a[A_START]
+    let old = a[A_NOIN]
+    a[A_NOIN] = 0
+    px_next(h, a)
+    let n = pn2(a, N_OBJECT, pos, 0, 0)
+    let mut last = 0
+    let mut proto = false
+    while a[A_TOK] != 125 {
+        let at = a[A_START]
+        let p = pn(a, N_PROP, at, 6)
+        if last == 0 { a[n + 2] = p } else { a[last + 1] = p }
+        last = p
+        if a[A_TOK] == TK_DOTS {
+            px_next(h, a)
+            a[p + 2] = 3
+            let e = p_assign(h, a, true)
+            a[p + 4] = e
+            if a[A_TOK] == 44 { a[n + 3] = a[A_START] }
+        } else {
+            let mut fl = FN_METHOD | FN_SUPERP | FN_NEWT
+            let mut kind = 0
+            let mut gen = false
+            let mut name = a[A_VAL]
+            let mut word = a[A_WORD]
+            let mut plain = a[A_TOK] == TK_NAME
+            let mut npos = at
+            let mut key = 0
+            let text = a[A_TOK] == TK_STR
+            let esc = a[A_ESC]
+            if a[A_TOK] == 42 { px_next(h, a)  gen = true  plain = false  key = p_key(h, a, p) } else {
+                key = p_key(h, a, p)
+                if plain and not p_keyend(a) and esc == 0 {
+                    if word == W_async and a[A_NL] == 0 {
+                        fl = fl | FN_ASYNC
+                        if a[A_TOK] == 42 { px_next(h, a)  gen = true }
+                        key = p_key(h, a, p)
+                        kind = 4
+                    } elif word == W_get or word == W_set {
+                        kind = if word == W_get { 1 } else { 2 }
+                        fl = fl | (if word == W_get { FN_GET } else { FN_SET })
+                        key = p_key(h, a, p)
+                    }
+                    if kind == 0 { p_odd(h, a) }
+                    plain = false
+                }
+            }
+            a[p + 3] = key
+            if gen { fl = fl | FN_GEN  kind = 4 }
+            if kind != 0 or a[A_TOK] == 40 {
+                if kind == 0 { kind = 4 }
+                a[p + 2] = kind
+                let f = p_func(h, a, fl, if a[p + 5] == 0 { a[key + 2] } else { 0 }, at)
+                a[p + 4] = f
+            } elif a[A_TOK] == 58 {
+                px_next(h, a)
+                let e = p_assign(h, a, true)
+                a[p + 4] = e
+                if a[p + 5] == 0 { if a[key + 2] == h[K___proto__] {
+                    a[p + 2] = 5
+                    if proto and a[A_COVER] == 0 { a[A_COVER] = at + 1 }
+                    proto = true
+                } }
+            } else {
+                if not plain { p_odd(h, a) }
+                p_nameok(h, a, name, npos, false)
+                let r = p_ref(a, N_ID, name, npos)
+                a[p + 4] = r
+                if a[A_TOK] == 61 {
+                    if a[A_COVER] == 0 { a[A_COVER] = a[A_START] + 1 }
+                    px_next(h, a)
+                    let e = p_assign(h, a, false)
+                    a[p + 4] = pn3(a, N_DEFAULT, npos, 0, r, e)
+                    a[p + 2] = 6
+                }
+            }
+        }
+        if a[A_TOK] != 125 { p_want(h, a, 44) }
+    }
+    a[A_NOIN] = old
+    px_next(h, a)
+    return n
+}
+fn p_funcexpr(h: [i64], a: [i64], from: i64, late: bool) -> i64 {
+    px_next(h, a)
+    let mut fl = FN_NEWT
+    if late { fl = fl | FN_ASYNC }
+    if a[A_TOK] == 42 { px_next(h, a)  fl = fl | FN_GEN }
+    let mut name = 0
+    if a[A_TOK] == TK_NAME {
+        // its own name follows its own rules for yield and await
+        name = a[A_VAL]
+        let old = a[A_FLAGS]
+        a[A_FLAGS] = (old & ~(FN_GEN | FN_ASYNC | FN_STATICB | FN_NOARGS)) | (fl & (FN_GEN | FN_ASYNC))
+        let oldp = a[A_AWAITPOS]
+        p_nameok(h, a, name, a[A_START], true)
+        a[A_AWAITPOS] = oldp
+        a[A_FLAGS] = old
+        fl = fl | FN_OWNNAME
+        px_next(h, a)
+    }
+    return p_func(h, a, fl, name, from)
+}
+fn p_new_value(h: [i64], a: [i64]) -> i64 {
+    let pos = a[A_START]
+    px_next(h, a)
+    if a[A_TOK] == 46 {
+        px_next(h, a)
+        if a[A_TOK] != TK_NAME or a[A_VAL] != h[K_target] or a[A_ESC] == 1 { p_odd(h, a) }
+        if (a[A_FLAGS] & FN_NEWT) == 0 { p_fail(h, a, "new.target expression is not allowed here", pos) }
+        px_next(h, a)
+        return p_ref(a, N_NEWT, h[K_newtarget], pos)
+    }
+    if a[A_TOK] == W_import { if p_peek(h, a) == 40 { p_fail(h, a, "Cannot use new with import", pos) } }
+    p_deep(h, a)
+    let mut f = p_primary(h, a)
+    f = p_after(h, a, f, false)
+    a[A_DEPTH] = a[A_DEPTH] - 1
+    let mut l = 0
+    if a[A_TOK] == 40 { l = p_args(h, a, false) }
+    return pn2(a, N_NEW, pos, f, l)
+}
+fn p_super(h: [i64], a: [i64]) -> i64 {
+    let pos = a[A_START]
+    px_next(h, a)
+    let t = a[A_TOK]
+    if t == 40 {
+        if (a[A_FLAGS] & FN_SUPERC) == 0 { p_fail(h, a, "'super' keyword unexpected here", pos) }
+        let l = p_args(h, a, false)
+        let n = pn(a, N_SUPERCALL, pos, 6)
+        a[n + 2] = l
+        let r = p_ref(a, N_THIS, h[K_this], pos)
+        a[n + 3] = r
+        let f = p_ref(a, N_FNREF, h[K_ownfunction], pos)
+        a[n + 4] = f
+        let q = p_ref(a, N_NEWT, h[K_newtarget], pos)
+        a[n + 5] = q
+        return n
+    }
+    if (t != 46 and t != 91) or (a[A_FLAGS] & FN_SUPERP) == 0 { p_fail(h, a, "'super' keyword unexpected here", pos) }
+    let n = pn(a, N_SUPERDOT, pos, 6)
+    let r = p_ref(a, N_THIS, h[K_this], pos)
+    a[n + 4] = r
+    let f = p_ref(a, N_FNREF, h[K_ownfunction], pos)
+    a[n + 5] = f
+    px_next(h, a)
+    if t == 46 {
+        if a[A_TOK] != 1 and a[A_TOK] < 300 { p_odd(h, a) }
+        a[n + 2] = a[A_VAL]
+        px_next(h, a)
+    } else {
+        let e = p_expr_in(h, a)
+        a[n + 3] = e
+        p_want(h, a, 93)
+    }
+    return n
+}
+
+// --- classes -----------------------------------------------------------------
+
+fn p_class(h: [i64], a: [i64], decl: bool) -> i64 {
+    let pos = a[A_START]
+    px_next(h, a)
+    let strict = a[A_STRICT]
+    a[A_STRICT] = 1
+    let n = pn(a, N_CLASS, pos, 10)
+    if a[A_TOK] == TK_NAME { p_nameok(h, a, a[A_VAL], a[A_START], true)  a[n + 2] = a[A_VAL] }
+    let s = p_open(a, SK_CLASS, pos)
+    a[n + 5] = s
+    if a[n + 2] != 0 {
+        p_declare(a, a[n + 2], KD_CONST, a[A_START])
+        let r = p_ref(a, N_ID, a[n + 2], a[A_START])
+        a[n + 9] = r
+        px_next(h, a)
+    } elif decl { p_odd(h, a) }
+    if a[A_TOK] == W_extends {
+        px_next(h, a)
+        let e = p_primary(h, a)
+        let old = a[A_ARROW]
+        a[A_ARROW] = -1
+        let f = p_after(h, a, e, true)
+        a[A_ARROW] = old
+        p_nocover(h, a)
+        if (a[f] & 255) == N_FUNC and (a[f + 4] & FN_ARROW) != 0 { p_odd(h, a) }
+        a[n + 3] = f
+        // #names in there mean those of the class around this one
+        let mut q = a[s + 3]
+        let mut before = s
+        while q != 0 {
+            let after = a[q + 3]
+            let t = a[q + 2] >> 3
+            if (h[t + 1] >> 8) > 1 and (h[t + 3] & 65535) == 35 {
+                a[before + 3] = after
+                a[q + 3] = a[a[s + 2] + 3]
+                a[a[s + 2] + 3] = q
+            } else { before = q }
+            q = after
+        }
+    }
+    p_want(h, a, 123)
+    p_deep(h, a)
+    let mut last = 0
+    while a[A_TOK] != 125 {
+        if a[A_TOK] == 59 { px_next(h, a)  continue }
+        let m = p_classpart(h, a, n)
+        if m == 0 { continue }
+        if last == 0 { a[n + 4] = m } else { a[last + 1] = m }
+        last = m
+    }
+    a[A_DEPTH] = a[A_DEPTH] - 1
+    a[n + 7] = pos
+    a[n + 8] = a[A_POS]
+    if a[n + 2] != 0 { let d = a[s + 4]  a[d] = (a[d] & 255) | (a[A_POS] << 8) }
+    p_close(h, a, s)
+    a[A_STRICT] = strict
+    px_next(h, a)
+    // #names nobody declared
+    if a[A_SCOPE] != 0 and a[A_PRIVOK] == 0 {
+        let mut c = a[A_SCOPE]
+        let mut inside = false
+        while c != 0 { if (a[c + 7] & SK_CLASS) != 0 { inside = true }  c = a[c + 2] }
+        if not inside { p_noprivate(h, a, a[A_SCOPE]) }
+    }
+    return n
+}
+fn p_noprivate(h: [i64], a: [i64], s: i64) {
+    let mut r = a[s + 3]
+    while r != 0 {
+        let f = a[r + 2] >> 3
+        if (h[f + 1] >> 8) > 1 and (h[f + 3] & 65535) == 35 { p_fail(h, a, "Private field '" + js_str(h, a[r + 2]) + "' must be declared in an enclosing class", a[r] >> 8) }
+        r = a[r + 3]
+    }
+}
+fn p_classpart(h: [i64], a: [i64], cls: i64) -> i64 {
+    let mut from = a[A_START]
+    let m = pn(a, N_MEMBER, from, 6)
+    let mut fl = FN_METHOD | FN_SUPERP | FN_NEWT | FN_STRICT
+    let mut kind = -1
+    let mut stat = 0
+    let mut key = 0
+    let mut gen = false
+    let mut word = 0
+    if p_isword(a, W_static) {
+        let p = p_peek(h, a) & 65535
+        if p == 123 {
+            px_next(h, a)
+            a[m + 2] = 4
+            a[m + 5] = 2
+            let f = p_static(h, a)
+            a[m + 4] = f
+            return m
+        }
+        if p != 40 and p != 61 and p != 59 and p != 125 and p != 0 { px_next(h, a)  stat = 2  from = a[A_START] }
+    }
+    if a[A_TOK] == TK_NAME and a[A_ESC] == 0 and (a[A_WORD] == W_async or a[A_WORD] == W_get or a[A_WORD] == W_set) {
+        let p = p_peek(h, a)
+        let q = p & 65535
+        let nl = (p >> 16) & 1
+        if q != 40 and q != 61 and q != 59 and q != 125 and q != 0 and not (a[A_WORD] == W_async and nl == 1) and not (q == 42 and a[A_WORD] != W_async) {
+            word = a[A_WORD]
+            px_next(h, a)
+            if word == W_async { fl = fl | FN_ASYNC  kind = 0 }
+            if word == W_get { fl = fl | FN_GET  kind = 1 }
+            if word == W_set { fl = fl | FN_SET  kind = 2 }
+        }
+    }
+    if a[A_TOK] == 42 and (kind == -1 or word == W_async) { px_next(h, a)  gen = true  kind = 0  fl = fl | FN_GEN }
+    a[m + 5] = stat
+    if a[A_TOK] == TK_PRIV {
+        if a[A_VAL] == h[K_hashconstructor] { p_fail(h, a, "Classes may not have a private field named '#constructor'", a[A_START]) }
+        key = p_ref(a, N_ID, a[A_VAL], a[A_START])
+        a[m + 5] = a[m + 5] | 4
+        px_next(h, a)
+    } else {
+        let mark = m
+        let t = pn(a, N_PROP, a[A_START], 6)
+        key = p_key(h, a, t)
+        a[m + 5] = a[m + 5] | a[t + 5]
+    }
+    a[m + 3] = key
+    let fixed = (a[m + 5] & 5) == 0
+    let ctor = fixed and a[key + 2] == h[K_constructor] and stat == 0
+    if fixed and stat == 2 and a[key + 2] == h[K_prototype] and (kind >= 0 or a[A_TOK] == 40 or true) { p_fail(h, a, "Classes may not have a static property named 'prototype'", from) }
+    let isfield = kind == -1 and a[A_TOK] != 40
+    if (a[m + 5] & 4) != 0 {
+        let sort = if isfield { 0 } elif kind > 0 { kind } else { 0 }
+        p_private(h, a, a[key + 2], sort, stat, a[key] >> 8)
+    }
+    if not isfield {
+        if kind == -1 { kind = 0 }
+        a[m + 2] = kind
+        if ctor {
+            if kind != 0 or gen or (fl & FN_ASYNC) != 0 { p_fail(h, a, "Class constructor may not be " + (if gen { "a generator" } elif kind != 0 { "an accessor" } else { "an async method" }), from) }
+            if a[cls + 6] != 0 { p_fail(h, a, "A class may only have one constructor", from) }
+            fl = fl | FN_CTOR
+            if a[cls + 3] != 0 { fl = fl | FN_DERIVED | FN_SUPERC }
+        }
+        let f = p_func(h, a, fl, if ctor { if a[cls + 2] != 0 { a[cls + 2] } else { h[H_BASE] } } elif (a[m + 5] & 1) != 0 { 0 } else { a[key + 2] }, from)
+        if ctor { a[cls + 6] = f  return 0 }
+        a[m + 4] = f
+        return m
+    }
+    if ctor or (fixed and a[key + 2] == h[K_constructor]) { p_fail(h, a, "Classes may not have a field named 'constructor'", from) }
+    a[m + 2] = 3
+    if a[A_TOK] == 61 {
+        px_next(h, a)
+        let e = p_field(h, a, if (a[m + 5] & 1) != 0 { 0 } else { a[key + 2] })
+        a[m + 4] = e
+    }
+    p_semi(h, a)
+    return m
+}
+// Declares #name. A getter and a setter may share one.
+fn p_private(h: [i64], a: [i64], name: i64, sort: i64, stat: i64, pos: i64) {
+    let mut d = a[a[A_SCOPE] + 4]
+    while d != 0 {
+        if a[d + 2] == name and a[d + 3] == KD_PRIV {
+            let k = a[d + 6]
+            if sort == 0 or (k & 3) == 0 or (k & 3) == 3 or (k & 3) == sort or (k & 4) != stat * 2 { p_fail(h, a, "Identifier '" + js_str(h, name) + "' has already been declared", pos) }
+            a[d + 6] = k | sort
+            return
+        }
+        d = a[d + 1]
+    }
+    let n = p_declare(a, name, KD_PRIV, pos)
+    a[n + 6] = sort | (stat * 2)
+}
+// The first value of a field. Simple ones stay as they are, others become a small function.
+fn p_field(h: [i64], a: [i64], name: i64) -> i64 {
+    let pos = a[A_START]
+    let t = a[A_TOK]
+    if t == TK_NUM or t == TK_STR or (t >= 332 and t <= 334) {
+        let p = p_peek(h, a)
+        let q = p & 65535
+        if q == 59 or q == 125 { return p_primary(h, a) }
+    }
+    let known = p_skip(h, a, pos, FN_FIELD, FN_FIELD)
+    if known != 0 { return known }
+    let fl = FN_FIELD | FN_METHOD | FN_SUPERP | FN_NEWT | FN_STRICT | FN_NOARGS | FN_EXPR
+    let v = p_enter(h, a, fl, pos)
+    let b = p_funcscope(h, a, fl, name, pos)
+    p_body(h, a, b)
+    return p_leave(h, a, v, b, pos, pos)
+}
+fn p_static(h: [i64], a: [i64]) -> i64 {
+    let pos = a[A_START]
+    let known = p_skip(h, a, pos, FN_FIELD, FN_FIELD)
+    if known != 0 { return known }
+    let fl = FN_FIELD | FN_STATICB | FN_METHOD | FN_SUPERP | FN_NEWT | FN_STRICT | FN_NOARGS
+    let v = p_enter(h, a, fl, pos)
+    let b = p_funcscope(h, a, fl, h[H_BASE], pos)
+    p_body(h, a, b)
+    let n = p_leave(h, a, v, b, pos, pos)
+    px_next(h, a)
+    return n
+}
+
+// --- statements --------------------------------------------------------------
+
+// "use strict" and other lone texts at the start. Gives the last statement.
+fn p_directives(h: [i64], a: [i64]) -> i64 {
+    let mut first = 0
+    let mut last = 0
+    while a[A_TOK] == TK_STR {
+        let z = a[A_POS] - a[A_START]
+        let plain = a[A_ESC] == 0
+        let v = a[A_VAL]
+        let e = p_statement(h, a, 0)
+        if last == 0 { first = e } else { a[last + 1] = e }
+        last = e
+        if p_kind(a, e) != N_EXPR { break }
+        if (a[a[e + 2]] & 255) != N_STR { break }
+        if plain and z == 12 { if js_same(h, v, h[K_usestrict]) {
+            a[A_STRICT] = 1
+            a[A_SAID] = 1
+            if a[A_OCTAL] != 0 { p_fail(h, a, "Octal literals are not allowed in strict mode.", a[A_OCTAL] - 1) }
+            // the word in front of us was read before we knew
+            if a[A_TOK] == TK_NUM or a[A_TOK] == TK_STR { a[A_POS] = a[A_START]  let l = a[A_LAST]  let nl = a[A_NL]  px_next(h, a)  a[A_LAST] = l  a[A_NL] = nl }
+        } }
+    }
+    return first
+}
+fn p_list(h: [i64], a: [i64], end: i64, head: i64) -> i64 {
+    let mut first = head
+    let mut last = head
+    if last != 0 { while a[last + 1] != 0 { last = a[last + 1] } }
+    while a[A_TOK] != end {
+        let e = p_statement(h, a, 0)
+        if last == 0 { first = e } else { a[last + 1] = e }
+        last = e
+    }
+    return first
+}
+fn p_block(h: [i64], a: [i64]) -> i64 {
+    let pos = a[A_START]
+    p_want(h, a, 123)
+    let s = p_open(a, 0, pos)
+    let n = pn2(a, N_BLOCK, pos, 0, s)
+    let l = p_list(h, a, 125, 0)
+    a[n + 2] = l
+    p_close(h, a, s)
+    px_next(h, a)
+    return n
+}
+// where: 0 in a list, 1 the single statement of an if, loop ..., 2 after a label
+fn p_statement(h: [i64], a: [i64], where: i64) -> i64 {
+    let pos = a[A_START]
+    let t = a[A_TOK]
+    p_deep(h, a)
+    let n = p_statement2(h, a, where, pos, t)
+    a[A_DEPTH] = a[A_DEPTH] - 1
+    return n
+}
+fn p_statement2(h: [i64], a: [i64], where: i64, pos: i64, t: i64) -> i64 {
+    match t {
+        123 => { return p_block(h, a) }
+        59 => { px_next(h, a)  return pn(a, N_EMPTY, pos, 2) }
+        328 => {
+            px_next(h, a)
+            let n = p_vars(h, a, KD_VAR, pos, false)
+            p_semi(h, a)
+            return n
+        }
+        304 => {
+            if where != 0 { p_fail(h, a, "Lexical declaration cannot appear in a single-statement context", pos) }
+            px_next(h, a)
+            let n = p_vars(h, a, KD_CONST, pos, false)
+            p_semi(h, a)
+            return n
+        }
+        303 => {
+            if where != 0 { p_odd(h, a) }
+            return p_classdecl(h, a, pos, false)
+        }
+        315 => {
+            if where == 1 and a[A_STRICT] == 0 { p_fail(h, a, "In sloppy mode code, functions can only be declared at top level, inside a block, or as the body of an if statement.", pos) }
+            if where != 0 and a[A_STRICT] == 1 { p_fail(h, a, "In strict mode code, functions can only be declared at top level or inside a block.", pos) }
+            return p_funcdecl(h, a, pos, false, where, false)
+        }
+        316 => {
+            px_next(h, a)
+            p_want(h, a, 40)
+            let c = p_expr_in(h, a)
+            p_want(h, a, 41)
+            let y = p_ifpart(h, a)
+            let mut o = 0
+            if a[A_TOK] == W_else { px_next(h, a)  o = p_ifpart(h, a) }
+            return pn3(a, N_IF, pos, c, y, o)
+        }
+        314 => { return p_for(h, a) }
+        330 => {
+            px_next(h, a)
+            p_want(h, a, 40)
+            let c = p_expr_in(h, a)
+            p_want(h, a, 41)
+            let b = p_loopbody(h, a)
+            return pn2(a, N_WHILE, pos, c, b)
+        }
+        309 => {
+            px_next(h, a)
+            let b = p_loopbody(h, a)
+            p_want(h, a, W_while)
+            p_want(h, a, 40)
+            let c = p_expr_in(h, a)
+            p_want(h, a, 41)
+            if a[A_TOK] == 59 { px_next(h, a) }
+            return pn2(a, N_DO, pos, b, c)
+        }
+        321 => {
+            if a[A_SCOPE] == 0 or (a[A_FLAGS] & FN_STATICB) != 0 or not p_infunc(a) { p_fail(h, a, "Illegal return statement", pos) }
+            px_next(h, a)
+            let n = pn1(a, N_RETURN, pos, 0)
+            if a[A_TOK] != 59 and a[A_TOK] != 125 and a[A_TOK] != 0 and a[A_NL] == 0 { let e = p_expr(h, a)  a[n + 2] = e }
+            p_semi(h, a)
+            return n
+        }
+        300 | 305 => {
+            px_next(h, a)
+            let n = pn1(a, if t == 300 { N_BREAK } else { N_CONTINUE }, pos, 0)
+            if a[A_TOK] == TK_NAME and a[A_NL] == 0 {
+                let mut l = a[A_LABELS]
+                while l != 0 { if a[l + 2] == a[A_VAL] { break }  l = a[l + 1] }
+                if l == 0 { p_fail(h, a, "Undefined label '" + js_str(h, a[A_VAL]) + "'", a[A_START]) }
+                if t == 305 and a[l + 3] == 0 { p_fail(h, a, "Illegal continue statement: '" + js_str(h, a[A_VAL]) + "' does not denote an iteration statement", pos) }
+                a[n + 2] = a[A_VAL]
+                px_next(h, a)
+            } elif t == 300 {
+                if a[A_BREAK] == 0 { p_fail(h, a, "Illegal break statement", pos) }
+            } elif a[A_LOOP] == 0 { p_fail(h, a, "Illegal continue statement: no surrounding iteration statement", pos) }
+            p_semi(h, a)
+            return n
+        }
+        325 => {
+            px_next(h, a)
+            if a[A_NL] == 1 { p_fail(h, a, "Illegal newline after throw", pos) }
+            let e = p_expr(h, a)
+            p_semi(h, a)
+            return pn1(a, N_THROW, pos, e)
+        }
+        326 => { return p_try(h, a) }
+        323 => { return p_switch(h, a) }
+        331 => {
+            if a[A_STRICT] == 1 { p_fail(h, a, "Strict mode code may not include a with statement", pos) }
+            px_next(h, a)
+            p_want(h, a, 40)
+            let o = p_expr_in(h, a)
+            p_want(h, a, 41)
+            let s = p_open(a, SK_WITH, pos)
+            let b = p_statement(h, a, 1)
+            p_nofunc(h, a, b)
+            p_close(h, a, s)
+            return pn3(a, N_WITH, pos, o, b, s)
+        }
+        306 => { px_next(h, a)  p_semi(h, a)  return pn(a, N_DEBUGGER, pos, 2) }
+        317 => {
+            let p = p_peek(h, a) & 65535
+            if p != 40 and p != 46 { if where != 0 { p_odd(h, a) }  return p_import(h, a) }
+        }
+        311 => { if where != 0 { p_odd(h, a) }  return p_export(h, a) }
+        1 => {
+            let w = a[A_WORD]
+            if w == W_let and a[A_ESC] == 0 {
+                let p = p_peek(h, a)
+                let q = p & 65535
+                let nl = (p >> 16) & 1
+                let pw = p >> 20
+                if q == 91 or ((q == 123 or q == 1) and (where == 0 or nl == 0)) or (where == 0 and a[A_STRICT] == 1) {
+                    if where != 0 { p_fail(h, a, "Lexical declaration cannot appear in a single-statement context", pos) }
+                    px_next(h, a)
+                    let n = p_vars(h, a, KD_LET, pos, false)
+                    p_semi(h, a)
+                    return n
+                }
+            }
+            if w == W_async and a[A_ESC] == 0 {
+                if p_peek(h, a) == W_function {
+                    if where != 0 { p_fail(h, a, "Async functions can only be declared at the top level or inside a block.", pos) }
+                    px_next(h, a)
+                    return p_funcdecl(h, a, pos, true, where, false)
+                }
+            }
+            if (p_peek(h, a) & 65535) == 58 {
+                let name = a[A_VAL]
+                if w != W_arguments { p_nameok(h, a, name, pos, false) }
+                let mut l = a[A_LABELS]
+                while l != 0 { if a[l + 2] == name { p_fail(h, a, "Label '" + js_str(h, name) + "' has already been declared", pos) }  l = a[l + 1] }
+                px_next(h, a)
+                px_next(h, a)
+                let mark = pn2(a, N_LABELS, pos, name, 0)
+                a[mark + 1] = a[A_LABELS]
+                a[A_LABELS] = mark
+                // through several labels to the loop behind them
+                if a[A_TOK] == W_for or a[A_TOK] == W_while or a[A_TOK] == W_do {
+                    let mut k = mark
+                    while k != 0 { if a[k + 3] == 0 and p_near(h, a, a[k] >> 8, pos) { a[k + 3] = 1 }  k = a[k + 1] }
+                }
+                let b = p_statement(h, a, 2)
+                a[A_LABELS] = a[mark + 1]
+                return pn2(a, N_LABEL, pos, name, b)
+            }
+        }
+        _ => { }
+    }
+    let e = p_expr(h, a)
+    p_semi(h, a)
+    return pn1(a, N_EXPR, pos, e)
+}
+// Between the places a and z only names, colons and blanks: labels of the same loop.
+fn p_near(h: [i64], a: [i64], from: i64, z: i64) -> bool {
+    let mut i = from
+    let mut colon = true
+    while i < z {
+        let c = px_at(h, a, i)
+        if c == 59 or c == 123 or c == 125 or c == 40 or c == 41 { return false }
+        i = i + 1
+    }
+    return true
+}
+fn p_infunc(a: [i64]) -> bool {
+    let mut s = a[A_SCOPE]
+    while s != 0 { if (a[s + 7] & SK_FUNC) != 0 { return true }  s = a[s + 2] }
+    return false
+}
+fn p_ifpart(h: [i64], a: [i64]) -> i64 {
+    if a[A_TOK] == W_function and a[A_STRICT] == 0 {
+        // if (x) function f() {} : as if in a block of its own
+        let pos = a[A_START]
+        let s = p_open(a, 0, pos)
+        let f = p_funcdecl(h, a, pos, false, 3, false)
+        p_close(h, a, s)
+        return pn2(a, N_BLOCK, pos, f, s)
+    }
+    let b = p_statement(h, a, 1)
+    p_nofunc(h, a, b)
+    return b
+}
+// while (x) label: function f() {}
+fn p_nofunc(h: [i64], a: [i64], b: i64) {
+    let mut k = b
+    while p_kind(a, k) == N_LABEL { k = a[k + 3] }
+    if k != b and p_kind(a, k) == N_FUNCDECL { p_fail(h, a, "In sloppy mode code, functions can only be declared at top level, inside a block, or as the body of an if statement.", a[k] >> 8) }
+}
+fn p_loopbody(h: [i64], a: [i64]) -> i64 {
+    a[A_LOOP] = a[A_LOOP] + 1
+    a[A_BREAK] = a[A_BREAK] + 1
+    let b = p_statement(h, a, 1)
+    a[A_LOOP] = a[A_LOOP] - 1
+    a[A_BREAK] = a[A_BREAK] - 1
+    p_nofunc(h, a, b)
+    return b
+}
+fn p_vars(h: [i64], a: [i64], kind: i64, pos: i64, head: bool) -> i64 {
+    let n = pn2(a, N_VAR, pos, kind, 0)
+    let mut last = 0
+    while true {
+        let at = a[A_START]
+        let mark = a[a[A_SCOPE] + 5]
+        let t = p_bindtarget(h, a, kind)
+        let d = pn2(a, N_DECLR, at, t, 0)
+        if a[A_TOK] == 61 {
+            px_next(h, a)
+            let e = p_assign(h, a, false)
+            a[d + 3] = e
+            if kind != KD_VAR { p_settle(a, mark, a[A_LAST]) }
+        } elif not (head and (a[A_TOK] == W_in or p_isword(a, W_of))) {
+            if kind == KD_CONST { p_fail(h, a, "Missing initializer in const declaration", a[A_START]) }
+            if p_kind(a, t) != N_ID { p_fail(h, a, "Missing initializer in destructuring declaration", a[A_START]) }
+        }
+        if last == 0 { a[n + 3] = d } else { a[last + 1] = d }
+        last = d
+        if a[A_TOK] != 44 { return n }
+        px_next(h, a)
+    }
+    return n
+}
+// where 3: in the invented block of an if. noname: export default function () {}
+fn p_funcdecl(h: [i64], a: [i64], from: i64, late: bool, where: i64, noname: bool) -> i64 {
+    px_next(h, a)
+    let mut fl = FN_NEWT
+    if late { fl = fl | FN_ASYNC }
+    if a[A_TOK] == 42 {
+        if where != 0 { p_fail(h, a, "Generators can only be declared at the top level or inside a block.", from) }
+        px_next(h, a)
+        fl = fl | FN_GEN
+    }
+    let mut name = h[K_defaultname]
+    let npos = a[A_START]
+    let s = a[A_SCOPE]
+    if a[A_TOK] == TK_NAME { name = a[A_VAL]  p_nameok(h, a, name, npos, true)  px_next(h, a) } elif not noname { p_odd(h, a) }
+    let n = pn(a, N_FUNCDECL, from, 6)
+    let r = p_ref(a, N_ID, name, npos)
+    a[n + 2] = r
+    let top = (a[s + 7] & (SK_FUNC | SK_BODY | SK_TOP)) != 0 and (a[s + 7] & SK_MODULE) == 0
+    if top { p_declare(a, name, KD_VAR, npos) } else {
+        let d = p_declare(a, name, KD_FUNC, npos)
+        if (fl & (FN_ASYNC | FN_GEN)) == 0 {
+            a[d + 4] = DF_PLAIN
+            if a[A_STRICT] == 0 and (a[s + 7] & SK_MODULE) == 0 {
+                let v = p_declare(a, name, KD_VAR, npos)
+                a[v + 4] = DF_ANNEX
+                a[v + 6] = n
+            }
+        }
+    }
+    // the function exists from the start of the block
+    if a[s + 9] == 0 { a[s + 8] = n } else { a[a[s + 9] + 5] = n }
+    a[s + 9] = n
+    let f = p_func(h, a, fl, if name == h[K_defaultname] { h[K_default] } else { name }, from)
+    a[n + 3] = f
+    return n
+}
+fn p_classdecl(h: [i64], a: [i64], pos: i64, noname: bool) -> i64 {
+    let p = p_peek(h, a) & 65535
+    let n = pn2(a, N_CLASSDECL, pos, 0, 0)
+    let mut name = h[K_defaultname]
+    if p != TK_NAME and not noname { px_next(h, a)  p_odd(h, a) }
+    let s = a[A_SCOPE]
+    let c = p_class(h, a, not noname)
+    if a[c + 2] != 0 { name = a[c + 2] }
+    let r = p_ref(a, N_ID, name, pos)
+    a[n + 2] = r
+    a[n + 3] = c
+    p_declare(a, name, KD_CLASS, a[c + 8])
+    return n
+}
+fn p_for(h: [i64], a: [i64]) -> i64 {
+    let pos = a[A_START]
+    px_next(h, a)
+    let mut wait = 0
+    if a[A_WORD] == W_await and a[A_TOK] == TK_NAME {
+        if (a[A_FLAGS] & FN_ASYNC) == 0 and not (a[A_GOAL] == 1 and (a[A_FLAGS] & FN_MODULE) != 0) { p_odd(h, a) }
+        if (a[A_FLAGS] & FN_STATICB) != 0 { p_odd(h, a) }
+        wait = 1
+        if a[A_AWAITPOS] <= 0 { a[A_AWAITPOS] = a[A_START] + 1 }
+        px_next(h, a)
+    }
+    p_want(h, a, 40)
+    let s = p_open(a, 0, pos)
+    let mut first = 0
+    let mut kind = 0
+    let at = a[A_START]
+    let mut isvar = false
+    let oldi = a[A_NOIN]
+    if a[A_TOK] == 59 { if wait == 1 { p_odd(h, a) } } else {
+        a[A_NOIN] = 1
+        let mut letword = false
+        if a[A_TOK] == W_var { kind = KD_VAR } elif a[A_TOK] == W_const { kind = KD_CONST } elif p_isword(a, W_let) {
+            letword = true
+            let p = p_peek(h, a)
+            let q = p & 65535
+            if q == 1 or q == 91 or q == 123 or (q >= 300 and q != W_in and a[A_STRICT] == 1) {
+                // for (let of ...) is an error, for (let of = 1;;) is not
+                kind = KD_LET
+            }
+        }
+        if kind != 0 {
+            px_next(h, a)
+            first = p_vars(h, a, kind, at, true)
+            isvar = true
+        } else {
+            let late = p_isword(a, W_async)
+            let old = a[A_COVER]
+            a[A_COVER] = 0
+            let e0 = p_headvalue(h, a)
+            if a[A_TOK] == W_in or p_isword(a, W_of) {
+                if a[A_TOK] != W_in {
+                    if letword or p_kind(a, e0) == N_ID and a[e0 + 2] == h[K_let] { p_fail(h, a, "The left-hand side of a for-of loop may not be 'let'.", at) }
+                    if late and wait == 0 and (a[e0] & 255) == N_ID and a[A_LAST] - at == 5 { p_fail(h, a, "The left-hand side of a for-of loop may not be 'async'.", at) }
+                }
+                if not p_callset(a, e0) { p_target(h, a, e0, false) }
+                if p_kind(a, e0) == N_DEFAULT { p_fail(h, a, "Invalid left-hand side in for-loop", at) }
+                a[A_COVER] = old
+                first = e0
+            } else {
+                p_nocover(h, a)
+                a[A_COVER] = old
+                first = e0
+                if a[A_TOK] == 44 {
+                    let q = pn1(a, N_SEQ, at, e0)
+                    let mut last = e0
+                    while a[A_TOK] == 44 { px_next(h, a)  let x = p_assign(h, a, false)  a[last + 1] = x  last = x }
+                    first = q
+                }
+            }
+        }
+        a[A_NOIN] = oldi
+        let of = p_isword(a, W_of)
+        if a[A_TOK] == W_in or of {
+            if a[A_TOK] == W_in and wait == 1 { p_odd(h, a) }
+            let mut init = 0
+            if isvar {
+                let d = a[first + 3]
+                if a[d + 1] != 0 { p_fail(h, a, "Invalid left-hand side in for loop: Must have a single binding.", at) }
+                if a[d + 3] != 0 {
+                    if of or a[A_STRICT] == 1 or kind != KD_VAR or p_kind(a, a[d + 2]) != N_ID { p_fail(h, a, "for-loop variable declaration may not have an initializer.", at) }
+                    init = a[d + 3]
+                }
+                first = a[d + 2]
+            }
+            px_next(h, a)
+            a[A_NOIN] = 0
+            let r = if of { p_assign(h, a, false) } else { p_expr(h, a) }
+            p_settle(a, 0, a[A_LAST])
+            a[A_NOIN] = oldi
+            p_want(h, a, 41)
+            let n = pn(a, if of { N_FOROF } else { N_FORIN }, pos, 8)
+            a[n + 2] = first
+            a[n + 3] = r
+            a[n + 5] = s
+            a[n + 6] = kind
+            a[n + 7] = if of { wait } else { init }
+            let b = p_loopbody(h, a)
+            a[n + 4] = b
+            p_close(h, a, s)
+            return n
+        }
+        if wait == 1 { p_odd(h, a) }
+        if isvar {
+            let mut d = a[first + 3]
+            while d != 0 {
+                if a[d + 3] == 0 and (kind == KD_CONST or p_kind(a, a[d + 2]) != N_ID) { p_fail(h, a, "Missing initializer in declaration", a[d] >> 8) }
+                d = a[d + 1]
+            }
+        }
+    }
+    p_want(h, a, 59)
+    a[A_NOIN] = 0
+    let n = pn(a, N_FOR, pos, 7)
+    a[n + 2] = first
+    if a[A_TOK] != 59 { let e = p_expr(h, a)  a[n + 3] = e }
+    p_want(h, a, 59)
+    if a[A_TOK] != 41 { let e = p_expr(h, a)  a[n + 4] = e }
+    a[A_NOIN] = oldi
+    p_want(h, a, 41)
+    let b = p_loopbody(h, a)
+    a[n + 5] = b
+    a[n + 6] = s
+    p_close(h, a, s)
+    return n
+}
+// The first value in the head of a for: may still become a pattern.
+fn p_headvalue(h: [i64], a: [i64]) -> i64 {
+    let pos = a[A_START]
+    a[A_ARROW] = pos
+    let known = p_skip(h, a, pos, FN_ARROW, FN_ARROW)
+    if known != 0 { return known }
+    if p_isword(a, W_yield) and (a[A_FLAGS] & FN_GEN) != 0 { return p_yield(h, a) }
+    let e = p_cond(h, a)
+    let t = a[A_TOK]
+    if t == 61 or (t >= 280 and t <= 294) {
+        if t != 61 and (p_kind(a, e) == N_ARRAY or p_kind(a, e) == N_OBJECT) { p_fail(h, a, "Invalid left-hand side in assignment", pos) }
+        p_target(h, a, e, false)
+        a[A_COVER] = 0
+        px_next(h, a)
+        let v = p_assign(h, a, false)
+        return pn3(a, N_ASSIGN, pos, t, e, v)
+    }
+    return e
+}
+fn p_try(h: [i64], a: [i64]) -> i64 {
+    let pos = a[A_START]
+    px_next(h, a)
+    let n = pn(a, N_TRY, pos, 7)
+    let b = p_block(h, a)
+    a[n + 2] = b
+    if a[A_TOK] == W_catch {
+        px_next(h, a)
+        let s = p_open(a, 0, a[A_START])
+        a[n + 3] = s
+        if a[A_TOK] == 40 {
+            px_next(h, a)
+            if a[A_TOK] == TK_NAME { a[s + 7] = a[s + 7] | SK_CATCH }
+            let t = p_bindtarget(h, a, KD_CATCH)
+            a[n + 4] = t
+            p_want(h, a, 41)
+        }
+        let c = p_block(h, a)
+        a[n + 5] = c
+        // let e in the block of catch (e) is an error
+        let mut d = a[a[c + 3] + 4]
+        while d != 0 {
+            let mut q = a[s + 4]
+            while q != 0 { if a[q + 2] == a[d + 2] { p_fail(h, a, "Identifier '" + js_str(h, a[d + 2]) + "' has already been declared", a[d] >> 8) }  q = a[q + 1] }
+            d = a[d + 1]
+        }
+        p_close(h, a, s)
+    }
+    if a[A_TOK] == W_finally { px_next(h, a)  let f = p_block(h, a)  a[n + 6] = f } elif a[n + 5] == 0 { p_fail(h, a, "Missing catch or finally after try", a[A_START]) }
+    return n
+}
+fn p_switch(h: [i64], a: [i64]) -> i64 {
+    let pos = a[A_START]
+    px_next(h, a)
+    p_want(h, a, 40)
+    let v = p_expr_in(h, a)
+    p_want(h, a, 41)
+    p_want(h, a, 123)
+    let s = p_open(a, SK_SWITCH, pos)
+    let n = pn3(a, N_SWITCH, pos, v, 0, s)
+    a[A_BREAK] = a[A_BREAK] + 1
+    let mut last = 0
+    let mut other = false
+    while a[A_TOK] != 125 {
+        let c = pn2(a, N_CASE, a[A_START], 0, 0)
+        if a[A_TOK] == W_case { px_next(h, a)  let e = p_expr_in(h, a)  a[c + 2] = e } else {
+            p_want(h, a, W_default)
+            if other { p_fail(h, a, "More than one default clause in switch statement", a[c] >> 8) }
+            other = true
+        }
+        p_want(h, a, 58)
+        let mut l = 0
+        while a[A_TOK] != W_case and a[A_TOK] != W_default and a[A_TOK] != 125 {
+            let e = p_statement(h, a, 0)
+            if l == 0 { a[c + 3] = e } else { a[l + 1] = e }
+            l = e
+        }
+        if last == 0 { a[n + 3] = c } else { a[last + 1] = c }
+        last = c
+    }
+    a[A_BREAK] = a[A_BREAK] - 1
+    p_close(h, a, s)
+    px_next(h, a)
+    return n
+}
+
+// --- modules -----------------------------------------------------------------
+
+fn p_attached(h: [i64], a: [i64]) -> i64 {
+    // with { type: "json" }
+    if a[A_TOK] != W_with { return 0 }
+    px_next(h, a)
+    p_want(h, a, 123)
+    let mut kind = 0
+    let seen: [i64] = []
+    while a[A_TOK] != 125 {
+        if a[A_TOK] != 1 and a[A_TOK] < 300 and a[A_TOK] != TK_STR { p_odd(h, a) }
+        let k = js_atom(h, a[A_VAL])
+        let mut i = 0
+        while i < len(seen) { if seen[i] == k { p_fail(h, a, "Import attributes has a duplicate key", a[A_START]) }  i = i + 1 }
+        push(seen, k)
+        px_next(h, a)
+        p_want(h, a, 58)
+        if a[A_TOK] != TK_STR { p_odd(h, a) }
+        if k == h[K_type] { kind = a[A_VAL] }
+        px_next(h, a)
+        if a[A_TOK] != 125 { p_want(h, a, 44) }
+    }
+    px_next(h, a)
+    return kind
+}
+fn p_modname(h: [i64], a: [i64]) -> i64 {
+    // a name or a text, which must not contain halves of letters
+    if a[A_TOK] == TK_STR {
+        let v = js_atom(h, a[A_VAL])
+        let f = v >> 3
+        let n = h[f + 1] >> 8
+        let mut i = 0
+        while i < n {
+            let c = js_get(h, f, i)
+            if c >= 55296 and c < 57344 {
+                let d = if i + 1 < n { js_get(h, f, i + 1) } else { 0 }
+                if c >= 56320 or d < 56320 or d >= 57344 { p_fail(h, a, "Invalid module export name: contains unpaired surrogate character", a[A_START]) }
+                i = i + 1
+            }
+            i = i + 1
+        }
+        px_next(h, a)
+        return v
+    }
+    if a[A_TOK] != 1 and a[A_TOK] < 300 { p_odd(h, a) }
+    let v = a[A_VAL]
+    px_next(h, a)
+    return v
+}
+fn p_from(h: [i64], a: [i64]) -> i64 {
+    if a[A_TOK] != TK_NAME or a[A_VAL] != h[K_from] or a[A_ESC] == 1 { p_odd(h, a) }
+    px_next(h, a)
+    if a[A_TOK] != TK_STR { p_odd(h, a) }
+    let v = a[A_VAL]
+    px_next(h, a)
+    return v
+}
+fn p_modtop(h: [i64], a: [i64], pos: i64, what: str) {
+    if a[A_GOAL] != 1 { p_fail(h, a, "Cannot use " + what + " statement outside a module", pos) }
+    if (a[a[A_SCOPE] + 7] & SK_MODULE) == 0 { p_odd(h, a) }
+}
+fn p_import(h: [i64], a: [i64]) -> i64 {
+    let pos = a[A_START]
+    p_modtop(h, a, pos, "import")
+    px_next(h, a)
+    let n = pn3(a, N_IMPORT, pos, 0, 0, 0)
+    if a[A_TOK] == TK_STR { a[n + 2] = a[A_VAL]  px_next(h, a) } else {
+        let mut last = 0
+        let mut more = true
+        if a[A_TOK] == TK_NAME {
+            let s = pn3(a, N_SPEC, a[A_START], h[K_default], 0, 0)
+            p_importname(h, a, s)
+            a[n + 3] = s
+            last = s
+            more = a[A_TOK] == 44
+            if more { px_next(h, a)  if a[A_TOK] != 42 and a[A_TOK] != 123 { p_odd(h, a) } }
+        }
+        if more and a[A_TOK] == 42 {
+            let s = pn3(a, N_SPEC, a[A_START], 42, 0, 0)
+            px_next(h, a)
+            if a[A_TOK] != TK_NAME or a[A_VAL] != h[K_as] or a[A_ESC] == 1 { p_odd(h, a) }
+            px_next(h, a)
+            p_importname(h, a, s)
+            if last == 0 { a[n + 3] = s } else { a[last + 1] = s }
+        } elif more {
+            p_want(h, a, 123)
+            while a[A_TOK] != 125 {
+                let s = pn3(a, N_SPEC, a[A_START], 0, 0, 0)
+                let text = a[A_TOK] == TK_STR
+                let tok = a[A_TOK]
+                let p = p_peek(h, a) & 65535
+                if tok == TK_NAME and p != 1 {
+                    a[s + 2] = a[A_VAL]
+                    p_importname(h, a, s)
+                } else {
+                    let v = p_modname(h, a)
+                    a[s + 2] = v
+                    if a[A_TOK] != TK_NAME or a[A_VAL] != h[K_as] or a[A_ESC] == 1 { p_odd(h, a) }
+                    px_next(h, a)
+                    p_importname(h, a, s)
+                }
+                if last == 0 { a[n + 3] = s } else { a[last + 1] = s }
+                last = s
+                if a[A_TOK] != 125 { p_want(h, a, 44) }
+            }
+            px_next(h, a)
+        }
+        let f = p_from(h, a)
+        a[n + 2] = f
+    }
+    let k = p_attached(h, a)
+    a[n + 4] = k
+    p_semi(h, a)
+    return n
+}
+fn p_importname(h: [i64], a: [i64], s: i64) {
+    if a[A_TOK] != TK_NAME { p_odd(h, a) }
+    let name = a[A_VAL]
+    p_nameok(h, a, name, a[A_START], true)
+    a[s + 3] = name
+    let d = p_declare(a, name, KD_IMPORT, a[A_START])
+    a[s + 4] = d
+    px_next(h, a)
+}
+fn p_export(h: [i64], a: [i64]) -> i64 {
+    let pos = a[A_START]
+    p_modtop(h, a, pos, "export")
+    px_next(h, a)
+    let n = pn(a, N_EXPORT, pos, 7)
+    let t = a[A_TOK]
+    if t == 42 {
+        px_next(h, a)
+        let s = pn3(a, N_SPEC, pos, 42, 0, 0)
+        if a[A_TOK] == TK_NAME and a[A_VAL] == h[K_as] { px_next(h, a)  let v = p_modname(h, a)  a[s + 3] = v }
+        a[n + 3] = s
+        let f = p_from(h, a)
+        a[n + 2] = f
+        let k = p_attached(h, a)
+        a[n + 6] = k
+        p_semi(h, a)
+        return n
+    }
+    if t == 123 {
+        px_next(h, a)
+        let mut last = 0
+        let mut names = true
+        let mut texts = 0
+        while a[A_TOK] != 125 {
+            let s = pn3(a, N_SPEC, a[A_START], 0, 0, 0)
+            if a[A_TOK] == TK_STR { texts = a[A_START] + 1 }
+            if a[A_TOK] >= 300 { texts = a[A_START] + 1 }
+            if a[A_TOK] == TK_NAME and a[A_WORD] >= 400 and a[A_WORD] <= 408 { texts = a[A_START] + 1 }
+            let v = p_modname(h, a)
+            a[s + 2] = v
+            a[s + 3] = v
+            if a[A_TOK] == TK_NAME and a[A_VAL] == h[K_as] and a[A_ESC] == 0 { px_next(h, a)  let w = p_modname(h, a)  a[s + 3] = w }
+            if last == 0 { a[n + 3] = s } else { a[last + 1] = s }
+            last = s
+            if a[A_TOK] != 125 { p_want(h, a, 44) }
+        }
+        px_next(h, a)
+        if a[A_TOK] == TK_NAME and a[A_VAL] == h[K_from] {
+            let f = p_from(h, a)
+            a[n + 2] = f
+            let k = p_attached(h, a)
+            a[n + 6] = k
+        } else {
+            if texts != 0 { p_fail(h, a, "Unexpected token in export list", texts - 1) }
+            let mut s = a[n + 3]
+            while s != 0 { let r = p_ref(a, N_ID, a[s + 2], a[s] >> 8)  a[s + 4] = r  s = a[s + 1] }
+        }
+        p_semi(h, a)
+        return n
+    }
+    if t == W_default {
+        px_next(h, a)
+        let at = a[A_START]
+        if a[A_TOK] == W_function { let d = p_funcdecl(h, a, at, false, 0, true)  a[n + 4] = d } elif a[A_TOK] == W_class { let d = p_classdecl(h, a, at, true)  a[n + 4] = d } elif p_isword(a, W_async) and p_peek(h, a) == W_function {
+            px_next(h, a)
+            let d = p_funcdecl(h, a, at, true, 0, true)
+            a[n + 4] = d
+        } else {
+            let e = p_assign(h, a, false)
+            let r = p_ref(a, N_ID, h[K_defaultname], at)
+            p_declare(a, h[K_defaultname], KD_LET, at)
+            a[n + 4] = r
+            a[n + 5] = e
+            p_semi(h, a)
+        }
+        let s = pn3(a, N_SPEC, pos, 0, h[K_default], 0)
+        let d = a[n + 4]
+        let r = if p_kind(a, d) == N_ID { d } else { a[d + 2] }
+        a[s + 2] = a[r + 2]
+        a[s + 4] = r
+        a[n + 3] = s
+        return n
+    }
+    if t == W_var or t == W_const or t == W_class or t == W_function or p_isword(a, W_let) or p_isword(a, W_async) {
+        let d = p_statement(h, a, 0)
+        let k = p_kind(a, d)
+        if k != N_VAR and k != N_FUNCDECL and k != N_CLASSDECL { p_fail(h, a, "Unexpected token in export", pos) }
+        a[n + 4] = d
+        if k == N_VAR {
+            let mut v = a[d + 3]
+            while v != 0 { p_exportnames(a, n, a[v + 2])  v = a[v + 1] }
+        } else { p_exportnames(a, n, a[d + 2]) }
+        return n
+    }
+    p_odd(h, a)
+    return 0
+}
+fn p_exportnames(a: [i64], n: i64, t: i64) {
+    let k = p_kind(a, t)
+    if k == N_ID {
+        let s = pn3(a, N_SPEC, a[t] >> 8, a[t + 2], a[t + 2], t)
+        a[s + 1] = a[n + 3]
+        a[n + 3] = s
+    } elif k == N_DEFAULT { p_exportnames(a, n, a[t + 3]) } elif k == N_SPREAD { p_exportnames(a, n, a[t + 2]) } elif k == N_ARRPAT {
+        let mut e = a[t + 2]
+        while e != 0 { if p_kind(a, e) != N_HOLE { p_exportnames(a, n, e) }  e = a[e + 1] }
+    } elif k == N_OBJPAT {
+        let mut e = a[t + 2]
+        while e != 0 { p_exportnames(a, n, a[e + 4])  e = a[e + 1] }
+    }
+}
+
+// --- whole texts -------------------------------------------------------------
+
+fn p_start(h: [i64], a: [i64], src: i64, goal: i64, recs: i64, idx: i64) {
+    a[A_TOP] = 256
+    let mut i = 1
+    while i < 64 { a[i] = 0  i = i + 1 }
+    let f = js_flat(h, src)
+    a[A_SRC] = f
+    a[A_LEN] = h[f + 1] >> 8
+    a[A_GOAL] = goal
+    a[A_RECS] = if recs == 0 { jl_new(h, 200) * 8 + 5 } else { recs }
+    a[A_IDX] = idx
+    a[A_ARROW] = -1
+}
+// A script, module or eval text. Gives an N_BODY. strict and evalok describe where an eval stands.
+fn p_program(h: [i64], a: [i64], src: i64, goal: i64, strict: bool, flags: i64, privok: bool) -> i64 {
+    p_start(h, a, src, goal, 0, 0)
+    if strict or goal == 1 { a[A_STRICT] = 1 }
+    a[A_FLAGS] = flags | (if goal == 1 { FN_MODULE | FN_STRICT } else { 0 })
+    if privok { a[A_PRIVOK] = 1 }
+    if px_at(h, a, 0) == 35 and px_at(h, a, 1) == 33 { let z = px_to_line(h, a, 0)  a[A_POS] = z }
+    let s = p_open(a, SK_TOP | (if goal == 1 { SK_MODULE } else { 0 }), 0)
+    let b = pn(a, N_BODY, 0, 9)
+    a[b + 2] = s
+    px_next(h, a)
+    a[A_NL] = 1
+    let l = p_directives(h, a)
+    let all = p_list(h, a, 0, l)
+    a[b + 4] = all
+    if not privok { p_noprivate(h, a, s) }
+    p_close(h, a, s)
+    a[b + 6] = a[A_FLAGS] | a[A_STRICT] | (if (a[s + 7] & SK_EVAL) != 0 { FN_EVAL } else { 0 })
+    if goal == 1 { p_modcheck(h, a, b) }
+    return b
+}
+// Exported names must exist and be different.
+fn p_modcheck(h: [i64], a: [i64], b: i64) {
+    let names: map<i64, i64> = {}
+    let mut n = a[b + 4]
+    while n != 0 {
+        if p_kind(a, n) == N_EXPORT {
+            let mut s = a[n + 3]
+            while s != 0 {
+                if a[s + 3] != 0 {
+                    if contains(names, a[s + 3]) { p_fail(h, a, "Duplicate export of '" + js_str(h, a[s + 3]) + "'", a[s] >> 8) }
+                    names[a[s + 3]] = 1
+                }
+                if a[n + 2] == 0 and a[s + 4] != 0 { let d = a[a[s + 4] + 4]  if d != 0 { a[d + 4] = a[d + 4] | DF_OUT } else { p_fail(h, a, "Export '" + js_str(h, a[s + 2]) + "' is not defined in module", a[s] >> 8) } }
+                s = a[s + 1]
+            }
+        }
+        n = a[n + 1]
+    }
+}
+// Places of all functions, sorted by where they start.
+fn p_index(h: [i64], a: [i64]) -> i64 {
+    let l: [i64] = []
+    let r = a[A_RECS] >> 3
+    let n = jl_len(h, r)
+    let mut i = 0
+    while i < n {
+        push(l, ((h[r + 2 + i] >> 3) << 32) | i)
+        i = i + 7 + (h[r + 8 + i] >> 3)
+    }
+    p_sort(l)
+    let x = j_alloc(h, len(l) + 1, T_RAW)
+    i = 0
+    while i < len(l) { h[x + 1 + i] = l[i]  i = i + 1 }
+    return x * 8 + 5
+}
+fn p_sort(l: [i64]) {
+    // merge sort, bottom up
+    let n = len(l)
+    let t: [i64] = []
+    let mut i = 0
+    while i < n { push(t, 0)  i = i + 1 }
+    let mut w = 1
+    while w < n {
+        i = 0
+        while i < n {
+            let mut p = i
+            let m = min(i + w, n)
+            let mut q = m
+            let e = min(i + 2 * w, n)
+            let mut o = i
+            while o < e {
+                if p < m and (q >= e or l[p] <= l[q]) { t[o] = l[p]  p = p + 1 } else { t[o] = l[q]  q = q + 1 }
+                o = o + 1
+            }
+            i = i + 2 * w
+        }
+        i = 0
+        while i < n { l[i] = t[i]  i = i + 1 }
+        w = w * 2
+    }
+}
+// Second reading of one function, now keeping its tree. rec: its record.
+fn p_again(h: [i64], a: [i64], src: i64, goal: i64, recs: i64, idx: i64, rec: i64) -> i64 {
+    p_start(h, a, src, goal, recs, idx)
+    let r = (recs >> 3) + 2 + rec
+    let fl = h[r + 2] >> 3
+    a[A_FLAGS] = fl
+    a[A_STRICT] = fl & 1
+    a[A_PRIVOK] = 1
+    a[A_POS] = h[r] >> 3
+    px_next(h, a)
+    let b = p_funcscope(h, a, fl, h[r + 4], h[r] >> 3)
+    if (fl & FN_FIELD) != 0 { p_body(h, a, b) } elif (fl & FN_ARROW) != 0 { p_arrow_again(h, a, b) } else {
+        let l = p_params(h, a, b)
+        a[b + 3] = l
+        p_body(h, a, b)
+    }
+    return b
+}
