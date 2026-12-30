@@ -1,6 +1,9 @@
-// Pictures: PNG, JPEG and GIF (first image) into pixels, and resizing.
+// Pictures: PNG (with APNG), JPEG, GIF, WebP, BMP and ICO into pixels,
+// animation frame by frame, and resizing.
 // Files come from strangers, so nothing here may do more than compute, sizes
 // are limited, and a broken file gives what could be read or nothing.
+use webp
+use ico
 
 // px: 0xAARRGGBB, colours already multiplied by their opacity.
 struct Pict { w: i64, h: i64, px: [i64], clear: bool }
@@ -19,18 +22,30 @@ fn pc_none() -> Pict { return Pict { w: 0, h: 0, px: [], clear: false } }
 fn pc_slot(src: str) -> Slot { return Slot { src: src, state: 0, loose: false, w: 0, h: 0, pic: pc_none(), fit: pc_none() } }
 fn pc_fits(w: i64, h: i64) -> bool { return w > 0 and h > 0 and w <= 65535 and h <= 65535 and w * h <= 16777216 }
 fn pc_be(b: [i64], i: i64) -> i64 { return (b[i] << 24) | (b[i + 1] << 16) | (b[i + 2] << 8) | b[i + 3] }
+fn pc_le(b: [i64], i: i64) -> i64 { return b[i] | (b[i + 1] << 8) | (b[i + 2] << 16) | (b[i + 3] << 24) }
 fn pc_ink(a: i64, r: i64, g: i64, b: i64) -> i64 {
     if a == 255 { return 4278190080 | (r << 16) | (g << 8) | b }
     return (a << 24) | (((r * a + 127) / 255) << 16) | (((g * a + 127) / 255) << 8) | ((b * a + 127) / 255)
 }
 
+// The first picture of a file. Display P3 and Adobe RGB become sRGB.
 @capabilities(compute)
 fn pict_read(b: [i64]) -> Pict {
     if len(b) < 16 { return pc_none() }
-    if b[0] == 137 and b[1] == 80 and b[2] == 78 and b[3] == 71 { return pn_read(b) }
-    if b[0] == 255 and b[1] == 216 { return jp_read(b) }
-    if b[0] == 71 and b[1] == 73 and b[2] == 70 { return gf_read(b) }
+    if b[0] == 137 and b[1] == 80 and b[2] == 78 and b[3] == 71 { return cm_apply(pn_read(b), cm_of(b)) }
+    if b[0] == 255 and b[1] == 216 { return cm_apply(jp_read(b), cm_of(b)) }
+    if b[0] == 71 and b[1] == 73 and b[2] == 70 { return pc_first(b) }
+    if b[0] == 82 and b[1] == 73 and b[2] == 70 and b[3] == 70 and b[8] == 87 and b[9] == 69 and b[10] == 66 and b[11] == 80 {
+        return cm_apply(wp_read(b), cm_of(b))
+    }
+    if b[0] == 66 and b[1] == 77 { return ic_bmp(b) }
+    if b[0] == 0 and b[1] == 0 and (b[2] == 1 or b[2] == 2) and b[3] == 0 { return ic_read(b, 0) }
     return pc_none()
+}
+fn pc_first(b: [i64]) -> Pict {
+    let f = pict_open(b)
+    if len(f[0].frames) == 0 { return pc_none() }
+    return pict_frame(f, 0)
 }
 
 // --- inflate -----------------------------------------------------------------
@@ -200,25 +215,205 @@ fn inflate(b: [i64], start: i64, out: [i64]) -> i64 {
 }
 
 // --- PNG ---------------------------------------------------------------------
+// The packed bytes may lie in several chunks, and unpacked rows are used as
+// soon as they are whole, so only a window of them is ever kept.
+// s: [position, bits held, how many, written, broken, end of this piece,
+//     next piece, state (0 block start, 1 coded, 2 stored), stored left,
+//     last block seen]
 
-fn pn_read(b: [i64]) -> Pict {
-    if len(b) < 45 { return pc_none() }
+fn pn_byte(b: [i64], seg: [i64], s: [i64]) -> i64 {
+    while s[0] >= s[5] {
+        if s[6] + 1 >= len(seg) { s[4] = 1  return 0 }
+        s[0] = seg[s[6]]
+        s[5] = seg[s[6] + 1]
+        s[6] = s[6] + 2
+    }
+    let v = b[s[0]]
+    s[0] = s[0] + 1
+    return v
+}
+fn pn_more(b: [i64], seg: [i64], s: [i64]) {
+    while s[2] <= 48 {
+        if s[0] >= s[5] and s[6] + 1 >= len(seg) { return }
+        let v = pn_byte(b, seg, s)
+        s[1] = s[1] | (v << s[2])
+        s[2] = s[2] + 8
+    }
+}
+fn pn_take(b: [i64], seg: [i64], s: [i64], n: i64) -> i64 {
+    if s[2] < n { pn_more(b, seg, s)  if s[2] < n { s[4] = 1  return 0 } }
+    let v = s[1] & ((1 << n) - 1)
+    s[1] = s[1] >> n
+    s[2] = s[2] - n
+    return v
+}
+fn pn_sym(b: [i64], seg: [i64], s: [i64], t: [i64]) -> i64 {
+    if s[2] < 15 { pn_more(b, seg, s) }
+    let e = t[s[1] & 1023]
+    if e > 0 {
+        let k = e & 15
+        if k > s[2] { s[4] = 1  return 256 }
+        s[1] = s[1] >> k
+        s[2] = s[2] - k
+        return e >> 4
+    }
+    let mut code = 0
+    let mut first = 0
+    let mut index = 0
+    let mut k = 1
+    while k < 16 and k <= s[2] {
+        code = code | ((s[1] >> (k - 1)) & 1)
+        let c = t[1024 + k]
+        if code - c < first { s[1] = s[1] >> k  s[2] = s[2] - k  return t[1040 + index + code - first] }
+        index = index + c
+        first = (first + c) * 2
+        code = code * 2
+        k = k + 1
+    }
+    s[4] = 1
+    return 256
+}
+
+fn pn_tables(b: [i64], seg: [i64], s: [i64], kind: i64, lt: [i64], dt: [i64]) {
+    let order = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15]
+    let l = pc_zeros(320)
+    let mut nl = 288
+    let mut nd = 30
+    if kind == 1 {
+        let mut i = 0
+        while i < 288 { l[i] = if i < 144 { 8 } elif i < 256 { 9 } elif i < 280 { 7 } else { 8 }  i = i + 1 }
+        while i < 318 { l[i] = 5  i = i + 1 }
+    } else {
+        nl = pn_take(b, seg, s, 5) + 257
+        nd = pn_take(b, seg, s, 5) + 1
+        let nc = pn_take(b, seg, s, 4) + 4
+        let cl = pc_zeros(19)
+        let mut i = 0
+        while i < nc { cl[order[i]] = pn_take(b, seg, s, 3)  i = i + 1 }
+        let ct = in_table(cl, 0, 19, s)
+        i = 0
+        while i < nl + nd {
+            if s[4] != 0 { return }
+            let v = pn_sym(b, seg, s, ct)
+            if v < 16 { l[i] = v  i = i + 1 }
+            elif v > 18 { s[4] = 1  return }
+            else {
+                let mut fill = 0
+                if v == 16 { if i == 0 { s[4] = 1  return }  fill = l[i - 1] }
+                let mut n = if v == 16 { 3 + pn_take(b, seg, s, 2) } elif v == 17 { 3 + pn_take(b, seg, s, 3) } else { 11 + pn_take(b, seg, s, 7) }
+                if i + n > nl + nd { s[4] = 1  return }
+                while n > 0 { l[i] = fill  i = i + 1  n = n - 1 }
+            }
+        }
+    }
+    if s[4] != 0 { return }
+    pn_copy(in_table(l, 0, nl, s), lt)
+    pn_copy(in_table(l, nl, nd, s), dt)
+}
+fn pn_copy(a: [i64], to: [i64]) {
+    let n = min(len(a), len(to))
+    let mut i = 0
+    while i < n { to[i] = a[i]  i = i + 1 }
+}
+
+// Unpacks into win from s[3] until it holds `stop` bytes (at most 257 more) or
+// the stream ends. Returns false when nothing more will come.
+fn pn_flate(b: [i64], seg: [i64], s: [i64], win: [i64], stop: i64, lt: [i64], dt: [i64], base: [i64], more: [i64]) -> bool {
+    while s[3] < stop {
+        if s[4] != 0 { return false }
+        if s[7] == 0 {
+            if s[9] == 1 { return false }
+            s[9] = pn_take(b, seg, s, 1)
+            let kind = pn_take(b, seg, s, 2)
+            if kind == 3 or s[4] != 0 { return false }
+            if kind == 0 {
+                pn_take(b, seg, s, s[2] & 7)
+                s[8] = pn_take(b, seg, s, 16)
+                pn_take(b, seg, s, 16)
+                s[7] = 2
+            } else {
+                pn_tables(b, seg, s, kind, lt, dt)
+                s[7] = 1
+            }
+            continue
+        }
+        if s[7] == 2 {
+            let mut o = s[3]
+            let mut n = s[8]
+            while n > 0 and o < stop and s[4] == 0 {
+                let v = pn_take(b, seg, s, 8)
+                if s[4] == 0 { win[o] = v  o = o + 1 }
+                n = n - 1
+            }
+            s[3] = o
+            s[8] = n
+            if n == 0 { s[7] = 0 }
+            continue
+        }
+        let mut o = s[3]
+        let mut hold = s[1]
+        let mut have = s[2]
+        let mut pos = s[0]
+        let mut end = s[5]
+        while o < stop {
+            if have < 48 {
+                if pos + 6 <= end {
+                    while have <= 48 and pos < end { hold = hold | (b[pos] << have)  pos = pos + 1  have = have + 8 }
+                } else {
+                    s[0] = pos  s[1] = hold  s[2] = have
+                    pn_more(b, seg, s)
+                    pos = s[0]  hold = s[1]  have = s[2]  end = s[5]
+                }
+            }
+            let e = lt[hold & 1023]
+            let mut v = e >> 4
+            let k = e & 15
+            if e > 0 and k <= have {
+                hold = hold >> k
+                have = have - k
+            } else {
+                s[0] = pos  s[1] = hold  s[2] = have
+                v = pn_sym(b, seg, s, lt)
+                pos = s[0]  hold = s[1]  have = s[2]  end = s[5]
+                if s[4] != 0 { break }
+            }
+            if v < 256 { win[o] = v  o = o + 1  continue }
+            if v == 256 { s[7] = 0  break }
+            if v > 285 { s[4] = 1  break }
+            s[0] = pos  s[1] = hold  s[2] = have
+            let mut n = base[v - 257] + pn_take(b, seg, s, more[v - 257])
+            let d = pn_sym(b, seg, s, dt)
+            if d > 29 or s[4] != 0 { s[4] = 1 }
+            let mut far = 0
+            if s[4] == 0 { far = base[29 + d] + pn_take(b, seg, s, if d < 4 { 0 } else { d / 2 - 1 }) }
+            pos = s[0]  hold = s[1]  have = s[2]  end = s[5]
+            if far > o or s[4] != 0 or far == 0 { s[4] = 1  break }
+            while n > 0 { win[o] = win[o - far]  o = o + 1  n = n - 1 }
+        }
+        s[0] = pos  s[1] = hold  s[2] = have
+        s[3] = o
+    }
+    return true
+}
+
+struct Png { w: i64, h: i64, bits: i64, kind: i64, laced: bool, pal: [i64], hole: [i64], seg: [i64], clear: bool }
+
+// Reads the chunks of a PNG. seg: where the packed bytes of the plain picture lie.
+fn pn_head(b: [i64]) -> Png {
+    let nil = Png { w: 0, h: 0, bits: 0, kind: 0, laced: false, pal: [], hole: [], seg: [], clear: false }
+    if len(b) < 45 { return nil }
     let w = pc_be(b, 16)
     let h = pc_be(b, 20)
     let bits = b[24]
     let kind = b[25]
     let laced = b[28] == 1
-    if not pc_fits(w, h) or b[26] != 0 or b[27] != 0 or b[28] > 1 { return pc_none() }
-    let mut ch = 0
-    if kind == 0 and (bits == 1 or bits == 2 or bits == 4 or bits == 8 or bits == 16) { ch = 1 }
-    if kind == 3 and (bits == 1 or bits == 2 or bits == 4 or bits == 8) { ch = 1 }
-    if bits == 8 or bits == 16 { if kind == 2 { ch = 3 } elif kind == 4 { ch = 2 } elif kind == 6 { ch = 4 } }
-    if ch == 0 { return pc_none() }
+    if not pc_fits(w, h) or b[26] != 0 or b[27] != 0 or b[28] > 1 { return nil }
+    if pn_channels(kind, bits) == 0 { return nil }
     let pal = pc_zeros(256)
     let mut i = 0
     while i < 256 { pal[i] = 4278190080  i = i + 1 }
     let hole = [-1, -1, -1]
-    let z: [i64] = []
+    let seg: [i64] = []
     let mut clear = kind >= 4
     let mut at = 33
     while at + 8 <= len(b) {
@@ -226,7 +421,7 @@ fn pn_read(b: [i64]) -> Pict {
         let t = pc_be(b, at + 4)
         let d = at + 8
         let end = min(len(b), d + n)
-        if t == 1229209940 { i = d  while i < end { push(z, b[i])  i = i + 1 } }
+        if t == 1229209940 { if end > d { push(seg, d)  push(seg, end) } }
         elif t == 1347179589 {
             i = 0
             while i < 256 and d + i * 3 + 2 < end { pal[i] = pc_ink(255, b[d + i * 3], b[d + i * 3 + 1], b[d + i * 3 + 2])  i = i + 1 }
@@ -247,75 +442,154 @@ fn pn_read(b: [i64]) -> Pict {
         } elif t == 1229278788 { break }
         at = d + n + 4
     }
-    let x0 = if laced { [0, 4, 0, 2, 0, 1, 0] } else { [0] }
-    let y0 = if laced { [0, 0, 4, 0, 2, 0, 1] } else { [0] }
-    let dx = if laced { [8, 8, 4, 4, 2, 2, 1] } else { [1] }
-    let dy = if laced { [8, 8, 8, 4, 4, 2, 2] } else { [1] }
-    let mut size = 0
-    let mut p = 0
-    while p < len(x0) {
-        let pw = (w - x0[p] + dx[p] - 1) / dx[p]
-        let ph = (h - y0[p] + dy[p] - 1) / dy[p]
-        if pw > 0 and ph > 0 { size = size + ((pw * bits * ch + 7) / 8 + 1) * ph }
-        p = p + 1
-    }
-    let raw = pc_zeros(size)
-    let got = inflate(z, 2, raw)
-    if got == 0 { return pc_none() }
-    let px = pc_zeros(w * h)
-    let step = max(1, bits * ch / 8)
-    let mut o = 0
-    p = 0
-    while p < len(x0) {
-        let pw = (w - x0[p] + dx[p] - 1) / dx[p]
-        let ph = (h - y0[p] + dy[p] - 1) / dy[p]
-        if pw > 0 and ph > 0 {
-            let row = (pw * bits * ch + 7) / 8
-            let mut y = 0
-            while y < ph and o < got {
-                pn_line(raw, o, row, step, y > 0)
-                pn_row(raw, o + 1, px, (y0[p] + y * dy[p]) * w + x0[p], dx[p], pw, kind, bits, pal, hole)
-                o = o + row + 1
-                y = y + 1
-            }
-        }
-        p = p + 1
-    }
-    return Pict { w: w, h: h, px: px, clear: clear or got < size }
+    return Png { w: w, h: h, bits: bits, kind: kind, laced: laced, pal: pal, hole: hole, seg: seg, clear: clear }
+}
+fn pn_channels(kind: i64, bits: i64) -> i64 {
+    if kind == 0 and (bits == 1 or bits == 2 or bits == 4 or bits == 8 or bits == 16) { return 1 }
+    if kind == 3 and (bits == 1 or bits == 2 or bits == 4 or bits == 8) { return 1 }
+    if bits == 8 or bits == 16 { if kind == 2 { return 3 } elif kind == 4 { return 2 } elif kind == 6 { return 4 } }
+    return 0
 }
 
-// Undoes the filter of one line; the line above is already plain.
-fn pn_line(r: [i64], o: i64, row: i64, step: i64, above: bool) {
-    let f = r[o]
-    let a = o + 1
-    let end = a + row
-    let up = row + 1
-    let mut i = a
+fn pn_read(b: [i64]) -> Pict {
+    let g = pn_head(b)
+    if g.w == 0 { return pc_none() }
+    return pn_image(b, g, g.seg, g.w, g.h)
+}
+
+// One picture of w x h from the packed bytes in seg.
+fn pn_image(b: [i64], g: Png, seg: [i64], w: i64, h: i64) -> Pict {
+    if len(seg) == 0 or not pc_fits(w, h) { return pc_none() }
+    let ch = pn_channels(g.kind, g.bits)
+    let x0 = if g.laced { [0, 4, 0, 2, 0, 1, 0] } else { [0] }
+    let y0 = if g.laced { [0, 0, 4, 0, 2, 0, 1] } else { [0] }
+    let dx = if g.laced { [8, 8, 4, 4, 2, 2, 1] } else { [1] }
+    let dy = if g.laced { [8, 8, 8, 4, 4, 2, 2] } else { [1] }
+    let base = [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258, 1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577]
+    let more = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0]
+    let longest = (w * g.bits * ch + 7) / 8 + 1
+    let room = 32768 + longest + 98304
+    let win = pc_zeros(room + 300)
+    let rows = pc_zeros(longest * 2)
+    let lt = pc_zeros(1360)
+    let dt = pc_zeros(1360)
+    // s[10]: how far the rows are used
+    let s = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    // the two bytes of the zlib head
+    pn_byte(b, seg, s)
+    pn_byte(b, seg, s)
+    let step = max(1, g.bits * ch / 8)
+    let px: [i64] = []
+    if g.laced { let mut i = 0  while i < w * h { push(px, 0)  i = i + 1 } }
+    let line = pc_zeros(w)
+    let mut p = 0
+    let mut y = 0
+    let mut cur = 0
+    let mut done = false
+    let mut got = 0
+    let mut going = true
+    while not done {
+        going = pn_flate(b, seg, s, win, room, lt, dt, base, more)
+        // use every whole row
+        while p < len(x0) {
+            let pw = (w - x0[p] + dx[p] - 1) / dx[p]
+            let ph = (h - y0[p] + dy[p] - 1) / dy[p]
+            if pw <= 0 or ph <= 0 or y >= ph { p = p + 1  y = 0  continue }
+            let row = (pw * g.bits * ch + 7) / 8
+            if s[10] + row + 1 > s[3] { break }
+            pn_line(win, s[10], rows, cur, longest - cur, row, step, y > 0)
+            s[10] = s[10] + row + 1
+            got = got + 1
+            if g.laced {
+                pn_row(rows, cur, px, (y0[p] + y * dy[p]) * w + x0[p], dx[p], pw, g.kind, g.bits, g.pal, g.hole)
+            } elif g.bits == 8 and g.kind == 2 and g.hole[0] < 0 {
+                pn_rgb(rows, cur, px, w)
+            } elif g.bits == 8 and g.kind == 6 {
+                pn_rgba(rows, cur, px, w)
+            } else {
+                let mut i = 0
+                while i < w { line[i] = 0  i = i + 1 }
+                pn_row(rows, cur, line, 0, 1, w, g.kind, g.bits, g.pal, g.hole)
+                i = 0
+                while i < w { push(px, line[i])  i = i + 1 }
+            }
+            cur = longest - cur
+            y = y + 1
+        }
+        if p >= len(x0) or not going { done = true }
+        else {
+            // keep what a later copy may reach back to, and the unused bytes
+            let from = max(0, min(s[10], s[3] - 32768))
+            if from > 0 {
+                let mut i = from
+                while i < s[3] { win[i - from] = win[i]  i = i + 1 }
+                s[3] = s[3] - from
+                s[10] = s[10] - from
+            }
+        }
+    }
+    if got == 0 { return pc_none() }
+    let short = len(px) < w * h or p < len(x0)
+    while len(px) < w * h { push(px, 0) }
+    return Pict { w: w, h: h, px: px, clear: g.clear or short }
+}
+
+fn pn_rgb(r: [i64], a: i64, px: [i64], n: i64) {
+    let mut p = a
+    let mut i = 0
+    while i < n {
+        push(px, 4278190080 | (r[p] << 16) | (r[p + 1] << 8) | r[p + 2])
+        p = p + 3
+        i = i + 1
+    }
+}
+fn pn_rgba(r: [i64], a: i64, px: [i64], n: i64) {
+    let mut p = a
+    let mut i = 0
+    while i < n {
+        push(px, pc_ink(r[p + 3], r[p], r[p + 1], r[p + 2]))
+        p = p + 4
+        i = i + 1
+    }
+}
+
+// Undoes the filter of the row at w[at] into r[cur..]; r[old..] is the plain
+// row above.
+fn pn_line(w: [i64], at: i64, r: [i64], cur: i64, old: i64, row: i64, step: i64, above: bool) {
+    let f = w[at]
+    let a = at + 1
+    let mut i = 0
     if f == 1 {
-        i = a + step
-        while i < end { r[i] = (r[i] + r[i - step]) & 255  i = i + 1 }
-    } elif f == 2 {
-        if above { while i < end { r[i] = (r[i] + r[i - up]) & 255  i = i + 1 } }
+        while i < step and i < row { r[cur + i] = w[a + i]  i = i + 1 }
+        while i < row { r[cur + i] = (w[a + i] + r[cur + i - step]) & 255  i = i + 1 }
+    } elif f == 2 and above {
+        while i < row { r[cur + i] = (w[a + i] + r[old + i]) & 255  i = i + 1 }
     } elif f == 3 {
-        while i < end {
-            let l = if i - a >= step { r[i - step] } else { 0 }
-            let u = if above { r[i - up] } else { 0 }
-            r[i] = (r[i] + (l + u) / 2) & 255
+        while i < row {
+            let l = if i >= step { r[cur + i - step] } else { 0 }
+            let u = if above { r[old + i] } else { 0 }
+            r[cur + i] = (w[a + i] + ((l + u) >> 1)) & 255
             i = i + 1
         }
     } elif f == 4 {
-        while i < end {
-            let side = i - a >= step
-            let l = if side { r[i - step] } else { 0 }
-            let u = if above { r[i - up] } else { 0 }
-            let c = if side and above { r[i - up - step] } else { 0 }
-            let pa = abs(u - c)
-            let pb = abs(l - c)
-            let pc = abs(l + u - c - c)
-            let best = if pa <= pb and pa <= pc { l } elif pb <= pc { u } else { c }
-            r[i] = (r[i] + best) & 255
-            i = i + 1
+        while i < step and i < row { r[cur + i] = (w[a + i] + (if above { r[old + i] } else { 0 })) & 255  i = i + 1 }
+        if above {
+            while i < row {
+                let l = r[cur + i - step]
+                let u = r[old + i]
+                let c = r[old + i - step]
+                let pa = abs(u - c)
+                let pb = abs(l - c)
+                let pc = abs(l + u - c - c)
+                let best = if pa <= pb and pa <= pc { l } elif pb <= pc { u } else { c }
+                r[cur + i] = (w[a + i] + best) & 255
+                i = i + 1
+            }
+        } else {
+            while i < row { r[cur + i] = (w[a + i] + r[cur + i - step]) & 255  i = i + 1 }
         }
+    } else {
+        while i < row { r[cur + i] = w[a + i]  i = i + 1 }
     }
 }
 
@@ -369,7 +643,6 @@ fn pn_row(r: [i64], a: i64, px: [i64], to: i64, dx: i64, n: i64, kind: i64, bits
 }
 
 // --- GIF ---------------------------------------------------------------------
-
 fn gf_pal(b: [i64], at: i64, n: i64) -> [i64] {
     let p = pc_zeros(256)
     let mut i = 0
@@ -379,56 +652,6 @@ fn gf_pal(b: [i64], at: i64, n: i64) -> [i64] {
         i = i + 1
     }
     return p
-}
-
-fn gf_read(b: [i64]) -> Pict {
-    let w = b[6] + b[7] * 256
-    let h = b[8] + b[9] * 256
-    if not pc_fits(w, h) { return pc_none() }
-    let mut at = 13
-    let mut pal = gf_pal(b, 13, 0)
-    if b[10] >= 128 { let n = 2 << (b[10] & 7)  pal = gf_pal(b, 13, n)  at = at + n * 3 }
-    let mut hole = -1
-    while at + 10 < len(b) {
-        if b[at] == 33 {
-            if b[at + 1] == 249 { if (b[at + 3] & 1) == 1 { hole = b[at + 6] } }
-            at = at + 2
-            while at < len(b) { if b[at] == 0 { break }  at = at + b[at] + 1 }
-            at = at + 1
-        } elif b[at] == 44 {
-            let x = b[at + 1] + b[at + 2] * 256
-            let y = b[at + 3] + b[at + 4] * 256
-            let iw = b[at + 5] + b[at + 6] * 256
-            let ih = b[at + 7] + b[at + 8] * 256
-            let f = b[at + 9]
-            at = at + 10
-            if f >= 128 { let n = 2 << (f & 7)  pal = gf_pal(b, at, n)  at = at + n * 3 }
-            if not pc_fits(iw, ih) or at >= len(b) { return pc_none() }
-            let ix = pc_zeros(iw * ih)
-            let got = gf_unpack(b, at, ix)
-            let px = pc_zeros(w * h)
-            let laced = (f & 64) != 0
-            let from = if laced { [0, 4, 2, 1] } else { [0] }
-            let hop = if laced { [8, 8, 4, 2] } else { [1] }
-            let mut k = 0
-            let mut p = 0
-            while p < len(from) {
-                let mut r = from[p]
-                while r < ih {
-                    let mut c = 0
-                    while c < iw and k < got {
-                        if ix[k] != hole and x + c < w and y + r < h { px[(y + r) * w + x + c] = pal[ix[k]] }
-                        k = k + 1
-                        c = c + 1
-                    }
-                    r = r + hop[p]
-                }
-                p = p + 1
-            }
-            return Pict { w: w, h: h, px: px, clear: true }
-        } else { return pc_none() }
-    }
-    return pc_none()
 }
 
 fn gf_unpack(b: [i64], start: i64, out: [i64]) -> i64 {
@@ -574,13 +797,22 @@ fn jp_zig() -> [i64] {
     return [0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5, 12, 19, 26, 33, 40, 48, 41, 34, 27, 20, 13, 6, 7, 14, 21, 28, 35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51, 58, 59, 52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63]
 }
 
-// One block of 8 x 8 for this pass. m: [first, last, high, low, all at once]
+// Coefficients are kept four to a number, 16 bits each.
+fn jp_get(c: [i64], p: i64) -> i64 { return (c[p >> 2] << (48 - (p & 3) * 16)) >> 48 }
+fn jp_set(c: [i64], p: i64, v: i64) {
+    let sh = (p & 3) * 16
+    c[p >> 2] = (c[p >> 2] & ~(65535 << sh)) | ((v & 65535) << sh)
+}
+fn jp_clip(v: i64) -> i64 { return max(-32768, min(32767, v)) }
+
+// One block of 8 x 8 for this pass, starting at coefficient o.
+// m: [first, last, high, low, all at once]
 fn jp_block(b: [i64], s: [i64], c: [i64], o: i64, dc: [i64], ac: [i64], pred: [i64], w: i64, m: [i64], zig: [i64]) {
     let low = m[3]
     if m[4] == 1 or m[0] == 0 {
-        if m[2] > 0 { if jp_bits(b, s, 1) == 1 { c[o] = c[o] | (1 << low) }  return }
-        pred[w] = pred[w] + jp_number(b, s, jp_sign(b, s, dc) & 15)
-        c[o] = pred[w] * (1 << low)
+        if m[2] > 0 { if jp_bits(b, s, 1) == 1 { jp_set(c, o, jp_get(c, o) | (1 << low)) }  return }
+        pred[w] = jp_clip(pred[w] + jp_number(b, s, jp_sign(b, s, dc) & 15))
+        jp_set(c, o, jp_clip(pred[w] * (1 << low)))
         if m[4] == 0 { return }
     }
     let last = m[1]
@@ -600,7 +832,7 @@ fn jp_block(b: [i64], s: [i64], c: [i64], o: i64, dc: [i64], ac: [i64], pred: [i
             } else {
                 k = k + r
                 if k > 63 { return }
-                c[o + zig[k]] = jp_number(b, s, n) * (1 << low)
+                jp_set(c, o + zig[k], jp_clip(jp_number(b, s, n) * (1 << low)))
                 k = k + 1
             }
         }
@@ -622,18 +854,18 @@ fn jp_block(b: [i64], s: [i64], c: [i64], o: i64, dc: [i64], ac: [i64], pred: [i
         while k <= last {
             let p = o + zig[k]
             k = k + 1
-            if c[p] != 0 { jp_sharpen(b, s, c, p, bit) }
+            if jp_get(c, p) != 0 { jp_sharpen(b, s, c, p, bit) }
             else {
-                if r == 0 { c[p] = put  break }
+                if r == 0 { jp_set(c, p, put)  break }
                 r = r - 1
             }
         }
     }
 }
 fn jp_sharpen(b: [i64], s: [i64], c: [i64], p: i64, bit: i64) {
-    let v = c[p]
+    let v = jp_get(c, p)
     if v == 0 { return }
-    if jp_bits(b, s, 1) == 1 and (abs(v) & bit) == 0 { c[p] = if v > 0 { v + bit } else { v - bit } }
+    if jp_bits(b, s, 1) == 1 and (abs(v) & bit) == 0 { jp_set(c, p, jp_clip(if v > 0 { v + bit } else { v - bit })) }
 }
 
 // Eight numbers, `step` apart, from waves to values.
@@ -647,7 +879,7 @@ fn jp_wave(c: [i64], o: i64, step: i64, shift: i64) {
     let i6 = c[o + 6 * step]
     let i7 = c[o + 7 * step]
     let half = 1 << (shift - 1)
-    if i1 == 0 and i2 == 0 and i3 == 0 and i4 == 0 and i5 == 0 and i6 == 0 and i7 == 0 {
+    if (i1 | i2 | i3 | i4 | i5 | i6 | i7) == 0 {
         let v = (i0 * 8192 + half) >> shift
         let mut k = 0
         while k < 8 { c[o + k * step] = v  k = k + 1 }
@@ -681,51 +913,70 @@ fn jp_wave(c: [i64], o: i64, step: i64, shift: i64) {
     c[o + 4 * step] = (t3 - o0) >> shift
 }
 
-// Turns every block of one colour into its samples, in place.
-fn jp_finish(c: [i64], q: [i64]) {
-    let mut o = 0
-    let n = len(c)
-    while o < n {
-        let mut i = 0
-        while i < 64 {
-            let v = c[o + i]
-            if v != 0 { c[o + i] = max(-1048576, min(1048576, max(-1048576, min(1048576, v)) * q[i])) }
-            i = i + 1
+// The block at word `at` of c becomes 64 samples at r[to], lines `wide` apart.
+fn jp_idct(c: [i64], at: i64, q: [i64], t: [i64], r: [i64], to: i64, wide: i64) {
+    let mut rest = c[at] >> 16
+    let mut i = 1
+    while i < 16 { rest = rest | c[at + i]  i = i + 1 }
+    if rest == 0 {
+        let dc = max(-1048576, min(1048576, ((c[at] << 48) >> 48) * q[0]))
+        // the same sums the two passes would do with only the first number
+        let a = (dc * 8192 + 1024) >> 11
+        let v = max(0, min(255, ((a * 8192 + 131072) >> 18) + 128))
+        let mut y = 0
+        while y < 8 {
+            let p = to + y * wide
+            let mut x = 0
+            while x < 8 { r[p + x] = v  x = x + 1 }
+            y = y + 1
         }
-        i = 0
-        while i < 8 { jp_wave(c, o + i, 8, 11)  i = i + 1 }
-        i = 0
-        while i < 8 { jp_wave(c, o + i * 8, 1, 18)  i = i + 1 }
-        i = 0
-        while i < 64 {
-            let v = c[o + i] + 128
-            c[o + i] = if v < 0 { 0 } elif v > 255 { 255 } else { v }
-            i = i + 1
+        return
+    }
+    i = 0
+    while i < 64 {
+        let v = (c[at + (i >> 2)] << (48 - (i & 3) * 16)) >> 48
+        t[i] = if v == 0 { 0 } else { max(-1048576, min(1048576, v * q[i])) }
+        i = i + 1
+    }
+    i = 0
+    while i < 8 { jp_wave(t, i, 8, 11)  i = i + 1 }
+    i = 0
+    while i < 8 { jp_wave(t, i * 8, 1, 18)  i = i + 1 }
+    let mut y = 0
+    while y < 8 {
+        let p = to + y * wide
+        let mut x = 0
+        while x < 8 {
+            let v = t[y * 8 + x] + 128
+            r[p + x] = if v < 0 { 0 } elif v > 255 { 255 } else { v }
+            x = x + 1
         }
-        o = o + 64
+        y = y + 1
     }
 }
 
-// One line of one colour, stretched to the full width. g: [across, down,
-// blocks per line, own width, own height, most across, most down]
-fn jp_line(c: [i64], g: [i64], y: i64, w: i64, tmp: [i64], row: [i64]) {
+// One line of one colour, stretched to the full width. The samples are kept in
+// a ring of `deep` lines. g: [across, down, blocks per line, own width, own
+// height, most across, most down]
+fn jp_line(c: [i64], deep: i64, g: [i64], y: i64, w: i64, tmp: [i64], row: [i64]) {
     let mut near = y * g[1] / g[6]
     let mut far = near
     if g[6] == 2 * g[1] { far = if (y & 1) == 1 { near + 1 } else { near - 1 } }
     near = min(near, g[4] - 1)
     far = max(0, min(far, g[4] - 1))
-    let a = (near >> 3) * g[2] * 64 + (near & 7) * 8
-    let z = (far >> 3) * g[2] * 64 + (far & 7) * 8
+    let a = (near % deep) * g[2] * 8
+    let z = (far % deep) * g[2] * 8
     let n = g[3]
     let mut i = 0
-    if near == far {
-        while i < n { tmp[i] = c[a + (i >> 3) * 64 + (i & 7)] * 4  i = i + 1 }
-    } else {
-        while i < n { let k = (i >> 3) * 64 + (i & 7)  tmp[i] = c[a + k] * 3 + c[z + k]  i = i + 1 }
+    if g[0] == g[5] {
+        if near == far { while i < w { row[i] = c[a + i]  i = i + 1 } }
+        else { while i < w { row[i] = (c[a + i] * 3 + c[z + i] + 2) >> 2  i = i + 1 } }
+        return
     }
+    if near == far { while i < n { tmp[i] = c[a + i] * 4  i = i + 1 } }
+    else { while i < n { tmp[i] = c[a + i] * 3 + c[z + i]  i = i + 1 } }
     i = 0
-    if g[0] == g[5] { while i < w { row[i] = (tmp[i] + 2) >> 2  i = i + 1 } }
-    elif g[5] == 2 * g[0] {
+    if g[5] == 2 * g[0] {
         while i < w {
             let k = i >> 1
             let f = if (i & 1) == 1 { min(k + 1, n - 1) } else { max(k - 1, 0) }
@@ -737,26 +988,20 @@ fn jp_line(c: [i64], g: [i64], y: i64, w: i64, tmp: [i64], row: [i64]) {
 
 fn jp_byte(v: i64) -> i64 { if v < 0 { return 0 }  if v > 255 { return 255 }  return v }
 
+// What is known while the picture is read. p: [w, h, progressive, restart
+// every, adobe mark, MCUs across, MCUs down, passes, next line to make]
+struct Jpeg { p: [i64], ids: [i64], qs: [i64], gs: [[i64]], quant: [[i64]], huff: [[i64]], coef: [[i64]], ring: [[i64]], px: [i64], tmp: [i64], row: [[i64]] }
+
 fn jp_read(b: [i64]) -> Pict {
     let zig = jp_zig()
-    let mut quant = [pc_zeros(64), pc_zeros(64), pc_zeros(64), pc_zeros(64)]
     let blank = pc_zeros(1297)
-    let mut huff = [blank, blank, blank, blank, blank, blank, blank, blank]
-    let mut w = 0
-    let mut h = 0
-    let mut steps = false
-    let mut every = 0
-    let mut adobe = -1
-    let mut ids: [i64] = []
-    let mut qs: [i64] = []
-    let mut gs: [[i64]] = []
-    let mut cs: [[i64]] = []
-    let mut mx = 0
-    let mut my = 0
-    let mut scans = 0
+    let nil: [i64] = []
+    let j = [Jpeg { p: [0, 0, 0, 0, -1, 0, 0, 0, 0], ids: [], qs: [], gs: [], quant: [pc_zeros(64), pc_zeros(64), pc_zeros(64), pc_zeros(64)], huff: [blank, blank, blank, blank, blank, blank, blank, blank], coef: [], ring: [], px: [], tmp: [], row: [nil, nil, nil, nil] }]
+    let p0 = j[0].p
     let mut at = 2
     let total = len(b)
-    while at + 4 <= total {
+    let mut whole = false
+    while at + 4 <= total and not whole {
         if b[at] != 255 or b[at + 1] == 255 or b[at + 1] == 0 { at = at + 1  continue }
         let m = b[at + 1]
         if m == 217 { break }
@@ -777,7 +1022,7 @@ fn jp_read(b: [i64]) -> Pict {
                     if two { q[zig[i]] = b[p] * 256 + b[p + 1]  p = p + 2 } else { q[zig[i]] = b[p]  p = p + 1 }
                     i = i + 1
                 }
-                quant[t] = q
+                j[0].quant[t] = q
             }
         } elif m == 196 {
             while p + 17 <= end {
@@ -785,46 +1030,20 @@ fn jp_read(b: [i64]) -> Pict {
                 let mut c = 0
                 let mut i = 1
                 while i <= 16 { c = c + b[p + i]  i = i + 1 }
-                huff[t] = jp_table(b, p + 1)
+                j[0].huff[t] = jp_table(b, p + 1)
                 p = p + 17 + c
             }
-        } elif m == 221 and n >= 4 { every = b[p] * 256 + b[p + 1] }
-        elif m == 238 and n >= 14 { if b[p] == 65 and b[p + 1] == 100 { adobe = b[p + 11] } }
+        } elif m == 221 and n >= 4 { j[0].p[3] = b[p] * 256 + b[p + 1] }
+        elif m == 238 and n >= 14 { if b[p] == 65 and b[p + 1] == 100 { j[0].p[4] = b[p + 11] } }
         elif m == 192 or m == 193 or m == 194 {
-            if w > 0 or n < 11 { return pc_none() }
-            steps = m == 194
-            h = b[p + 1] * 256 + b[p + 2]
-            w = b[p + 3] * 256 + b[p + 4]
-            let nc = b[p + 5]
-            if b[p] != 8 or not pc_fits(w, h) or (nc != 1 and nc != 3 and nc != 4) or n < 8 + nc * 3 { return pc_none() }
-            let mut hm = 1
-            let mut vm = 1
-            let mut i = 0
-            while i < nc {
-                let f = b[p + 7 + i * 3]
-                if (f >> 4) < 1 or (f >> 4) > 4 or (f & 15) < 1 or (f & 15) > 4 { return pc_none() }
-                hm = max(hm, f >> 4)
-                vm = max(vm, f & 15)
-                i = i + 1
-            }
-            mx = (w + 8 * hm - 1) / (8 * hm)
-            my = (h + 8 * vm - 1) / (8 * vm)
-            i = 0
-            while i < nc {
-                let f = b[p + 7 + i * 3]
-                let a = f >> 4
-                let d = f & 15
-                ids = push(ids, b[p + 6 + i * 3])
-                qs = push(qs, b[p + 8 + i * 3] & 3)
-                gs = push(gs, [a, d, mx * a, (w * a + hm - 1) / hm, (h * d + vm - 1) / vm, hm, vm])
-                cs = push(cs, pc_zeros(mx * a * my * d * 64))
-                i = i + 1
-            }
+            if j[0].p[0] > 0 or n < 11 { return pc_none() }
+            if not jp_frame(b, p, n, m == 194, j) { return pc_none() }
         } elif m > 194 and m < 208 and m != 200 and m != 204 { return pc_none() }
         elif m == 218 {
-            scans = scans + 1
-            if w == 0 or scans > 200 { break }
+            j[0].p[7] = j[0].p[7] + 1
+            if j[0].p[0] == 0 or j[0].p[7] > 100 { break }
             let nc = b[p]
+            let ids = j[0].ids
             if nc < 1 or nc > len(ids) or n < 6 + nc * 2 { break }
             let mut who: [i64] = []
             let mut dc: [i64] = []
@@ -840,93 +1059,294 @@ fn jp_read(b: [i64]) -> Pict {
             }
             if len(who) != nc { break }
             p = p + 1 + nc * 2
+            let steps = j[0].p[2] == 1
             let way = if steps { [b[p], min(63, b[p + 1]), b[p + 2] >> 4, b[p + 2] & 15, 0] } else { [0, 63, 0, 0, 1] }
             if way[0] > 63 or way[3] > 13 or (steps and way[0] > 0 and nc > 1) { break }
-            at = jp_scan(b, end, cs, gs, who, dc, ac, huff, way, every, mx, my, zig)
+            // everything in one pass: make lines while reading, keep nothing
+            if not steps and nc == len(ids) and len(j[0].coef) == 0 {
+                jp_direct(b, end, j, who, dc, ac, way, zig)
+                whole = true
+                break
+            }
+            if len(j[0].coef) == 0 {
+                let mut k = 0
+                while k < len(ids) {
+                    let g = j[0].gs[k]
+                    push(j[0].coef, pc_zeros(g[2] * j[0].p[6] * g[1] * 16))
+                    k = k + 1
+                }
+            }
+            at = jp_scan(b, end, j, who, dc, ac, way, zig)
             continue
         }
         at = end
     }
-    if w == 0 or scans == 0 { return pc_none() }
-    let nc = len(cs)
-    let mut i = 0
-    while i < nc { jp_finish(cs[i], quant[qs[i]])  i = i + 1 }
-    let px = pc_zeros(w * h)
-    let tmp = pc_zeros(w + 16)
-    let r0 = pc_zeros(w)
-    let r1 = pc_zeros(w)
-    let r2 = pc_zeros(w)
-    let r3 = pc_zeros(w)
-    let plain = adobe == 0 or (nc == 3 and ids[0] == 82 and ids[1] == 71 and ids[2] == 66)
-    let mut y = 0
-    while y < h {
-        jp_line(cs[0], gs[0], y, w, tmp, r0)
-        if nc >= 3 { jp_line(cs[1], gs[1], y, w, tmp, r1)  jp_line(cs[2], gs[2], y, w, tmp, r2) }
-        if nc == 4 { jp_line(cs[3], gs[3], y, w, tmp, r3) }
-        jp_colour(px, y * w, w, nc, plain, adobe >= 0, r0, r1, r2, r3)
-        y = y + 1
+    if j[0].p[0] == 0 or j[0].p[7] == 0 { return pc_none() }
+    if not whole {
+        if len(j[0].coef) == 0 { return pc_none() }
+        jp_after(j)
     }
-    return Pict { w: w, h: h, px: px, clear: false }
+    let px = j[0].px
+    if len(px) != p0[0] * p0[1] and len(px) != j[0].p[0] * j[0].p[1] { return pc_none() }
+    return Pict { w: j[0].p[0], h: j[0].p[1], px: px, clear: false }
 }
 
-fn jp_colour(px: [i64], o: i64, w: i64, nc: i64, plain: bool, turned: bool, r0: [i64], r1: [i64], r2: [i64], r3: [i64]) {
+fn jp_frame(b: [i64], p: i64, n: i64, steps: bool, j: [Jpeg]) -> bool {
+    let h = b[p + 1] * 256 + b[p + 2]
+    let w = b[p + 3] * 256 + b[p + 4]
+    let nc = b[p + 5]
+    if b[p] != 8 or not pc_fits(w, h) or (nc != 1 and nc != 3 and nc != 4) or n < 8 + nc * 3 { return false }
+    let mut hm = 1
+    let mut vm = 1
+    let mut i = 0
+    while i < nc {
+        let f = b[p + 7 + i * 3]
+        if (f >> 4) < 1 or (f >> 4) > 4 or (f & 15) < 1 or (f & 15) > 4 { return false }
+        hm = max(hm, f >> 4)
+        vm = max(vm, f & 15)
+        i = i + 1
+    }
+    let mx = (w + 8 * hm - 1) / (8 * hm)
+    let my = (h + 8 * vm - 1) / (8 * vm)
+    j[0].p[0] = w
+    j[0].p[1] = h
+    j[0].p[2] = if steps { 1 } else { 0 }
+    j[0].p[5] = mx
+    j[0].p[6] = my
+    i = 0
+    while i < nc {
+        let f = b[p + 7 + i * 3]
+        let a = f >> 4
+        let d = f & 15
+        push(j[0].ids, b[p + 6 + i * 3])
+        push(j[0].qs, b[p + 8 + i * 3] & 3)
+        push(j[0].gs, [a, d, mx * a, (w * a + hm - 1) / hm, (h * d + vm - 1) / vm, hm, vm])
+        i = i + 1
+    }
+    return true
+}
+
+fn jp_rings(j: [Jpeg]) {
+    let mut k = 0
+    while k < len(j[0].ids) {
+        let g = j[0].gs[k]
+        push(j[0].ring, pc_zeros(g[2] * 8 * g[1] * 16))
+        j[0].row[k] = pc_zeros(j[0].p[0])
+        k = k + 1
+    }
+    j[0].tmp = pc_zeros(j[0].p[0] + 16)
+}
+
+// Makes the picture lines that are complete after MCU row m.
+fn jp_emit(j: [Jpeg], m: i64) {
+    let w = j[0].p[0]
+    let h = j[0].p[1]
+    let gs = j[0].gs
+    let vm = gs[0][6]
+    let stop = if m + 1 >= j[0].p[6] { h } else { min(h, (m + 1) * vm * 8 - vm) }
+    let nc = len(gs)
+    let adobe = j[0].p[4]
+    let ids = j[0].ids
+    let plain = adobe == 0 or (nc == 3 and ids[0] == 82 and ids[1] == 71 and ids[2] == 66)
+    let mut y = j[0].p[8]
+    while y < stop {
+        let mut c = 0
+        while c < nc {
+            jp_line(j[0].ring[c], gs[c][1] * 16, gs[c], y, w, j[0].tmp, j[0].row[c])
+            c = c + 1
+        }
+        if nc == 1 { jp_grey(j[0].px, w, j[0].row[0]) }
+        elif nc == 3 and not plain { jp_ycc(j[0].px, w, j[0].row[0], j[0].row[1], j[0].row[2]) }
+        else { jp_colour(j[0].px, w, nc, plain, adobe, j[0].row[0], j[0].row[1], j[0].row[2], j[0].row[3]) }
+        y = y + 1
+    }
+    j[0].p[8] = y
+}
+
+fn jp_grey(px: [i64], w: i64, r: [i64]) {
+    let mut x = 0
+    while x < w { let a = r[x]  push(px, 4278190080 | (a << 16) | (a << 8) | a)  x = x + 1 }
+}
+fn jp_ycc(px: [i64], w: i64, r0: [i64], r1: [i64], r2: [i64]) {
     let mut x = 0
     while x < w {
         let a = r0[x]
-        if nc == 1 { px[o + x] = 4278190080 | (a << 16) | (a << 8) | a }
-        else {
-            let mut r = a
-            let mut g = r1[x]
-            let mut u = r2[x]
-            if not plain {
-                let cb = g - 128
-                let cr = u - 128
-                r = jp_byte(a + ((91881 * cr + 32768) >> 16))
-                g = jp_byte(a - ((22554 * cb + 46802 * cr + 32767) >> 16))
-                u = jp_byte(a + ((116130 * cb + 32768) >> 16))
-            }
-            if nc == 4 {
-                // printing colours; Adobe stores them turned round
-                let k = if turned { r3[x] } else { 255 - r3[x] }
-                if not turned { r = 255 - r  g = 255 - g  u = 255 - u }
-                r = r * k / 255
-                g = g * k / 255
-                u = u * k / 255
-            }
-            px[o + x] = 4278190080 | (r << 16) | (g << 8) | u
+        let cb = r1[x] - 128
+        let cr = r2[x] - 128
+        let r = a + ((91881 * cr + 32768) >> 16)
+        let g = a - ((22554 * cb + 46802 * cr + 32767) >> 16)
+        let u = a + ((116130 * cb + 32768) >> 16)
+        push(px, 4278190080 | (jp_byte(r) << 16) | (jp_byte(g) << 8) | jp_byte(u))
+        x = x + 1
+    }
+}
+fn jp_colour(px: [i64], w: i64, nc: i64, plain: bool, adobe: i64, r0: [i64], r1: [i64], r2: [i64], r3: [i64]) {
+    let turned = adobe >= 0
+    let mut x = 0
+    while x < w {
+        let a = r0[x]
+        let mut r = a
+        let mut g = r1[x]
+        let mut u = r2[x]
+        if not plain {
+            let cb = g - 128
+            let cr = u - 128
+            r = jp_byte(a + ((91881 * cr + 32768) >> 16))
+            g = jp_byte(a - ((22554 * cb + 46802 * cr + 32767) >> 16))
+            u = jp_byte(a + ((116130 * cb + 32768) >> 16))
         }
+        if nc == 4 {
+            // printing colours; Adobe stores them turned round
+            let k = if turned { r3[x] } else { 255 - r3[x] }
+            if not turned or adobe == 2 { r = 255 - r  g = 255 - g  u = 255 - u }
+            r = (r * k + 127) / 255
+            g = (g * k + 127) / 255
+            u = (u * k + 127) / 255
+        }
+        push(px, 4278190080 | (r << 16) | (g << 8) | u)
         x = x + 1
     }
 }
 
-// Reads one pass over the picture. Returns where the next marker is.
-fn jp_scan(b: [i64], start: i64, cs: [[i64]], gs: [[i64]], who: [i64], dc: [i64], ac: [i64], huff: [[i64]], way: [i64], every: i64, mx: i64, my: i64, zig: [i64]) -> i64 {
+// All colours are in one pass: two MCU rows of samples are all that is kept.
+fn jp_direct(b: [i64], start: i64, j: [Jpeg], who: [i64], dc: [i64], ac: [i64], way: [i64], zig: [i64]) {
+    jp_rings(j)
     let s = [start, 0, 0, 0, 0]
     let pred = [0, 0, 0, 0]
     let one = len(who) == 1
+    let gs = j[0].gs
+    let mx = if one { (gs[0][3] + 7) / 8 } else { j[0].p[5] }
+    let my = if one { (gs[0][4] + 7) / 8 } else { j[0].p[6] }
+    // a single colour is not interleaved, whatever its factors say
+    let down = if one { gs[0][1] } else { 1 }
+    let every = j[0].p[3]
+    let block = pc_zeros(16)
+    let t = pc_zeros(64)
+    let mut k = 0
+    let mut m = 0
+    while m < my {
+        let mut n = 0
+        while n < mx {
+            if every > 0 and k > 0 and k % every == 0 { if not jp_restart(b, s, pred) { k = -1  break } }
+            k = k + 1
+            // past the end: nothing more will come
+            if s[4] > 16 and every == 0 { k = -1  break }
+            let mut i = 0
+            while i < len(who) {
+                let c = who[i]
+                let q = gs[c]
+                let high = if one { 1 } else { q[1] }
+                let wide = if one { 1 } else { q[0] }
+                let mut v = 0
+                while v < high {
+                    let mut u = 0
+                    while u < wide {
+                        let mut z = 0
+                        while z < 16 { block[z] = 0  z = z + 1 }
+                        jp_block(b, s, block, 0, j[0].huff[dc[i]], j[0].huff[ac[i]], pred, i, way, zig)
+                        let by = m * high + v
+                        let bx = n * wide + u
+                        let deep = q[1] * 16
+                        jp_idct(block, 0, j[0].quant[j[0].qs[c]], t, j[0].ring[c], ((by * 8) % deep) * q[2] * 8 + bx * 8, q[2] * 8)
+                        u = u + 1
+                    }
+                    v = v + 1
+                }
+                i = i + 1
+            }
+            n = n + 1
+        }
+        if one {
+            if k < 0 { break }
+            // block rows of a lone colour count differently from MCU rows
+            jp_emit_lone(j, m)
+        } else {
+            jp_emit(j, m)
+            if k < 0 { break }
+        }
+        m = m + 1
+    }
+    let w = j[0].p[0]
+    let h = j[0].p[1]
+    // a cut file: the rest stays grey
+    while len(j[0].px) < w * h { push(j[0].px, 4286611584) }
+}
+fn jp_emit_lone(j: [Jpeg], m: i64) {
+    let w = j[0].p[0]
+    let h = j[0].p[1]
+    let gs = j[0].gs
+    let stop = if (m + 1) * 8 >= gs[0][4] { h } else { min(h, (m + 1) * 8) }
+    let mut y = j[0].p[8]
+    while y < stop {
+        jp_line(j[0].ring[0], 16 * gs[0][1], [1, 1, gs[0][2], gs[0][3], gs[0][4], 1, 1], y, w, j[0].tmp, j[0].row[0])
+        jp_grey(j[0].px, w, j[0].row[0])
+        y = y + 1
+    }
+    j[0].p[8] = y
+}
+
+// The passes are done: make samples from the kept coefficients, row by row.
+fn jp_after(j: [Jpeg]) {
+    jp_rings(j)
+    let t = pc_zeros(64)
+    let nc = len(j[0].ids)
+    let mut m = 0
+    while m < j[0].p[6] {
+        let mut c = 0
+        while c < nc {
+            let q = j[0].gs[c]
+            let deep = q[1] * 16
+            let mut v = 0
+            while v < q[1] {
+                let by = m * q[1] + v
+                let mut bx = 0
+                while bx < q[2] {
+                    jp_idct(j[0].coef[c], (by * q[2] + bx) * 16, j[0].quant[j[0].qs[c]], t, j[0].ring[c], ((by * 8) % deep) * q[2] * 8 + bx * 8, q[2] * 8)
+                    bx = bx + 1
+                }
+                v = v + 1
+            }
+            c = c + 1
+        }
+        jp_emit(j, m)
+        m = m + 1
+    }
+}
+
+fn jp_restart(b: [i64], s: [i64], pred: [i64]) -> bool {
+    s[1] = 0
+    s[2] = 0
+    s[3] = 0
+    s[4] = 0
+    let mut i = 0
+    while i < 4 { pred[i] = 0  i = i + 1 }
+    s[0] = jp_marker(b, s[0])
+    if s[0] + 1 >= len(b) { return false }
+    if b[s[0] + 1] < 208 or b[s[0] + 1] > 215 { return false }
+    s[0] = s[0] + 2
+    return true
+}
+
+// Reads one pass into the kept coefficients. Returns where the next marker is.
+fn jp_scan(b: [i64], start: i64, j: [Jpeg], who: [i64], dc: [i64], ac: [i64], way: [i64], zig: [i64]) -> i64 {
+    let s = [start, 0, 0, 0, 0]
+    let pred = [0, 0, 0, 0]
+    let one = len(who) == 1
+    let gs = j[0].gs
+    let mx = j[0].p[5]
+    let every = j[0].p[3]
     let g = gs[who[0]]
     let across = if one { (g[3] + 7) / 8 } else { mx }
-    let down = if one { (g[4] + 7) / 8 } else { my }
+    let down = if one { (g[4] + 7) / 8 } else { j[0].p[6] }
     let count = across * down
     let mut k = 0
     while k < count {
-        if every > 0 and k > 0 and k % every == 0 {
-            s[1] = 0
-            s[2] = 0
-            s[3] = 0
-            s[4] = 0
-            let mut i = 0
-            while i < 4 { pred[i] = 0  i = i + 1 }
-            s[0] = jp_marker(b, s[0])
-            if s[0] + 1 >= len(b) { break }
-            if b[s[0] + 1] < 208 or b[s[0] + 1] > 215 { break }
-            s[0] = s[0] + 2
-        }
+        if every > 0 and k > 0 and k % every == 0 { if not jp_restart(b, s, pred) { break } }
         // past the end: nothing more will come
         if s[4] > 16 and every == 0 and s[3] == 0 { break }
         if one {
             let c = who[0]
-            jp_block(b, s, cs[c], ((k / across) * g[2] + k % across) * 64, huff[dc[0]], huff[ac[0]], pred, 0, way, zig)
+            jp_block(b, s, j[0].coef[c], ((k / across) * g[2] + k % across) * 64, j[0].huff[dc[0]], j[0].huff[ac[0]], pred, 0, way, zig)
         } else {
             let mut i = 0
             while i < len(who) {
@@ -936,7 +1356,7 @@ fn jp_scan(b: [i64], start: i64, cs: [[i64]], gs: [[i64]], who: [i64], dc: [i64]
                     let mut u = 0
                     while u < q[0] {
                         let o = (((k / mx) * q[1] + v) * q[2] + (k % mx) * q[0] + u) * 64
-                        jp_block(b, s, cs[who[i]], o, huff[dc[i]], huff[ac[i]], pred, i, way, zig)
+                        jp_block(b, s, j[0].coef[who[i]], o, j[0].huff[dc[i]], j[0].huff[ac[i]], pred, i, way, zig)
                         u = u + 1
                     }
                     v = v + 1
@@ -957,6 +1377,637 @@ fn jp_marker(b: [i64], from: i64) -> i64 {
     let mut i = from
     while i + 1 < len(b) { if b[i] == 255 and b[i + 1] != 0 and b[i + 1] != 255 { return i }  i = i + 1 }
     return len(b)
+}
+
+// --- colour profiles and turning -----------------------------------------------
+// Everything is taken as sRGB, except Display P3 and Adobe RGB profiles of the
+// plain kind (three colorants and a curve each), which are converted.
+
+// Where the ICC profile of a file is, as its bytes; empty when there is none.
+fn cm_bytes(b: [i64]) -> [i64] {
+    let out: [i64] = []
+    let n = len(b)
+    if n < 16 { return out }
+    if b[0] == 137 {
+        let mut at = 8
+        while at + 12 <= n {
+            let size = pc_be(b, at)
+            let t = pc_be(b, at + 4)
+            if t == 1229209940 or t == 1229278788 { break }
+            if t == 1766015824 and size < n {
+                let end = min(n, at + 8 + size)
+                let mut i = at + 8
+                while i < end and b[i] != 0 { i = i + 1 }
+                if i + 4 < end {
+                    let room = pc_zeros(65536)
+                    let got = inflate(b, i + 4, room)
+                    let mut k = 0
+                    while k < got { push(out, room[k])  k = k + 1 }
+                }
+                return out
+            }
+            at = at + size + 12
+        }
+    } elif b[0] == 255 {
+        // the parts are numbered from 1 and nearly always lie in order
+        let mut at = 2
+        let mut want = 1
+        while at + 4 <= n {
+            if b[at] != 255 or b[at + 1] == 255 or b[at + 1] == 0 { at = at + 1  continue }
+            let m = b[at + 1]
+            if m == 218 or m == 217 { break }
+            if m == 1 or (m >= 208 and m <= 216) { at = at + 2  continue }
+            let size = b[at + 2] * 256 + b[at + 3]
+            if size < 2 { break }
+            // "ICC_PROFILE\0" number count
+            if m == 226 and size >= 16 and at + 18 <= n and b[at + 4] == 73 and b[at + 5] == 67 and b[at + 6] == 67 and b[at + 16] == want {
+                let end = min(n, at + 2 + size)
+                let mut i = at + 18
+                while i < end { push(out, b[i])  i = i + 1 }
+                want = want + 1
+            }
+            at = at + 2 + size
+        }
+    } elif b[0] == 82 and n > 20 {
+        let mut at = 12
+        while at + 8 <= n {
+            let size = pc_le(b, at + 4)
+            if pc_be(b, at) == 1229144912 {
+                let end = min(n, at + 8 + size)
+                let mut i = at + 8
+                while i < end and len(out) < 1048576 { push(out, b[i])  i = i + 1 }
+                break
+            }
+            at = at + 8 + size + (size & 1)
+        }
+    }
+    return out
+}
+
+fn cm_fixed(p: [i64], i: i64) -> f64 {
+    let v = pc_be(p, i)
+    return ((if v >= 2147483648 { v - 4294967296 } else { v }) as f64) / 65536.0
+}
+// Where the tag called `sig` starts, or -1.
+fn cm_tag(p: [i64], sig: i64, least: i64) -> i64 {
+    let count = min(200, pc_be(p, 128))
+    let mut i = 0
+    while i < count and 144 + i * 12 <= len(p) {
+        if pc_be(p, 132 + i * 12) == sig {
+            let at = pc_be(p, 136 + i * 12)
+            if at >= 0 and at + least <= len(p) { return at }
+            return -1
+        }
+        i = i + 1
+    }
+    return -1
+}
+// The curve of one colour: 256 encoded values to linear light 0..65535.
+fn cm_curve(p: [i64], at: i64, out: [i64]) -> bool {
+    let kind = pc_be(p, at)
+    let mut g = 1.0
+    let mut a = 1.0
+    let mut b = 0.0
+    let mut c = 0.0
+    let mut d = 0.0
+    let mut e = 0.0
+    let mut f = 0.0
+    let mut table = 0
+    if kind == 1668641398 {
+        let count = pc_be(p, at + 8)
+        if count < 0 or count > 65536 or at + 12 + count * 2 > len(p) { return false }
+        if count == 1 { g = ((p[at + 12] * 256 + p[at + 13]) as f64) / 256.0 }
+        elif count > 1 { table = count }
+    } elif kind == 1885434465 {
+        let way = p[at + 8] * 256 + p[at + 9]
+        if way > 4 { return false }
+        let many = if way == 0 { 1 } elif way == 1 { 3 } elif way == 2 { 4 } elif way == 3 { 5 } else { 7 }
+        if at + 12 + many * 4 > len(p) { return false }
+        g = cm_fixed(p, at + 12)
+        if way >= 1 { a = cm_fixed(p, at + 16)  b = cm_fixed(p, at + 20) }
+        if way == 1 or way == 2 { if a == 0.0 { return false }  d = (0.0 - b) / a }
+        if way == 2 { e = cm_fixed(p, at + 24)  f = e }
+        if way >= 3 { c = cm_fixed(p, at + 24)  d = cm_fixed(p, at + 28) }
+        if way == 4 { e = cm_fixed(p, at + 32)  f = cm_fixed(p, at + 36) }
+    } else { return false }
+    if not (g > 0.1 and g < 10.0) { return false }
+    let mut i = 0
+    while i < 256 {
+        let x = (i as f64) / 255.0
+        let mut y = 0.0
+        if table > 0 {
+            let pos = x * ((table - 1) as f64)
+            let k = min(table - 2, pos as i64)
+            let u = (p[at + 12 + k * 2] * 256 + p[at + 13 + k * 2]) as f64
+            let v = (p[at + 14 + k * 2] * 256 + p[at + 15 + k * 2]) as f64
+            y = (u + (v - u) * (pos - (k as f64))) / 65535.0
+        } elif x >= d {
+            let base = a * x + b
+            y = (if base > 0.0 { pow(base, g) } else { 0.0 }) + e
+        } else { y = c * x + f }
+        if not (y > 0.0) { y = 0.0 }
+        if y > 1.0 { y = 1.0 }
+        push(out, (y * 65535.0 + 0.5) as i64)
+        i = i + 1
+    }
+    return true
+}
+
+// The conversion of a file: empty unless it carries a P3 or Adobe RGB profile.
+// [3 x 256 curve entries, 9 matrix entries in 1/16384, 4096 ways back to sRGB]
+fn cm_of(b: [i64]) -> [i64] {
+    let p = cm_bytes(b)
+    let nil: [i64] = []
+    if len(p) < 144 { return nil }
+    if pc_be(p, 16) != 1380401696 { return nil }
+    let r = cm_tag(p, 1918392666, 20)
+    let g = cm_tag(p, 1733843290, 20)
+    let u = cm_tag(p, 1649957210, 20)
+    let rc = cm_tag(p, 1918128707, 12)
+    let gc = cm_tag(p, 1733579331, 12)
+    let uc = cm_tag(p, 1649693251, 12)
+    if r < 0 or g < 0 or u < 0 or rc < 0 or gc < 0 or uc < 0 { return nil }
+    let m = [cm_fixed(p, r + 8), cm_fixed(p, g + 8), cm_fixed(p, u + 8), cm_fixed(p, r + 12), cm_fixed(p, g + 12), cm_fixed(p, u + 12), cm_fixed(p, r + 16), cm_fixed(p, g + 16), cm_fixed(p, u + 16)]
+    let p3 = [0.5151, 0.2920, 0.1571, 0.2412, 0.6922, 0.0666, -0.0011, 0.0419, 0.7841]
+    let ad = [0.6097, 0.2053, 0.1492, 0.3111, 0.6257, 0.0632, 0.0195, 0.0609, 0.7446]
+    if not cm_close(m, p3) and not cm_close(m, ad) { return nil }
+    let t: [i64] = []
+    if not cm_curve(p, rc, t) or not cm_curve(p, gc, t) or not cm_curve(p, uc, t) { return nil }
+    let back = [3.1338561, -1.6168667, -0.4906146, -0.9787684, 1.9161415, 0.0334540, 0.0719453, -0.2289914, 1.4052427]
+    let mut i = 0
+    while i < 3 {
+        let mut k = 0
+        while k < 3 {
+            let v = back[i * 3] * m[k] + back[i * 3 + 1] * m[3 + k] + back[i * 3 + 2] * m[6 + k]
+            push(t, floor(v * 16384.0 + 0.5) as i64)
+            k = k + 1
+        }
+        i = i + 1
+    }
+    i = 0
+    while i < 4096 {
+        let x = (i as f64) / 4095.0
+        let y = if x <= 0.0031308 { x * 12.92 } else { 1.055 * pow(x, 1.0 / 2.4) - 0.055 }
+        push(t, (y * 255.0 + 0.5) as i64)
+        i = i + 1
+    }
+    return t
+}
+fn cm_close(m: [f64], to: [f64]) -> bool {
+    let mut i = 0
+    while i < 9 {
+        if not (m[i] - to[i] < 0.02 and to[i] - m[i] < 0.02) { return false }
+        i = i + 1
+    }
+    return true
+}
+fn cm_apply(p: Pict, t: [i64]) -> Pict {
+    if len(t) > 0 and p.w > 0 { cm_run(p.px, t) }
+    return p
+}
+fn cm_back(v: i64) -> i64 { return max(0, min(4095, (v * 4095 + 536870912) >> 30)) }
+fn cm_run(px: [i64], t: [i64]) {
+    let n = len(px)
+    let mut i = 0
+    let mut last = -1
+    let mut out = 0
+    while i < n {
+        let v = px[i]
+        if v != last {
+            last = v
+            let a = v >> 24
+            out = 0
+            if a > 0 {
+                let mut r = (v >> 16) & 255
+                let mut g = (v >> 8) & 255
+                let mut u = v & 255
+                if a < 255 {
+                    r = min(255, (r * 255 + a / 2) / a)
+                    g = min(255, (g * 255 + a / 2) / a)
+                    u = min(255, (u * 255 + a / 2) / a)
+                }
+                let x = t[r]
+                let y = t[256 + g]
+                let z = t[512 + u]
+                // linear 16 bit times 1/16384, then down to the 4096 entries
+                let nr = t[777 + cm_back(t[768] * x + t[769] * y + t[770] * z)]
+                let ng = t[777 + cm_back(t[771] * x + t[772] * y + t[773] * z)]
+                let nu = t[777 + cm_back(t[774] * x + t[775] * y + t[776] * z)]
+                out = pc_ink(a, nr, ng, nu)
+            }
+        }
+        px[i] = out
+        i = i + 1
+    }
+}
+
+// How the camera was held (Exif orientation 1 to 8; 1 is upright or unsaid).
+@capabilities(compute)
+fn pict_turn(b: [i64]) -> i64 {
+    let n = len(b)
+    if n < 20 { return 1 }
+    let mut from = -1
+    let mut to = 0
+    if b[0] == 255 and b[1] == 216 {
+        let mut at = 2
+        while at + 4 <= n {
+            if b[at] != 255 or b[at + 1] == 255 or b[at + 1] == 0 { at = at + 1  continue }
+            let m = b[at + 1]
+            if m == 218 or m == 217 { break }
+            if m == 1 or (m >= 208 and m <= 216) { at = at + 2  continue }
+            let size = b[at + 2] * 256 + b[at + 3]
+            if size < 2 { break }
+            if m == 225 and size >= 16 and at + 10 <= n and b[at + 4] == 69 and b[at + 5] == 120 and b[at + 6] == 105 and b[at + 7] == 102 {
+                from = at + 10
+                to = min(n, at + 2 + size)
+                break
+            }
+            at = at + 2 + size
+        }
+    } elif b[0] == 82 and b[8] == 87 {
+        let mut at = 12
+        while at + 8 <= n {
+            let size = pc_le(b, at + 4)
+            if pc_be(b, at) == 1163413830 {
+                from = at + 8
+                to = min(n, at + 8 + size)
+                if from + 6 <= to and b[from] == 69 and b[from + 1] == 120 { from = from + 6 }
+                break
+            }
+            at = at + 8 + size + (size & 1)
+        }
+    }
+    if from < 0 or from + 8 > to { return 1 }
+    let little = b[from] == 73
+    let first = from + cm_num(b, from + 4, 4, little)
+    if first < from or first + 2 > to { return 1 }
+    let count = min(200, cm_num(b, first, 2, little))
+    let mut i = 0
+    while i < count and first + 14 + i * 12 <= to {
+        if cm_num(b, first + 2 + i * 12, 2, little) == 274 {
+            let v = cm_num(b, first + 10 + i * 12, 2, little)
+            return if v >= 1 and v <= 8 { v } else { 1 }
+        }
+        i = i + 1
+    }
+    return 1
+}
+fn cm_num(b: [i64], at: i64, size: i64, little: bool) -> i64 {
+    let mut v = 0
+    let mut i = 0
+    while i < size {
+        v = (v << 8) | b[at + (if little { size - 1 - i } else { i })]
+        i = i + 1
+    }
+    return v
+}
+
+// The picture as it should be seen for an orientation from pict_turn.
+@capabilities(compute)
+fn pict_turned(p: Pict, o: i64) -> Pict {
+    if o < 2 or o > 8 or p.w == 0 { return p }
+    let side = o >= 5
+    let w = if side { p.h } else { p.w }
+    let h = if side { p.w } else { p.h }
+    // where source x and y run for one step right and down in the result
+    let flipx = o == 2 or o == 3 or o == 7 or o == 8
+    let flipy = o == 3 or o == 4 or o == 6 or o == 7
+    let out: [i64] = []
+    let mut y = 0
+    while y < h {
+        let mut x = 0
+        while x < w {
+            let a = if side { y } else { x }
+            let c = if side { x } else { y }
+            let sx = if flipx { p.w - 1 - a } else { a }
+            let sy = if flipy { p.h - 1 - c } else { c }
+            push(out, p.px[sy * p.w + sx])
+            x = x + 1
+        }
+        y = y + 1
+    }
+    return Pict { w: w, h: h, px: out, clear: p.clear }
+}
+
+// --- moving pictures -----------------------------------------------------------
+// pict_open gives a list with one Film; frames are made one at a time on its
+// canvas, so no more than two canvases are ever held.
+
+// kind 0 still, 1 gif, 2 png, 3 webp. loops: how often it plays, 0 for ever.
+// frames: 10 numbers each [data, x, y, w, h, ms, leave 0 / clear 1 / put back 2,
+// over 0 / replace 1, more, more]. at: the frame now on the canvas.
+struct Film { kind: i64, w: i64, h: i64, count: i64, loops: i64, at: i64, b: [i64], frames: [i64], segs: [i64], pal: [i64], canvas: [i64], saved: [i64], icc: [i64] }
+
+fn fm_delay(ms: i64) -> i64 { return if ms <= 10 { 100 } else { ms } }
+
+@capabilities(compute)
+fn pict_open(b: [i64]) -> [Film] {
+    let f = [Film { kind: 0, w: 0, h: 0, count: 0, loops: 1, at: -1, b: b, frames: [], segs: [], pal: [], canvas: [], saved: [], icc: [] }]
+    if len(b) < 16 { return f }
+    if b[0] == 71 and b[1] == 73 and b[2] == 70 { fm_gif(f, b) }
+    elif b[0] == 137 and b[1] == 80 { fm_png(f, b) }
+    elif b[0] == 82 and b[1] == 73 and b[8] == 87 and b[9] == 69 { fm_webp(f, b) }
+    if f[0].kind != 0 {
+        f[0].count = len(f[0].frames) / 10
+        // a canvas this large does not move; show its first picture only
+        if f[0].count > 1 and f[0].w * f[0].h > 8388608 { f[0].count = 1 }
+        if f[0].count > 0 { f[0].icc = cm_of(b)  return f }
+        f[0].kind = 0
+    }
+    // a still picture. A broken moving one gives nothing: pict_read would come
+    // back here for it
+    if b[0] == 71 and b[1] == 73 { return f }
+    if b[0] == 82 and b[1] == 73 and len(b) > 20 and pc_be(b, 12) == 1448097880 and (b[20] & 2) != 0 { return f }
+    let p = pict_read(b)
+    if p.w > 0 {
+        f[0].w = p.w
+        f[0].h = p.h
+        f[0].count = 1
+        f[0].canvas = p.px
+        f[0].at = 0
+    }
+    return f
+}
+
+// How long frame i stays, in milliseconds.
+@capabilities(compute)
+fn pict_delay(f: [Film], i: i64) -> i64 {
+    if f[0].kind == 0 or i < 0 or i >= f[0].count { return 100 }
+    return fm_delay(f[0].frames[i * 10 + 5])
+}
+
+// The whole canvas as it looks at frame i.
+@capabilities(compute)
+fn pict_frame(f: [Film], i: i64) -> Pict {
+    let count = f[0].count
+    if count == 0 { return pc_none() }
+    let want = max(0, min(count - 1, i))
+    let w = f[0].w
+    let h = f[0].h
+    if f[0].kind != 0 {
+        if want < f[0].at or len(f[0].canvas) != w * h {
+            f[0].canvas = pc_zeros(w * h)
+            f[0].at = -1
+        }
+        while f[0].at < want { fm_step(f) }
+    }
+    let mut clear = false
+    let c = f[0].canvas
+    let mut k = 0
+    while k < len(c) { if (c[k] >> 24) != 255 { clear = true  break }  k = k + 1 }
+    return Pict { w: w, h: h, px: f[0].canvas, clear: clear }
+}
+
+fn fm_rect(f: [Film], k: i64) -> [i64] {
+    let r = k * 10
+    let x = min(f[0].w, f[0].frames[r + 1])
+    let y = min(f[0].h, f[0].frames[r + 2])
+    return [x, y, min(f[0].w - x, f[0].frames[r + 3]), min(f[0].h - y, f[0].frames[r + 4])]
+}
+
+fn fm_step(f: [Film]) {
+    let k = f[0].at + 1
+    let w = f[0].w
+    if k > 0 {
+        let how = f[0].frames[(k - 1) * 10 + 6]
+        if how != 0 {
+            let q = fm_rect(f, k - 1)
+            let mut y = 0
+            while y < q[3] {
+                let mut x = 0
+                while x < q[2] {
+                    let o = (q[1] + y) * w + q[0] + x
+                    f[0].canvas[o] = if how == 2 and k > 1 and y * q[2] + x < len(f[0].saved) { f[0].saved[y * q[2] + x] } else { 0 }
+                    x = x + 1
+                }
+                y = y + 1
+            }
+        }
+    }
+    let q = fm_rect(f, k)
+    let r = k * 10
+    if f[0].frames[r + 6] == 2 {
+        let keep: [i64] = []
+        let mut y = 0
+        while y < q[3] {
+            let mut x = 0
+            while x < q[2] { push(keep, f[0].canvas[(q[1] + y) * w + q[0] + x])  x = x + 1 }
+            y = y + 1
+        }
+        f[0].saved = keep
+    }
+    let p = fm_piece(f, k)
+    if p.w > 0 { fm_blend(f[0].canvas, w, f[0].h, p, p.px, f[0].frames[r + 1], f[0].frames[r + 2], f[0].frames[r + 7] == 1) }
+    f[0].at = k
+}
+
+fn fm_blend(c: [i64], w: i64, h: i64, p: Pict, s: [i64], x: i64, y: i64, replace: bool) {
+    let mut j = 0
+    while j < p.h and y + j < h {
+        let mut i = 0
+        while i < p.w and x + i < w {
+            let v = s[j * p.w + i]
+            let a = v >> 24
+            let o = (y + j) * w + x + i
+            if replace or a == 255 { c[o] = v }
+            elif a > 0 {
+                let u = c[o]
+                let n = 255 - a
+                c[o] = (min(255, a + ((u >> 24) * n + 127) / 255) << 24) | (min(255, ((v >> 16) & 255) + (((u >> 16) & 255) * n + 127) / 255) << 16) | (min(255, ((v >> 8) & 255) + (((u >> 8) & 255) * n + 127) / 255) << 8) | min(255, (v & 255) + ((u & 255) * n + 127) / 255)
+            }
+            i = i + 1
+        }
+        j = j + 1
+    }
+}
+
+// The picture of frame k alone.
+fn fm_piece(f: [Film], k: i64) -> Pict {
+    let r = k * 10
+    let at = f[0].frames[r]
+    let w = f[0].frames[r + 3]
+    let h = f[0].frames[r + 4]
+    let kind = f[0].kind
+    if kind == 1 {
+        let b = f[0].b
+        return cm_apply(fm_gif_piece(b, at, w, h, f[0].frames[r + 8], f[0].frames[r + 9], f[0].pal), f[0].icc)
+    }
+    if kind == 2 {
+        let b = f[0].b
+        let g = pn_head(b)
+        if g.w == 0 { return pc_none() }
+        let seg: [i64] = []
+        let from = f[0].frames[r + 8]
+        let mut i = 0
+        while i < f[0].frames[r + 9] * 2 { push(seg, f[0].segs[from + i])  i = i + 1 }
+        return cm_apply(pn_image(b, g, seg, w, h), f[0].icc)
+    }
+    let b = f[0].b
+    return cm_apply(wp_frame(b, at, f[0].frames[r + 8]), f[0].icc)
+}
+
+fn fm_gif(f: [Film], b: [i64]) {
+    let n = len(b)
+    let mut w = b[6] + b[7] * 256
+    let mut h = b[8] + b[9] * 256
+    let mut at = 13
+    let mut global = 0
+    if b[10] >= 128 { global = 2 << (b[10] & 7)  at = at + global * 3 }
+    f[0].pal = gf_pal(b, 13, global)
+    let mut hole = -1
+    let mut how = 0
+    let mut ms = 0
+    let mut loops = 1
+    while at + 10 < n and len(f[0].frames) < 40960 {
+        if b[at] == 33 {
+            if b[at + 1] == 249 and at + 6 < n {
+                let flags = b[at + 3]
+                hole = if (flags & 1) == 1 { b[at + 6] } else { -1 }
+                how = (flags >> 2) & 7
+                ms = (b[at + 4] + b[at + 5] * 256) * 10
+            } elif b[at + 1] == 255 and at + 19 < n and b[at + 2] == 11 and b[at + 3] == 78 and b[at + 14] == 3 and b[at + 15] == 1 {
+                let v = b[at + 16] + b[at + 17] * 256
+                loops = if v == 0 { 0 } else { v + 1 }
+            }
+            at = at + 2
+            while at < n { if b[at] == 0 { break }  at = at + b[at] + 1 }
+            at = at + 1
+        } elif b[at] == 44 {
+            let x = b[at + 1] + b[at + 2] * 256
+            let y = b[at + 3] + b[at + 4] * 256
+            let iw = b[at + 5] + b[at + 6] * 256
+            let ih = b[at + 7] + b[at + 8] * 256
+            let flags = b[at + 9]
+            at = at + 10
+            if flags >= 128 { at = at + (2 << (flags & 7)) * 3 }
+            if not pc_fits(iw, ih) or at >= n { break }
+            if len(f[0].frames) == 0 and (w == 0 or h == 0) { w = iw  h = ih }
+            let leave = if how == 2 { 1 } elif how == 3 { 2 } else { 0 }
+            fm_add(f[0].frames, [at, x, y, iw, ih, ms, leave, 0, flags, hole])
+            at = at + 1
+            while at < n { if b[at] == 0 { break }  at = at + b[at] + 1 }
+            at = at + 1
+            hole = -1
+            how = 0
+            ms = 0
+        } else { break }
+    }
+    if not pc_fits(w, h) { return }
+    f[0].kind = 1
+    f[0].w = w
+    f[0].h = h
+    f[0].loops = loops
+}
+fn fm_add(to: [i64], v: [i64]) {
+    let mut i = 0
+    while i < len(v) { push(to, v[i])  i = i + 1 }
+}
+
+fn fm_gif_piece(b: [i64], at: i64, iw: i64, ih: i64, flags: i64, hole: i64, global: [i64]) -> Pict {
+    let pal = if flags >= 128 { gf_pal(b, at - (2 << (flags & 7)) * 3, 2 << (flags & 7)) } else { global }
+    let ix = pc_zeros(iw * ih)
+    let got = gf_unpack(b, at, ix)
+    let px = pc_zeros(iw * ih)
+    let laced = (flags & 64) != 0
+    let from = if laced { [0, 4, 2, 1] } else { [0] }
+    let hop = if laced { [8, 8, 4, 2] } else { [1] }
+    let mut k = 0
+    let mut p = 0
+    while p < len(from) {
+        let mut r = from[p]
+        while r < ih {
+            let mut c = 0
+            while c < iw and k < got {
+                if ix[k] != hole { px[r * iw + c] = pal[ix[k]] }
+                k = k + 1
+                c = c + 1
+            }
+            r = r + hop[p]
+        }
+        p = p + 1
+    }
+    return Pict { w: iw, h: ih, px: px, clear: true }
+}
+
+fn fm_png(f: [Film], b: [i64]) {
+    let n = len(b)
+    let g = pn_head(b)
+    if g.w == 0 { return }
+    let mut at = 33
+    let mut moving = false
+    let mut loops = 1
+    while at + 12 <= n and len(f[0].frames) < 40960 {
+        let size = pc_be(b, at)
+        let t = pc_be(b, at + 4)
+        let d = at + 8
+        let end = min(n, d + size)
+        if t == 1633899596 and size >= 8 and d + 8 <= n { moving = true  loops = pc_be(b, d + 4) }
+        elif t == 1717785676 and size >= 26 and d + 26 <= n {
+            let w = pc_be(b, d + 4)
+            let h = pc_be(b, d + 8)
+            let x = pc_be(b, d + 12)
+            let y = pc_be(b, d + 16)
+            if not pc_fits(w, h) or x + w > g.w or y + h > g.h { break }
+            let over = b[d + 20] * 256 + b[d + 21]
+            let under = b[d + 22] * 256 + b[d + 23]
+            let ms = over * 1000 / (if under == 0 { 100 } else { under })
+            fm_add(f[0].frames, [d, x, y, w, h, ms, min(2, b[d + 24]), if b[d + 25] == 0 { 1 } else { 0 }, len(f[0].segs), 0])
+        } elif t == 1229209940 or t == 1717846356 {
+            let from = if t == 1229209940 { d } else { d + 4 }
+            let r = len(f[0].frames) - 10
+            // the plain picture belongs to the film only if a frame came first
+            if r >= 0 and end > from {
+                push(f[0].segs, from)
+                push(f[0].segs, end)
+                f[0].frames[r + 9] = f[0].frames[r + 9] + 1
+            }
+        } elif t == 1229278788 { break }
+        at = d + size + 4
+    }
+    // a frame without any data ends the film
+    let mut good = 0
+    while good * 10 < len(f[0].frames) and f[0].frames[good * 10 + 9] > 0 { good = good + 1 }
+    if not moving or good == 0 { return }
+    let kept: [i64] = []
+    let mut i = 0
+    while i < good * 10 { push(kept, f[0].frames[i])  i = i + 1 }
+    f[0].frames = kept
+    f[0].kind = 2
+    f[0].w = g.w
+    f[0].h = g.h
+    f[0].loops = loops
+}
+
+fn fm_webp(f: [Film], b: [i64]) {
+    let n = len(b)
+    if n < 30 or pc_be(b, 12) != 1448097880 or (b[20] & 2) == 0 { return }
+    let w = 1 + b[24] + (b[25] << 8) + (b[26] << 16)
+    let h = 1 + b[27] + (b[28] << 8) + (b[29] << 16)
+    if not pc_fits(w, h) { return }
+    let mut at = 30
+    let mut loops = 1
+    while at + 8 <= n and len(f[0].frames) < 40960 {
+        let size = pc_le(b, at + 4)
+        let t = pc_be(b, at)
+        let d = at + 8
+        if t == 1095649613 and size >= 6 and d + 6 <= n { loops = b[d + 4] + (b[d + 5] << 8) }
+        elif t == 1095650630 and size >= 16 and d + 16 <= n {
+            let x = 2 * (b[d] + (b[d + 1] << 8) + (b[d + 2] << 16))
+            let y = 2 * (b[d + 3] + (b[d + 4] << 8) + (b[d + 5] << 16))
+            let fw = 1 + b[d + 6] + (b[d + 7] << 8) + (b[d + 8] << 16)
+            let fh = 1 + b[d + 9] + (b[d + 10] << 8) + (b[d + 11] << 16)
+            let ms = b[d + 12] + (b[d + 13] << 8) + (b[d + 14] << 16)
+            if x + fw > w or y + fh > h { break }
+            let flags = b[d + 15]
+            fm_add(f[0].frames, [d + 16, x, y, fw, fh, ms, flags & 1, (flags >> 1) & 1, min(n, d + size), 0])
+        }
+        at = d + size + (size & 1)
+    }
+    if len(f[0].frames) == 0 { return }
+    f[0].kind = 3
+    f[0].w = w
+    f[0].h = h
+    f[0].loops = loops
 }
 
 // --- resizing ----------------------------------------------------------------
@@ -996,18 +2047,20 @@ fn pc_shares(from: i64, to: i64) -> [[i64]] {
     return [first, count, at, part]
 }
 
-fn pc_blend(src: [i64], out: [i64], s: [[i64]], n: i64, lines: i64, step: i64, next: i64, ostep: i64, onext: i64) {
+// Down the columns first or across the lines first: the result grows in order.
+fn pc_across(src: [i64], out: [i64], s: [[i64]], n: i64, lines: i64, wide: i64) {
     let first = s[0]
     let count = s[1]
     let at = s[2]
     let part = s[3]
     let mut y = 0
     while y < lines {
+        let row = y * wide
         let mut i = 0
         while i < n {
             let mut two = 2048 * 4294967297
             let mut low = 2048 * 4294967297
-            let mut p = y * next + first[i] * step
+            let mut p = row + first[i]
             let mut k = at[i]
             let end = k + count[i]
             // two colours at a time, 32 bits apart
@@ -1016,10 +2069,44 @@ fn pc_blend(src: [i64], out: [i64], s: [[i64]], n: i64, lines: i64, step: i64, n
                 let f = part[k]
                 two = two + (((v >> 24) << 32) | ((v >> 8) & 255)) * f
                 low = low + (((v & 16711680) << 16) | (v & 255)) * f
-                p = p + step
+                p = p + 1
                 k = k + 1
             }
-            out[y * onext + i * ostep] = (((two >> 44) & 255) << 24) | (((low >> 44) & 255) << 16) | (((two >> 12) & 255) << 8) | ((low >> 12) & 255)
+            push(out, (((two >> 44) & 255) << 24) | (((low >> 44) & 255) << 16) | (((two >> 12) & 255) << 8) | ((low >> 12) & 255))
+            i = i + 1
+        }
+        y = y + 1
+    }
+}
+fn pc_down(src: [i64], out: [i64], s: [[i64]], n: i64, lines: i64) {
+    let first = s[0]
+    let count = s[1]
+    let at = s[2]
+    let part = s[3]
+    let two = pc_zeros(n)
+    let low = pc_zeros(n)
+    let mut y = 0
+    while y < lines {
+        let mut i = 0
+        while i < n { two[i] = 2048 * 4294967297  low[i] = 2048 * 4294967297  i = i + 1 }
+        let mut k = 0
+        while k < count[y] {
+            let f = part[at[y] + k]
+            let from = (first[y] + k) * n
+            i = 0
+            while i < n {
+                let v = src[from + i]
+                two[i] = two[i] + (((v >> 24) << 32) | ((v >> 8) & 255)) * f
+                low[i] = low[i] + (((v & 16711680) << 16) | (v & 255)) * f
+                i = i + 1
+            }
+            k = k + 1
+        }
+        i = 0
+        while i < n {
+            let a = two[i]
+            let b = low[i]
+            push(out, (((a >> 44) & 255) << 24) | (((b >> 44) & 255) << 16) | (((a >> 12) & 255) << 8) | ((b >> 12) & 255))
             i = i + 1
         }
         y = y + 1
@@ -1029,10 +2116,10 @@ fn pc_blend(src: [i64], out: [i64], s: [[i64]], n: i64, lines: i64, step: i64, n
 @capabilities(compute)
 fn pict_size(p: Pict, w: i64, h: i64) -> Pict {
     if p.w == w and p.h == h or p.w == 0 or not pc_fits(w, h) { return p }
-    let mid = pc_zeros(w * p.h)
-    pc_blend(p.px, mid, pc_shares(p.w, w), w, p.h, 1, p.w, 1, w)
-    let out = pc_zeros(w * h)
-    pc_blend(mid, out, pc_shares(p.h, h), h, w, w, 1, w, 1)
+    let mid: [i64] = []
+    pc_across(p.px, mid, pc_shares(p.w, w), w, p.h, p.w)
+    let out: [i64] = []
+    pc_down(mid, out, pc_shares(p.h, h), w, h)
     return Pict { w: w, h: h, px: out, clear: p.clear }
 }
 

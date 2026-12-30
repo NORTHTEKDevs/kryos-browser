@@ -1,0 +1,289 @@
+// Windows bitmaps (BMP) and the icon files (ICO, CUR) made of them or of PNG.
+use pict
+
+fn ic_u16(b: [i64], at: i64) -> i64 { return b[at] | (b[at + 1] << 8) }
+fn ic_s32(b: [i64], at: i64) -> i64 {
+    let v = pc_le(b, at)
+    return if v >= 2147483648 { v - 4294967296 } else { v }
+}
+
+// A .bmp file.
+@capabilities(compute)
+fn ic_bmp(b: [i64]) -> Pict {
+    if len(b) < 26 { return pc_none() }
+    return ic_dib(b, 14, len(b), pc_le(b, 10), false)
+}
+
+// Where a masked value sits: [shift, largest], or [0, 0] for no mask.
+fn ic_mask(m: i64) -> [i64] {
+    if m == 0 { return [0, 0] }
+    let mut s = 0
+    while ((m >> s) & 1) == 0 and s < 31 { s = s + 1 }
+    let mut top = m >> s
+    // wider than eight bits: keep the upper eight
+    while top > 255 { top = top >> 1  s = s + 1 }
+    return [s, top]
+}
+fn ic_part(v: i64, s: i64, top: i64) -> i64 {
+    if top == 0 { return 0 }
+    return (((v >> s) & top) * 255 + top / 2) / top
+}
+
+// The bitmap whose head starts at `at`; `data` says where the lines start, or
+// -1 for right after the colour table. icon: the height counts a mask too.
+fn ic_dib(b: [i64], at: i64, end: i64, data: i64, icon: bool) -> Pict {
+    if at + 12 > end { return pc_none() }
+    let head = pc_le(b, at)
+    let mut w = 0
+    let mut h = 0
+    let mut bits = 0
+    let mut packed = 0
+    let mut used = 0
+    let mut entry = 4
+    if head == 12 {
+        w = ic_u16(b, at + 4)
+        h = ic_u16(b, at + 6)
+        bits = ic_u16(b, at + 10)
+        entry = 3
+    } elif head >= 40 and head <= 256 and at + 40 <= end {
+        w = ic_s32(b, at + 4)
+        h = ic_s32(b, at + 8)
+        bits = ic_u16(b, at + 14)
+        packed = pc_le(b, at + 16)
+        used = pc_le(b, at + 32)
+    } else { return pc_none() }
+    let down = h < 0
+    if down { h = 0 - h }
+    if icon { h = h / 2 }
+    if not pc_fits(w, h) { return pc_none() }
+    if bits != 1 and bits != 4 and bits != 8 and bits != 16 and bits != 24 and bits != 32 { return pc_none() }
+    let fields = packed == 3 or packed == 6
+    if not (packed == 0 or (packed == 1 and bits == 8) or (packed == 2 and bits == 4) or (fields and (bits == 16 or bits == 32))) { return pc_none() }
+    let mut rm = if bits == 16 { 31744 } else { 16711680 }
+    let mut gm = if bits == 16 { 992 } else { 65280 }
+    let mut bm = if bits == 16 { 31 } else { 255 }
+    let mut am = 0
+    let mut after = at + head
+    if fields {
+        if at + 52 > end { return pc_none() }
+        rm = pc_le(b, at + 40)
+        gm = pc_le(b, at + 44)
+        bm = pc_le(b, at + 48)
+        if head == 40 {
+            after = at + 52
+            if packed == 6 { if at + 56 > end { return pc_none() }  am = pc_le(b, at + 52)  after = at + 56 }
+        }
+    }
+    if head >= 56 and at + 56 <= end { am = pc_le(b, at + 52) }
+    if icon and bits == 32 and not fields { am = 4278190080 }
+    let pal = pc_zeros(256)
+    let mut i = 0
+    while i < 256 { pal[i] = 4278190080  i = i + 1 }
+    if bits <= 8 {
+        let mut n = if used > 0 and used <= (1 << bits) { used } else { 1 << bits }
+        if data > after { n = min(n, (data - after) / entry) }
+        i = 0
+        while i < n and after + i * entry + 3 <= end {
+            let p = after + i * entry
+            pal[i] = 4278190080 | (b[p + 2] << 16) | (b[p + 1] << 8) | b[p]
+            i = i + 1
+        }
+        after = after + n * entry
+    }
+    let from = if data >= 0 { data } else { after }
+    if from <= 0 or from >= end { return pc_none() }
+    // a file far too short for its size is not worth a large picture
+    let stride = ((w * bits + 31) / 32) * 4
+    if (packed == 0 or fields) and (end - from) * 64 < stride * h { return pc_none() }
+    let px = pc_zeros(w * h)
+    let mut clear = false
+    if packed == 1 or packed == 2 {
+        clear = ic_rle(b, from, end, px, w, h, pal, packed == 2)
+    } else {
+        let r = ic_mask(rm)
+        let g = ic_mask(gm)
+        let u = ic_mask(bm)
+        let a = ic_mask(am)
+        let mut y = 0
+        while y < h {
+            let line = from + y * stride
+            if line >= end { clear = true  break }
+            let to = if down { y * w } else { (h - 1 - y) * w }
+            let mut x = 0
+            while x < w {
+                if line + ((x + 1) * bits + 7) / 8 > end { clear = true  break }
+                let mut v = 0
+                if bits == 8 { v = pal[b[line + x]] }
+                elif bits == 4 { v = pal[(b[line + (x >> 1)] >> (if (x & 1) == 0 { 4 } else { 0 })) & 15] }
+                elif bits == 1 { v = pal[(b[line + (x >> 3)] >> (7 - (x & 7))) & 1] }
+                elif bits == 24 { let p = line + x * 3  v = 4278190080 | (b[p + 2] << 16) | (b[p + 1] << 8) | b[p] }
+                else {
+                    let p = line + x * (bits >> 3)
+                    let n = if bits == 16 { ic_u16(b, p) } else { pc_le(b, p) }
+                    let q = if a[1] == 0 { 255 } else { ic_part(n, a[0], a[1]) }
+                    v = (q << 24) | (ic_part(n, r[0], r[1]) << 16) | (ic_part(n, g[0], g[1]) << 8) | ic_part(n, u[0], u[1])
+                }
+                px[to + x] = v
+                x = x + 1
+            }
+            y = y + 1
+        }
+    }
+    let mut masked = false
+    // an alpha channel of nothing but zeros is no alpha channel
+    let mut some = false
+    if am != 0 {
+        i = 0
+        while i < w * h { if (px[i] >> 24) != 0 { some = true  break }  i = i + 1 }
+        if not some { i = 0  while i < w * h { px[i] = px[i] | 4278190080  i = i + 1 } }
+    }
+    if icon and not some and packed == 0 {
+        let start = from + stride * h
+        let each = ((w + 31) / 32) * 4
+        let mut y = 0
+        while y < h {
+            let line = start + y * each
+            if line + (w + 7) / 8 > end { break }
+            let to = if down { y * w } else { (h - 1 - y) * w }
+            let mut x = 0
+            while x < w {
+                if ((b[line + (x >> 3)] >> (7 - (x & 7))) & 1) == 1 { px[to + x] = 0  masked = true }
+                x = x + 1
+            }
+            y = y + 1
+        }
+    }
+    i = 0
+    while i < w * h {
+        let v = px[i]
+        let q = v >> 24
+        if q != 255 {
+            clear = true
+            px[i] = pc_ink(q, (v >> 16) & 255, (v >> 8) & 255, v & 255)
+        }
+        i = i + 1
+    }
+    return Pict { w: w, h: h, px: px, clear: clear or masked }
+}
+
+// Run-length packed lines. Skipped places stay see-through.
+fn ic_rle(b: [i64], from: i64, end: i64, px: [i64], w: i64, h: i64, pal: [i64], half: bool) -> bool {
+    let mut p = from
+    let mut x = 0
+    let mut y = 0
+    let mut put = 0
+    while p + 2 <= end and y < h {
+        let n = b[p]
+        let v = b[p + 1]
+        p = p + 2
+        if n > 0 {
+            let mut i = 0
+            while i < n and x < w {
+                let c = if half { if (i & 1) == 0 { v >> 4 } else { v & 15 } } else { v }
+                px[(h - 1 - y) * w + x] = pal[c]
+                x = x + 1
+                i = i + 1
+                put = put + 1
+            }
+        } elif v == 0 { x = 0  y = y + 1 }
+        elif v == 1 { break }
+        elif v == 2 {
+            if p + 2 > end { break }
+            x = min(w, x + b[p])
+            y = y + b[p + 1]
+            p = p + 2
+        } else {
+            let size = if half { (v + 1) / 2 } else { v }
+            if p + size > end { break }
+            let mut i = 0
+            while i < v and x < w {
+                let c = if half { if (i & 1) == 0 { b[p + (i >> 1)] >> 4 } else { b[p + (i >> 1)] & 15 } } else { b[p + i] }
+                px[(h - 1 - y) * w + x] = pal[c]
+                x = x + 1
+                i = i + 1
+                put = put + 1
+            }
+            p = p + size + (size & 1)
+        }
+    }
+    return put < w * h
+}
+
+// The entries of an icon file, best first for a wanted width (0: the largest).
+fn ic_order(b: [i64], want: i64) -> [i64] {
+    let out: [i64] = []
+    let keys: [i64] = []
+    let n = len(b)
+    if n < 22 { return out }
+    let count = min(256, ic_u16(b, 4))
+    let mut i = 0
+    while i < count and 6 + (i + 1) * 16 <= n {
+        let e = 6 + i * 16
+        let from = pc_le(b, e + 12)
+        if from < n - 16 {
+            let mut w = if b[e] == 0 { 256 } else { b[e] }
+            let mut deep = if b[2] == 1 { ic_u16(b, e + 6) } else { 0 }
+            if b[from] == 137 and b[from + 1] == 80 and from + 33 <= n {
+                w = min(65535, pc_be(b, from + 16))
+                deep = 32
+            } elif from + 40 <= n and pc_le(b, from) >= 40 {
+                w = max(0, min(65535, ic_s32(b, from + 4)))
+                deep = ic_u16(b, from + 14)
+            }
+            // larger is better; below a wanted width only after all the others
+            let mut rank = w
+            if want > 0 { rank = if w >= want { 200000 - w } else { w } }
+            let key = rank * 64 + min(63, deep)
+            let mut k = len(out)
+            push(out, 0)
+            push(keys, 0)
+            while k > 0 and keys[k - 1] < key {
+                keys[k] = keys[k - 1]
+                out[k] = out[k - 1]
+                k = k - 1
+            }
+            keys[k] = key
+            out[k] = e
+        }
+        i = i + 1
+    }
+    return out
+}
+
+@capabilities(compute)
+fn ic_read(b: [i64], want: i64) -> Pict {
+    let order = ic_order(b, want)
+    let n = len(b)
+    let mut i = 0
+    while i < len(order) and i < 8 {
+        let e = order[i]
+        let from = pc_le(b, e + 12)
+        let end = min(n, from + pc_le(b, e + 8))
+        let mut p = pc_none()
+        if b[from] == 137 and b[from + 1] == 80 {
+            let part: [i64] = []
+            let mut k = from
+            while k < end { push(part, b[k])  k = k + 1 }
+            p = pn_read(part)
+        } else { p = ic_dib(b, from, end, -1, true) }
+        if p.w > 0 { return p }
+        i = i + 1
+    }
+    return pc_none()
+}
+
+// The picture of an ICO or CUR file best for a width of `want` pixels.
+@capabilities(compute)
+fn pict_icon(b: [i64], want: i64) -> Pict {
+    if len(b) < 22 or b[0] != 0 or b[1] != 0 or (b[2] != 1 and b[2] != 2) { return pict_read(b) }
+    return ic_read(b, max(0, min(65535, want)))
+}
+
+// The point of a CUR file that does the pointing, for the same width.
+@capabilities(compute)
+fn pict_hotspot(b: [i64], want: i64) -> [i64] {
+    if len(b) < 22 or b[2] != 2 { return [0, 0] }
+    let order = ic_order(b, max(0, min(65535, want)))
+    if len(order) == 0 { return [0, 0] }
+    return [ic_u16(b, order[0] + 4), ic_u16(b, order[0] + 6)]
+}

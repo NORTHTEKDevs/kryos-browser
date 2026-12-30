@@ -1,0 +1,289 @@
+// Draws the scenes of a script (the same ones a browser canvas draws) and
+// writes each as a bmp. "bench" and "damage N" are other modes.
+use raw
+use pict
+use path
+
+struct St { g: [Gfx], px: [i64], path: [f64], m: [f64], paint: Paint, saved: [Clip], w: i64, h: i64 }
+
+fn num(t: str) -> f64 {
+    if t == "nan" { return 0.0 / 0.0 }
+    if t == "inf" { return 1.0 / 0.0 }
+    if t == "-inf" { return -1.0 / 0.0 }
+    let k = if len(t) > 0 { char_code(t) } else { 0 }
+    if k != 45 and (k < 48 or k > 57) { return 0.0 }
+    return parse_float(t)
+}
+fn nums(a: [str], from: i64) -> [f64] {
+    let out: [f64] = []
+    let mut i = from
+    while i < len(a) { push(out, num(a[i]))  i = i + 1 }
+    return out
+}
+fn rgba(v: [f64], at: i64) -> i64 {
+    return ((v[at + 3] as i64) << 24) | ((v[at] as i64) << 16) | ((v[at + 1] as i64) << 8) | (v[at + 2] as i64)
+}
+fn stops_from(v: [f64], at: i64) -> [f64] {
+    let out: [f64] = []
+    let mut i = at
+    while i + 4 < len(v) {
+        push(out, v[i])
+        push(out, rgba(v, i + 1) as f64)
+        i = i + 5
+    }
+    return out
+}
+// the small picture both sides use for patterns and drawImage
+fn tile() -> Pict {
+    let px: [i64] = []
+    let mut y = 0
+    while y < 16 {
+        let mut x = 0
+        while x < 16 {
+            let a = if x < 8 and y >= 8 { 128 } else { 255 }
+            let r = x * 16
+            let g = y * 16
+            let b = if (x / 4 + y / 4) % 2 == 0 { 220 } else { 30 }
+            push(px, pa_premul((a << 24) | (r << 16) | (g << 8) | b))
+            x = x + 1
+        }
+        y = y + 1
+    }
+    return Pict { w: 16, h: 16, px: px, clear: true }
+}
+fn op_of(name: str) -> i64 {
+    let all = split("source-over source-in source-out source-atop destination-over destination-in destination-out destination-atop lighter copy xor multiply screen overlay darken lighten color-dodge color-burn hard-light soft-light difference exclusion hue saturation color luminosity", " ")
+    let mut i = 0
+    while i < len(all) { if all[i] == name { return i }  i = i + 1 }
+    return 0
+}
+
+// the pixels and the state come as parameters: a variable would be a copy
+fn step(s: [St], g: [Gfx], px: [i64], a: [str]) {
+    let c = a[0]
+    let p = s[0].path
+    let v = nums(a, 1)
+    if c == "begin" { let fresh: [f64] = []  s[0].path = fresh }
+    elif c == "m" { pa_move(s[0].path, v[0], v[1]) }
+    elif c == "l" { pa_line(s[0].path, v[0], v[1]) }
+    elif c == "q" { pa_quad(s[0].path, v[0], v[1], v[2], v[3]) }
+    elif c == "c" { pa_cubic(s[0].path, v[0], v[1], v[2], v[3], v[4], v[5]) }
+    elif c == "z" { pa_close(s[0].path) }
+    elif c == "rect" { pa_rect(s[0].path, v[0], v[1], v[2], v[3]) }
+    elif c == "arc" { pa_arc(s[0].path, v[0], v[1], v[2], v[3], v[4], v[5] != 0.0) }
+    elif c == "ellipse" { pa_ellipse(s[0].path, v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7] != 0.0) }
+    elif c == "svgpath" { pa_move(s[0].path, v[0], v[1])  pa_svg_arc(s[0].path, v[2], v[3], v[4], v[5] != 0.0, v[6] != 0.0, v[7], v[8]) }
+    elif c == "layer" {
+        let layer = pa_layer(g)
+        let was = g[0].alpha
+        let op = g[0].op
+        g[0].op = PA_OVER
+        g[0].alpha = 255
+        pa_fill(g, layer, p, s[0].m, s[0].paint, false)
+        g[0].op = op_of(a[2])
+        g[0].alpha = (v[0] * 255.0 + 0.5) as i64
+        pa_composite(g, px, layer, s[0].w, s[0].h, 0, 0)
+        g[0].op = op
+        g[0].alpha = was
+    }
+    elif c == "arcTo" { pa_arc_to(s[0].path, v[0], v[1], v[2], v[3], v[4]) }
+    elif c == "svgarc" { pa_svg_arc(s[0].path, v[0], v[1], v[2], v[3] != 0.0, v[4] != 0.0, v[5], v[6]) }
+    elif c == "round" { pa_round_rect(s[0].path, v[0], v[1], v[2], v[3], [v[4], v[5], v[6], v[7], v[8], v[9], v[10], v[11]]) }
+    elif c == "matrix" { s[0].m = v }
+    elif c == "color" { s[0].paint = pa_solid(rgba(v, 0)) }
+    elif c == "linear" { s[0].paint = pa_linear(v[0], v[1], v[2], v[3], stops_from(v, 5), (v[4] as i64) + 4, s[0].m) }
+    elif c == "radial" { s[0].paint = pa_radial(v[0], v[1], v[2], v[3], v[4], v[5], stops_from(v, 7), (v[6] as i64) + 4, s[0].m) }
+    elif c == "conic" { s[0].paint = pa_conic(v[0], v[1], v[2], stops_from(v, 3), 4, s[0].m) }
+    elif c == "pattern" { s[0].paint = pa_pattern(tile(), v[0] as i64, v[1] != 0.0, pa_mul(s[0].m, [v[2], v[3], v[4], v[5], v[6], v[7]])) }
+    elif c == "fill" { pa_fill(g, px, p, s[0].m, s[0].paint, a[1] == "evenodd") }
+    elif c == "stroke" {
+        let dash: [f64] = []
+        let mut i = 5
+        while i < len(v) { push(dash, v[i])  i = i + 1 }
+        let pen = Pen { width: v[0], cap: v[1] as i64, join: v[2] as i64, limit: v[3], dash: dash, offset: v[4], dots: true }
+        pa_stroke(g, px, p, s[0].m, pen, s[0].paint)
+    }
+    elif c == "fillrect" { pa_fill_rect(g, px, v[0], v[1], v[2], v[3], s[0].m, s[0].paint) }
+    elif c == "box" { pa_box(g, px, v[0] as i64, v[1] as i64, v[2] as i64, v[3] as i64, rgba(v, 4)) }
+    elif c == "image" { pa_image(g, px, tile(), v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], s[0].m, v[8] != 0.0) }
+    elif c == "clip" { pa_clip_path(g, p, s[0].m, a[1] == "evenodd") }
+    elif c == "cliprect" { pa_clip_rect(g, v[0] as i64, v[1] as i64, v[2] as i64, v[3] as i64) }
+    elif c == "save" { push(s[0].saved, pa_clip_save(g)) }
+    elif c == "restore" { if len(s[0].saved) > 0 { pa_clip_back(g, pop(s[0].saved)) } }
+    elif c == "op" { g[0].op = op_of(a[1]) }
+    elif c == "alpha" { g[0].alpha = (v[0] * 255.0 + 0.5) as i64 }
+    elif c == "blur" { pa_blur(px, s[0].w, s[0].h, v[0]) }
+    elif c == "filter" { pa_filter(px, v[0] as i64, v[1]) }
+    elif c == "shadow" { pa_shadow(g, px, v[0], v[1], v[2], v[3], [v[4], v[4], v[4], v[4], v[4], v[4], v[4], v[4]], v[5], v[6], v[7], v[8], rgba(v, 9), v[13] != 0.0) }
+    elif c == "ring" { pa_ring(g, px, v[0], v[1], v[2], v[3], [v[4], v[5], v[6], v[7], v[8], v[9], v[10], v[11]], [v[12], v[13], v[14], v[15]], [rgba(v, 16), rgba(v, 20), rgba(v, 24), rgba(v, 28)]) }
+}
+
+@capabilities(all)
+fn scenes(file: str, out: str, quiet: bool) {
+    let lines = split(raw_text(raw_load(file)), "\n")
+    let w = 120
+    let h = 100
+    let white = pc_zeros(w * h)
+    let mut s = [St { g: pa_new(w, h, true), px: pc_zeros(w * h), path: [], m: pa_identity(), paint: pa_solid(4278190080), saved: [], w: w, h: h }]
+    let mut name = ""
+    let mut i = 0
+    while i <= len(lines) {
+        let a = if i < len(lines) { split(lines[i], " ") } else { ["scene", ""] }
+        i = i + 1
+        if a[0] == "scene" {
+            if len(name) > 0 {
+                // the layer onto white, as the browser side does
+                let base = pa_new(w, h, false)
+                let mut k = 0
+                while k < w * h { white[k] = 16777215  k = k + 1 }
+                pa_composite(base, white, s[0].px, w, h, 0, 0)
+                if not quiet { raw_save("{out}/{name}.bmp", white, w, h) }
+                println("done {name}")
+            }
+            name = a[1]
+            s = [St { g: pa_new(w, h, true), px: pc_zeros(w * h), path: [], m: pa_identity(), paint: pa_solid(4278190080), saved: [], w: w, h: h }]
+        } elif len(a[0]) > 0 { step(s, s[0].g, s[0].px, a) }
+    }
+}
+
+@capabilities(all)
+fn timed(name: str, t: i64, rounds: i64) { println("speed {name} {(raw_ms() - t) * 1000 / rounds} us") }
+
+@capabilities(all)
+fn bench() {
+    let w = 1920
+    let h = 1080
+    let g = pa_new(w, h, false)
+    let px = pc_zeros(w * h)
+    let ps: [[f64]] = []
+    let mut i = 0
+    while i < 1000 {
+        let p: [f64] = []
+        let x = ((i * 137) % 1860) as f64
+        let y = ((i * 91) % 1020) as f64
+        pa_move(p, x + 5.0, y + 30.0)
+        pa_cubic(p, x + 5.0, y - 5.0, x + 45.0, y - 5.0, x + 45.0, y + 30.0)
+        pa_line(p, x + 25.0, y + 50.0)
+        pa_close(p)
+        push(ps, p)
+        i = i + 1
+    }
+    let id = pa_identity()
+    let red = pa_solid(3372154896)
+    let mut t = raw_ms()
+    let mut r = 0
+    while r < 10 {
+        i = 0
+        while i < 1000 { pa_fill(g, px, ps[i], id, red, false)  i = i + 1 }
+        r = r + 1
+    }
+    timed("1000-small-paths", t, 10)
+    let pen = pa_pen(3.0)
+    t = raw_ms()
+    r = 0
+    while r < 5 {
+        i = 0
+        while i < 1000 { pa_stroke(g, px, ps[i], id, pen, red)  i = i + 1 }
+        r = r + 1
+    }
+    timed("1000-small-strokes", t, 5)
+    let grad = pa_linear(0.0, 0.0, 1920.0, 1080.0, [0.0, 4294901760.0, 0.5, 4278255360.0, 1.0, 4278190335.0], 0, id)
+    let full: [f64] = []
+    pa_rect(full, 0.0, 0.0, 1920.0, 1080.0)
+    t = raw_ms()
+    r = 0
+    while r < 20 { pa_fill(g, px, full, id, grad, false)  r = r + 1 }
+    timed("full-screen-gradient", t, 20)
+    let rad = pa_radial(900.0, 500.0, 0.0, 960.0, 540.0, 900.0, [0.0, 4294901760.0, 1.0, 4278190335.0], 0, id)
+    t = raw_ms()
+    r = 0
+    while r < 10 { pa_fill(g, px, full, id, rad, false)  r = r + 1 }
+    timed("full-screen-radial", t, 10)
+    t = raw_ms()
+    r = 0
+    while r < 100 { pa_box(g, px, 0, 0, w, h, 4280295456)  r = r + 1 }
+    timed("full-screen-rect", t, 100)
+    let pic = pc_zeros(w * h)
+    i = 0
+    while i < w * h { pic[i] = 4278190080 | (i & 16777215)  i = i + 1 }
+    t = raw_ms()
+    r = 0
+    while r < 100 { pa_composite(g, px, pic, w, h, 0, 0)  r = r + 1 }
+    timed("full-screen-picture-copy", t, 100)
+    t = raw_ms()
+    r = 0
+    while r < 3 { pa_blur(pic, w, h, 20.0)  r = r + 1 }
+    timed("blur-1920x1080-sigma20", t, 3)
+    let soft = [20.0, 20.0, 20.0, 20.0, 20.0, 20.0, 20.0, 20.0]
+    t = raw_ms()
+    r = 0
+    while r < 100 { pa_shadow(g, px, 100.0, 100.0, 300.0, 200.0, soft, 0.0, 4.0, 12.0, 0.0, 2147483648, false)  r = r + 1 }
+    timed("box-shadow-300x200-blur12", t, 100)
+}
+
+// Absurd numbers and random commands: nothing here may stop the program.
+@capabilities(all)
+fn damage(rounds: i64) {
+    let bad = [0.0 / 0.0, 1.0 / 0.0, -1.0 / 0.0, 1.0e300, -1.0e300, 0.0, -0.0, 1.0e-300, -5.0, 50.0, 3.5, 1.0e7, -1.0e7, 2000000000.0, 60.0, 30.0]
+    let n = len(bad)
+    let mut seed = 12345
+    let w = 60
+    let h = 40
+    let g = pa_new(w, h, false)
+    let px = pc_zeros(w * h)
+    let v = pc_zeros(40)
+    let f: [f64] = []
+    let mut i = 0
+    while i < 40 { push(f, 0.0)  i = i + 1 }
+    let t = raw_ms()
+    let mut r = 0
+    while r < rounds {
+        i = 0
+        while i < 40 {
+            seed = (seed * 1103515245 + 12345) & 2147483647
+            // mostly ordinary numbers, sometimes a wild one
+            let k = (seed >> 8) % 100
+            f[i] = if k < 25 { bad[(seed >> 16) % n] } else { ((seed >> 12) % 160) as f64 - 40.0 }
+            i = i + 1
+        }
+        let p: [f64] = []
+        pa_move(p, f[0], f[1])
+        pa_line(p, f[2], f[3])
+        pa_quad(p, f[4], f[5], f[6], f[7])
+        pa_cubic(p, f[8], f[9], f[10], f[11], f[12], f[13])
+        pa_arc(p, f[14], f[15], f[16], f[17], f[18], r % 2 == 0)
+        pa_ellipse(p, f[19], f[20], f[21], f[22], f[23], f[24], f[25], false)
+        pa_arc_to(p, f[26], f[27], f[28], f[29], f[30])
+        pa_svg_arc(p, f[31], f[32], f[33], r % 3 == 0, r % 2 == 0, f[34], f[35])
+        if r % 5 == 0 { pa_close(p)  pa_line(p, f[36], f[37]) }
+        // a path someone wrote by hand
+        if r % 7 == 0 { push(p, f[38])  push(p, f[39]) }
+        let m = if r % 3 == 0 { [f[0], f[5], f[9], f[13], f[17], f[21]] } else { pa_identity() }
+        let st = [f[1], 4294901760.0, f[2], 2147483903.0, f[3], f[4]]
+        let paint = if r % 6 == 0 { pa_solid(seed) } elif r % 6 == 1 { pa_linear(f[5], f[6], f[7], f[8], st, r % 3, m) }
+            elif r % 6 == 2 { pa_radial(f[9], f[10], f[11], f[12], f[13], f[14], st, r % 3, m) }
+            elif r % 6 == 3 { pa_conic(f[15], f[16], f[17], st, r % 3, m) }
+            else { pa_pattern(tile(), r % 5, r % 2 == 0, m) }
+        g[0].op = r % 26
+        g[0].alpha = 255 - (r % 4) * 60
+        pa_fill(g, px, p, m, paint, r % 2 == 0)
+        let pen = Pen { width: if r % 4 == 0 { f[18] } else { 3.0 }, cap: r % 3, join: (r / 3) % 3, limit: f[19], dash: if r % 2 == 0 { [f[20], f[21], f[22]] } else { [] }, offset: f[23], dots: r % 4 == 1 }
+        pa_stroke(g, px, p, m, pen, paint)
+        if r % 8 == 0 { pa_shadow(g, px, f[24], f[25], f[26], f[27], [f[28], f[29], f[30], f[31]], f[32], f[33], f[34], f[35], seed, r % 16 == 0) }
+        if r % 9 == 0 { pa_ring(g, px, f[24], f[25], f[26], f[27], [f[28], f[29], f[30], f[31], f[1], f[2], f[3], f[4]], [f[5], f[6], f[7], f[8]], [seed, 5, 4278190080, seed >> 3]) }
+        if r % 11 == 0 { pa_box(g, px, f[1] as i64, f[2] as i64, f[3] as i64, f[4] as i64, seed)  pa_fill_rect(g, px, f[5], f[6], f[7], f[8], m, paint) }
+        if r % 13 == 0 { pa_image(g, px, tile(), f[9], f[10], f[11], f[12], f[13], f[14], f[15], f[16], m, r % 2 == 0)  pa_composite(g, px, tile().px, 16, 16, f[17] as i64, f[18] as i64) }
+        if r % 17 == 0 { pa_blur(px, w, h, f[19])  pa_filter(px, r % 8, f[20]) }
+        if r % 19 == 0 { let c = pa_clip_save(g)  pa_clip_path(g, p, m, false)  pa_clip_rect(g, f[1] as i64, f[2] as i64, f[3] as i64, f[4] as i64)  pa_fill(g, px, p, m, paint, false)  pa_clip_back(g, c) }
+        r = r + 1
+    }
+    println("damage {rounds} rounds {raw_ms() - t} ms")
+}
+
+@capabilities(all)
+fn main() {
+    let a = args()
+    if a[1] == "bench" { bench() }
+    elif a[1] == "damage" { damage(parse_int(a[2])) }
+    else { scenes(a[1], a[2], false) }
+}

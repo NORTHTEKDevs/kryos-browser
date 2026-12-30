@@ -1,0 +1,1579 @@
+// WebP: the chunks of the file, lossy pictures (VP8 key frames), lossless ones
+// (VP8L) and the see-through plane (ALPH). Exact to the reference decoder.
+use pict
+
+fn wp_tag(b: [i64], at: i64) -> i64 { return pc_be(b, at) }
+
+// The first picture of a file.
+@capabilities(compute)
+fn wp_read(b: [i64]) -> Pict {
+    let n = len(b)
+    if n < 20 { return pc_none() }
+    if n > 30 and pc_be(b, 12) == 1448097880 and (b[20] & 2) != 0 { return pc_first(b) }
+    return wp_frame(b, 12, n)
+}
+
+// The picture made of the chunks between `from` and `to`.
+@capabilities(compute)
+fn wp_frame(b: [i64], from: i64, to: i64) -> Pict {
+    let end = min(to, len(b))
+    let mut at = from
+    let mut alph = -1
+    let mut alen = 0
+    while at + 8 <= end {
+        let t = pc_be(b, at)
+        let size = pc_le(b, at + 4)
+        let d = at + 8
+        let stop = min(end, d + size)
+        if t == 1095520328 { alph = d  alen = stop - d }
+        elif t == 1448097824 {
+            let p = v8_read(b, d, stop)
+            if p.w > 0 and alph >= 0 and alen > 1 { return wp_alpha(b, alph, alph + alen, p) }
+            return p
+        }
+        elif t == 1448097868 { return vl_read(b, d, stop) }
+        at = d + size + (size & 1)
+    }
+    return pc_none()
+}
+
+// Puts the see-through plane onto a lossy picture.
+fn wp_alpha(b: [i64], from: i64, to: i64, p: Pict) -> Pict {
+    let head = b[from]
+    let way = head & 3
+    let filter = (head >> 2) & 3
+    let w = p.w
+    let h = p.h
+    let a = pc_zeros(w * h)
+    if way == 0 {
+        let n = min(w * h, to - from - 1)
+        let mut i = 0
+        while i < n { a[i] = b[from + 1 + i]  i = i + 1 }
+    } elif way == 1 {
+        let px: [i64] = []
+        if not vl_alpha(b, from + 1, to, w, h, px) { return p }
+        let mut i = 0
+        while i < w * h and i < len(px) { a[i] = (px[i] >> 8) & 255  i = i + 1 }
+    } else { return p }
+    if filter > 0 {
+        let mut y = 0
+        while y < h {
+            let mut x = 0
+            while x < w {
+                let o = y * w + x
+                let mut q = 0
+                if filter == 1 { q = if x > 0 { a[o - 1] } elif y > 0 { a[o - w] } else { 0 } }
+                elif filter == 2 { q = if y > 0 { a[o - w] } elif x > 0 { a[o - 1] } else { 0 } }
+                else {
+                    if x > 0 and y > 0 { q = max(0, min(255, a[o - 1] + a[o - w] - a[o - w - 1])) }
+                    elif x > 0 { q = a[o - 1] }
+                    elif y > 0 { q = a[o - w] }
+                }
+                a[o] = (a[o] + q) & 255
+                x = x + 1
+            }
+            y = y + 1
+        }
+    }
+    wp_apply(p.px, a)
+    return Pict { w: w, h: h, px: p.px, clear: true }
+}
+fn wp_apply(px: [i64], a: [i64]) {
+    let n = min(len(px), len(a))
+    let mut i = 0
+    while i < n {
+        let v = px[i]
+        let q = a[i]
+        if q != 255 { px[i] = pc_ink(q, (v >> 16) & 255, (v >> 8) & 255, v & 255) }
+        i = i + 1
+    }
+}
+
+// --- lossy (VP8) -------------------------------------------------------------
+// A boolean decoder: d = [position, end, value, range, bits held beyond eight]
+
+fn v8_start(b: [i64], from: i64, to: i64) -> [i64] {
+    let d = [from, min(to, len(b)), 0, 255, -8]
+    v8_load(b, d)
+    return d
+}
+fn v8_load(b: [i64], d: [i64]) {
+    let mut p = d[0]
+    let end = d[1]
+    let mut v = d[2]
+    let mut n = d[4]
+    while n < 48 {
+        v = v << 8
+        if p < end { v = v | b[p]  p = p + 1 }
+        n = n + 8
+    }
+    d[0] = p
+    d[2] = v
+    d[4] = n
+}
+// norm[r]: how far a range of r must be shifted to reach 128 again
+fn v8_bool(b: [i64], d: [i64], norm: [i64], prob: i64) -> i64 {
+    if d[4] < 0 { v8_load(b, d) }
+    let range = d[3]
+    let count = d[4]
+    let split = 1 + (((range - 1) * prob) >> 8)
+    let big = split << count
+    let mut r = split
+    let mut bit = 0
+    if d[2] >= big { d[2] = d[2] - big  r = range - split  bit = 1 }
+    let s = norm[r]
+    d[3] = r << s
+    d[4] = count - s
+    return bit
+}
+fn v8_lit(b: [i64], d: [i64], norm: [i64], n: i64) -> i64 {
+    let mut v = 0
+    let mut i = 0
+    while i < n { v = (v << 1) | v8_bool(b, d, norm, 128)  i = i + 1 }
+    return v
+}
+// a flagged, signed number of n bits, or 0
+fn v8_opt(b: [i64], d: [i64], norm: [i64], n: i64) -> i64 {
+    if v8_bool(b, d, norm, 128) == 0 { return 0 }
+    let v = v8_lit(b, d, norm, n)
+    return if v8_bool(b, d, norm, 128) == 1 { 0 - v } else { v }
+}
+
+// What the frame head says. q: per segment [y1dc, y1ac, y2dc, y2ac, uvdc, uvac]
+// f: per segment and kind (16x16 or 4x4) [limit, inner level, high edge]
+struct Vp8 { w: i64, h: i64, mbw: i64, mbh: i64, segs: bool, map: bool, simple: bool, filter: bool, skip: i64, q: [i64], f: [i64], segp: [i64], probs: [i64], norm: [i64], parts: [[i64]] }
+
+fn v8_bad() -> Vp8 { return Vp8 { w: 0, h: 0, mbw: 0, mbh: 0, segs: false, map: false, simple: false, filter: false, skip: -1, q: [], f: [], segp: [], probs: [], norm: [], parts: [] } }
+
+fn v8_head(b: [i64], from: i64, to: i64, first: [[i64]]) -> Vp8 {
+    if to - from < 12 { return v8_bad() }
+    let tag = b[from] | (b[from + 1] << 8) | (b[from + 2] << 16)
+    if (tag & 1) != 0 or b[from + 3] != 157 or b[from + 4] != 1 or b[from + 5] != 42 { return v8_bad() }
+    let size = tag >> 5
+    let w = (b[from + 6] | (b[from + 7] << 8)) & 16383
+    let h = (b[from + 8] | (b[from + 9] << 8)) & 16383
+    if not pc_fits(w, h) or from + 10 + size > to { return v8_bad() }
+    let norm = pc_zeros(256)
+    let mut i = 1
+    while i < 256 {
+        let mut s = 0
+        while (i << s) < 128 { s = s + 1 }
+        norm[i] = s
+        i = i + 1
+    }
+    let d = v8_start(b, from + 10, from + 10 + size)
+    v8_lit(b, d, norm, 2)
+    let segs = v8_bool(b, d, norm, 128) == 1
+    let mut map = false
+    let mut absolute = false
+    let sq = [0, 0, 0, 0]
+    let sf = [0, 0, 0, 0]
+    let segp = [255, 255, 255]
+    if segs {
+        map = v8_bool(b, d, norm, 128) == 1
+        if v8_bool(b, d, norm, 128) == 1 {
+            absolute = v8_bool(b, d, norm, 128) == 1
+            i = 0
+            while i < 4 { sq[i] = v8_opt(b, d, norm, 7)  i = i + 1 }
+            i = 0
+            while i < 4 { sf[i] = v8_opt(b, d, norm, 6)  i = i + 1 }
+        }
+        if map {
+            i = 0
+            while i < 3 { if v8_bool(b, d, norm, 128) == 1 { segp[i] = v8_lit(b, d, norm, 8) }  i = i + 1 }
+        }
+    }
+    let simple = v8_bool(b, d, norm, 128) == 1
+    let level = v8_lit(b, d, norm, 6)
+    let sharp = v8_lit(b, d, norm, 3)
+    let mut use_delta = false
+    let refd = [0, 0, 0, 0]
+    let moded = [0, 0, 0, 0]
+    use_delta = v8_bool(b, d, norm, 128) == 1
+    if use_delta and v8_bool(b, d, norm, 128) == 1 {
+        i = 0
+        while i < 4 { if v8_bool(b, d, norm, 128) == 1 { let v = v8_lit(b, d, norm, 6)  refd[i] = if v8_bool(b, d, norm, 128) == 1 { 0 - v } else { v } }  i = i + 1 }
+        i = 0
+        while i < 4 { if v8_bool(b, d, norm, 128) == 1 { let v = v8_lit(b, d, norm, 6)  moded[i] = if v8_bool(b, d, norm, 128) == 1 { 0 - v } else { v } }  i = i + 1 }
+    }
+    let many = 1 << v8_lit(b, d, norm, 2)
+    let base = v8_lit(b, d, norm, 7)
+    let dy1 = v8_opt(b, d, norm, 4)
+    let dy2dc = v8_opt(b, d, norm, 4)
+    let dy2ac = v8_opt(b, d, norm, 4)
+    let duvdc = v8_opt(b, d, norm, 4)
+    let duvac = v8_opt(b, d, norm, 4)
+    v8_lit(b, d, norm, 1)
+    let probs = wp_probs()
+    let update = wp_update()
+    i = 0
+    while i < 1056 {
+        if v8_bool(b, d, norm, update[i]) == 1 { probs[i] = v8_lit(b, d, norm, 8) }
+        i = i + 1
+    }
+    let skip = if v8_bool(b, d, norm, 128) == 1 { v8_lit(b, d, norm, 8) } else { -1 }
+    // the coefficient data: up to eight parts, their sizes first
+    let sizes = from + 10 + size
+    let mut p = sizes + 3 * (many - 1)
+    if p > to { return v8_bad() }
+    let parts: [[i64]] = []
+    i = 0
+    while i < many {
+        let mut n = to - p
+        if i < many - 1 { n = min(n, b[sizes + i * 3] | (b[sizes + i * 3 + 1] << 8) | (b[sizes + i * 3 + 2] << 16)) }
+        push(parts, v8_start(b, p, p + n))
+        p = p + n
+        i = i + 1
+    }
+    let dcq = wp_dcq()
+    let acq = wp_acq()
+    let q: [i64] = []
+    let f: [i64] = []
+    let mut s = 0
+    while s < 4 {
+        let mut x = base
+        if segs { x = if absolute { sq[s] } else { base + sq[s] } }
+        push(q, dcq[v8_q(x + dy1)])
+        push(q, acq[v8_q(x)])
+        push(q, dcq[v8_q(x + dy2dc)] * 2)
+        push(q, max(8, acq[v8_q(x + dy2ac)] * 101581 >> 16))
+        push(q, min(132, dcq[v8_q(x + duvdc)]))
+        push(q, acq[v8_q(x + duvac)])
+        let mut kind = 0
+        while kind < 2 {
+            let mut lv = level
+            if segs { lv = if absolute { sf[s] } else { level + sf[s] } }
+            if use_delta {
+                lv = lv + refd[0]
+                if kind == 1 { lv = lv + moded[0] }
+            }
+            lv = max(0, min(63, lv))
+            if lv > 0 {
+                let mut il = lv
+                if sharp > 0 {
+                    il = il >> (if sharp > 4 { 2 } else { 1 })
+                    il = min(il, 9 - sharp)
+                }
+                il = max(1, il)
+                push(f, 2 * lv + il)
+                push(f, il)
+                push(f, if lv >= 40 { 2 } elif lv >= 15 { 1 } else { 0 })
+            } else {
+                push(f, 0)
+                push(f, 0)
+                push(f, 0)
+            }
+            kind = kind + 1
+        }
+        s = s + 1
+    }
+    push(first, d)
+    return Vp8 { w: w, h: h, mbw: (w + 15) >> 4, mbh: (h + 15) >> 4, segs: segs, map: map, simple: simple, filter: level > 0, skip: skip, q: q, f: f, segp: segp, probs: probs, norm: norm, parts: parts }
+}
+fn v8_q(v: i64) -> i64 { return max(0, min(127, v)) }
+
+// One block of coefficients into out[at..]. Returns where it stopped.
+fn v8_coeffs(b: [i64], d: [i64], norm: [i64], probs: [i64], kind: i64, ctx: i64, dc: i64, ac: i64, first: i64, out: [i64], at: i64, bands: [i64], zig: [i64]) -> i64 {
+    let mut n = first
+    let mut p = kind * 264 + bands[n] * 33 + ctx * 11
+    while n < 16 {
+        if v8_bool(b, d, norm, probs[p]) == 0 { return n }
+        while v8_bool(b, d, norm, probs[p + 1]) == 0 {
+            n = n + 1
+            if n == 16 { return 16 }
+            p = kind * 264 + bands[n] * 33
+        }
+        let next = kind * 264 + bands[n + 1] * 33
+        let mut v = 1
+        if v8_bool(b, d, norm, probs[p + 2]) == 0 { p = next + 11 }
+        else {
+            v = v8_large(b, d, norm, probs, p)
+            p = next + 22
+        }
+        if v8_bool(b, d, norm, 128) == 1 { v = 0 - v }
+        out[at + zig[n]] = v * (if n > 0 { ac } else { dc })
+        n = n + 1
+    }
+    return 16
+}
+fn v8_large(b: [i64], d: [i64], norm: [i64], probs: [i64], p: i64) -> i64 {
+    if v8_bool(b, d, norm, probs[p + 3]) == 0 {
+        if v8_bool(b, d, norm, probs[p + 4]) == 0 { return 2 }
+        return 3 + v8_bool(b, d, norm, probs[p + 5])
+    }
+    if v8_bool(b, d, norm, probs[p + 6]) == 0 {
+        if v8_bool(b, d, norm, probs[p + 7]) == 0 { return 5 + v8_bool(b, d, norm, 159) }
+        let hi = v8_bool(b, d, norm, 165)
+        return 7 + 2 * hi + v8_bool(b, d, norm, 145)
+    }
+    let one = v8_bool(b, d, norm, probs[p + 8])
+    let zero = v8_bool(b, d, norm, probs[p + 9 + one])
+    let cat = 2 * one + zero
+    let mut v = 0
+    if cat == 0 {
+        v = v8_bool(b, d, norm, 173)
+        v = v + v + v8_bool(b, d, norm, 148)
+        v = v + v + v8_bool(b, d, norm, 140)
+    } elif cat == 1 {
+        v = v8_bool(b, d, norm, 176)
+        v = v + v + v8_bool(b, d, norm, 155)
+        v = v + v + v8_bool(b, d, norm, 140)
+        v = v + v + v8_bool(b, d, norm, 135)
+    } elif cat == 2 {
+        v = v8_bool(b, d, norm, 180)
+        v = v + v + v8_bool(b, d, norm, 157)
+        v = v + v + v8_bool(b, d, norm, 141)
+        v = v + v + v8_bool(b, d, norm, 134)
+        v = v + v + v8_bool(b, d, norm, 130)
+    } else {
+        let t = [254, 254, 243, 230, 196, 177, 153, 140, 133, 130, 129]
+        let mut i = 0
+        while i < 11 { v = v + v + v8_bool(b, d, norm, t[i])  i = i + 1 }
+    }
+    return v + 3 + (8 << cat)
+}
+
+// The inverse Walsh transform: the 16 first numbers of the luma blocks.
+fn v8_wht(c: [i64], out: [i64]) {
+    let t = pc_zeros(16)
+    let mut i = 0
+    while i < 4 {
+        let a0 = c[i] + c[12 + i]
+        let a1 = c[4 + i] + c[8 + i]
+        let a2 = c[4 + i] - c[8 + i]
+        let a3 = c[i] - c[12 + i]
+        t[i] = a0 + a1
+        t[8 + i] = a0 - a1
+        t[4 + i] = a3 + a2
+        t[12 + i] = a3 - a2
+        i = i + 1
+    }
+    i = 0
+    while i < 4 {
+        let dc = t[i * 4] + 3
+        let a0 = dc + t[i * 4 + 3]
+        let a1 = t[i * 4 + 1] + t[i * 4 + 2]
+        let a2 = t[i * 4 + 1] - t[i * 4 + 2]
+        let a3 = dc - t[i * 4 + 3]
+        out[i * 64] = (a0 + a1) >> 3
+        out[i * 64 + 16] = (a3 + a2) >> 3
+        out[i * 64 + 32] = (a0 - a1) >> 3
+        out[i * 64 + 48] = (a3 - a2) >> 3
+        i = i + 1
+    }
+}
+
+fn v8_clip(v: i64) -> i64 { return if v < 0 { 0 } elif v > 255 { 255 } else { v } }
+
+// Adds the block of coefficients at c[at..] to the samples at r[to..] (lines 32
+// apart) and clears it. t: 16 spare numbers.
+fn v8_add(c: [i64], at: i64, t: [i64], r: [i64], to: i64) {
+    let mut any = 0
+    let mut i = 1
+    while i < 16 { any = any | c[at + i]  i = i + 1 }
+    if any == 0 {
+        if c[at] == 0 { return }
+        let v = (c[at] + 4) >> 3
+        c[at] = 0
+        let mut y = 0
+        while y < 4 {
+            let p = to + y * 32
+            r[p] = v8_clip(r[p] + v)
+            r[p + 1] = v8_clip(r[p + 1] + v)
+            r[p + 2] = v8_clip(r[p + 2] + v)
+            r[p + 3] = v8_clip(r[p + 3] + v)
+            y = y + 1
+        }
+        return
+    }
+    i = 0
+    while i < 4 {
+        let i0 = c[at + i]
+        let i1 = c[at + 4 + i]
+        let i2 = c[at + 8 + i]
+        let i3 = c[at + 12 + i]
+        let a = i0 + i2
+        let b = i0 - i2
+        let x = ((i1 * 35468) >> 16) - (((i3 * 20091) >> 16) + i3)
+        let y = (((i1 * 20091) >> 16) + i1) + ((i3 * 35468) >> 16)
+        t[i * 4] = a + y
+        t[i * 4 + 1] = b + x
+        t[i * 4 + 2] = b - x
+        t[i * 4 + 3] = a - y
+        i = i + 1
+    }
+    i = 0
+    while i < 4 {
+        let dc = t[i] + 4
+        let a = dc + t[8 + i]
+        let b = dc - t[8 + i]
+        let i1 = t[4 + i]
+        let i3 = t[12 + i]
+        let x = ((i1 * 35468) >> 16) - (((i3 * 20091) >> 16) + i3)
+        let y = (((i1 * 20091) >> 16) + i1) + ((i3 * 35468) >> 16)
+        let p = to + i * 32
+        r[p] = v8_clip(r[p] + ((a + y) >> 3))
+        r[p + 1] = v8_clip(r[p + 1] + ((b + x) >> 3))
+        r[p + 2] = v8_clip(r[p + 2] + ((b - x) >> 3))
+        r[p + 3] = v8_clip(r[p + 3] + ((a - y) >> 3))
+        i = i + 1
+    }
+    i = 0
+    while i < 16 { c[at + i] = 0  i = i + 1 }
+}
+
+// Predictions of a whole macroblock (n = 16 or 8). The line above is at
+// r[to - 32..], the column left at r[to - 1 ..]. mode: 0 DC, 1 TM, 2 V, 3 H
+fn v8_big(r: [i64], to: i64, n: i64, mode: i64, up: bool, side: bool) {
+    let shift = if n == 16 { 4 } else { 3 }
+    let mut y = 0
+    if mode == 0 {
+        let mut sum = 0
+        let mut i = 0
+        if up { while i < n { sum = sum + r[to - 32 + i]  i = i + 1 } }
+        i = 0
+        if side { while i < n { sum = sum + r[to + i * 32 - 1]  i = i + 1 } }
+        let mut v = 128
+        if up and side { v = (sum + n) >> (shift + 1) }
+        elif up or side { v = (sum + (n >> 1)) >> shift }
+        while y < n {
+            let mut x = 0
+            while x < n { r[to + y * 32 + x] = v  x = x + 1 }
+            y = y + 1
+        }
+    } elif mode == 2 {
+        while y < n {
+            let mut x = 0
+            while x < n { r[to + y * 32 + x] = r[to - 32 + x]  x = x + 1 }
+            y = y + 1
+        }
+    } elif mode == 3 {
+        while y < n {
+            let v = r[to + y * 32 - 1]
+            let mut x = 0
+            while x < n { r[to + y * 32 + x] = v  x = x + 1 }
+            y = y + 1
+        }
+    } else {
+        let corner = r[to - 33]
+        while y < n {
+            let base = r[to + y * 32 - 1] - corner
+            let mut x = 0
+            while x < n { r[to + y * 32 + x] = v8_clip(base + r[to - 32 + x])  x = x + 1 }
+            y = y + 1
+        }
+    }
+}
+
+fn v8_a3(a: i64, b: i64, c: i64) -> i64 { return (a + 2 * b + c + 2) >> 2 }
+
+// The ten ways of predicting a 4 x 4 block. e: 13 spare numbers, filled with
+// left (bottom first), corner, then the eight above.
+fn v8_small(r: [i64], to: i64, mode: i64, e: [i64]) {
+    e[0] = r[to + 95]
+    e[1] = r[to + 63]
+    e[2] = r[to + 31]
+    e[3] = r[to - 1]
+    let mut i = 0
+    while i < 9 { e[4 + i] = r[to - 33 + i]  i = i + 1 }
+    let x0 = e[4]
+    if mode == 0 {
+        let v = (e[0] + e[1] + e[2] + e[3] + e[5] + e[6] + e[7] + e[8] + 4) >> 3
+        i = 0
+        while i < 4 { v8_line(r, to + i * 32, v, v, v, v)  i = i + 1 }
+    } elif mode == 1 {
+        i = 0
+        while i < 4 {
+            let base = e[3 - i] - x0
+            v8_line(r, to + i * 32, v8_clip(base + e[5]), v8_clip(base + e[6]), v8_clip(base + e[7]), v8_clip(base + e[8]))
+            i = i + 1
+        }
+    } elif mode == 2 {
+        let a = v8_a3(e[4], e[5], e[6])
+        let b = v8_a3(e[5], e[6], e[7])
+        let c = v8_a3(e[6], e[7], e[8])
+        let d = v8_a3(e[7], e[8], e[9])
+        i = 0
+        while i < 4 { v8_line(r, to + i * 32, a, b, c, d)  i = i + 1 }
+    } elif mode == 3 {
+        let a = v8_a3(e[4], e[3], e[2])
+        let b = v8_a3(e[3], e[2], e[1])
+        let c = v8_a3(e[2], e[1], e[0])
+        let d = v8_a3(e[1], e[0], e[0])
+        v8_line(r, to, a, a, a, a)
+        v8_line(r, to + 32, b, b, b, b)
+        v8_line(r, to + 64, c, c, c, c)
+        v8_line(r, to + 96, d, d, d, d)
+    } elif mode == 4 {
+        // down and left
+        let mut y = 0
+        while y < 4 {
+            let mut x = 0
+            while x < 4 {
+                let k = x + y
+                r[to + y * 32 + x] = v8_a3(e[5 + k], e[6 + k], e[5 + min(7, k + 2)])
+                x = x + 1
+            }
+            y = y + 1
+        }
+    } elif mode == 5 {
+        let mut y = 0
+        while y < 4 {
+            let mut x = 0
+            while x < 4 {
+                let k = 3 - y + x
+                r[to + y * 32 + x] = v8_a3(e[k], e[k + 1], e[k + 2])
+                x = x + 1
+            }
+            y = y + 1
+        }
+    } else {
+        let ii = e[3]
+        let jj = e[2]
+        let kk = e[1]
+        let ll = e[0]
+        let a = e[5]
+        let b = e[6]
+        let c = e[7]
+        let d = e[8]
+        if mode == 6 {
+            let v0 = (x0 + a + 1) >> 1
+            let v1 = (a + b + 1) >> 1
+            let v2 = (b + c + 1) >> 1
+            v8_line(r, to, v0, v1, v2, (c + d + 1) >> 1)
+            v8_line(r, to + 32, v8_a3(ii, x0, a), v8_a3(x0, a, b), v8_a3(a, b, c), v8_a3(b, c, d))
+            v8_line(r, to + 64, v8_a3(jj, ii, x0), v0, v1, v2)
+            v8_line(r, to + 96, v8_a3(kk, jj, ii), v8_a3(ii, x0, a), v8_a3(x0, a, b), v8_a3(a, b, c))
+        } elif mode == 7 {
+            let ee = e[9]
+            let f = e[10]
+            let g = e[11]
+            let h = e[12]
+            let p = (b + c + 1) >> 1
+            let q = (c + d + 1) >> 1
+            let s = (d + ee + 1) >> 1
+            let m = v8_a3(b, c, d)
+            let n = v8_a3(c, d, ee)
+            let o = v8_a3(d, ee, f)
+            v8_line(r, to, (a + b + 1) >> 1, p, q, s)
+            v8_line(r, to + 32, v8_a3(a, b, c), m, n, o)
+            v8_line(r, to + 64, p, q, s, v8_a3(ee, f, g))
+            v8_line(r, to + 96, m, n, o, v8_a3(f, g, h))
+        } elif mode == 8 {
+            let v0 = (ii + x0 + 1) >> 1
+            let v1 = (jj + ii + 1) >> 1
+            let v2 = (kk + jj + 1) >> 1
+            let w0 = v8_a3(ii, x0, a)
+            let w1 = v8_a3(jj, ii, x0)
+            let w2 = v8_a3(kk, jj, ii)
+            v8_line(r, to, v0, w0, v8_a3(x0, a, b), v8_a3(a, b, c))
+            v8_line(r, to + 32, v1, w1, v0, w0)
+            v8_line(r, to + 64, v2, w2, v1, w1)
+            v8_line(r, to + 96, (ll + kk + 1) >> 1, v8_a3(ll, kk, jj), v2, w2)
+        } else {
+            let p = (jj + kk + 1) >> 1
+            let q = (kk + ll + 1) >> 1
+            let m = v8_a3(jj, kk, ll)
+            let n = v8_a3(kk, ll, ll)
+            v8_line(r, to, (ii + jj + 1) >> 1, v8_a3(ii, jj, kk), p, m)
+            v8_line(r, to + 32, p, m, q, n)
+            v8_line(r, to + 64, q, n, ll, ll)
+            v8_line(r, to + 96, ll, ll, ll, ll)
+        }
+    }
+}
+fn v8_line(r: [i64], at: i64, a: i64, b: i64, c: i64, d: i64) {
+    r[at] = a
+    r[at + 1] = b
+    r[at + 2] = c
+    r[at + 3] = d
+}
+
+// --- the loop filters. step: from one side to the other; along: to the next
+// place on the same edge ------------------------------------------------------
+
+fn v8_s1(v: i64) -> i64 { return if v < -128 { -128 } elif v > 127 { 127 } else { v } }
+fn v8_s2(v: i64) -> i64 { return if v < -16 { -16 } elif v > 15 { 15 } else { v } }
+
+fn v8_two(p: [i64], o: i64, step: i64) {
+    let p1 = p[o - 2 * step]
+    let p0 = p[o - step]
+    let q0 = p[o]
+    let q1 = p[o + step]
+    let a = 3 * (q0 - p0) + v8_s1(p1 - q1)
+    p[o - step] = v8_clip(p0 + v8_s2((a + 3) >> 3))
+    p[o] = v8_clip(q0 - v8_s2((a + 4) >> 3))
+}
+fn v8_simple(p: [i64], o: i64, step: i64, along: i64, limit: i64) {
+    let t = 2 * limit + 1
+    let mut i = 0
+    let mut at = o
+    while i < 16 {
+        if 4 * abs(p[at - step] - p[at]) + abs(p[at - 2 * step] - p[at + step]) <= t { v8_two(p, at, step) }
+        at = at + along
+        i = i + 1
+    }
+}
+// outer: the edge between two macroblocks, which changes three samples a side
+fn v8_edge(p: [i64], o: i64, step: i64, along: i64, size: i64, limit: i64, inner: i64, hev: i64, outer: bool) {
+    let t = 2 * limit + 1
+    let mut i = 0
+    let mut at = o
+    while i < size {
+        let p1 = p[at - 2 * step]
+        let p0 = p[at - step]
+        let q0 = p[at]
+        let q1 = p[at + step]
+        if 4 * abs(p0 - q0) + abs(p1 - q1) <= t {
+            let p3 = p[at - 4 * step]
+            let p2 = p[at - 3 * step]
+            let q2 = p[at + 2 * step]
+            let q3 = p[at + 3 * step]
+            if abs(p3 - p2) <= inner and abs(p2 - p1) <= inner and abs(p1 - p0) <= inner and abs(q3 - q2) <= inner and abs(q2 - q1) <= inner and abs(q1 - q0) <= inner {
+                if abs(p1 - p0) > hev or abs(q1 - q0) > hev { v8_two(p, at, step) }
+                elif outer {
+                    let a = v8_s1(3 * (q0 - p0) + v8_s1(p1 - q1))
+                    let a1 = (27 * a + 63) >> 7
+                    let a2 = (18 * a + 63) >> 7
+                    let a3 = (9 * a + 63) >> 7
+                    p[at - 3 * step] = v8_clip(p2 + a3)
+                    p[at - 2 * step] = v8_clip(p1 + a2)
+                    p[at - step] = v8_clip(p0 + a1)
+                    p[at] = v8_clip(q0 - a1)
+                    p[at + step] = v8_clip(q1 - a2)
+                    p[at + 2 * step] = v8_clip(q2 - a3)
+                } else {
+                    let a = 3 * (q0 - p0)
+                    let a1 = v8_s2((a + 4) >> 3)
+                    let a2 = v8_s2((a + 3) >> 3)
+                    let a3 = (a1 + 1) >> 1
+                    p[at - 2 * step] = v8_clip(p1 + a3)
+                    p[at - step] = v8_clip(p0 + a2)
+                    p[at] = v8_clip(q0 - a1)
+                    p[at + step] = v8_clip(q1 - a3)
+                }
+            }
+        }
+        at = at + along
+        i = i + 1
+    }
+}
+
+// Filters one row of macroblocks, lying from line 8 of the planes on.
+fn v8_filter(y: [i64], u: [i64], v: [i64], info: [i64], f: [i64], simple: bool, mbw: i64, mby: i64) {
+    let ws = mbw * 16
+    let cs = mbw * 8
+    let mut x = 0
+    while x < mbw {
+        // info: (segment * 2 + small) * 2 + inner edges too
+        let k = info[x] >> 1
+        let limit = f[k * 3]
+        if limit > 0 {
+            let inner = (info[x] & 1) == 1
+            let il = f[k * 3 + 1]
+            let hev = f[k * 3 + 2]
+            let o = 8 * ws + x * 16
+            let c = 8 * cs + x * 8
+            if simple {
+                if x > 0 { v8_simple(y, o, 1, ws, limit + 4) }
+                if inner { let mut i = 4  while i < 16 { v8_simple(y, o + i, 1, ws, limit)  i = i + 4 } }
+                if mby > 0 { v8_simple(y, o, ws, 1, limit + 4) }
+                if inner { let mut i = 4  while i < 16 { v8_simple(y, o + i * ws, ws, 1, limit)  i = i + 4 } }
+            } else {
+                if x > 0 {
+                    v8_edge(y, o, 1, ws, 16, limit + 4, il, hev, true)
+                    v8_edge(u, c, 1, cs, 8, limit + 4, il, hev, true)
+                    v8_edge(v, c, 1, cs, 8, limit + 4, il, hev, true)
+                }
+                if inner {
+                    let mut i = 4
+                    while i < 16 { v8_edge(y, o + i, 1, ws, 16, limit, il, hev, false)  i = i + 4 }
+                    v8_edge(u, c + 4, 1, cs, 8, limit, il, hev, false)
+                    v8_edge(v, c + 4, 1, cs, 8, limit, il, hev, false)
+                }
+                if mby > 0 {
+                    v8_edge(y, o, ws, 1, 16, limit + 4, il, hev, true)
+                    v8_edge(u, c, cs, 1, 8, limit + 4, il, hev, true)
+                    v8_edge(v, c, cs, 1, 8, limit + 4, il, hev, true)
+                }
+                if inner {
+                    let mut i = 4
+                    while i < 16 { v8_edge(y, o + i * ws, ws, 1, 16, limit, il, hev, false)  i = i + 4 }
+                    v8_edge(u, c + 4 * cs, cs, 1, 8, limit, il, hev, false)
+                    v8_edge(v, c + 4 * cs, cs, 1, 8, limit, il, hev, false)
+                }
+            }
+        }
+        x = x + 1
+    }
+}
+
+// --- colour, with the reference decoder's way of stretching the colour planes
+
+fn v8_pix(y: i64, uv: i64, px: [i64]) {
+    let a = (y * 19077) >> 8
+    let u = uv & 255
+    let v = uv >> 16
+    let r = a + ((v * 26149) >> 8) - 14234
+    let g = a - ((u * 6419) >> 8) - ((v * 13320) >> 8) + 8708
+    let b = a + ((u * 33050) >> 8) - 17685
+    let rr = if r < 0 { 0 } elif r > 16383 { 255 } else { r >> 6 }
+    let gg = if g < 0 { 0 } elif g > 16383 { 255 } else { g >> 6 }
+    let bb = if b < 0 { 0 } elif b > 16383 { 255 } else { b >> 6 }
+    push(px, 4278190080 | (rr << 16) | (gg << 8) | bb)
+}
+// One line of w pixels. near, far: where the closer and the other colour line start.
+fn v8_row(yp: [i64], at: i64, u: [i64], v: [i64], near: i64, far: i64, w: i64, px: [i64]) {
+    let mut tl = u[near] | (v[near] << 16)
+    let mut l = u[far] | (v[far] << 16)
+    v8_pix(yp[at], (3 * tl + l + 131074) >> 2, px)
+    let pairs = (w - 1) >> 1
+    let mut x = 1
+    while x <= pairs {
+        let t = u[near + x] | (v[near + x] << 16)
+        let c = u[far + x] | (v[far + x] << 16)
+        let avg = tl + t + l + c + 524296
+        let d12 = (avg + 2 * (t + l)) >> 3
+        let d03 = (avg + 2 * (tl + c)) >> 3
+        v8_pix(yp[at + 2 * x - 1], (d12 + tl) >> 1, px)
+        v8_pix(yp[at + 2 * x], (d03 + t) >> 1, px)
+        tl = t
+        l = c
+        x = x + 1
+    }
+    if (w & 1) == 0 { v8_pix(yp[at + w - 1], (3 * tl + l + 131074) >> 2, px) }
+}
+
+// Modes of one macroblock. Returns [segment, skip, small, chroma mode];
+// modes gets the 16 small ones (or the big one first).
+fn v8_modes(b: [i64], d: [i64], g: Vp8, bprob: [i64], top: [i64], left: [i64], x: i64, modes: [i64], head: [i64]) {
+    let norm = g.norm
+    head[0] = 0
+    if g.map {
+        let p = g.segp
+        head[0] = if v8_bool(b, d, norm, p[0]) == 0 { v8_bool(b, d, norm, p[1]) } else { 2 + v8_bool(b, d, norm, p[2]) }
+    }
+    head[1] = if g.skip >= 0 { v8_bool(b, d, norm, g.skip) } else { 0 }
+    head[2] = if v8_bool(b, d, norm, 145) == 0 { 1 } else { 0 }
+    if head[2] == 0 {
+        let m = if v8_bool(b, d, norm, 156) == 1 { if v8_bool(b, d, norm, 128) == 1 { 1 } else { 3 } }
+            else { if v8_bool(b, d, norm, 163) == 1 { 2 } else { 0 } }
+        modes[0] = m
+        let mut i = 0
+        while i < 4 { top[x * 4 + i] = m  left[i] = m  i = i + 1 }
+    } else {
+        let mut j = 0
+        while j < 4 {
+            let mut i = 0
+            while i < 4 {
+                let p = top[x * 4 + i] * 90 + left[j] * 9
+                let mut m = 0
+                if v8_bool(b, d, norm, bprob[p]) == 0 { m = 0 }
+                elif v8_bool(b, d, norm, bprob[p + 1]) == 0 { m = 1 }
+                elif v8_bool(b, d, norm, bprob[p + 2]) == 0 { m = 2 }
+                elif v8_bool(b, d, norm, bprob[p + 3]) == 0 {
+                    if v8_bool(b, d, norm, bprob[p + 4]) == 0 { m = 3 }
+                    else { m = if v8_bool(b, d, norm, bprob[p + 5]) == 0 { 5 } else { 6 } }
+                } elif v8_bool(b, d, norm, bprob[p + 6]) == 0 { m = 4 }
+                elif v8_bool(b, d, norm, bprob[p + 7]) == 0 { m = 7 }
+                else { m = if v8_bool(b, d, norm, bprob[p + 8]) == 0 { 8 } else { 9 } }
+                modes[j * 4 + i] = m
+                top[x * 4 + i] = m
+                left[j] = m
+                i = i + 1
+            }
+            j = j + 1
+        }
+    }
+    head[3] = if v8_bool(b, d, norm, 142) == 0 { 0 } elif v8_bool(b, d, norm, 114) == 0 { 2 } elif v8_bool(b, d, norm, 183) == 1 { 1 } else { 3 }
+}
+
+fn v8_read(b: [i64], from: i64, to: i64) -> Pict {
+    let first: [[i64]] = []
+    let g = v8_head(b, from, to, first)
+    if g.w == 0 { return pc_none() }
+    let d = first[0]
+    let w = g.w
+    let h = g.h
+    let mbw = g.mbw
+    let ws = mbw * 16
+    let cs = mbw * 8
+    let ch = (h + 1) >> 1
+    let bprob = wp_bprob()
+    let bands = [0, 1, 2, 3, 6, 4, 5, 6, 6, 6, 6, 6, 6, 6, 6, 7, 0]
+    let zig = [0, 1, 4, 8, 5, 2, 3, 6, 9, 12, 13, 10, 7, 11, 14, 15]
+    // eight lines kept from the row before, then this row
+    let yp = pc_zeros(ws * 24)
+    let up = pc_zeros(cs * 16)
+    let vp = pc_zeros(cs * 16)
+    // the macroblock being made, lines 32 apart, with its border
+    let yw = pc_zeros(32 * 18)
+    let uw = pc_zeros(32 * 10)
+    let vw = pc_zeros(32 * 10)
+    // the unfiltered bottom lines of the row above
+    let ty = pc_zeros(ws + 4)
+    let tu = pc_zeros(cs)
+    let tv = pc_zeros(cs)
+    let topmode = pc_zeros(mbw * 4)
+    let leftmode = pc_zeros(4)
+    // which neighbours had coefficients: 4 luma, 2 + 2 chroma, 1 for the block of firsts
+    let topnz = pc_zeros(mbw * 9)
+    let leftnz = pc_zeros(9)
+    let info = pc_zeros(mbw)
+    let modes = pc_zeros(16)
+    let head = pc_zeros(4)
+    let co = pc_zeros(384)
+    let y2 = pc_zeros(16)
+    let t = pc_zeros(16)
+    let e = pc_zeros(16)
+    let px: [i64] = []
+    let mut done = 0
+    let mut mby = 0
+    let parts = len(g.parts)
+    let states: [i64] = []
+    let mut n = 0
+    while n < parts {
+        let one = g.parts[n]
+        let mut m = 0
+        while m < 5 { push(states, one[m])  m = m + 1 }
+        n = n + 1
+    }
+    let tok = [0, 0, 0, 0, 0]
+    let norm = g.norm
+    let probs = g.probs
+    let q = g.q
+    while mby < g.mbh {
+        let part = (mby & (parts - 1)) * 5
+        let mut i2 = 0
+        while i2 < 5 { tok[i2] = states[part + i2]  i2 = i2 + 1 }
+        let mut i = 0
+        while i < 4 { leftmode[i] = 0  i = i + 1 }
+        i = 0
+        while i < 9 { leftnz[i] = 0  i = i + 1 }
+        let mut x = 0
+        while x < mbw {
+            v8_modes(b, d, g, bprob, topmode, leftmode, x, modes, head)
+            let seg = head[0] * 6
+            let small = head[2] == 1
+            let mut any = false
+            // coefficients
+            if head[1] == 0 {
+                let mut kind = 3
+                let mut start = 0
+                if not small {
+                    let n = v8_coeffs(b, tok, norm, probs, 1, topnz[x * 9 + 8] + leftnz[8], q[seg + 2], q[seg + 3], 0, y2, 0, bands, zig)
+                    let nz = if n > 0 { 1 } else { 0 }
+                    topnz[x * 9 + 8] = nz
+                    leftnz[8] = nz
+                    if nz == 1 {
+                        v8_wht(y2, co)
+                        i = 0
+                        while i < 16 { y2[i] = 0  if co[i * 16] != 0 { any = true }  i = i + 1 }
+                    }
+                    kind = 0
+                    start = 1
+                }
+                let mut by = 0
+                while by < 4 {
+                    let mut bx = 0
+                    while bx < 4 {
+                        let n = v8_coeffs(b, tok, norm, probs, kind, topnz[x * 9 + bx] + leftnz[by], q[seg], q[seg + 1], start, co, (by * 4 + bx) * 16, bands, zig)
+                        let nz = if n > start { 1 } else { 0 }
+                        topnz[x * 9 + bx] = nz
+                        leftnz[by] = nz
+                        if nz == 1 { any = true }
+                        bx = bx + 1
+                    }
+                    by = by + 1
+                }
+                let mut k = 0
+                while k < 8 {
+                    let col = 4 + (k >> 2) * 2 + (k & 1)
+                    let row = 4 + (k >> 2) * 2 + ((k >> 1) & 1)
+                    let n = v8_coeffs(b, tok, norm, probs, 2, topnz[x * 9 + col] + leftnz[row], q[seg + 4], q[seg + 5], 0, co, (16 + k) * 16, bands, zig)
+                    let nz = if n > 0 { 1 } else { 0 }
+                    topnz[x * 9 + col] = nz
+                    leftnz[row] = nz
+                    if nz == 1 { any = true }
+                    k = k + 1
+                }
+            } else {
+                i = 0
+                while i < 8 { topnz[x * 9 + i] = 0  leftnz[i] = 0  i = i + 1 }
+                if not small { topnz[x * 9 + 8] = 0  leftnz[8] = 0 }
+            }
+            info[x] = (head[0] * 2 + (if small { 1 } else { 0 })) * 2 + (if small or any { 1 } else { 0 })
+            // the border: the column left is the last one of the block before
+            v8_border(yw, 16, x, mby, ty)
+            v8_border(uw, 8, x, mby, tu)
+            v8_border(vw, 8, x, mby, tv)
+            // 33 is the place of the first sample
+            if small {
+                // the four samples above and to the right, repeated down
+                i = 0
+                while i < 4 {
+                    let v = if mby == 0 { 127 } elif x == mbw - 1 { ty[x * 16 + 15] } else { ty[x * 16 + 16 + i] }
+                    yw[17 + i] = v
+                    yw[4 * 32 + 17 + i] = v
+                    yw[8 * 32 + 17 + i] = v
+                    yw[12 * 32 + 17 + i] = v
+                    i = i + 1
+                }
+                i = 0
+                while i < 16 {
+                    let to = 33 + (i >> 2) * 128 + (i & 3) * 4
+                    v8_small(yw, to, modes[i], e)
+                    v8_add(co, i * 16, t, yw, to)
+                    i = i + 1
+                }
+            } else {
+                v8_big(yw, 33, 16, modes[0], mby > 0, x > 0)
+                i = 0
+                while i < 16 { v8_add(co, i * 16, t, yw, 33 + (i >> 2) * 128 + (i & 3) * 4)  i = i + 1 }
+            }
+            v8_big(uw, 33, 8, head[3], mby > 0, x > 0)
+            v8_big(vw, 33, 8, head[3], mby > 0, x > 0)
+            i = 0
+            while i < 4 {
+                v8_add(co, 256 + i * 16, t, uw, 33 + (i >> 1) * 128 + (i & 1) * 4)
+                v8_add(co, 320 + i * 16, t, vw, 33 + (i >> 1) * 128 + (i & 1) * 4)
+                i = i + 1
+            }
+            v8_store(yw, 16, x, yp, ws, ty)
+            v8_store(uw, 8, x, up, cs, tu)
+            v8_store(vw, 8, x, vp, cs, tv)
+            x = x + 1
+        }
+        i = 0
+        while i < 5 { states[part + i] = tok[i]  i = i + 1 }
+        if g.filter { v8_filter(yp, up, vp, info, g.f, g.simple, mbw, mby) }
+        // lines that no later row changes
+        let stop = if mby + 1 == g.mbh { h } else { min(h, mby * 16 + 8) }
+        while done < stop {
+            let near = done >> 1
+            let far = max(0, min(ch - 1, if (done & 1) == 1 { near + 1 } else { near - 1 }))
+            v8_row(yp, (done - mby * 16 + 8) * ws, up, vp, (near - mby * 8 + 8) * cs, (far - mby * 8 + 8) * cs, w, px)
+            done = done + 1
+        }
+        v8_shift(yp, ws * 16, ws * 8)
+        v8_shift(up, cs * 8, cs * 8)
+        v8_shift(vp, cs * 8, cs * 8)
+        mby = mby + 1
+    }
+    return Pict { w: w, h: h, px: px, clear: false }
+}
+fn v8_shift(p: [i64], from: i64, n: i64) {
+    let mut i = 0
+    while i < n { p[i] = p[from + i]  i = i + 1 }
+}
+// The first sample of a block is at 33; its border lies above and to the left.
+fn v8_border(r: [i64], n: i64, x: i64, mby: i64, top: [i64]) {
+    let mut j = 0
+    if x == 0 {
+        while j < n { r[32 + j * 32] = 129  j = j + 1 }
+        r[0] = if mby > 0 { 129 } else { 127 }
+    } else {
+        // the line above first: its last sample is the new corner
+        while j <= n { r[j * 32] = r[j * 32 + n]  j = j + 1 }
+    }
+    let mut i = 0
+    while i < n {
+        r[1 + i] = if mby > 0 { top[x * n + i] } else { 127 }
+        i = i + 1
+    }
+    if mby == 0 { r[0] = 127 }
+}
+// Puts the finished block into the plane and keeps its bottom line.
+fn v8_store(r: [i64], n: i64, x: i64, plane: [i64], wide: i64, top: [i64]) {
+    let mut j = 0
+    while j < n {
+        let to = (8 + j) * wide + x * n
+        let from = 33 + j * 32
+        let mut i = 0
+        while i < n { plane[to + i] = r[from + i]  i = i + 1 }
+        j = j + 1
+    }
+    let mut i = 0
+    while i < n { top[x * n + i] = r[33 + (n - 1) * 32 + i]  i = i + 1 }
+}
+
+// --- lossless (VP8L) ---------------------------------------------------------
+// s: [position, bits held, how many, end, broken]
+
+fn vl_fill(b: [i64], s: [i64]) {
+    let mut p = s[0]
+    let end = s[3]
+    let mut v = s[1]
+    let mut n = s[2]
+    while n <= 48 and p < end {
+        v = v | (b[p] << n)
+        p = p + 1
+        n = n + 8
+    }
+    s[0] = p
+    s[1] = v
+    s[2] = n
+}
+fn vl_bits(b: [i64], s: [i64], n: i64) -> i64 {
+    if s[2] < n { vl_fill(b, s)  if s[2] < n { s[4] = 1  s[2] = 64  s[1] = 0 } }
+    let v = s[1] & ((1 << n) - 1)
+    s[1] = s[1] >> n
+    s[2] = s[2] - n
+    return v
+}
+
+// Every code table lies in one long list, each at its own start: 256 quick
+// answers (sign * 16 + length; length 15 means the only sign, no bits), 16
+// counts, then the signs in order. Returns the start, or -1.
+fn vl_code(l: [i64], n: i64, tab: [i64]) -> i64 {
+    let count = pc_zeros(16)
+    let mut used = 0
+    let mut only = 0
+    let mut i = 0
+    while i < n {
+        let k = l[i]
+        if k > 0 { count[k] = count[k] + 1  used = used + 1  only = i }
+        i = i + 1
+    }
+    if used == 0 or len(tab) > 3000000 { return -1 }
+    let at = len(tab)
+    if used == 1 {
+        i = 0
+        while i < 256 { push(tab, only * 16 + 15)  i = i + 1 }
+        return at
+    }
+    let off = pc_zeros(17)
+    let code = pc_zeros(17)
+    let mut left = 1
+    let mut c = 0
+    i = 1
+    while i < 16 {
+        left = left * 2 - count[i]
+        if left < 0 { return -1 }
+        code[i] = c
+        c = (c + count[i]) * 2
+        off[i + 1] = off[i] + count[i]
+        i = i + 1
+    }
+    // the code must be complete
+    if left != 0 { return -1 }
+    i = 0
+    while i < 256 { push(tab, 0)  i = i + 1 }
+    i = 0
+    while i < 16 { push(tab, count[i])  i = i + 1 }
+    i = 0
+    while i < used { push(tab, 0)  i = i + 1 }
+    i = 0
+    while i < n {
+        let k = l[i]
+        if k > 0 {
+            tab[at + 272 + off[k]] = i
+            off[k] = off[k] + 1
+            if k <= 8 {
+                let mut r = 0
+                let mut q = code[k]
+                let mut j = 0
+                while j < k { r = (r << 1) | (q & 1)  q = q >> 1  j = j + 1 }
+                while r < 256 { tab[at + r] = i * 16 + k  r = r + (1 << k) }
+            }
+            code[k] = code[k] + 1
+        }
+        i = i + 1
+    }
+    return at
+}
+fn vl_sym(b: [i64], s: [i64], tab: [i64], at: i64) -> i64 {
+    if s[2] < 15 { vl_fill(b, s) }
+    let e = tab[at + (s[1] & 255)]
+    let k = e & 15
+    if k == 15 { return e >> 4 }
+    if k > 0 {
+        if k > s[2] { s[4] = 1  return 0 }
+        s[1] = s[1] >> k
+        s[2] = s[2] - k
+        return e >> 4
+    }
+    let mut code = 0
+    let mut first = 0
+    let mut index = 0
+    let mut n = 1
+    while n < 16 and n <= s[2] {
+        code = code | ((s[1] >> (n - 1)) & 1)
+        let c = tab[at + 256 + n]
+        if code - c < first { s[1] = s[1] >> n  s[2] = s[2] - n  return tab[at + 272 + index + code - first] }
+        index = index + c
+        first = (first + c) * 2
+        code = code * 2
+        n = n + 1
+    }
+    s[4] = 1
+    return 0
+}
+
+// Reads one code of `size` signs into tab. Returns its start or -1.
+fn vl_read_code(b: [i64], s: [i64], size: i64, tab: [i64]) -> i64 {
+    let l = pc_zeros(size)
+    if vl_bits(b, s, 1) == 1 {
+        let two = vl_bits(b, s, 1) == 1
+        let first = vl_bits(b, s, if vl_bits(b, s, 1) == 1 { 8 } else { 1 })
+        if first < size { l[first] = 1 }
+        if two {
+            let second = vl_bits(b, s, 8)
+            if second < size { l[second] = 1 }
+        }
+    } else {
+        let order = [17, 18, 0, 1, 2, 3, 4, 5, 16, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+        let cl = pc_zeros(19)
+        let many = 4 + vl_bits(b, s, 4)
+        let mut i = 0
+        while i < many { cl[order[i]] = vl_bits(b, s, 3)  i = i + 1 }
+        let small: [i64] = []
+        let ct = vl_code(cl, 19, small)
+        if ct < 0 { return -1 }
+        let mut most = size
+        if vl_bits(b, s, 1) == 1 {
+            let bits = 2 + 2 * vl_bits(b, s, 3)
+            most = 2 + vl_bits(b, s, bits)
+            if most > size { return -1 }
+        }
+        let mut prev = 8
+        i = 0
+        while i < size {
+            if most == 0 { break }
+            most = most - 1
+            let c = vl_sym(b, s, small, ct)
+            if s[4] != 0 { return -1 }
+            if c < 16 {
+                l[i] = c
+                i = i + 1
+                if c != 0 { prev = c }
+            } else {
+                let again = if c == 16 { 3 + vl_bits(b, s, 2) } elif c == 17 { 3 + vl_bits(b, s, 3) } else { 11 + vl_bits(b, s, 7) }
+                if i + again > size { return -1 }
+                let v = if c == 16 { prev } else { 0 }
+                let mut j = 0
+                while j < again { l[i] = v  i = i + 1  j = j + 1 }
+            }
+        }
+    }
+    if s[4] != 0 { return -1 }
+    return vl_code(l, size, tab)
+}
+
+fn vl_plane() -> [i64] {
+    return [24, 7, 23, 25, 40, 6, 39, 41, 22, 26, 38, 42, 56, 5, 55, 57, 21, 27, 54, 58, 37, 43, 72, 4, 71, 73, 20, 28, 53, 59, 70, 74, 36, 44, 88, 69, 75, 52, 60, 3, 87, 89, 19, 29, 86, 90, 35, 45, 68, 76, 85, 91, 51, 61, 104, 2, 103, 105, 18, 30, 102, 106, 34, 46, 84, 92, 67, 77, 101, 107, 50, 62, 120, 1, 119, 121, 83, 93, 17, 31, 100, 108, 66, 78, 118, 122, 33, 47, 117, 123, 49, 63, 99, 109, 82, 94, 0, 116, 124, 65, 79, 16, 32, 98, 110, 48, 115, 125, 81, 95, 64, 114, 126, 97, 111, 80, 113, 127, 96, 112]
+}
+fn vl_long(b: [i64], s: [i64], sym: i64) -> i64 {
+    if sym < 4 { return sym + 1 }
+    let extra = (sym - 2) >> 1
+    return ((2 + (sym & 1)) << extra) + vl_bits(b, s, extra) + 1
+}
+fn vl_sub(v: i64, bits: i64) -> i64 { return (v + (1 << bits) - 1) >> bits }
+
+// One coded picture of w x h pixels, appended to out (which starts empty).
+// top: the outer picture, which may use different codes in different places.
+fn vl_image(b: [i64], s: [i64], w: i64, h: i64, top: bool, out: [i64]) -> bool {
+    let mut cbits = 0
+    if vl_bits(b, s, 1) == 1 {
+        cbits = vl_bits(b, s, 4)
+        if cbits < 1 or cbits > 11 { return false }
+    }
+    let mut mbits = 0
+    let mut mw = 0
+    let entropy: [i64] = []
+    let mut groups = 1
+    if top and vl_bits(b, s, 1) == 1 {
+        mbits = 2 + vl_bits(b, s, 3)
+        mw = vl_sub(w, mbits)
+        let mh = vl_sub(h, mbits)
+        if not vl_image(b, s, mw, mh, false, entropy) { return false }
+        let mut i = 0
+        while i < len(entropy) {
+            entropy[i] = (entropy[i] >> 8) & 65535
+            if entropy[i] >= groups { groups = entropy[i] + 1 }
+            i = i + 1
+        }
+    }
+    if s[4] != 0 or groups > 4096 { return false }
+    let tab: [i64] = []
+    let codes: [i64] = []
+    let cache = if cbits > 0 { 1 << cbits } else { 0 }
+    let mut g = 0
+    while g < groups {
+        let a = vl_read_code(b, s, 280 + cache, tab)
+        let r = vl_read_code(b, s, 256, tab)
+        let u = vl_read_code(b, s, 256, tab)
+        let al = vl_read_code(b, s, 256, tab)
+        let di = vl_read_code(b, s, 40, tab)
+        if a < 0 or r < 0 or u < 0 or al < 0 or di < 0 { return false }
+        push(codes, a)
+        push(codes, r)
+        push(codes, u)
+        push(codes, al)
+        push(codes, di)
+        g = g + 1
+    }
+    let hold = pc_zeros(cache)
+    let shift = 32 - cbits
+    let total = w * h
+    let plane = vl_plane()
+    let mask = if mbits > 0 { (1 << mbits) - 1 } else { -1 }
+    let mut p = 0
+    let mut x = 0
+    let mut y = 0
+    let mut at = 0
+    while p < total {
+        if s[4] != 0 { break }
+        if mbits > 0 { at = entropy[(y >> mbits) * mw + (x >> mbits)] * 5 }
+        let c = vl_sym(b, s, tab, codes[at])
+        if c < 256 {
+            let r = vl_sym(b, s, tab, codes[at + 1])
+            let u = vl_sym(b, s, tab, codes[at + 2])
+            let al = vl_sym(b, s, tab, codes[at + 3])
+            let v = (al << 24) | (r << 16) | (c << 8) | u
+            push(out, v)
+            if cache > 0 { hold[((v * 506832829) & 4294967295) >> shift] = v }
+            p = p + 1
+            x = x + 1
+            if x == w { x = 0  y = y + 1 }
+        } elif c < 280 {
+            let n = vl_long(b, s, c - 256)
+            let code = vl_long(b, s, vl_sym(b, s, tab, codes[at + 4]))
+            let mut far = 0
+            if code > 120 { far = code - 120 }
+            else {
+                let q = plane[code - 1]
+                far = max(1, (q >> 4) * w + 8 - (q & 15))
+            }
+            if far > p or p + n > total or s[4] != 0 { s[4] = 1  break }
+            let mut i = 0
+            while i < n {
+                let v = out[p - far]
+                push(out, v)
+                if cache > 0 { hold[((v * 506832829) & 4294967295) >> shift] = v }
+                p = p + 1
+                i = i + 1
+            }
+            x = x + n
+            while x >= w { x = x - w  y = y + 1 }
+        } else {
+            let k = c - 280
+            if k >= cache { s[4] = 1  break }
+            let v = hold[k]
+            push(out, v)
+            hold[((v * 506832829) & 4294967295) >> shift] = v
+            p = p + 1
+            x = x + 1
+            if x == w { x = 0  y = y + 1 }
+        }
+    }
+    let whole = p == total
+    while p < total { push(out, 0)  p = p + 1 }
+    // a cut file still gives what was read
+    return whole or (top and x + y > 0)
+}
+
+// Reads the transforms and the picture, and undoes them. out gets w * h pixels
+// 0xAARRGGBB, not multiplied.
+fn vl_stream(b: [i64], s: [i64], w: i64, h: i64, out: [i64]) -> bool {
+    // per transform: kind, width it was made at, block bits
+    let kinds: [i64] = []
+    let data: [[i64]] = []
+    let mut wide = w
+    let mut seen = 0
+    while vl_bits(b, s, 1) == 1 {
+        let kind = vl_bits(b, s, 2)
+        if (seen & (1 << kind)) != 0 or s[4] != 0 { return false }
+        seen = seen | (1 << kind)
+        push(kinds, kind)
+        push(kinds, wide)
+        let part: [i64] = []
+        if kind == 0 or kind == 1 {
+            let bits = 2 + vl_bits(b, s, 3)
+            if not vl_image(b, s, vl_sub(wide, bits), vl_sub(h, bits), false, part) { return false }
+            push(kinds, bits)
+        } elif kind == 3 {
+            let n = 1 + vl_bits(b, s, 8)
+            if not vl_image(b, s, n, 1, false, part) { return false }
+            let mut i = 1
+            while i < n { part[i] = vl_add(part[i], part[i - 1])  i = i + 1 }
+            while i < 256 { push(part, 0)  i = i + 1 }
+            let bits = if n <= 2 { 3 } elif n <= 4 { 2 } elif n <= 16 { 1 } else { 0 }
+            push(kinds, bits)
+            wide = vl_sub(wide, bits)
+        } else { push(kinds, 0) }
+        push(data, part)
+    }
+    let mut px: [i64] = []
+    if not vl_image(b, s, wide, h, true, px) { return false }
+    let mut i = len(data) - 1
+    while i >= 0 {
+        let kind = kinds[i * 3]
+        let tw = kinds[i * 3 + 1]
+        let bits = kinds[i * 3 + 2]
+        if kind == 0 { vl_predict(px, data[i], tw, h, bits) }
+        elif kind == 1 { vl_cross(px, data[i], tw, h, bits) }
+        elif kind == 2 { vl_green(px) }
+        else {
+            let full: [i64] = []
+            vl_index(px, data[i], full, tw, h, bits)
+            px = full
+        }
+        i = i - 1
+    }
+    let mut k = 0
+    while k < len(px) { push(out, px[k])  k = k + 1 }
+    return len(out) == w * h
+}
+
+fn vl_add(a: i64, b: i64) -> i64 {
+    return (((a & 4278255360) + (b & 4278255360)) & 4278255360) | (((a & 16711935) + (b & 16711935)) & 16711935)
+}
+fn vl_avg(a: i64, b: i64) -> i64 { return (((a ^ b) & 4278124286) >> 1) + (a & b) }
+fn vl_dist(a: i64, b: i64, c: i64) -> i64 { return abs(b - c) - abs(a - c) }
+fn vl_select(top: i64, left: i64, corner: i64) -> i64 {
+    let d = vl_dist(top >> 24, left >> 24, corner >> 24) + vl_dist((top >> 16) & 255, (left >> 16) & 255, (corner >> 16) & 255) + vl_dist((top >> 8) & 255, (left >> 8) & 255, (corner >> 8) & 255) + vl_dist(top & 255, left & 255, corner & 255)
+    return if d <= 0 { top } else { left }
+}
+fn vl_c8(v: i64) -> i64 { return if v < 0 { 0 } elif v > 255 { 255 } else { v } }
+fn vl_full(a: i64, b: i64, c: i64) -> i64 {
+    return (vl_c8((a >> 24) + (b >> 24) - (c >> 24)) << 24) | (vl_c8(((a >> 16) & 255) + ((b >> 16) & 255) - ((c >> 16) & 255)) << 16) | (vl_c8(((a >> 8) & 255) + ((b >> 8) & 255) - ((c >> 8) & 255)) << 8) | vl_c8((a & 255) + (b & 255) - (c & 255))
+}
+fn vl_h(a: i64, b: i64) -> i64 { return vl_c8(a + (a - b) / 2) }
+fn vl_half(a: i64, c: i64) -> i64 {
+    return (vl_h(a >> 24, c >> 24) << 24) | (vl_h((a >> 16) & 255, (c >> 16) & 255) << 16) | (vl_h((a >> 8) & 255, (c >> 8) & 255) << 8) | vl_h(a & 255, c & 255)
+}
+
+fn vl_predict(px: [i64], modes: [i64], w: i64, h: i64, bits: i64) {
+    let mw = vl_sub(w, bits)
+    px[0] = vl_add(px[0], 4278190080)
+    let mut x = 1
+    while x < w { px[x] = vl_add(px[x], px[x - 1])  x = x + 1 }
+    let mut y = 1
+    while y < h {
+        let o = y * w
+        px[o] = vl_add(px[o], px[o - w])
+        x = 1
+        while x < w {
+            let mode = (modes[(y >> bits) * mw + (x >> bits)] >> 8) & 15
+            let end = min(w, ((x >> bits) + 1) << bits)
+            vl_run(px, o + x, o + end, w, mode)
+            x = end
+        }
+        y = y + 1
+    }
+}
+fn vl_run(px: [i64], from: i64, to: i64, w: i64, mode: i64) {
+    let mut i = from
+    if mode == 1 { while i < to { px[i] = vl_add(px[i], px[i - 1])  i = i + 1 } }
+    elif mode == 2 { while i < to { px[i] = vl_add(px[i], px[i - w])  i = i + 1 } }
+    elif mode == 3 { while i < to { px[i] = vl_add(px[i], px[i - w + 1])  i = i + 1 } }
+    elif mode == 4 { while i < to { px[i] = vl_add(px[i], px[i - w - 1])  i = i + 1 } }
+    elif mode == 5 { while i < to { px[i] = vl_add(px[i], vl_avg(vl_avg(px[i - 1], px[i - w + 1]), px[i - w]))  i = i + 1 } }
+    elif mode == 6 { while i < to { px[i] = vl_add(px[i], vl_avg(px[i - 1], px[i - w - 1]))  i = i + 1 } }
+    elif mode == 7 { while i < to { px[i] = vl_add(px[i], vl_avg(px[i - 1], px[i - w]))  i = i + 1 } }
+    elif mode == 8 { while i < to { px[i] = vl_add(px[i], vl_avg(px[i - w - 1], px[i - w]))  i = i + 1 } }
+    elif mode == 9 { while i < to { px[i] = vl_add(px[i], vl_avg(px[i - w], px[i - w + 1]))  i = i + 1 } }
+    elif mode == 10 { while i < to { px[i] = vl_add(px[i], vl_avg(vl_avg(px[i - 1], px[i - w - 1]), vl_avg(px[i - w], px[i - w + 1])))  i = i + 1 } }
+    elif mode == 11 { while i < to { px[i] = vl_add(px[i], vl_select(px[i - w], px[i - 1], px[i - w - 1]))  i = i + 1 } }
+    elif mode == 12 { while i < to { px[i] = vl_add(px[i], vl_full(px[i - 1], px[i - w], px[i - w - 1]))  i = i + 1 } }
+    elif mode == 13 { while i < to { px[i] = vl_add(px[i], vl_half(vl_avg(px[i - 1], px[i - w]), px[i - w - 1]))  i = i + 1 } }
+    else { while i < to { px[i] = vl_add(px[i], 4278190080)  i = i + 1 } }
+}
+fn vl_signed(v: i64) -> i64 { return if v > 127 { v - 256 } else { v } }
+fn vl_cross(px: [i64], data: [i64], w: i64, h: i64, bits: i64) {
+    let mw = vl_sub(w, bits)
+    let mut y = 0
+    while y < h {
+        let mut x = 0
+        while x < w {
+            let c = data[(y >> bits) * mw + (x >> bits)]
+            let gr = vl_signed(c & 255)
+            let gb = vl_signed((c >> 8) & 255)
+            let rb = vl_signed((c >> 16) & 255)
+            let end = min(w, ((x >> bits) + 1) << bits)
+            while x < end {
+                let v = px[y * w + x]
+                let g = vl_signed((v >> 8) & 255)
+                let r = (((v >> 16) & 255) + ((gr * g) >> 5)) & 255
+                let u = ((v & 255) + ((gb * g) >> 5) + ((rb * vl_signed(r)) >> 5)) & 255
+                px[y * w + x] = (v & 4278255360) | (r << 16) | u
+                x = x + 1
+            }
+        }
+        y = y + 1
+    }
+}
+fn vl_green(px: [i64]) {
+    let mut i = 0
+    let n = len(px)
+    while i < n {
+        let v = px[i]
+        let g = (v >> 8) & 255
+        px[i] = (v & 4278255360) | ((((v & 16711935) + (g << 16) + g)) & 16711935)
+        i = i + 1
+    }
+}
+fn vl_index(px: [i64], pal: [i64], out: [i64], w: i64, h: i64, bits: i64) {
+    let pw = vl_sub(w, bits)
+    let per = 1 << bits
+    let each = 8 >> bits
+    let mask = (1 << each) - 1
+    let mut y = 0
+    while y < h {
+        let mut x = 0
+        while x < w {
+            let v = (px[y * pw + (x >> bits)] >> 8) & 255
+            push(out, pal[(v >> ((x & (per - 1)) * each)) & mask])
+            x = x + 1
+        }
+        y = y + 1
+    }
+}
+
+// A lossless picture with its head, in b[from..to].
+fn vl_read(b: [i64], from: i64, to: i64) -> Pict {
+    let end = min(to, len(b))
+    if end - from < 6 or b[from] != 47 { return pc_none() }
+    let s = [from + 1, 0, 0, end, 0]
+    let w = 1 + vl_bits(b, s, 14)
+    let h = 1 + vl_bits(b, s, 14)
+    vl_bits(b, s, 1)
+    if vl_bits(b, s, 3) != 0 or not pc_fits(w, h) { return pc_none() }
+    let px: [i64] = []
+    if not vl_stream(b, s, w, h, px) { return pc_none() }
+    let clear = vl_multiply(px)
+    return Pict { w: w, h: h, px: px, clear: clear }
+}
+fn vl_multiply(px: [i64]) -> bool {
+    let mut clear = false
+    let mut i = 0
+    let n = len(px)
+    while i < n {
+        let v = px[i]
+        let a = v >> 24
+        if a != 255 {
+            clear = true
+            px[i] = pc_ink(a, (v >> 16) & 255, (v >> 8) & 255, v & 255)
+        }
+        i = i + 1
+    }
+    return clear
+}
+// The see-through plane packed the lossless way, without a head.
+fn vl_alpha(b: [i64], from: i64, to: i64, w: i64, h: i64, out: [i64]) -> bool {
+    let s = [from, 0, 0, min(to, len(b)), 0]
+    return vl_stream(b, s, w, h, out)
+}
+
+// --- tables of the standard (RFC 6386) ---------------------------------------
+fn wp_update() -> [i64] {
+    return [255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+        176, 246, 255, 255, 255, 255, 255, 255, 255, 255, 255, 223, 241, 252, 255, 255, 255, 255, 255, 255, 255, 255, 249, 253, 253, 255, 255, 255, 255, 255, 255, 255, 255,
+        255, 244, 252, 255, 255, 255, 255, 255, 255, 255, 255, 234, 254, 254, 255, 255, 255, 255, 255, 255, 255, 255, 253, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+        255, 246, 254, 255, 255, 255, 255, 255, 255, 255, 255, 239, 253, 254, 255, 255, 255, 255, 255, 255, 255, 255, 254, 255, 254, 255, 255, 255, 255, 255, 255, 255, 255,
+        255, 248, 254, 255, 255, 255, 255, 255, 255, 255, 255, 251, 255, 254, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+        255, 253, 254, 255, 255, 255, 255, 255, 255, 255, 255, 251, 254, 254, 255, 255, 255, 255, 255, 255, 255, 255, 254, 255, 254, 255, 255, 255, 255, 255, 255, 255, 255,
+        255, 254, 253, 255, 254, 255, 255, 255, 255, 255, 255, 250, 255, 254, 255, 254, 255, 255, 255, 255, 255, 255, 254, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+        255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+        217, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 225, 252, 241, 253, 255, 255, 254, 255, 255, 255, 255, 234, 250, 241, 250, 253, 255, 253, 254, 255, 255, 255,
+        255, 254, 255, 255, 255, 255, 255, 255, 255, 255, 255, 223, 254, 254, 255, 255, 255, 255, 255, 255, 255, 255, 238, 253, 254, 254, 255, 255, 255, 255, 255, 255, 255,
+        255, 248, 254, 255, 255, 255, 255, 255, 255, 255, 255, 249, 254, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+        255, 253, 255, 255, 255, 255, 255, 255, 255, 255, 255, 247, 254, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+        255, 253, 254, 255, 255, 255, 255, 255, 255, 255, 255, 252, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+        255, 254, 254, 255, 255, 255, 255, 255, 255, 255, 255, 253, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+        255, 254, 253, 255, 255, 255, 255, 255, 255, 255, 255, 250, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 254, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+        255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+        186, 251, 250, 255, 255, 255, 255, 255, 255, 255, 255, 234, 251, 244, 254, 255, 255, 255, 255, 255, 255, 255, 251, 251, 243, 253, 254, 255, 254, 255, 255, 255, 255,
+        255, 253, 254, 255, 255, 255, 255, 255, 255, 255, 255, 236, 253, 254, 255, 255, 255, 255, 255, 255, 255, 255, 251, 253, 253, 254, 254, 255, 255, 255, 255, 255, 255,
+        255, 254, 254, 255, 255, 255, 255, 255, 255, 255, 255, 254, 254, 254, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+        255, 254, 255, 255, 255, 255, 255, 255, 255, 255, 255, 254, 254, 255, 255, 255, 255, 255, 255, 255, 255, 255, 254, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+        255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 254, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+        255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+        255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+        255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+        248, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 250, 254, 252, 254, 255, 255, 255, 255, 255, 255, 255, 248, 254, 249, 253, 255, 255, 255, 255, 255, 255, 255,
+        255, 253, 253, 255, 255, 255, 255, 255, 255, 255, 255, 246, 253, 253, 255, 255, 255, 255, 255, 255, 255, 255, 252, 254, 251, 254, 254, 255, 255, 255, 255, 255, 255,
+        255, 254, 252, 255, 255, 255, 255, 255, 255, 255, 255, 248, 254, 253, 255, 255, 255, 255, 255, 255, 255, 255, 253, 255, 254, 254, 255, 255, 255, 255, 255, 255, 255,
+        255, 251, 254, 255, 255, 255, 255, 255, 255, 255, 255, 245, 251, 254, 255, 255, 255, 255, 255, 255, 255, 255, 253, 253, 254, 255, 255, 255, 255, 255, 255, 255, 255,
+        255, 251, 253, 255, 255, 255, 255, 255, 255, 255, 255, 252, 253, 254, 255, 255, 255, 255, 255, 255, 255, 255, 255, 254, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+        255, 252, 255, 255, 255, 255, 255, 255, 255, 255, 255, 249, 255, 254, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 254, 255, 255, 255, 255, 255, 255, 255, 255,
+        255, 255, 253, 255, 255, 255, 255, 255, 255, 255, 255, 250, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+        255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 254, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255]
+}
+fn wp_probs() -> [i64] {
+    return [128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128,
+        253, 136, 254, 255, 228, 219, 128, 128, 128, 128, 128, 189, 129, 242, 255, 227, 213, 255, 219, 128, 128, 128, 106, 126, 227, 252, 214, 209, 255, 255, 128, 128, 128,
+        1, 98, 248, 255, 236, 226, 255, 255, 128, 128, 128, 181, 133, 238, 254, 221, 234, 255, 154, 128, 128, 128, 78, 134, 202, 247, 198, 180, 255, 219, 128, 128, 128,
+        1, 185, 249, 255, 243, 255, 128, 128, 128, 128, 128, 184, 150, 247, 255, 236, 224, 128, 128, 128, 128, 128, 77, 110, 216, 255, 236, 230, 128, 128, 128, 128, 128,
+        1, 101, 251, 255, 241, 255, 128, 128, 128, 128, 128, 170, 139, 241, 252, 236, 209, 255, 255, 128, 128, 128, 37, 116, 196, 243, 228, 255, 255, 255, 128, 128, 128,
+        1, 204, 254, 255, 245, 255, 128, 128, 128, 128, 128, 207, 160, 250, 255, 238, 128, 128, 128, 128, 128, 128, 102, 103, 231, 255, 211, 171, 128, 128, 128, 128, 128,
+        1, 152, 252, 255, 240, 255, 128, 128, 128, 128, 128, 177, 135, 243, 255, 234, 225, 128, 128, 128, 128, 128, 80, 129, 211, 255, 194, 224, 128, 128, 128, 128, 128,
+        1, 1, 255, 128, 128, 128, 128, 128, 128, 128, 128, 246, 1, 255, 128, 128, 128, 128, 128, 128, 128, 128, 255, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128,
+        198, 35, 237, 223, 193, 187, 162, 160, 145, 155, 62, 131, 45, 198, 221, 172, 176, 220, 157, 252, 221, 1, 68, 47, 146, 208, 149, 167, 221, 162, 255, 223, 128,
+        1, 149, 241, 255, 221, 224, 255, 255, 128, 128, 128, 184, 141, 234, 253, 222, 220, 255, 199, 128, 128, 128, 81, 99, 181, 242, 176, 190, 249, 202, 255, 255, 128,
+        1, 129, 232, 253, 214, 197, 242, 196, 255, 255, 128, 99, 121, 210, 250, 201, 198, 255, 202, 128, 128, 128, 23, 91, 163, 242, 170, 187, 247, 210, 255, 255, 128,
+        1, 200, 246, 255, 234, 255, 128, 128, 128, 128, 128, 109, 178, 241, 255, 231, 245, 255, 255, 128, 128, 128, 44, 130, 201, 253, 205, 192, 255, 255, 128, 128, 128,
+        1, 132, 239, 251, 219, 209, 255, 165, 128, 128, 128, 94, 136, 225, 251, 218, 190, 255, 255, 128, 128, 128, 22, 100, 174, 245, 186, 161, 255, 199, 128, 128, 128,
+        1, 182, 249, 255, 232, 235, 128, 128, 128, 128, 128, 124, 143, 241, 255, 227, 234, 128, 128, 128, 128, 128, 35, 77, 181, 251, 193, 211, 255, 205, 128, 128, 128,
+        1, 157, 247, 255, 236, 231, 255, 255, 128, 128, 128, 121, 141, 235, 255, 225, 227, 255, 255, 128, 128, 128, 45, 99, 188, 251, 195, 217, 255, 224, 128, 128, 128,
+        1, 1, 251, 255, 213, 255, 128, 128, 128, 128, 128, 203, 1, 248, 255, 255, 128, 128, 128, 128, 128, 128, 137, 1, 177, 255, 224, 255, 128, 128, 128, 128, 128,
+        253, 9, 248, 251, 207, 208, 255, 192, 128, 128, 128, 175, 13, 224, 243, 193, 185, 249, 198, 255, 255, 128, 73, 17, 171, 221, 161, 179, 236, 167, 255, 234, 128,
+        1, 95, 247, 253, 212, 183, 255, 255, 128, 128, 128, 239, 90, 244, 250, 211, 209, 255, 255, 128, 128, 128, 155, 77, 195, 248, 188, 195, 255, 255, 128, 128, 128,
+        1, 24, 239, 251, 218, 219, 255, 205, 128, 128, 128, 201, 51, 219, 255, 196, 186, 128, 128, 128, 128, 128, 69, 46, 190, 239, 201, 218, 255, 228, 128, 128, 128,
+        1, 191, 251, 255, 255, 128, 128, 128, 128, 128, 128, 223, 165, 249, 255, 213, 255, 128, 128, 128, 128, 128, 141, 124, 248, 255, 255, 128, 128, 128, 128, 128, 128,
+        1, 16, 248, 255, 255, 128, 128, 128, 128, 128, 128, 190, 36, 230, 255, 236, 255, 128, 128, 128, 128, 128, 149, 1, 255, 128, 128, 128, 128, 128, 128, 128, 128,
+        1, 226, 255, 128, 128, 128, 128, 128, 128, 128, 128, 247, 192, 255, 128, 128, 128, 128, 128, 128, 128, 128, 240, 128, 255, 128, 128, 128, 128, 128, 128, 128, 128,
+        1, 134, 252, 255, 255, 128, 128, 128, 128, 128, 128, 213, 62, 250, 255, 255, 128, 128, 128, 128, 128, 128, 55, 93, 255, 128, 128, 128, 128, 128, 128, 128, 128,
+        128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128,
+        202, 24, 213, 235, 186, 191, 220, 160, 240, 175, 255, 126, 38, 182, 232, 169, 184, 228, 174, 255, 187, 128, 61, 46, 138, 219, 151, 178, 240, 170, 255, 216, 128,
+        1, 112, 230, 250, 199, 191, 247, 159, 255, 255, 128, 166, 109, 228, 252, 211, 215, 255, 174, 128, 128, 128, 39, 77, 162, 232, 172, 180, 245, 178, 255, 255, 128,
+        1, 52, 220, 246, 198, 199, 249, 220, 255, 255, 128, 124, 74, 191, 243, 183, 193, 250, 221, 255, 255, 128, 24, 71, 130, 219, 154, 170, 243, 182, 255, 255, 128,
+        1, 182, 225, 249, 219, 240, 255, 224, 128, 128, 128, 149, 150, 226, 252, 216, 205, 255, 171, 128, 128, 128, 28, 108, 170, 242, 183, 194, 254, 223, 255, 255, 128,
+        1, 81, 230, 252, 204, 203, 255, 192, 128, 128, 128, 123, 102, 209, 247, 188, 196, 255, 233, 128, 128, 128, 20, 95, 153, 243, 164, 173, 255, 203, 128, 128, 128,
+        1, 222, 248, 255, 216, 213, 128, 128, 128, 128, 128, 168, 175, 246, 252, 235, 205, 255, 255, 128, 128, 128, 47, 116, 215, 255, 211, 212, 255, 255, 128, 128, 128,
+        1, 121, 236, 253, 212, 214, 255, 255, 128, 128, 128, 141, 84, 213, 252, 201, 202, 255, 219, 128, 128, 128, 42, 80, 160, 240, 162, 185, 255, 205, 128, 128, 128,
+        1, 1, 255, 128, 128, 128, 128, 128, 128, 128, 128, 244, 1, 255, 128, 128, 128, 128, 128, 128, 128, 128, 238, 1, 255, 128, 128, 128, 128, 128, 128, 128, 128]
+}
+fn wp_dcq() -> [i64] {
+    return [4, 5, 6, 7, 8, 9, 10, 10, 11, 12, 13, 14, 15, 16, 17, 17, 18, 19, 20, 20, 21, 21, 22, 22, 23, 23, 24, 25, 25, 26, 27, 28, 29,
+        30, 31, 32, 33, 34, 35, 36, 37, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60,
+        61, 62, 63, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 91, 93, 95,
+        96, 98, 100, 101, 102, 104, 106, 108, 110, 112, 114, 116, 118, 122, 124, 126, 128, 130, 132, 134, 136, 138, 140, 143, 145, 148, 151, 154, 157]
+}
+fn wp_acq() -> [i64] {
+    return [4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36,
+        37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 60, 62, 64, 66, 68, 70, 72, 74, 76, 78, 80,
+        82, 84, 86, 88, 90, 92, 94, 96, 98, 100, 102, 104, 106, 108, 110, 112, 114, 116, 119, 122, 125, 128, 131, 134, 137, 140, 143, 146, 149, 152, 155, 158, 161,
+        164, 167, 170, 173, 177, 181, 185, 189, 193, 197, 201, 205, 209, 213, 217, 221, 225, 229, 234, 239, 245, 249, 254, 259, 264, 269, 274, 279, 284]
+}
+fn wp_bprob() -> [i64] {
+    return [231, 120, 48, 89, 115, 113, 120, 152, 112, 152, 179, 64, 126, 170, 118, 46, 70, 95, 175, 69, 143, 80, 85, 82, 72, 155, 103, 56, 58, 10, 171, 218, 189,
+        17, 13, 152, 144, 71, 10, 38, 171, 213, 144, 34, 26, 114, 26, 17, 163, 44, 195, 21, 10, 173, 121, 24, 80, 195, 26, 62, 44, 64, 85, 170, 46, 55,
+        19, 136, 160, 33, 206, 71, 63, 20, 8, 114, 114, 208, 12, 9, 226, 81, 40, 11, 96, 182, 84, 29, 16, 36, 134, 183, 89, 137, 98, 101, 106, 165, 148,
+        72, 187, 100, 130, 157, 111, 32, 75, 80, 66, 102, 167, 99, 74, 62, 40, 234, 128, 41, 53, 9, 178, 241, 141, 26, 8, 107, 104, 79, 12, 27, 217, 255,
+        87, 17, 7, 74, 43, 26, 146, 73, 166, 49, 23, 157, 65, 38, 105, 160, 51, 52, 31, 115, 128, 87, 68, 71, 44, 114, 51, 15, 186, 23, 47, 41, 14,
+        110, 182, 183, 21, 17, 194, 66, 45, 25, 102, 197, 189, 23, 18, 22, 88, 88, 147, 150, 42, 46, 45, 196, 205, 43, 97, 183, 117, 85, 38, 35, 179, 61,
+        39, 53, 200, 87, 26, 21, 43, 232, 171, 56, 34, 51, 104, 114, 102, 29, 93, 77, 107, 54, 32, 26, 51, 1, 81, 43, 31, 39, 28, 85, 171, 58, 165,
+        90, 98, 64, 34, 22, 116, 206, 23, 34, 43, 166, 73, 68, 25, 106, 22, 64, 171, 36, 225, 114, 34, 19, 21, 102, 132, 188, 16, 76, 124, 62, 18, 78,
+        95, 85, 57, 50, 48, 51, 193, 101, 35, 159, 215, 111, 89, 46, 111, 60, 148, 31, 172, 219, 228, 21, 18, 111, 112, 113, 77, 85, 179, 255, 38, 120, 114,
+        40, 42, 1, 196, 245, 209, 10, 25, 109, 100, 80, 8, 43, 154, 1, 51, 26, 71, 88, 43, 29, 140, 166, 213, 37, 43, 154, 61, 63, 30, 155, 67, 45,
+        68, 1, 209, 142, 78, 78, 16, 255, 128, 34, 197, 171, 41, 40, 5, 102, 211, 183, 4, 1, 221, 51, 50, 17, 168, 209, 192, 23, 25, 82, 125, 98, 42,
+        88, 104, 85, 117, 175, 82, 95, 84, 53, 89, 128, 100, 113, 101, 45, 75, 79, 123, 47, 51, 128, 81, 171, 1, 57, 17, 5, 71, 102, 57, 53, 41, 49,
+        115, 21, 2, 10, 102, 255, 166, 23, 6, 38, 33, 13, 121, 57, 73, 26, 1, 85, 41, 10, 67, 138, 77, 110, 90, 47, 114, 101, 29, 16, 10, 85, 128,
+        101, 196, 26, 57, 18, 10, 102, 102, 213, 34, 20, 43, 117, 20, 15, 36, 163, 128, 68, 1, 26, 138, 31, 36, 171, 27, 166, 38, 44, 229, 67, 87, 58,
+        169, 82, 115, 26, 59, 179, 63, 59, 90, 180, 59, 166, 93, 73, 154, 40, 40, 21, 116, 143, 209, 34, 39, 175, 57, 46, 22, 24, 128, 1, 54, 17, 37,
+        47, 15, 16, 183, 34, 223, 49, 45, 183, 46, 17, 33, 183, 6, 98, 15, 32, 183, 65, 32, 73, 115, 28, 128, 23, 128, 205, 40, 3, 9, 115, 51, 192,
+        18, 6, 223, 87, 37, 9, 115, 59, 77, 64, 21, 47, 104, 55, 44, 218, 9, 54, 53, 130, 226, 64, 90, 70, 205, 40, 41, 23, 26, 57, 54, 57, 112,
+        184, 5, 41, 38, 166, 213, 30, 34, 26, 133, 152, 116, 10, 32, 134, 75, 32, 12, 51, 192, 255, 160, 43, 51, 39, 19, 53, 221, 26, 114, 32, 73, 255,
+        31, 9, 65, 234, 2, 15, 1, 118, 73, 88, 31, 35, 67, 102, 85, 55, 186, 85, 56, 21, 23, 111, 59, 205, 45, 37, 192, 55, 38, 70, 124, 73, 102,
+        1, 34, 98, 102, 61, 71, 37, 34, 53, 31, 243, 192, 69, 60, 71, 38, 73, 119, 28, 222, 37, 68, 45, 128, 34, 1, 47, 11, 245, 171, 62, 17, 19,
+        70, 146, 85, 55, 62, 70, 75, 15, 9, 9, 64, 255, 184, 119, 16, 37, 43, 37, 154, 100, 163, 85, 160, 1, 63, 9, 92, 136, 28, 64, 32, 201, 85,
+        86, 6, 28, 5, 64, 255, 25, 248, 1, 56, 8, 17, 132, 137, 255, 55, 116, 128, 58, 15, 20, 82, 135, 57, 26, 121, 40, 164, 50, 31, 137, 154, 133,
+        25, 35, 218, 51, 103, 44, 131, 131, 123, 31, 6, 158, 86, 40, 64, 135, 148, 224, 45, 183, 128, 22, 26, 17, 131, 240, 154, 14, 1, 209, 83, 12, 13,
+        54, 192, 255, 68, 47, 28, 45, 16, 21, 91, 64, 222, 7, 1, 197, 56, 21, 39, 155, 60, 138, 23, 102, 213, 85, 26, 85, 85, 128, 128, 32, 146, 171,
+        18, 11, 7, 63, 144, 171, 4, 4, 246, 35, 27, 10, 146, 174, 171, 12, 26, 128, 190, 80, 35, 99, 180, 80, 126, 54, 45, 85, 126, 47, 87, 176, 51,
+        41, 20, 32, 101, 75, 128, 139, 118, 146, 116, 128, 85, 56, 41, 15, 176, 236, 85, 37, 9, 62, 146, 36, 19, 30, 171, 255, 97, 27, 20, 71, 30, 17,
+        119, 118, 255, 17, 18, 138, 101, 38, 60, 138, 55, 70, 43, 26, 142, 138, 45, 61, 62, 219, 1, 81, 188, 64, 32, 41, 20, 117, 151, 142, 20, 21, 163,
+        112, 19, 12, 61, 195, 128, 48, 4, 24]
+}
