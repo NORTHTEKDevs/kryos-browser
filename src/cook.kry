@@ -1,0 +1,396 @@
+// Cookies after RFC 6265bis, and the public suffix list. Pure data: saving and
+// encrypting is done by the net process code.
+use url
+use http
+
+// samesite: 0 none, 1 lax, 2 strict, 3 nothing said (treated as lax)
+struct Cookie { name: str, value: str, domain: str, path: str, expires: i64, created: i64, used: i64, secure: bool, httponly: bool, samesite: i64, hostonly: bool }
+struct Jar { items: [Cookie], seq: i64, dirty: bool }
+
+// Who is asking: the request's address parts and what kind of request it is.
+// cross: started by another site. top_nav: loads the tab itself.
+struct Who { secure: bool, host: str, path: str, cross: bool, top_nav: bool, safe: bool, script: bool }
+
+let CK_PER_HOST = 180
+let CK_TOTAL = 3000
+
+fn ck_new() -> [Jar] { return [Jar { items: [], seq: 0, dirty: false }] }
+
+// Rules of the public suffix list: 1 plain, 2 wildcard, 3 exception.
+@capabilities(compute)
+fn ck_rules(text: str) -> map<str, i64> {
+    let m: map<str, i64> = {}
+    let lines = split(text, "\n")
+    let mut i = 0
+    while i < len(lines) {
+        let s = hp_trim(replace(lines[i], "\r", ""))
+        i = i + 1
+        if len(s) == 0 or starts_with(s, "//") { continue }
+        if starts_with(s, "*") { m[substr(s, 1, len(s))] = 2 }
+        elif starts_with(s, "!") { m[substr(s, 1, len(s))] = 3 }
+        elif not contains(m, s) { m[s] = 1 }
+    }
+    return m
+}
+
+// How many labels at the end of `host` form its public suffix.
+fn ck_suffix_labels(rules: map<str, i64>, w: [str]) -> i64 {
+    let n = len(w)
+    let mut name = ""
+    let mut best = 1
+    let mut i = n - 1
+    let mut k = 1
+    while i >= 0 and k <= 10 {
+        name = if k == 1 { w[i] } else { w[i] + "." + name }
+        if contains(rules, name) {
+            let r = rules[name]
+            if r == 3 { return k - 1 }
+            if r == 1 and k > best { best = k }
+            if r == 2 {
+                if k > best { best = k }
+                if i > 0 and k + 1 > best {
+                    let longer = w[i - 1] + "." + name
+                    if not (contains(rules, longer) and rules[longer] == 3) { best = k + 1 }
+                }
+            }
+        }
+        i = i - 1
+        k = k + 1
+    }
+    return best
+}
+
+fn ck_is_suffix(rules: map<str, i64>, host: str) -> bool {
+    if hp_is_ip(host) { return false }
+    let w = split(host, ".")
+    return ck_suffix_labels(rules, w) >= len(w)
+}
+
+// The registrable domain; a host that has none is its own site.
+@capabilities(compute)
+fn ck_site(rules: map<str, i64>, host: str) -> str {
+    let h = if ends_with(host, ".") { substr(host, 0, len(host) - 1) } else { host }
+    if len(h) == 0 or hp_is_ip(h) { return h }
+    let w = split(h, ".")
+    let n = len(w)
+    let k = ck_suffix_labels(rules, w) + 1
+    if k >= n { return h }
+    let mut out = w[n - k]
+    let mut i = n - k + 1
+    while i < n { out = out + "." + w[i]  i = i + 1 }
+    return out
+}
+
+fn ck_domain_match(host: str, domain: str) -> bool {
+    if host == domain { return true }
+    return ends_with(host, "." + domain) and not hp_is_ip(host)
+}
+
+fn ck_path_match(path: str, cookie: str) -> bool {
+    if path == cookie { return true }
+    if not starts_with(path, cookie) { return false }
+    if ends_with(cookie, "/") { return true }
+    return substr(path, len(cookie), len(cookie) + 1) == "/"
+}
+
+fn ck_default_path(path: str) -> str {
+    if not starts_with(path, "/") { return "/" }
+    let mut i = len(path) - 1
+    while i > 0 { if substr(path, i, i + 1) == "/" { break }  i = i - 1 }
+    if i == 0 { return "/" }
+    return substr(path, 0, i)
+}
+
+fn ck_has_ctl(s: str) -> bool {
+    let n = len(s)
+    let mut i = 0
+    while i < n {
+        let c = char_code(substr(s, i, i + 1))
+        if (c < 32 and c != 9) or c == 127 { return true }
+        i = i + 1
+    }
+    return false
+}
+
+fn ck_remove(v: [Jar], at: i64) {
+    let last = len(v[0].items) - 1
+    let c = v[0].items[last]
+    v[0].items[at] = c
+    pop(v[0].items)
+    v[0].dirty = true
+}
+
+// Keeps a site below its share and the jar below its total: oldest use goes
+// first, cookies without Secure before the others.
+fn ck_trim(v: [Jar], domain: str, now: i64) {
+    let mut i = len(v[0].items) - 1
+    while i >= 0 {
+        let e = v[0].items[i].expires
+        if e >= 0 and e <= now { ck_remove(v, i) }
+        i = i - 1
+    }
+    let mut guard = 0
+    while guard < 64 {
+        guard = guard + 1
+        let mut here = 0
+        let mut worst = -1
+        let mut score = 0
+        i = 0
+        while i < len(v[0].items) {
+            if v[0].items[i].domain == domain {
+                here = here + 1
+                let s = v[0].items[i].used + (if v[0].items[i].secure { 1099511627776 } else { 0 })
+                if worst < 0 or s < score { worst = i  score = s }
+            }
+            i = i + 1
+        }
+        if here <= CK_PER_HOST { break }
+        ck_remove(v, worst)
+    }
+    while len(v[0].items) > CK_TOTAL {
+        let mut worst = 0
+        i = 1
+        while i < len(v[0].items) {
+            if v[0].items[i].used < v[0].items[worst].used { worst = i }
+            i = i + 1
+        }
+        ck_remove(v, worst)
+    }
+}
+
+// Takes one Set-Cookie line (or a script's assignment). True when something was
+// stored or removed.
+@capabilities(compute)
+fn ck_set(v: [Jar], rules: map<str, i64>, who: Who, line: str, now: i64) -> bool {
+    if len(line) > 16384 or ck_has_ctl(line) { return false }
+    let parts = split(line, ";")
+    if len(parts) == 0 { return false }
+    let first = parts[0]
+    let mut name = ""
+    let mut value = hp_trim(first)
+    if contains(first, "=") {
+        let k = len(split(first, "=")[0])
+        name = hp_trim(substr(first, 0, k))
+        value = hp_trim(substr(first, k + 1, len(first)))
+    }
+    if len(name) == 0 and len(value) == 0 { return false }
+    if len(name) + len(value) > 4096 { return false }
+    let mut expires = -1
+    let mut maxage = false
+    let mut domain = ""
+    let mut path = ""
+    let mut secure = false
+    let mut httponly = false
+    let mut samesite = 3
+    let mut i = 1
+    while i < len(parts) {
+        let p = parts[i]
+        i = i + 1
+        let mut key = hp_lower(hp_trim(p))
+        let mut val = ""
+        if contains(p, "=") {
+            let k = len(split(p, "=")[0])
+            key = hp_lower(hp_trim(substr(p, 0, k)))
+            val = hp_trim(substr(p, k + 1, len(p)))
+        }
+        if len(val) > 1024 { continue }
+        if key == "secure" { secure = true }
+        elif key == "httponly" { httponly = true }
+        elif key == "samesite" {
+            let s = hp_lower(val)
+            samesite = if s == "none" { 0 } elif s == "lax" { 1 } elif s == "strict" { 2 } else { 3 }
+        } elif key == "path" {
+            path = if starts_with(val, "/") { val } else { "" }
+        } elif key == "domain" {
+            domain = hp_lower(if starts_with(val, ".") { substr(val, 1, len(val)) } else { val })
+        } elif key == "max-age" {
+            let neg = starts_with(val, "-")
+            let digits = if neg { substr(val, 1, len(val)) } else { val }
+            if len(digits) == 0 { continue }
+            let mut ok = true
+            let mut n = 0
+            let mut k = 0
+            while k < len(digits) {
+                let c = char_code(substr(digits, k, k + 1))
+                if c < 48 or c > 57 { ok = false  break }
+                if n < 100000000 { n = n * 10 + c - 48 }
+                k = k + 1
+            }
+            if not ok { continue }
+            maxage = true
+            expires = if neg or n == 0 { 0 } else { now + min(n, 34560000) }
+        } elif key == "expires" {
+            if maxage { continue }
+            let t = hp_date(val)
+            if t >= 0 { expires = min(t, now + 34560000) }
+        }
+    }
+    let host = who.host
+    let mut hostonly = true
+    if len(domain) > 0 {
+        let mut k = 0
+        while k < len(domain) { if char_code(substr(domain, k, k + 1)) >= 128 { return false }  k = k + 1 }
+        if ck_is_suffix(rules, domain) {
+            if domain != host { return false }
+            domain = ""
+        }
+    }
+    if len(domain) > 0 {
+        if not ck_domain_match(host, domain) { return false }
+        hostonly = false
+    } else { domain = host }
+    if secure and not who.secure { return false }
+    if httponly and who.script { return false }
+    if samesite == 0 and not secure { return false }
+    // a cross-site answer may only set cookies for other sites when it loads the tab
+    if who.cross and not who.top_nav and samesite != 0 { return false }
+    let spath = if len(path) > 0 { path } else { ck_default_path(who.path) }
+    let low = hp_lower(if len(name) > 0 { name } else { value })
+    if starts_with(low, "__secure-") or starts_with(low, "__host-") {
+        if len(name) == 0 { return false }
+        if not secure { return false }
+        if starts_with(low, "__host-") and (not hostonly or path != "/") { return false }
+    }
+    // an insecure answer cannot overwrite or shadow a Secure cookie
+    if not secure and not who.secure {
+        i = 0
+        while i < len(v[0].items) {
+            let c = v[0].items[i]
+            if c.secure and c.name == name and (ck_domain_match(c.domain, domain) or ck_domain_match(domain, c.domain)) and ck_path_match(spath, c.path) { return false }
+            i = i + 1
+        }
+    }
+    v[0].seq = v[0].seq + 1
+    let mut created = v[0].seq
+    i = 0
+    while i < len(v[0].items) {
+        let c = v[0].items[i]
+        if c.name == name and c.domain == domain and c.path == spath and c.hostonly == hostonly {
+            if who.script and c.httponly { return false }
+            created = c.created
+            ck_remove(v, i)
+            break
+        }
+        i = i + 1
+    }
+    if expires >= 0 and expires <= now { return true }
+    push(v[0].items, Cookie { name: name, value: value, domain: domain, path: spath, expires: expires, created: created, used: v[0].seq, secure: secure, httponly: httponly, samesite: samesite, hostonly: hostonly })
+    v[0].dirty = true
+    ck_trim(v, domain, now)
+    return true
+}
+
+// What goes into the Cookie header (or document.cookie) for this asker.
+@capabilities(compute)
+fn ck_header(v: [Jar], who: Who, now: i64) -> str {
+    let mut at: [i64] = []
+    let n = len(v[0].items)
+    let mut i = 0
+    while i < n {
+        let c = v[0].items[i]
+        let k = i
+        i = i + 1
+        if c.hostonly { if c.domain != who.host { continue } }
+        elif not ck_domain_match(who.host, c.domain) { continue }
+        if c.expires >= 0 and c.expires <= now { continue }
+        if not ck_path_match(who.path, c.path) { continue }
+        if c.secure and not who.secure { continue }
+        if c.httponly and who.script { continue }
+        if who.cross and c.samesite != 0 {
+            if c.samesite == 2 or not (who.top_nav and who.safe) { continue }
+        }
+        // longer paths first, then older first
+        push(at, k)
+        let mut j = len(at) - 1
+        while j > 0 {
+            let p = v[0].items[at[j - 1]]
+            if len(p.path) > len(c.path) or (len(p.path) == len(c.path) and p.created <= c.created) { break }
+            at[j] = at[j - 1]
+            j = j - 1
+        }
+        at[j] = k
+    }
+    let mut w: [str] = []
+    v[0].seq = v[0].seq + 1
+    let mut size = 0
+    i = 0
+    while i < len(at) {
+        let c = v[0].items[at[i]]
+        v[0].items[at[i]].used = v[0].seq
+        let s = if len(c.name) > 0 { c.name + "=" + c.value } else { c.value }
+        size = size + len(s) + 2
+        if size > 32768 { break }
+        push(w, s)
+        i = i + 1
+    }
+    return join(w, "; ")
+}
+
+// The jar as text. Session cookies (no end date) are not written.
+@capabilities(compute)
+fn ck_save_text(v: [Jar], now: i64) -> str {
+    let mut w: [str] = []
+    let sep = char_from(1)
+    let mut i = 0
+    while i < len(v[0].items) {
+        let c = v[0].items[i]
+        i = i + 1
+        if c.expires < 0 or c.expires <= now { continue }
+        let flags = (if c.secure { 1 } else { 0 }) + (if c.httponly { 2 } else { 0 }) + (if c.hostonly { 4 } else { 0 })
+        push(w, c.name + sep + c.value + sep + c.domain + sep + c.path + sep + "{c.expires}" + sep + "{c.created}" + sep + "{c.used}" + sep + "{flags}" + sep + "{c.samesite}")
+    }
+    return join(w, "\n")
+}
+
+@capabilities(compute)
+fn ck_load_text(v: [Jar], text: str, now: i64) {
+    let lines = split(text, "\n")
+    let sep = char_from(1)
+    let mut i = 0
+    while i < len(lines) and len(v[0].items) < CK_TOTAL {
+        let f = split(lines[i], sep)
+        i = i + 1
+        if len(f) != 9 { continue }
+        let expires = hp_int(f[4])
+        let created = hp_int(f[5])
+        let used = hp_int(f[6])
+        let flags = hp_int(f[7])
+        let ss = hp_int(f[8])
+        if expires <= now or created < 0 or used < 0 or flags < 0 or ss < 0 { continue }
+        push(v[0].items, Cookie { name: f[0], value: f[1], domain: f[2], path: f[3], expires: expires, created: created, used: used, secure: (flags & 1) != 0, httponly: (flags & 2) != 0, samesite: ss, hostonly: (flags & 4) != 0 })
+        v[0].seq = max(v[0].seq, max(created, used))
+    }
+}
+
+// Seven texts per cookie of a site: name, value, domain, path, expires, secure,
+// httponly. An empty site lists everything.
+@capabilities(compute)
+fn ck_list(v: [Jar], rules: map<str, i64>, site: str) -> [str] {
+    let mut out: [str] = []
+    let mut i = 0
+    while i < len(v[0].items) {
+        let c = v[0].items[i]
+        i = i + 1
+        if len(site) > 0 and ck_site(rules, c.domain) != site { continue }
+        push(out, c.name)
+        push(out, c.value)
+        push(out, c.domain)
+        push(out, c.path)
+        push(out, "{c.expires}")
+        push(out, if c.secure { "1" } else { "0" })
+        push(out, if c.httponly { "1" } else { "0" })
+    }
+    return out
+}
+
+// Removes a site's cookies; an empty name means all of them, an empty site
+// everything.
+@capabilities(compute)
+fn ck_delete(v: [Jar], rules: map<str, i64>, site: str, name: str) {
+    let mut i = len(v[0].items) - 1
+    while i >= 0 {
+        let c = v[0].items[i]
+        if (len(site) == 0 or ck_site(rules, c.domain) == site) and (len(name) == 0 or c.name == name) { ck_remove(v, i) }
+        i = i - 1
+    }
+}

@@ -1,0 +1,700 @@
+// Brotli decoder (RFC 7932). No capabilities: the static dictionary (the
+// 122784 bytes of res/brotli.bin) is handed in by the caller as `dict`.
+//
+//   brotli(b, start, out, most, dict) -> position after the stream, or -1
+//
+// Appends at most `most` bytes to `out`. On -1 `out` may hold a partial result.
+// `dict` may be empty; then a stream that uses dictionary words is refused.
+//
+// s: [next byte, bits held, how many, broken]
+
+fn br_fill(b: [i64], s: [i64]) {
+    let n = len(b)
+    let mut p = s[0]
+    let mut v = s[1]
+    let mut k = s[2]
+    if k <= 24 and p + 4 <= n {
+        v = v | ((b[p] | (b[p + 1] << 8) | (b[p + 2] << 16) | (b[p + 3] << 24)) << k)
+        p = p + 4
+        k = k + 32
+    } else {
+        while k <= 48 {
+            if p < n { v = v | ((b[p] & 255) << k) }
+            p = p + 1
+            k = k + 8
+        }
+    }
+    s[0] = p
+    s[1] = v
+    s[2] = k
+}
+
+fn br_get(b: [i64], s: [i64], n: i64) -> i64 {
+    if s[2] < n { br_fill(b, s) }
+    let v = s[1] & ((1 << n) - 1)
+    s[1] = s[1] >> n
+    s[2] = s[2] - n
+    return v
+}
+
+// true once more bits were taken than the input has
+fn br_over(b: [i64], s: [i64]) -> bool { return s[0] * 8 - s[2] > len(b) * 8 }
+
+// Reads one sign with the table at t[at]. Entries: sign * 256 + bits, or for
+// long codes offset * 256 + 16 + bits of the second step.
+fn br_sym(b: [i64], s: [i64], t: [i64], at: i64) -> i64 {
+    if s[2] < 15 { br_fill(b, s) }
+    let mut v = s[1]
+    let mut e = t[at + (v & 255)]
+    let mut k = e & 31
+    if k > 15 {
+        e = t[(e >> 8) + ((v >> 8) & ((1 << (k - 16)) - 1))]
+        v = v >> 8
+        s[2] = s[2] - 8
+        k = e & 31
+    }
+    s[1] = v >> k
+    s[2] = s[2] - k
+    return e >> 8
+}
+
+// `run` literals. The bit holder lives in locals here: it is the hot loop.
+fn br_run(b: [i64], s: [i64], t: [i64], row: [i64], context: [i64], cm: i64, out: [i64], run: i64, last2: [i64]) {
+    let n = len(b)
+    let mut p = s[0]
+    let mut v = s[1]
+    let mut k = s[2]
+    let mut p1 = last2[0]
+    let mut p2 = last2[1]
+    let mut i = 0
+    while i < run {
+        if k < 15 {
+            if p + 4 <= n {
+                v = v | ((b[p] | (b[p + 1] << 8) | (b[p + 2] << 16) | (b[p + 3] << 24)) << k)
+                p = p + 4
+                k = k + 32
+            } else {
+                while k <= 48 {
+                    if p < n { v = v | ((b[p] & 255) << k) }
+                    p = p + 1
+                    k = k + 8
+                }
+            }
+        }
+        let mut e = t[row[context[cm + p1] | context[cm + 256 + p2]] + (v & 255)]
+        let mut w = e & 31
+        if w > 15 {
+            e = t[(e >> 8) + ((v >> 8) & ((1 << (w - 16)) - 1))]
+            v = v >> 8
+            k = k - 8
+            w = e & 31
+        }
+        v = v >> w
+        k = k - w
+        let c = e >> 8
+        push(out, c)
+        p2 = p1
+        p1 = c
+        i = i + 1
+    }
+    s[0] = p
+    s[1] = v
+    s[2] = k
+    last2[0] = p1
+    last2[1] = p2
+}
+
+fn br_zeros(n: i64) -> [i64] {
+    let mut o: [i64] = []
+    let mut i = 0
+    while i < n { push(o, 0)  i = i + 1 }
+    return o
+}
+
+fn br_rev(v: i64, n: i64) -> i64 {
+    let mut r = 0
+    let mut q = v
+    let mut j = 0
+    while j < n { r = (r << 1) | (q & 1)  q = q >> 1  j = j + 1 }
+    return r
+}
+
+// Appends the decode table for code lengths l (a complete code) to t and
+// returns where it starts.
+fn br_build(l: [i64], t: [i64]) -> i64 {
+    let n = len(l)
+    let count = br_zeros(16)
+    let mut used = 0
+    let mut one = 0
+    let mut i = 0
+    while i < n {
+        let k = l[i]
+        if k > 0 { count[k] = count[k] + 1  used = used + 1  one = i }
+        i = i + 1
+    }
+    let at = len(t)
+    i = 0
+    while i < 256 { push(t, one * 256)  i = i + 1 }
+    if used <= 1 { return at }
+    let start = br_zeros(17)
+    i = 1
+    while i < 16 { start[i + 1] = start[i] + count[i]  i = i + 1 }
+    let order = br_zeros(used)
+    let next = br_zeros(16)
+    i = 0
+    while i < n {
+        let k = l[i]
+        if k > 0 { order[start[k] + next[k]] = i  next[k] = next[k] + 1 }
+        i = i + 1
+    }
+    let mut code = 0
+    let mut bits = 1
+    let mut low = -1
+    let mut sub = 0
+    let mut wide = 0
+    i = 0
+    while i < used {
+        let sym = order[i]
+        let k = l[sym]
+        while bits < k { code = code << 1  bits = bits + 1 }
+        let r = br_rev(code, k)
+        if k <= 8 {
+            let mut j = r
+            while j < 256 { t[at + j] = sym * 256 + k  j = j + (1 << k) }
+        } else {
+            if (r & 255) != low {
+                low = r & 255
+                // widen until the codes left with this start fill the table
+                wide = k - 8
+                let mut left = 1 << wide
+                while wide + 8 < 15 {
+                    left = left - count[wide + 8]
+                    if left <= 0 { break }
+                    wide = wide + 1
+                    left = left * 2
+                }
+                sub = len(t)
+                let mut j = 0
+                while j < (1 << wide) { push(t, 0)  j = j + 1 }
+                t[at + low] = sub * 256 + 16 + wide
+            }
+            let mut j = r >> 8
+            while j < (1 << wide) { t[sub + j] = sym * 256 + (k - 8)  j = j + (1 << (k - 8)) }
+        }
+        count[k] = count[k] - 1
+        code = code + 1
+        i = i + 1
+    }
+    return at
+}
+
+// Reads one prefix code for `size` signs; returns its table in t, -1 if broken.
+fn br_code(b: [i64], s: [i64], size: i64, t: [i64]) -> i64 {
+    let l = br_zeros(size)
+    let skip = br_get(b, s, 2)
+    if skip == 1 {
+        let mut wide = 0
+        while (1 << wide) < size { wide = wide + 1 }
+        let n = br_get(b, s, 2) + 1
+        let v = br_zeros(4)
+        let mut i = 0
+        while i < n {
+            v[i] = br_get(b, s, wide)
+            if v[i] >= size { return -1 }
+            let mut j = 0
+            while j < i { if v[j] == v[i] { return -1 }  j = j + 1 }
+            i = i + 1
+        }
+        if n == 1 {
+            l[v[0]] = 1
+        } elif n == 2 {
+            l[v[0]] = 1  l[v[1]] = 1
+        } elif n == 3 {
+            l[v[0]] = 1  l[v[1]] = 2  l[v[2]] = 2
+        } elif br_get(b, s, 1) == 0 {
+            l[v[0]] = 2  l[v[1]] = 2  l[v[2]] = 2  l[v[3]] = 2
+        } else {
+            l[v[0]] = 1  l[v[1]] = 2  l[v[2]] = 3  l[v[3]] = 3
+        }
+        return br_build(l, t)
+    }
+    let order = [1, 2, 3, 4, 0, 5, 17, 6, 16, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+    let width = [2, 2, 2, 3, 2, 2, 2, 4, 2, 2, 2, 3, 2, 2, 2, 4]
+    let value = [0, 4, 3, 2, 0, 4, 3, 1, 0, 4, 3, 2, 0, 4, 3, 5]
+    let cl = br_zeros(18)
+    let mut space = 32
+    let mut count = 0
+    let mut i = skip
+    while i < 18 and space > 0 {
+        if s[2] < 4 { br_fill(b, s) }
+        let p = s[1] & 15
+        br_get(b, s, width[p])
+        let v = value[p]
+        cl[order[i]] = v
+        if v != 0 { space = space - (32 >> v)  count = count + 1 }
+        i = i + 1
+    }
+    if count != 1 and space != 0 { return -1 }
+    let ct: [i64] = []
+    br_build(cl, ct)
+    let mut sym = 0
+    let mut prev = 8
+    let mut repeat = 0
+    let mut same = 0
+    let mut left = 32768
+    while sym < size and left > 0 {
+        if br_over(b, s) { return -1 }
+        let v = br_sym(b, s, ct, 0)
+        if v < 16 {
+            repeat = 0
+            if v != 0 {
+                l[sym] = v
+                prev = v
+                left = left - (32768 >> v)
+            }
+            sym = sym + 1
+        } else {
+            let extra = if v == 16 { 2 } else { 3 }
+            let want = if v == 16 { prev } else { 0 }
+            if same != want { repeat = 0  same = want }
+            let old = repeat
+            if repeat > 0 { repeat = (repeat - 2) << extra }
+            repeat = repeat + br_get(b, s, extra) + 3
+            let mut more = repeat - old
+            if sym + more > size { return -1 }
+            if want != 0 { left = left - (more << (15 - want)) }
+            while more > 0 {
+                l[sym] = want
+                sym = sym + 1
+                more = more - 1
+            }
+        }
+    }
+    if left != 0 { return -1 }
+    return br_build(l, t)
+}
+
+// 1 to 256, used for the number of block types and of code tables
+fn br_count(b: [i64], s: [i64]) -> i64 {
+    if br_get(b, s, 1) == 0 { return 1 }
+    let n = br_get(b, s, 3)
+    return (1 << n) + 1 + br_get(b, s, n)
+}
+
+fn br_length(b: [i64], s: [i64], t: [i64], at: i64) -> i64 {
+    let base = [1, 5, 9, 13, 17, 25, 33, 41, 49, 65, 81, 97, 113, 145, 177, 209, 241, 305, 369, 497, 753, 1265, 2289, 4337, 8433, 16625]
+    let extra = [2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 6, 6, 7, 8, 9, 10, 11, 12, 13, 24]
+    let v = br_sym(b, s, t, at)
+    if v > 25 { return 1 }
+    return base[v] + br_get(b, s, extra[v])
+}
+
+// k: for literals, commands and distances each
+// [types, type now, type before, left in block, type table, count table]
+fn br_switch(b: [i64], s: [i64], t: [i64], k: [i64], c: i64) {
+    let at = c * 6
+    let n = k[at]
+    let v = br_sym(b, s, t, k[at + 4])
+    let mut now = if v == 0 { k[at + 2] } elif v == 1 { k[at + 1] + 1 } else { v - 2 }
+    if now >= n { now = now - n }
+    k[at + 2] = k[at + 1]
+    k[at + 1] = now
+    k[at + 3] = br_length(b, s, t, k[at + 5])
+}
+
+// A context map of `size` entries naming `trees` code tables.
+fn br_map(b: [i64], s: [i64], size: i64, trees: i64, m: [i64]) -> bool {
+    let mut i = 0
+    while i < size { push(m, 0)  i = i + 1 }
+    if trees < 2 { return true }
+    let mut runs = 0
+    if br_get(b, s, 1) == 1 { runs = br_get(b, s, 4) + 1 }
+    let t: [i64] = []
+    if br_code(b, s, trees + runs, t) < 0 { return false }
+    i = 0
+    while i < size {
+        if br_over(b, s) { return false }
+        let v = br_sym(b, s, t, 0)
+        if v == 0 {
+            i = i + 1
+        } elif v <= runs {
+            let n = (1 << v) + br_get(b, s, v)
+            if i + n > size { return false }
+            i = i + n
+        } else {
+            m[i] = v - runs
+            i = i + 1
+        }
+    }
+    if br_get(b, s, 1) == 1 {
+        let front = br_zeros(256)
+        i = 0
+        while i < 256 { front[i] = i  i = i + 1 }
+        i = 0
+        while i < size {
+            let mut j = m[i] & 255
+            let v = front[j]
+            m[i] = v
+            while j > 0 { front[j] = front[j - 1]  j = j - 1 }
+            front[0] = v
+            i = i + 1
+        }
+    }
+    i = 0
+    while i < size { if m[i] >= trees { return false }  i = i + 1 }
+    return true
+}
+
+fn br_context() -> [i64] {
+    let u = br_utf8()
+    let o = br_zeros(2048)
+    let mut i = 0
+    while i < 256 {
+        o[i] = i & 63
+        o[512 + i] = i >> 2
+        o[1024 + i] = u[i]
+        o[1280 + i] = u[256 + i]
+        let c = if i == 0 { 0 } elif i < 16 { 1 } elif i < 64 { 2 } elif i < 128 { 3 } elif i < 192 { 4 } elif i < 240 { 5 } elif i < 255 { 6 } else { 7 }
+        o[1536 + i] = c * 8
+        o[1792 + i] = c
+        i = i + 1
+    }
+    return o
+}
+
+fn br_last(out: [i64], first: i64, last2: [i64]) {
+    let e = len(out)
+    if e - first >= 1 { last2[0] = out[e - 1] }
+    if e - first >= 2 { last2[1] = out[e - 2] }
+}
+
+// Appends dictionary word number `id` of length n, changed by its transform.
+// Returns the bytes written, -1 if there is no such word.
+fn br_word(dict: [i64], id: i64, n: i64, out: [i64], room: i64, affix: [i64], trans: [i64]) -> i64 {
+    let nbits = [0, 0, 0, 0, 10, 10, 11, 11, 10, 10, 10, 10, 10, 9, 9, 8, 7, 7, 8, 7, 7, 6, 6, 5, 5]
+    if n < 4 or n > 24 or len(dict) < 122784 { return -1 }
+    let mut from = 0
+    let mut i = 4
+    while i < n { from = from + (i << nbits[i])  i = i + 1 }
+    from = from + (id & ((1 << nbits[n]) - 1)) * n
+    let k = id >> nbits[n]
+    if k >= 121 { return -1 }
+    let before = len(out)
+    let p = affix[trans[k * 3]]
+    let mut j = 1
+    while j <= p { push(out, affix[trans[k * 3] + j])  j = j + 1 }
+    let kind = trans[k * 3 + 1]
+    let mut size = n
+    if kind >= 1 and kind <= 9 {
+        size = max(0, n - kind)
+    } elif kind >= 12 {
+        let cut = min(n, kind - 11)
+        from = from + cut
+        size = n - cut
+    }
+    let word = len(out)
+    j = 0
+    while j < size { push(out, dict[from + j] & 255)  j = j + 1 }
+    if kind == 10 or kind == 11 {
+        let mut q = word
+        let end = len(out)
+        while q < end {
+            let c = out[q]
+            let mut step = 1
+            if c < 192 {
+                if c >= 97 and c <= 122 { out[q] = c ^ 32 }
+            } elif c < 224 {
+                if q + 1 < end { out[q + 1] = out[q + 1] ^ 32 }
+                step = 2
+            } else {
+                if q + 2 < end { out[q + 2] = out[q + 2] ^ 5 }
+                step = 3
+            }
+            if kind == 10 { break }
+            q = q + step
+        }
+    }
+    let q = trans[k * 3 + 2]
+    j = 1
+    while j <= affix[q] { push(out, affix[q + j])  j = j + 1 }
+    let wrote = len(out) - before
+    if wrote > room { return -1 }
+    return wrote
+}
+
+@capabilities(compute)
+fn brotli(b: [i64], start: i64, out: [i64], most: i64, dict: [i64]) -> i64 {
+    if start < 0 or start >= len(b) or most < 0 { return -1 }
+    let s = [start, 0, 0]
+    let first = len(out)
+    let mut wbits = 16
+    if br_get(b, s, 1) == 1 {
+        let n = br_get(b, s, 3)
+        if n != 0 {
+            wbits = 17 + n
+        } else {
+            let m = br_get(b, s, 3)
+            if m == 1 { return -1 }
+            wbits = if m == 0 { 17 } else { 8 + m }
+        }
+    }
+    let window = (1 << wbits) - 16
+    // last four distances, newest at [at & 3]
+    let ring = [16, 15, 11, 4]
+    let mut at = 3
+    let context = br_context()
+    let affix = br_affixes()
+    let trans = br_transforms()
+    let ibase = [0, 1, 2, 3, 4, 5, 6, 8, 10, 14, 18, 26, 34, 50, 66, 98, 130, 194, 322, 578, 1090, 2114, 6210, 22594]
+    let iextra = [0, 0, 0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 7, 8, 9, 10, 12, 14, 24]
+    let cbase = [2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 14, 18, 22, 30, 38, 54, 70, 102, 134, 198, 326, 582, 1094, 2118]
+    let cextra = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 7, 8, 9, 10, 24]
+    let icell = [0, 0, 0, 0, 8, 8, 0, 16, 8, 16, 16]
+    let ccell = [0, 8, 0, 8, 0, 8, 16, 0, 16, 8, 16]
+    // the last two bytes written
+    let last2 = [0, 0]
+    let mut last = 0
+    while last == 0 {
+        if br_over(b, s) { return -1 }
+        last = br_get(b, s, 1)
+        if last == 1 and br_get(b, s, 1) == 1 { break }
+        let mut nibbles = br_get(b, s, 2) + 4
+        if nibbles == 7 {
+            // a block of extra data that is skipped
+            if br_get(b, s, 1) != 0 { return -1 }
+            let n = br_get(b, s, 2)
+            let mut size = 0
+            let mut i = 0
+            while i < n {
+                let v = br_get(b, s, 8)
+                if v == 0 and i + 1 == n and n > 1 { return -1 }
+                size = size | (v << (8 * i))
+                i = i + 1
+            }
+            if n > 0 { size = size + 1 }
+            if br_get(b, s, s[2] & 7) != 0 { return -1 }
+            let p = s[0] - (s[2] >> 3) + size
+            if p > len(b) { return -1 }
+            s[0] = p
+            s[1] = 0
+            s[2] = 0
+            continue
+        }
+        let mut mlen = 0
+        let mut i = 0
+        while i < nibbles {
+            let v = br_get(b, s, 4)
+            if v == 0 and i + 1 == nibbles and nibbles > 4 { return -1 }
+            mlen = mlen | (v << (4 * i))
+            i = i + 1
+        }
+        mlen = mlen + 1
+        if len(out) - first + mlen > most { return -1 }
+        if last == 0 and br_get(b, s, 1) == 1 {
+            // stored as it is
+            if br_get(b, s, s[2] & 7) != 0 { return -1 }
+            let mut p = s[0] - (s[2] >> 3)
+            if p + mlen > len(b) { return -1 }
+            i = 0
+            while i < mlen { push(out, b[p + i] & 255)  i = i + 1 }
+            br_last(out, first, last2)
+            s[0] = p + mlen
+            s[1] = 0
+            s[2] = 0
+            continue
+        }
+        let t: [i64] = []
+        let k = br_zeros(18)
+        let mut c = 0
+        while c < 3 {
+            let n = br_count(b, s)
+            k[c * 6] = n
+            k[c * 6 + 2] = 1
+            k[c * 6 + 3] = 1152921504606846976
+            if n >= 2 {
+                k[c * 6 + 4] = br_code(b, s, n + 2, t)
+                k[c * 6 + 5] = br_code(b, s, 26, t)
+                if k[c * 6 + 4] < 0 or k[c * 6 + 5] < 0 { return -1 }
+                k[c * 6 + 3] = br_length(b, s, t, k[c * 6 + 5])
+            }
+            c = c + 1
+        }
+        let npost = br_get(b, s, 2)
+        let ndirect = br_get(b, s, 4) << npost
+        let mode: [i64] = []
+        i = 0
+        while i < k[0] { push(mode, br_get(b, s, 2) * 512)  i = i + 1 }
+        let ltrees = br_count(b, s)
+        let lmap: [i64] = []
+        if not br_map(b, s, k[0] * 64, ltrees, lmap) { return -1 }
+        let dtrees = br_count(b, s)
+        let dmap: [i64] = []
+        if not br_map(b, s, k[12] * 4, dtrees, dmap) { return -1 }
+        // where the tables of each tree start
+        let lat: [i64] = []
+        i = 0
+        while i < ltrees {
+            if br_over(b, s) { return -1 }
+            push(lat, br_code(b, s, 256, t))
+            if lat[i] < 0 { return -1 }
+            i = i + 1
+        }
+        let iat: [i64] = []
+        i = 0
+        while i < k[6] {
+            if br_over(b, s) { return -1 }
+            push(iat, br_code(b, s, 704, t))
+            if iat[i] < 0 { return -1 }
+            i = i + 1
+        }
+        let dat: [i64] = []
+        i = 0
+        while i < dtrees {
+            if br_over(b, s) { return -1 }
+            push(dat, br_code(b, s, 16 + ndirect + (48 << npost), t))
+            if dat[i] < 0 { return -1 }
+            i = i + 1
+        }
+        // the table of each context of the current literal block type
+        let row = br_zeros(64)
+        let mut lt = -1
+        let mut cm = 0
+        let mut remain = mlen
+        while remain > 0 {
+            if br_over(b, s) { return -1 }
+            if k[9] == 0 { br_switch(b, s, t, k, 1) }
+            k[9] = k[9] - 1
+            let cmd = br_sym(b, s, t, iat[k[7]])
+            let cell = cmd >> 6
+            let ic = icell[cell] + ((cmd >> 3) & 7)
+            let cc = ccell[cell] + (cmd & 7)
+            let mut ins = ibase[ic] + br_get(b, s, iextra[ic])
+            let copy = cbase[cc] + br_get(b, s, cextra[cc])
+            if ins > remain { return -1 }
+            remain = remain - ins
+            while ins > 0 {
+                if k[3] == 0 { br_switch(b, s, t, k, 0) }
+                if k[1] != lt {
+                    lt = k[1]
+                    cm = mode[lt]
+                    let mut j = 0
+                    while j < 64 { row[j] = lat[lmap[lt * 64 + j]]  j = j + 1 }
+                }
+                let run = min(ins, k[3])
+                ins = ins - run
+                k[3] = k[3] - run
+                br_run(b, s, t, row, context, cm, out, run, last2)
+                if br_over(b, s) { return -1 }
+            }
+            if remain == 0 { break }
+            let mut code = 0
+            let have = len(out) - first
+            let reach = min(have, window)
+            let mut far = 0
+            if cell < 2 {
+                far = ring[at & 3]
+            } else {
+                if k[15] == 0 { br_switch(b, s, t, k, 2) }
+                k[15] = k[15] - 1
+                let ctx = if copy > 4 { 3 } else { copy - 2 }
+                code = br_sym(b, s, t, dat[dmap[k[13] * 4 + ctx]])
+                if code == 0 {
+                    far = ring[at & 3]
+                } elif code < 4 {
+                    far = ring[(at - code) & 3]
+                } elif code < 16 {
+                    let from = if code < 10 { ring[at & 3] } else { ring[(at - 1) & 3] }
+                    let j = if code < 10 { code - 4 } else { code - 10 }
+                    let step = (j >> 1) + 1
+                    far = if (j & 1) == 0 { from - step } else { from + step }
+                    if far <= 0 { return -1 }
+                } elif code < 16 + ndirect {
+                    far = code - 15
+                } else {
+                    let v = code - ndirect - 16
+                    let bits = 1 + (v >> (npost + 1))
+                    let h = v >> npost
+                    let offset = ((2 + (h & 1)) << bits) - 4
+                    far = ((offset + br_get(b, s, bits)) << npost) + (v & ((1 << npost) - 1)) + ndirect + 1
+                }
+            }
+            if far <= reach {
+                if copy > remain { return -1 }
+                remain = remain - copy
+                if code != 0 {
+                    at = at + 1
+                    ring[at & 3] = far
+                }
+                let from = len(out) - far
+                let mut j = 0
+                while j < copy { push(out, out[from + j])  j = j + 1 }
+            } else {
+                let wrote = br_word(dict, far - reach - 1, copy, out, remain, affix, trans)
+                if wrote < 0 { return -1 }
+                remain = remain - wrote
+            }
+            br_last(out, first, last2)
+        }
+    }
+    if br_get(b, s, s[2] & 7) != 0 or br_over(b, s) { return -1 }
+    return s[0] - (s[2] >> 3)
+}
+
+// Data from RFC 7932: word transforms and the text context table.
+fn br_affixes() -> [i64] {
+    return [
+        1, 32, 2, 44, 32, 8, 32, 111, 102, 32, 116, 104, 101, 32, 4, 32, 111, 102, 32, 2, 115, 32, 1, 46,
+        5, 32, 97, 110, 100, 32, 4, 32, 105, 110, 32, 1, 34, 4, 32, 116, 111, 32, 2, 34, 62, 1, 10, 2,
+        46, 32, 1, 93, 5, 32, 102, 111, 114, 32, 3, 32, 97, 32, 6, 32, 116, 104, 97, 116, 32, 1, 39, 6,
+        32, 119, 105, 116, 104, 32, 6, 32, 102, 114, 111, 109, 32, 4, 32, 98, 121, 32, 1, 40, 6, 46, 32, 84,
+        104, 101, 32, 4, 32, 111, 110, 32, 4, 32, 97, 115, 32, 4, 32, 105, 115, 32, 4, 105, 110, 103, 32, 2,
+        10, 9, 1, 58, 3, 101, 100, 32, 2, 61, 34, 4, 32, 97, 116, 32, 3, 108, 121, 32, 1, 44, 2, 61,
+        39, 5, 46, 99, 111, 109, 47, 7, 46, 32, 84, 104, 105, 115, 32, 5, 32, 110, 111, 116, 32, 3, 101, 114,
+        32, 3, 97, 108, 32, 4, 102, 117, 108, 32, 4, 105, 118, 101, 32, 5, 108, 101, 115, 115, 32, 4, 101, 115,
+        116, 32, 4, 105, 122, 101, 32, 2, 194, 160, 4, 111, 117, 115, 32, 5, 32, 116, 104, 101, 32, 2, 101, 32,
+        0]
+}
+fn br_transforms() -> [i64] {
+    return [
+        216, 0, 216, 216, 0, 0, 0, 0, 0, 216, 12, 216, 216, 10, 0, 216, 0, 207, 0, 0, 216, 19, 0, 0,
+        216, 0, 14, 216, 10, 216, 216, 0, 24, 216, 13, 216, 216, 1, 216, 2, 0, 0, 216, 0, 2, 0, 10, 0,
+        216, 0, 30, 216, 0, 37, 213, 0, 0, 216, 0, 35, 216, 0, 22, 216, 0, 42, 216, 0, 45, 216, 3, 216,
+        216, 0, 50, 216, 0, 52, 216, 14, 216, 216, 2, 216, 216, 0, 58, 216, 0, 62, 0, 10, 216, 216, 0, 47,
+        22, 0, 216, 0, 0, 2, 216, 15, 216, 216, 0, 71, 216, 0, 69, 216, 0, 78, 216, 0, 85, 216, 16, 216,
+        216, 17, 216, 207, 0, 216, 216, 4, 216, 216, 0, 92, 216, 11, 216, 216, 0, 99, 216, 0, 104, 216, 0, 109,
+        216, 7, 216, 216, 1, 114, 216, 0, 119, 216, 0, 122, 0, 0, 47, 216, 0, 124, 216, 20, 216, 216, 18, 216,
+        216, 6, 216, 216, 0, 90, 216, 10, 2, 216, 8, 216, 216, 0, 131, 216, 0, 136, 207, 0, 14, 216, 5, 216,
+        216, 9, 216, 0, 10, 2, 216, 10, 35, 22, 0, 90, 216, 11, 0, 216, 10, 42, 216, 0, 128, 0, 0, 22,
+        145, 0, 216, 207, 0, 5, 216, 10, 69, 216, 0, 151, 216, 0, 140, 22, 0, 0, 216, 10, 90, 216, 10, 22,
+        216, 0, 159, 0, 0, 128, 216, 0, 165, 0, 11, 0, 216, 0, 169, 0, 11, 216, 216, 0, 142, 216, 11, 35,
+        216, 10, 47, 0, 0, 90, 216, 0, 173, 0, 10, 47, 216, 0, 178, 216, 0, 183, 216, 11, 69, 216, 0, 189,
+        0, 10, 22, 216, 11, 42, 0, 0, 142, 216, 10, 140, 216, 0, 194, 216, 11, 22, 199, 0, 216, 0, 0, 140,
+        216, 10, 128, 216, 11, 128, 216, 0, 202, 216, 11, 2, 216, 10, 142, 0, 10, 140, 0, 11, 128, 0, 11, 2,
+        216, 11, 140, 216, 11, 90, 216, 11, 47, 0, 11, 22, 216, 11, 142, 0, 11, 47, 0, 10, 128, 0, 11, 142,
+        0, 10, 142]
+}
+fn br_utf8() -> [i64] {
+    return [
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 4, 4, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 8, 12, 16, 12, 12, 20, 12, 16, 24, 28, 12, 12, 32, 12, 36, 12,
+        44, 44, 44, 44, 44, 44, 44, 44, 44, 44, 32, 32, 24, 40, 28, 12, 12, 48, 52, 52, 52, 48, 52, 52,
+        52, 48, 52, 52, 52, 52, 52, 48, 52, 52, 52, 52, 52, 48, 52, 52, 52, 52, 52, 24, 12, 28, 12, 12,
+        12, 56, 60, 60, 60, 56, 60, 60, 60, 56, 60, 60, 60, 60, 60, 56, 60, 60, 60, 60, 60, 56, 60, 60,
+        60, 60, 60, 24, 12, 28, 12, 0, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1,
+        0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1,
+        0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1,
+        2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3,
+        2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3,
+        2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2,
+        2, 2, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2,
+        2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 1, 1, 1, 1, 1, 1, 3, 3, 3, 3, 3, 3, 3,
+        3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 1, 1, 1, 1, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2,
+        2, 2, 2, 2, 2, 2, 2, 2]
+}

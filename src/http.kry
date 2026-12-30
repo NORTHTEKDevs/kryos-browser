@@ -1,0 +1,522 @@
+// HTTP messages: building requests, reading answers, pieces, dates, unpacking.
+// Everything here only computes.
+use url
+use pict
+use brot
+
+struct Head { ok: bool, end: i64, status: i64, minor: i64, names: [str], values: [str] }
+
+let HP_HEAD_LIMIT = 262144
+
+fn hp_lower(s: str) -> str { return to_lower(s) }
+
+fn hp_trim(s: str) -> str {
+    let n = len(s)
+    let mut a = 0
+    let mut z = n
+    while a < z { let c = substr(s, a, a + 1)  if c != " " and c != "\t" { break }  a = a + 1 }
+    while z > a { let c = substr(s, z - 1, z)  if c != " " and c != "\t" { break }  z = z - 1 }
+    return substr(s, a, z)
+}
+
+// A plain decimal number, -1 when it is anything else.
+fn hp_int(s: str) -> i64 {
+    let n = len(s)
+    if n == 0 or n > 15 { return -1 }
+    let mut v = 0
+    let mut i = 0
+    while i < n {
+        let c = char_code(substr(s, i, i + 1))
+        if c < 48 or c > 57 { return -1 }
+        v = v * 10 + c - 48
+        i = i + 1
+    }
+    return v
+}
+
+// Where the head ends (just after the empty line), or -1. Bare LF counts.
+@capabilities(compute)
+fn hp_head_end(b: [i64], from: i64) -> i64 {
+    let n = len(b)
+    let mut i = max(0, from)
+    while i < n {
+        if b[i] == 10 {
+            if i + 1 < n and b[i + 1] == 10 { return i + 2 }
+            if i + 2 < n and b[i + 1] == 13 and b[i + 2] == 10 { return i + 3 }
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+// Header bytes are one letter each (Latin-1); control bytes are dropped.
+fn hp_text(b: [i64], a: i64, z: i64) -> str {
+    let mut w: [str] = []
+    let mut i = a
+    while i < z {
+        let c = b[i]
+        if c >= 32 and c != 127 or c == 9 { push(w, char_from(c)) }
+        i = i + 1
+    }
+    return join(w, "")
+}
+
+// The status line and headers in b[0..end]. Names come out in lower case.
+@capabilities(compute)
+fn hp_head(b: [i64], end: i64) -> Head {
+    let mut status = 0
+    let mut minor = 1
+    let names: [str] = []
+    let values: [str] = []
+    let bad = Head { ok: false, end: end, status: 0, minor: 1, names: [], values: [] }
+    let n = min(end, len(b))
+    let mut at = 0
+    let mut first = true
+    while at < n {
+        let mut e = at
+        while e < n { if b[e] == 10 { break }  e = e + 1 }
+        let mut z = e
+        if z > at and b[z - 1] == 13 { z = z - 1 }
+        if first {
+            if z - at < 12 or b[at] != 72 or b[at + 1] != 84 or b[at + 2] != 84 or b[at + 3] != 80 or b[at + 4] != 47 or b[at + 5] != 49 or b[at + 6] != 46 { return bad }
+            minor = b[at + 7] - 48
+            let mut i = at + 8
+            while i < z { if b[i] != 32 { break }  i = i + 1 }
+            if i + 3 > z or i == at + 8 { return bad }
+            let mut k = 0
+            while k < 3 {
+                if b[i + k] < 48 or b[i + k] > 57 { return bad }
+                status = status * 10 + b[i + k] - 48
+                k = k + 1
+            }
+            if i + 3 < z and b[i + 3] != 32 { return bad }
+            if status < 100 { return bad }
+            first = false
+        } elif z > at {
+            if b[at] == 32 or b[at] == 9 {
+                // a folded line belongs to the one before
+                if len(values) > 0 and len(values[len(values) - 1]) < 65536 {
+                    values[len(values) - 1] = values[len(values) - 1] + " " + hp_trim(hp_text(b, at, z))
+                }
+            } else {
+                let mut c = at
+                while c < z { if b[c] == 58 { break }  c = c + 1 }
+                if c < z and c > at {
+                    if len(names) >= 1000 { return bad }
+                    push(names, hp_lower(hp_trim(hp_text(b, at, c))))
+                    push(values, hp_trim(hp_text(b, c + 1, z)))
+                }
+            }
+        }
+        at = e + 1
+    }
+    if first { return bad }
+    return Head { ok: true, end: end, status: status, minor: minor, names: names, values: values }
+}
+
+// All values of one header joined with ", ", "" when there is none.
+fn hp_get(names: [str], values: [str], name: str) -> str {
+    let mut w: [str] = []
+    let mut i = 0
+    let n = len(names)
+    while i < n { if names[i] == name { push(w, values[i]) }  i = i + 1 }
+    return join(w, ", ")
+}
+fn hp_has(names: [str], name: str) -> bool {
+    let mut i = 0
+    while i < len(names) { if names[i] == name { return true }  i = i + 1 }
+    return false
+}
+// The first value of one header.
+fn hp_one(names: [str], values: [str], name: str) -> str {
+    let mut i = 0
+    while i < len(names) { if names[i] == name { return values[i] }  i = i + 1 }
+    return ""
+}
+
+// Is `token` one of the comma separated words?
+fn hp_token(list: str, token: str) -> bool {
+    let w = split(hp_lower(list), ",")
+    let mut i = 0
+    while i < len(w) { if hp_trim(w[i]) == token { return true }  i = i + 1 }
+    return false
+}
+
+// A directive of Cache-Control and the like: "-" when absent, else its value.
+fn hp_directive(list: str, name: str) -> str {
+    let w = split(list, ",")
+    let mut i = 0
+    while i < len(w) {
+        let p = hp_trim(w[i])
+        let k = hp_lower(hp_trim(split(p, "=")[0]))
+        if k == name {
+            if not contains(p, "=") { return "" }
+            let mut v = hp_trim(substr(p, len(split(p, "=")[0]) + 1, len(p)))
+            if len(v) >= 2 and starts_with(v, "\"") and ends_with(v, "\"") { v = substr(v, 1, len(v) - 1) }
+            return v
+        }
+        i = i + 1
+    }
+    return "-"
+}
+
+// The stated length: -1 none, -2 contradicting or nonsense.
+fn hp_length(names: [str], values: [str]) -> i64 {
+    let mut size = -1
+    let mut i = 0
+    while i < len(names) {
+        if names[i] == "content-length" {
+            let w = split(values[i], ",")
+            let mut k = 0
+            while k < len(w) {
+                let v = hp_int(hp_trim(w[k]))
+                if v < 0 or (size >= 0 and v != size) { return -2 }
+                size = v
+                k = k + 1
+            }
+        }
+        i = i + 1
+    }
+    return size
+}
+
+// --- pieces ------------------------------------------------------------------
+// state: [0 step, 1 left, 2 size digits seen, 3 bytes of the trailer]
+// steps: 0 size, 1 rest of size line, 2 data, 3 end of data, 4 trailer, 5 done
+
+fn hp_chunk_new() -> [i64] { return [0, 0, 0, 0] }
+
+// Takes b[from..] and appends the data to `out`. Returns how much of b was used;
+// -1 when the framing is broken. Done when state[0] is 5.
+@capabilities(compute)
+fn hp_chunk(s: [i64], b: [i64], from: i64, out: [i64]) -> i64 {
+    let n = len(b)
+    let mut i = from
+    while i < n and s[0] != 5 {
+        let c = b[i]
+        if s[0] == 2 {
+            let take = min(s[1], n - i)
+            let mut k = 0
+            while k < take { push(out, b[i + k])  k = k + 1 }
+            i = i + take
+            s[1] = s[1] - take
+            if s[1] == 0 { s[0] = 3 }
+            continue
+        }
+        if s[0] == 0 {
+            let l = c | 32
+            let mut d = -1
+            if c >= 48 and c <= 57 { d = c - 48 } elif l >= 97 and l <= 102 { d = l - 87 }
+            if d >= 0 {
+                s[1] = s[1] * 16 + d
+                s[2] = s[2] + 1
+                if s[1] > 1073741824 or s[2] > 16 { return -1 }
+            } else {
+                if s[2] == 0 or (c != 13 and c != 10 and c != 59 and c != 32 and c != 9) { return -1 }
+                s[0] = 1
+                s[3] = 0
+                continue
+            }
+        } elif s[0] == 1 {
+            // chunk extensions are skipped
+            s[3] = s[3] + 1
+            if s[3] > 16384 { return -1 }
+            if c == 10 {
+                s[0] = if s[1] == 0 { 4 } else { 2 }
+                s[2] = 0
+                s[3] = 0
+            }
+        } elif s[0] == 3 {
+            if c == 10 { s[0] = 0  s[1] = 0  s[2] = 0 }
+            elif c != 13 { return -1 }
+        } else {
+            // trailer lines up to an empty one
+            if c == 10 {
+                if s[2] == 0 { s[0] = 5 }
+                s[2] = 0
+            } elif c != 13 { s[2] = s[2] + 1 }
+            s[3] = s[3] + 1
+            if s[3] > HP_HEAD_LIMIT { return -1 }
+        }
+        i = i + 1
+    }
+    return i - from
+}
+
+// --- unpacking ---------------------------------------------------------------
+
+struct Unpacked { ok: bool, big: bool, data: [i64] }
+
+fn hp_zeros(n: i64) -> [i64] {
+    let mut o: [i64] = []
+    let mut i = 0
+    while i < n { push(o, 0)  i = i + 1 }
+    return o
+}
+
+// inflate into a buffer that grows until everything fits, never past `most`.
+fn hp_blow(b: [i64], start: i64, guess: i64, most: i64) -> Unpacked {
+    let mut room = max(1024, min(guess, most))
+    loop {
+        let out = hp_zeros(room + 1)
+        let got = inflate(b, start, out)
+        if got <= room {
+            let mut d: [i64] = []
+            let mut i = 0
+            while i < got { push(d, out[i])  i = i + 1 }
+            return Unpacked { ok: true, big: false, data: d }
+        }
+        if room >= most { return Unpacked { ok: false, big: true, data: [] } }
+        room = min(most, room * 4)
+    }
+    return Unpacked { ok: false, big: false, data: [] }
+}
+
+fn hp_gunzip(b: [i64], most: i64) -> Unpacked {
+    let bad = Unpacked { ok: false, big: false, data: [] }
+    let n = len(b)
+    if n < 18 or b[0] != 31 or b[1] != 139 or b[2] != 8 { return bad }
+    let flags = b[3]
+    let mut at = 10
+    if (flags & 4) != 0 {
+        if at + 2 > n { return bad }
+        at = at + 2 + (b[at] | (b[at + 1] << 8))
+    }
+    let mut names = ((flags >> 3) & 1) + ((flags >> 4) & 1)
+    while names > 0 {
+        while at < n { if b[at] == 0 { break }  at = at + 1 }
+        at = at + 1
+        names = names - 1
+    }
+    if (flags & 2) != 0 { at = at + 2 }
+    if at >= n - 8 { return bad }
+    let size = b[n - 4] | (b[n - 3] << 8) | (b[n - 2] << 16) | (b[n - 1] << 24)
+    // an honest bomb is refused before anything is unpacked
+    // (a cut stream shows nonsense there: more than deflate can ever expand)
+    if size > n * 1032 { return bad }
+    if size > most { return Unpacked { ok: false, big: true, data: [] } }
+    let r = hp_blow(b, at, size, size)
+    if not r.ok { return r }
+    // the last four bytes say how long it must be
+    if len(r.data) != size { return bad }
+    return r
+}
+
+fn hp_adler(d: [i64]) -> i64 {
+    let mut a = 1
+    let mut s = 0
+    let mut i = 0
+    let n = len(d)
+    while i < n {
+        let z = min(n, i + 3800)
+        while i < z { a = a + d[i]  s = s + a  i = i + 1 }
+        a = a % 65521
+        s = s % 65521
+    }
+    return (s << 16) | a
+}
+
+fn hp_deflate(b: [i64], most: i64) -> Unpacked {
+    let n = len(b)
+    let zlib = n > 6 and (b[0] & 15) == 8 and (b[0] * 256 + b[1]) % 31 == 0
+    let r = hp_blow(b, if zlib { 2 } else { 0 }, n * 4, most)
+    if not r.ok { return r }
+    if zlib and hp_adler(r.data) != ((b[n - 4] << 24) | (b[n - 3] << 16) | (b[n - 2] << 8) | b[n - 1]) { return Unpacked { ok: false, big: false, data: [] } }
+    if not zlib and len(r.data) == 0 and n > 2 { return Unpacked { ok: false, big: false, data: [] } }
+    return r
+}
+
+// Undoes Content-Encoding (up to two layers, last applied first).
+@capabilities(compute)
+fn hp_unpack(b: [i64], coding: str, most: i64, dict: [i64]) -> Unpacked {
+    let w = split(hp_lower(coding), ",")
+    let mut data = b
+    let mut layers = 0
+    let mut i = len(w) - 1
+    while i >= 0 {
+        let c = hp_trim(w[i])
+        i = i - 1
+        if c == "" or c == "identity" or c == "none" or len(data) == 0 { continue }
+        layers = layers + 1
+        if layers > 2 { return Unpacked { ok: false, big: false, data: [] } }
+        if c == "br" {
+            let out: [i64] = []
+            if brotli(data, 0, out, most, dict) < 0 { return Unpacked { ok: false, big: len(out) >= most, data: [] } }
+            data = out
+        } elif c == "gzip" or c == "x-gzip" {
+            let r = hp_gunzip(data, most)
+            if not r.ok { return r }
+            data = r.data
+        } elif c == "deflate" {
+            let r = hp_deflate(data, most)
+            if not r.ok { return r }
+            data = r.data
+        } else { return Unpacked { ok: false, big: false, data: [] } }
+    }
+    return Unpacked { ok: true, big: false, data: data }
+}
+
+// --- requests ----------------------------------------------------------------
+
+fn hp_is_token(s: str) -> bool {
+    let n = len(s)
+    if n == 0 or n > 256 { return false }
+    let mut i = 0
+    while i < n {
+        let c = char_code(substr(s, i, i + 1))
+        if c <= 32 or c >= 127 or c == 34 or c == 40 or c == 41 or c == 44 or c == 47 or (c >= 58 and c <= 64) or (c >= 91 and c <= 93) or c == 123 or c == 125 { return false }
+        i = i + 1
+    }
+    return true
+}
+fn hp_is_value(s: str) -> bool {
+    let n = len(s)
+    if n > 65536 { return false }
+    let mut i = 0
+    while i < n {
+        let c = char_code(substr(s, i, i + 1))
+        if c == 0 or c == 10 or c == 13 { return false }
+        i = i + 1
+    }
+    return true
+}
+
+// The request up to and with the empty line. `pairs` is name, value, ...
+@capabilities(compute)
+fn hp_request(method: str, target: str, pairs: [str]) -> str {
+    let mut w: [str] = [method, " ", target, " HTTP/1.1\r\n"]
+    let mut i = 0
+    while i + 1 < len(pairs) {
+        push(w, pairs[i])
+        push(w, ": ")
+        push(w, pairs[i + 1])
+        push(w, "\r\n")
+        i = i + 2
+    }
+    push(w, "\r\n")
+    return join(w, "")
+}
+
+// --- time --------------------------------------------------------------------
+
+// Seconds since 1970 of a calendar moment in UTC.
+fn hp_epoch(y: i64, m: i64, d: i64, hh: i64, mm: i64, ss: i64) -> i64 {
+    let yy = if m <= 2 { y - 1 } else { y }
+    let era = yy / 400
+    let yoe = yy - era * 400
+    let mp = (m + 9) % 12
+    let doy = (153 * mp + 2) / 5 + d - 1
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    return (era * 146097 + doe - 719468) * 86400 + hh * 3600 + mm * 60 + ss
+}
+
+fn hp_delim(c: i64) -> bool { return c == 9 or (c >= 32 and c <= 47) or (c >= 59 and c <= 64) or (c >= 91 and c <= 96) or (c >= 123 and c <= 126) }
+
+// The date reading of cookies (RFC 6265bis 5.1.1); it also reads all three HTTP
+// forms. -1 when it is no date.
+@capabilities(compute)
+fn hp_date(s: str) -> i64 {
+    let n = min(len(s), 256)
+    let months = "janfebmaraprmayjunjulaugsepoctnovdec"
+    let mut hh = -1
+    let mut mm = 0
+    let mut ss = 0
+    let mut day = -1
+    let mut month = -1
+    let mut year = -1
+    let mut i = 0
+    while i < n {
+        while i < n { if not hp_delim(char_code(substr(s, i, i + 1))) { break }  i = i + 1 }
+        let a = i
+        while i < n { if hp_delim(char_code(substr(s, i, i + 1))) { break }  i = i + 1 }
+        if a >= i { break }
+        let t = substr(s, a, i)
+        let c = char_code(substr(t, 0, 1))
+        let digit = c >= 48 and c <= 57
+        if hh < 0 and digit and contains(t, ":") {
+            let p = split(t, ":")
+            if len(p) == 3 {
+                let h = hp_lead(p[0], 2)
+                let m = hp_lead(p[1], 2)
+                let sec = hp_lead(p[2], 2)
+                if h >= 0 and m >= 0 and sec >= 0 and len(p[0]) <= 2 and len(p[1]) <= 2 { hh = h  mm = m  ss = sec  continue }
+            }
+        }
+        if digit and day < 0 {
+            let v = hp_lead(t, 2)
+            if v >= 0 { day = v  continue }
+        }
+        if month < 0 and len(t) >= 3 {
+            let low = hp_lower(substr(t, 0, 3))
+            let mut k = 0
+            while k < 12 { if substr(months, k * 3, k * 3 + 3) == low { month = k + 1 }  k = k + 1 }
+            if month > 0 { continue }
+        }
+        if digit and year < 0 {
+            let v = hp_lead(t, 4)
+            if v >= 0 and (len(t) < 2 or (char_code(substr(t, 1, 2)) >= 48 and char_code(substr(t, 1, 2)) <= 57)) { year = v }
+        }
+    }
+    if year >= 70 and year <= 99 { year = year + 1900 } elif year >= 0 and year <= 69 { year = year + 2000 }
+    if hh < 0 or day < 1 or day > 31 or month < 0 or year < 1601 or hh > 23 or mm > 59 or ss > 59 { return -1 }
+    let days = [31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
+    if day > days[month - 1] { return -1 }
+    if month == 2 and day == 29 and not (year % 4 == 0 and (year % 100 != 0 or year % 400 == 0)) { return -1 }
+    return max(0, hp_epoch(year, month, day, hh, mm, ss))
+}
+
+// The number at the start of t: 1 to `most` digits, not followed by a digit.
+fn hp_lead(t: str, most: i64) -> i64 {
+    let n = len(t)
+    let mut v = 0
+    let mut i = 0
+    while i < n {
+        let c = char_code(substr(t, i, i + 1))
+        if c < 48 or c > 57 { break }
+        if i >= most { return -1 }
+        v = v * 10 + c - 48
+        i = i + 1
+    }
+    if i == 0 { return -1 }
+    return v
+}
+
+// --- hosts -------------------------------------------------------------------
+
+fn hp_private_v4(a: i64, b: i64) -> bool {
+    return a == 0 or a == 10 or a == 127 or (a == 100 and b >= 64 and b < 128) or (a == 169 and b == 254) or (a == 172 and b >= 16 and b < 32) or (a == 192 and b == 168) or a >= 224
+}
+
+// 16 bytes of an address (IPv4 comes as ::ffff:a.b.c.d).
+fn hp_private_addr(a: [i64]) -> bool {
+    let mut zero = true
+    let mut i = 0
+    while i < 10 { if a[i] != 0 { zero = false }  i = i + 1 }
+    if zero and a[10] == 255 and a[11] == 255 { return hp_private_v4(a[12], a[13]) }
+    if zero and a[10] == 0 and a[11] == 0 and a[12] == 0 and a[13] == 0 and a[14] == 0 and a[15] <= 1 { return true }
+    return (a[0] & 254) == 252 or (a[0] == 254 and (a[1] & 192) == 128) or a[0] == 255
+}
+
+// Is this host name (as a parsed address gives it) a number, not a name?
+fn hp_is_ip(host: str) -> bool { return starts_with(host, "[") or url_ipv4(host) == host }
+
+// Hosts that are this computer or the local network by their name alone.
+@capabilities(compute)
+fn hp_local_host(host: str) -> bool {
+    let h = if ends_with(host, ".") { substr(host, 0, len(host) - 1) } else { host }
+    if h == "localhost" or ends_with(h, ".localhost") or ends_with(h, ".local") { return true }
+    if starts_with(h, "[") {
+        let p = url_points(h)
+        let a = url_ipv6(p, 1, len(p) - 1)
+        if a[0] == -1 { return false }
+        let mut b: [i64] = []
+        let mut i = 0
+        while i < 8 { push(b, a[i] >> 8)  push(b, a[i] & 255)  i = i + 1 }
+        return hp_private_addr(b)
+    }
+    if url_ipv4(h) == h {
+        let p = split(h, ".")
+        return hp_private_v4(hp_int(p[0]), hp_int(p[1]))
+    }
+    return not contains(h, ".")
+}

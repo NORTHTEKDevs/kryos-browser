@@ -1,0 +1,429 @@
+// The HTTP cache (RFC 9111, a private cache). With a folder: one file per answer
+// plus a journal, so a crash in the middle of a write loses that answer only.
+// Without a folder (private window): in memory, nothing touches the disk.
+use http
+use std::ffi::{read_i64, write_i64}
+
+extern {
+    fn kryos_file_open(path_ptr: i64, path_len: i64, mode: i32) -> i64
+    fn kryos_file_read(fd: i64, buf: i64, buf_len: i64) -> i64
+    fn kryos_file_write(fd: i64, data: i64, data_len: i64) -> i64
+    fn kryos_file_close(fd: i64) -> i32
+    fn kryos_file_remove(path_ptr: i64, path_len: i64) -> i32
+    fn kryos_fs_rename(from_ptr: i64, from_len: i64, to_ptr: i64, to_len: i64) -> i32
+    fn kryos_dir_create(path_ptr: i64, path_len: i64) -> i32
+}
+
+// --- raw memory and files ----------------------------------------------------
+// A block from st_alloc(n) is freed with st_free(p, n). Block 0 is "nothing".
+
+@capabilities(all)
+fn st_alloc(n: i64) -> i64 { return alloc(n + 8) }
+@capabilities(all)
+fn st_free(p: i64, n: i64) { if p != 0 { free_bytes(p, n + 8) } }
+
+@capabilities(all)
+fn st_copy(to: i64, from: i64, n: i64) {
+    let mut i = 0
+    while i + 8 <= n { write_i64(to + i, read_i64(from + i))  i = i + 8 }
+    while i < n { ptr_set_byte(to, i, ptr_byte_at(from, i))  i = i + 1 }
+}
+
+// The bytes of a text in a new block; its size is len(s).
+@capabilities(all)
+fn st_of_text(s: str) -> i64 {
+    let n = len(s)
+    let p = st_alloc(n)
+    st_copy(p, str_to_ptr(s), n)
+    return p
+}
+
+@capabilities(all)
+fn st_text(p: i64, n: i64) -> str {
+    if n <= 0 { return "" }
+    return buf_to_str(p, n)
+}
+
+@capabilities(all)
+fn st_bytes(p: i64, n: i64) -> [i64] {
+    let mut out: [i64] = []
+    let mut i = 0
+    while i < n { push(out, ptr_byte_at(p, i) & 255)  i = i + 1 }
+    return out
+}
+@capabilities(all)
+fn st_of_bytes(b: [i64]) -> i64 {
+    let n = len(b)
+    let p = st_alloc(n)
+    let mut i = 0
+    while i < n { ptr_set_byte(p, i, b[i])  i = i + 1 }
+    return p
+}
+
+@capabilities(all)
+fn st_remove(path: str) { kryos_file_remove(str_to_ptr(path), len(path)) }
+@capabilities(all)
+fn st_rename(a: str, b: str) -> bool { return kryos_fs_rename(str_to_ptr(a), len(a), str_to_ptr(b), len(b)) == 0 }
+@capabilities(all)
+fn st_mkdir(path: str) { kryos_dir_create(str_to_ptr(path), len(path)) }
+
+// mode 1 replaces the file, 2 adds to its end.
+@capabilities(all)
+fn st_put_file(path: str, mode: i32, p: i64, n: i64) -> bool {
+    let fd = kryos_file_open(str_to_ptr(path), len(path), mode)
+    if fd < 0 { return false }
+    let mut at = 0
+    while at < n {
+        let k = kryos_file_write(fd, p + at, n - at)
+        if k <= 0 { break }
+        at = at + k
+    }
+    kryos_file_close(fd)
+    return at == n
+}
+@capabilities(all)
+fn st_put_text(path: str, mode: i32, s: str) -> bool { return st_put_file(path, mode, str_to_ptr(s), len(s)) }
+
+// [block, size]; [0, -1] when missing or larger than `most`.
+@capabilities(all)
+fn st_get_file(path: str, most: i64) -> [i64] {
+    if file_exists(path) != 1 { return [0, -1] }
+    let n = file_size(path)
+    if n < 0 or n > most { return [0, -1] }
+    let fd = kryos_file_open(str_to_ptr(path), len(path), 0)
+    if fd < 0 { return [0, -1] }
+    let p = st_alloc(n)
+    let mut at = 0
+    while at < n {
+        let k = kryos_file_read(fd, p + at, n - at)
+        if k <= 0 { break }
+        at = at + k
+    }
+    kryos_file_close(fd)
+    if at != n { st_free(p, n)  return [0, -1] }
+    return [p, n]
+}
+
+// --- the rules ---------------------------------------------------------------
+
+// Whether an answer is worth keeping.
+@capabilities(compute)
+fn st_storable(method: str, status: i64, names: [str], values: [str], asked: str) -> bool {
+    if method != "GET" { return false }
+    if status != 200 and status != 203 and status != 204 and status != 300 and status != 301 and status != 302 and status != 303 and status != 307 and status != 308 and status != 404 and status != 405 and status != 410 and status != 414 and status != 501 { return false }
+    let cc = hp_get(names, values, "cache-control")
+    if hp_directive(cc, "no-store") != "-" or hp_directive(asked, "no-store") != "-" { return false }
+    if hp_token(hp_get(names, values, "vary"), "*") { return false }
+    let stated = hp_directive(cc, "max-age") != "-" or hp_has(names, "expires")
+    if status == 302 or status == 303 or status == 307 { return stated }
+    return stated or hp_has(names, "etag") or hp_has(names, "last-modified") or status == 301 or status == 308
+}
+
+// How long after its making an answer may be used without asking again.
+fn st_lifetime(status: i64, names: [str], values: [str], resp_t: i64) -> i64 {
+    let cc = hp_get(names, values, "cache-control")
+    let ma = hp_directive(cc, "max-age")
+    if ma != "-" {
+        let v = hp_int(ma)
+        return if v < 0 { 0 } else { v }
+    }
+    let mut date = hp_date(hp_one(names, values, "date"))
+    if date < 0 { date = resp_t }
+    if hp_has(names, "expires") {
+        let e = hp_date(hp_one(names, values, "expires"))
+        return if e < 0 { 0 } else { max(0, e - date) }
+    }
+    if status == 302 or status == 303 or status == 307 { return 0 }
+    let lm = hp_date(hp_one(names, values, "last-modified"))
+    if lm >= 0 { return min(86400, max(0, date - lm) / 10) }
+    if status == 301 or status == 308 { return 86400 }
+    return 0
+}
+
+fn st_age(names: [str], values: [str], req_t: i64, resp_t: i64, now: i64) -> i64 {
+    let date = hp_date(hp_one(names, values, "date"))
+    let apparent = if date < 0 { 0 } else { max(0, resp_t - date) }
+    let stated = max(0, hp_int(hp_one(names, values, "age")))
+    let corrected = stated + max(0, resp_t - req_t)
+    return max(apparent, corrected) + max(0, now - resp_t)
+}
+
+@capabilities(compute)
+fn st_fresh(status: i64, names: [str], values: [str], req_t: i64, resp_t: i64, now: i64, asked: str) -> bool {
+    let cc = hp_get(names, values, "cache-control")
+    if hp_directive(cc, "no-cache") != "-" { return false }
+    if hp_directive(asked, "no-cache") != "-" { return false }
+    let age = st_age(names, values, req_t, resp_t, now)
+    let mine = hp_int(hp_directive(asked, "max-age"))
+    if mine >= 0 and age >= mine { return false }
+    return st_lifetime(status, names, values, resp_t) > age
+}
+
+// Headers that belong to one connection, or must not be kept.
+fn st_passing(name: str) -> bool {
+    return name == "connection" or name == "keep-alive" or name == "transfer-encoding" or name == "content-encoding" or name == "content-length" or name == "set-cookie" or name == "set-cookie2" or name == "upgrade" or name == "trailer" or name == "te" or name == "proxy-authenticate" or name == "proxy-connection" or name == "strict-transport-security"
+}
+
+// --- the store ---------------------------------------------------------------
+
+// meta and body are blocks held only in memory mode.
+struct Entry { key: str, id: i64, size: i64, used: i64, live: bool, meta: i64, metan: i64, body: i64, bodyn: i64 }
+struct Stash { dir: str, items: [Entry], at: map<str, i64>, free: [i64], total: i64, next: i64, seq: i64, limit: i64, lines: i64, count: i64 }
+
+// What a lookup gives back. `body` is a new block the caller owns.
+struct Stored { ok: bool, status: i64, req_t: i64, resp_t: i64, vary: [str], names: [str], values: [str], body: i64, size: i64 }
+
+fn st_miss() -> Stored { return Stored { ok: false, status: 0, req_t: 0, resp_t: 0, vary: [], names: [], values: [], body: 0, size: 0 } }
+
+@capabilities(all)
+fn st_file(v: [Stash], id: i64) -> str { return v[0].dir + "/e{id}" }
+
+@capabilities(all)
+fn st_log(v: [Stash], line: str) {
+    if len(v[0].dir) == 0 { return }
+    st_put_text(v[0].dir + "/index", 2, line + "\n")
+    v[0].lines = v[0].lines + 1
+    if v[0].lines > v[0].count * 4 + 2000 { st_compact(v) }
+}
+
+@capabilities(all)
+fn st_compact(v: [Stash]) {
+    let mut w: [str] = []
+    let mut i = 0
+    while i < len(v[0].items) {
+        let e = v[0].items[i]
+        i = i + 1
+        if e.live { push(w, "a {e.id} {e.size} {e.used} " + e.key + "\n") }
+    }
+    let tmp = v[0].dir + "/index.tmp"
+    if st_put_text(tmp, 1, join(w, "")) { st_rename(tmp, v[0].dir + "/index") }
+    v[0].lines = len(w)
+}
+
+fn st_slot(v: [Stash], e: Entry) {
+    let mut i = 0
+    if len(v[0].free) > 0 { i = pop(v[0].free)  v[0].items[i] = e }
+    else { i = len(v[0].items)  push(v[0].items, e) }
+    v[0].at[e.key] = i
+    v[0].total = v[0].total + e.size
+    v[0].count = v[0].count + 1
+}
+
+@capabilities(all)
+fn st_forget(v: [Stash], i: i64, log: bool) {
+    let e = v[0].items[i]
+    if not e.live { return }
+    v[0].items[i].live = false
+    v[0].at[e.key] = -1
+    push(v[0].free, i)
+    v[0].total = v[0].total - e.size
+    v[0].count = v[0].count - 1
+    if len(v[0].dir) == 0 { st_free(e.meta, e.metan)  st_free(e.body, e.bodyn) }
+    else {
+        st_remove(st_file(v, e.id))
+        if log { st_log(v, "d {e.id}") }
+    }
+}
+
+fn st_find(v: [Stash], key: str) -> i64 {
+    if contains(v[0].at, key) { return v[0].at[key] }
+    return -1
+}
+
+@capabilities(all)
+fn st_open(dir: str) -> [Stash] {
+    let items: [Entry] = []
+    let at: map<str, i64> = {}
+    let free: [i64] = []
+    let v = [Stash { dir: dir, items: items, at: at, free: free, total: 0, next: 1, seq: 1, limit: if len(dir) > 0 { 419430400 } else { 67108864 }, lines: 0, count: 0 }]
+    if len(dir) == 0 { return v }
+    st_mkdir(dir)
+    let f = st_get_file(dir + "/index", 67108864)
+    if f[1] <= 0 { st_free(f[0], max(0, f[1]))  return v }
+    // bytes to text safely: the journal is plain ASCII, anything else is damage
+    let b = st_bytes(f[0], f[1])
+    st_free(f[0], f[1])
+    let by_id: map<str, i64> = {}
+    let mut line: [str] = []
+    let mut i = 0
+    while i < len(b) {
+        if b[i] == 10 {
+            st_replay(v, by_id, join(line, ""))
+            line = []
+            v[0].lines = v[0].lines + 1
+        } elif b[i] >= 32 and b[i] < 127 { push(line, char_from(b[i])) }
+        i = i + 1
+    }
+    // an unfinished last line is closed, so the next one starts clean
+    if len(line) > 0 { st_put_text(dir + "/index", 2, "\n") }
+    return v
+}
+
+@capabilities(all)
+fn st_replay(v: [Stash], by_id: map<str, i64>, s: str) {
+    let w = split(s, " ")
+    if len(w) < 2 { return }
+    let id = hp_int(w[1])
+    if id < 0 { return }
+    let ids = "{id}"
+    v[0].next = max(v[0].next, id + 1)
+    let mut have = -1
+    if contains(by_id, ids) { have = by_id[ids] }
+    if have >= 0 { if not v[0].items[have].live or v[0].items[have].id != id { have = -1 } }
+    if w[0] == "a" and len(w) >= 5 {
+        let size = hp_int(w[2])
+        let used = hp_int(w[3])
+        if size < 0 or used < 0 { return }
+        let key = substr(s, len(w[0]) + len(w[1]) + len(w[2]) + len(w[3]) + 4, len(s))
+        let old = st_find(v, key)
+        if old >= 0 {
+            // replaced: the old file goes
+            let o = v[0].items[old]
+            if o.id != id { st_remove(st_file(v, o.id)) }
+            v[0].items[old].live = false
+            v[0].total = v[0].total - o.size
+            v[0].count = v[0].count - 1
+            push(v[0].free, old)
+        }
+        st_slot(v, Entry { key: key, id: id, size: size, used: used, live: true, meta: 0, metan: 0, body: 0, bodyn: 0 })
+        by_id[ids] = v[0].at[key]
+        v[0].seq = max(v[0].seq, used + 1)
+    } elif w[0] == "d" and have >= 0 {
+        let e = v[0].items[have]
+        v[0].items[have].live = false
+        v[0].at[e.key] = -1
+        push(v[0].free, have)
+        v[0].total = v[0].total - e.size
+        v[0].count = v[0].count - 1
+    } elif w[0] == "u" and have >= 0 and len(w) >= 3 {
+        let used = hp_int(w[2])
+        if used >= 0 { v[0].items[have].used = used  v[0].seq = max(v[0].seq, used + 1) }
+    }
+}
+
+fn st_meta_text(status: i64, req_t: i64, resp_t: i64, vary: [str], names: [str], values: [str]) -> str {
+    let mut w: [str] = ["{status}", "{req_t}", "{resp_t}", "{len(vary)}"]
+    let mut i = 0
+    while i < len(vary) { push(w, vary[i])  i = i + 1 }
+    i = 0
+    while i < len(names) { push(w, names[i])  push(w, values[i])  i = i + 1 }
+    return join(w, "\n")
+}
+
+fn st_meta_read(s: str) -> Stored {
+    let w = split(s, "\n")
+    if len(w) < 4 { return st_miss() }
+    let status = hp_int(w[0])
+    let req_t = hp_int(w[1])
+    let resp_t = hp_int(w[2])
+    let nv = hp_int(w[3])
+    if status < 0 or req_t < 0 or resp_t < 0 or nv < 0 or nv > len(w) - 4 { return st_miss() }
+    let mut vary: [str] = []
+    let mut i = 4
+    while i < 4 + nv { push(vary, w[i])  i = i + 1 }
+    let mut names: [str] = []
+    let mut values: [str] = []
+    while i + 1 < len(w) { push(names, w[i])  push(values, w[i + 1])  i = i + 2 }
+    return Stored { ok: true, status: status, req_t: req_t, resp_t: resp_t, vary: vary, names: names, values: values, body: 0, size: 0 }
+}
+
+// Stores an answer. The body stays the caller's: it is copied.
+@capabilities(all)
+fn st_put(v: [Stash], key: str, status: i64, req_t: i64, resp_t: i64, vary: [str], names: [str], values: [str], body: i64, size: i64) {
+    if contains(key, "\n") or len(key) > 8192 { return }
+    let meta = st_meta_text(status, req_t, resp_t, vary, names, values)
+    let cost = size + len(meta) + len(key) + 64
+    if cost > v[0].limit / 8 { return }
+    let old = st_find(v, key)
+    if old >= 0 { st_forget(v, old, true) }
+    // make room: the least used goes first
+    while v[0].total + cost > v[0].limit or v[0].count >= 20000 {
+        let mut worst = -1
+        let mut i = 0
+        while i < len(v[0].items) {
+            if v[0].items[i].live { if worst < 0 or v[0].items[i].used < v[0].items[worst].used { worst = i } }
+            i = i + 1
+        }
+        if worst < 0 { break }
+        st_forget(v, worst, true)
+    }
+    let id = v[0].next
+    v[0].next = id + 1
+    v[0].seq = v[0].seq + 1
+    let used = v[0].seq
+    if len(v[0].dir) == 0 {
+        let b = st_alloc(size)
+        st_copy(b, body, size)
+        st_slot(v, Entry { key: key, id: id, size: cost, used: used, live: true, meta: st_of_text(meta), metan: len(meta), body: b, bodyn: size })
+        return
+    }
+    let head = "KST1 {len(meta)} {size}\n" + meta
+    let tmp = v[0].dir + "/t{id}"
+    let fine = st_put_text(tmp, 1, head) and (size == 0 or st_put_file(tmp, 2, body, size))
+    if not fine or not st_rename(tmp, st_file(v, id)) { st_remove(tmp)  return }
+    st_slot(v, Entry { key: key, id: id, size: cost, used: used, live: true, meta: 0, metan: 0, body: 0, bodyn: 0 })
+    st_log(v, "a {id} {cost} {used} " + key)
+}
+
+@capabilities(all)
+fn st_get(v: [Stash], key: str) -> Stored {
+    let i = st_find(v, key)
+    if i < 0 { return st_miss() }
+    let e = v[0].items[i]
+    v[0].seq = v[0].seq + 1
+    v[0].items[i].used = v[0].seq
+    if len(v[0].dir) == 0 {
+        let m = st_meta_read(st_text(e.meta, e.metan))
+        let b = st_alloc(e.bodyn)
+        st_copy(b, e.body, e.bodyn)
+        return Stored { ok: m.ok, status: m.status, req_t: m.req_t, resp_t: m.resp_t, vary: m.vary, names: m.names, values: m.values, body: b, size: e.bodyn }
+    }
+    let f = st_get_file(st_file(v, e.id), v[0].limit / 8 + 1048576)
+    let p = f[0]
+    let n = f[1]
+    if n < 0 { st_forget(v, i, true)  return st_miss() }
+    // "KST1 <meta> <body>\n"
+    let mut z = 0
+    while z < n and z < 64 { if ptr_byte_at(p, z) == 10 { break }  z = z + 1 }
+    let mut good = z < n and z < 64 and z > 5
+    let mut metan = -1
+    let mut bodyn = -1
+    if good {
+        let mut w: [str] = []
+        let mut t: [str] = []
+        let mut k = 0
+        while k < z { push(t, char_from(ptr_byte_at(p, k) & 255))  k = k + 1 }
+        w = split(join(t, ""), " ")
+        if len(w) == 3 and w[0] == "KST1" { metan = hp_int(w[1])  bodyn = hp_int(w[2]) }
+        good = metan >= 0 and bodyn >= 0 and z + 1 + metan + bodyn == n
+    }
+    if not good { st_free(p, n)  st_forget(v, i, true)  return st_miss() }
+    let meta = st_alloc(metan)
+    st_copy(meta, p + z + 1, metan)
+    let m = st_meta_read(st_text(meta, metan))
+    st_free(meta, metan)
+    if not m.ok { st_free(p, n)  st_forget(v, i, true)  return st_miss() }
+    let b = st_alloc(bodyn)
+    st_copy(b, p + z + 1 + metan, bodyn)
+    st_free(p, n)
+    st_log(v, "u {e.id} {v[0].seq}")
+    return Stored { ok: true, status: m.status, req_t: m.req_t, resp_t: m.resp_t, vary: m.vary, names: m.names, values: m.values, body: b, size: bodyn }
+}
+
+// Forgets every stored copy of an address, in every partition.
+@capabilities(all)
+fn st_drop(v: [Stash], url: str) {
+    let tail = " " + url
+    let mut i = 0
+    while i < len(v[0].items) {
+        if v[0].items[i].live and ends_with(v[0].items[i].key, tail) { st_forget(v, i, true) }
+        i = i + 1
+    }
+}
+
+@capabilities(all)
+fn st_clear(v: [Stash]) {
+    let mut i = 0
+    while i < len(v[0].items) { st_forget(v, i, false)  i = i + 1 }
+    if len(v[0].dir) > 0 { st_compact(v) }
+}

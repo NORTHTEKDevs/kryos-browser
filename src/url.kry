@@ -1,0 +1,1047 @@
+// Addresses, after the WHATWG URL standard. Text in, text out, nothing else, so
+// the page process may use it too.
+
+struct Url { ok: bool, scheme: str, user: str, pass: str, host: str, hashost: bool, port: i64, path: [str], opaque: str, isopaque: bool, query: str, hasq: bool, frag: str, hasf: bool }
+
+fn url_none() -> Url { return Url { ok: false, scheme: "", user: "", pass: "", host: "", hashost: false, port: -1, path: [], opaque: "", isopaque: false, query: "", hasq: false, frag: "", hasf: false } }
+
+// UTF-8 bytes of a text as code points; broken bytes become U+FFFD.
+fn url_points(s: str) -> [i64] {
+    let mut b: [i64] = []
+    let n = len(s)
+    let mut i = 0
+    while i < n { push(b, char_code(substr(s, i, i + 1)))  i = i + 1 }
+    return url_utf8(b)
+}
+
+fn url_utf8(b: [i64]) -> [i64] {
+    let mut out: [i64] = []
+    let n = len(b)
+    let mut i = 0
+    while i < n {
+        let c = b[i]
+        if c < 128 { push(out, c)  i = i + 1  continue }
+        let mut more = 0
+        let mut low = 0
+        let mut v = 0
+        if c >= 194 and c < 224 { more = 1  low = 128  v = c & 31 }
+        elif c >= 224 and c < 240 { more = 2  low = 2048  v = c & 15 }
+        elif c >= 240 and c < 245 { more = 3  low = 65536  v = c & 7 }
+        let mut ok = more > 0 and i + more < n
+        if ok {
+            let mut k = 1
+            while k <= more {
+                if (b[i + k] & 192) != 128 { ok = false  break }
+                v = (v << 6) | (b[i + k] & 63)
+                k = k + 1
+            }
+        }
+        if ok and (v < low or v > 1114111 or (v >= 55296 and v < 57344)) { ok = false }
+        if ok { push(out, v)  i = i + more + 1 } else { push(out, 65533)  i = i + 1 }
+    }
+    return out
+}
+
+fn url_alpha(c: i64) -> bool { return (c >= 65 and c <= 90) or (c >= 97 and c <= 122) }
+fn url_digit(c: i64) -> bool { return c >= 48 and c <= 57 }
+fn url_hexv(c: i64) -> i64 {
+    if c >= 48 and c <= 57 { return c - 48 }
+    if c >= 65 and c <= 70 { return c - 55 }
+    if c >= 97 and c <= 102 { return c - 87 }
+    return -1
+}
+fn url_low(c: i64) -> i64 { return if c >= 65 and c <= 90 { c + 32 } else { c } }
+fn url_text(p: [i64], a: i64, z: i64) -> str {
+    let mut w: [str] = []
+    let mut i = a
+    while i < z { push(w, char_from(p[i]))  i = i + 1 }
+    return join(w, "")
+}
+
+fn url_defport(s: str) -> i64 {
+    if s == "http" or s == "ws" { return 80 }
+    if s == "https" or s == "wss" { return 443 }
+    if s == "ftp" { return 21 }
+    return -1
+}
+fn url_special(s: str) -> bool { return s == "http" or s == "https" or s == "ws" or s == "wss" or s == "ftp" or s == "file" }
+
+// --- percent encoding ----------------------------------------------------------
+// sets: 0 control, 1 fragment, 2 query, 3 special query, 4 path, 5 userinfo
+
+fn url_must(c: i64, set: i64) -> bool {
+    if c < 32 or c > 126 { return true }
+    if set == 0 { return false }
+    if c == 32 or c == 34 or c == 60 or c == 62 { return true }
+    if set == 1 { return c == 96 }
+    if c == 35 { return true }
+    if set == 2 { return false }
+    if set == 3 { return c == 39 }
+    if c == 63 or c == 96 or c == 123 or c == 125 or c == 94 { return true }
+    if set == 4 { return false }
+    return c == 47 or c == 58 or c == 59 or c == 61 or c == 64 or (c >= 91 and c <= 93) or c == 124
+}
+
+fn url_hex2(v: i64) -> str {
+    let d = "0123456789ABCDEF"
+    return "%" + substr(d, v >> 4, (v >> 4) + 1) + substr(d, v & 15, (v & 15) + 1)
+}
+
+fn url_enc(out: [str], c: i64, set: i64) {
+    if not url_must(c, set) { push(out, char_from(c))  return }
+    if c < 128 { push(out, url_hex2(c)) }
+    elif c < 2048 { push(out, url_hex2(192 | (c >> 6)))  push(out, url_hex2(128 | (c & 63))) }
+    elif c < 65536 { push(out, url_hex2(224 | (c >> 12)))  push(out, url_hex2(128 | ((c >> 6) & 63)))  push(out, url_hex2(128 | (c & 63))) }
+    else { push(out, url_hex2(240 | (c >> 18)))  push(out, url_hex2(128 | ((c >> 12) & 63)))  push(out, url_hex2(128 | ((c >> 6) & 63)))  push(out, url_hex2(128 | (c & 63))) }
+}
+
+fn url_encode(p: [i64], a: i64, z: i64, set: i64) -> str {
+    let mut w: [str] = []
+    let mut i = a
+    while i < z { url_enc(w, p[i], set)  i = i + 1 }
+    return join(w, "")
+}
+
+// --- names (IDNA, the basics) ------------------------------------------------
+
+// Letter followed by a combining mark, as one letter. Latin only.
+fn url_compose(a: i64, m: i64) -> i64 {
+    let mut base = ""
+    let mut to: [i64] = []
+    if m == 768 { base = "aeiou"  to = [224, 232, 236, 242, 249] }
+    elif m == 769 { base = "aeiouycnsz"  to = [225, 233, 237, 243, 250, 253, 263, 324, 347, 378] }
+    elif m == 770 { base = "aeiou"  to = [226, 234, 238, 244, 251] }
+    elif m == 771 { base = "ano"  to = [227, 241, 245] }
+    elif m == 776 { base = "aeiouy"  to = [228, 235, 239, 246, 252, 255] }
+    elif m == 778 { base = "au"  to = [229, 367] }
+    elif m == 807 { base = "cs"  to = [231, 351] }
+    elif m == 780 { base = "cdenrstz"  to = [269, 271, 283, 328, 345, 353, 357, 382] }
+    else { return -1 }
+    let mut i = 0
+    while i < len(base) {
+        if char_code(substr(base, i, i + 1)) == a { return to[i] }
+        i = i + 1
+    }
+    return -1
+}
+
+// Mapping of one code point: -1 means it disappears, -2 that it is not allowed.
+fn url_fold(c: i64) -> i64 {
+    if c < 128 { return url_low(c) }
+    if c == 173 or c == 8203 or c == 8288 or c == 65279 or c == 6158 or c == 8204 or c == 8205 or c == 847 or (c >= 65024 and c <= 65039) or c == 8292 { return -1 }
+    if c >= 65281 and c <= 65374 { return url_low(c - 65248) }
+    if c == 12290 or c == 65294 or c == 65377 { return 46 }
+    if c == 65533 or c < 160 or (c >= 55296 and c < 63744) or (c & 65534) == 65534 or (c >= 64976 and c <= 65007) { return -2 }
+    if c == 160 or c == 12288 or (c >= 8192 and c <= 8202) or c == 8239 or c == 8287 { return 32 }
+    if c >= 8206 and c <= 8207 or c >= 8234 and c <= 8238 or c >= 8294 and c <= 8303 { return -2 }
+    if c >= 192 and c <= 222 and c != 215 { return c + 32 }
+    if c >= 913 and c <= 939 and c != 930 { return c + 32 }
+    if c >= 1040 and c <= 1071 { return c + 32 }
+    if c >= 1024 and c <= 1039 { return c + 80 }
+    if c >= 9398 and c <= 9423 { return c - 9398 + 97 }
+    if c >= 9424 and c <= 9449 { return c - 9424 + 97 }
+    if c >= 119808 and c <= 120483 { let k = (c - 119808) % 52  return if k < 26 { 97 + k } else { 97 + k - 26 } }
+    if c == 8448 or c == 8449 { return -2 }
+    return c
+}
+
+fn url_adapt(delta0: i64, count: i64, first: bool) -> i64 {
+    let mut delta = if first { delta0 / 700 } else { delta0 / 2 }
+    delta = delta + delta / count
+    let mut k = 0
+    while delta > 455 { delta = delta / 35  k = k + 36 }
+    return k + (36 * delta) / (delta + 38)
+}
+
+fn url_digit36(d: i64) -> str { return char_from(if d < 26 { 97 + d } else { 22 + d }) }
+
+// Punycode (RFC 3492). Labels are at most 1000 long, so nothing can overflow.
+fn url_puny(p: [i64]) -> str {
+    let mut out: [str] = []
+    let n = len(p)
+    let mut i = 0
+    while i < n { if p[i] < 128 { push(out, char_from(p[i])) }  i = i + 1 }
+    let b = len(out)
+    let mut h = b
+    if b > 0 { push(out, "-") }
+    let mut m = 128
+    let mut delta = 0
+    let mut bias = 72
+    while h < n {
+        let mut next = 2000000
+        i = 0
+        while i < n { if p[i] >= m and p[i] < next { next = p[i] }  i = i + 1 }
+        delta = delta + (next - m) * (h + 1)
+        m = next
+        i = 0
+        while i < n {
+            if p[i] < m { delta = delta + 1 }
+            if p[i] == m {
+                let mut q = delta
+                let mut k = 36
+                loop {
+                    let t = if k <= bias { 1 } elif k >= bias + 26 { 26 } else { k - bias }
+                    if q < t { break }
+                    push(out, url_digit36(t + (q - t) % (36 - t)))
+                    q = (q - t) / (36 - t)
+                    k = k + 36
+                }
+                push(out, url_digit36(q))
+                bias = url_adapt(delta, h + 1, h == b)
+                delta = 0
+                h = h + 1
+            }
+            i = i + 1
+        }
+        delta = delta + 1
+        m = m + 1
+    }
+    return join(out, "")
+}
+
+// The other way; [-1] when it is not valid.
+fn url_unpuny(p: [i64], from: i64, to: i64) -> [i64] {
+    let mut out: [i64] = []
+    let mut cut = -1
+    let mut j = from
+    while j < to { if p[j] == 45 { cut = j }  j = j + 1 }
+    j = from
+    while j < cut { if p[j] >= 128 { return [-1] }  push(out, p[j])  j = j + 1 }
+    let mut pos = if cut > from { cut + 1 } else { from }
+    let mut n = 128
+    let mut i = 0
+    let mut bias = 72
+    while pos < to {
+        let old = i
+        let mut w = 1
+        let mut k = 36
+        loop {
+            if pos >= to { return [-1] }
+            let c = p[pos]
+            pos = pos + 1
+            let d = if url_digit(c) { c - 22 } elif c >= 97 and c <= 122 { c - 97 } elif c >= 65 and c <= 90 { c - 65 } else { -1 }
+            if d < 0 { return [-1] }
+            i = i + d * w
+            if i > 100000000 { return [-1] }
+            let t = if k <= bias { 1 } elif k >= bias + 26 { 26 } else { k - bias }
+            if d < t { break }
+            w = w * (36 - t)
+            if w > 100000000 { return [-1] }
+            k = k + 36
+        }
+        let count = len(out) + 1
+        bias = url_adapt(i - old, count, old == 0)
+        n = n + i / count
+        if n > 1114111 { return [-1] }
+        i = i % count
+        push(out, n)
+        let mut m = len(out) - 1
+        while m > i { out[m] = out[m - 1]  m = m - 1 }
+        out[i] = n
+        i = i + 1
+    }
+    return out
+}
+
+fn url_mapped(p: [i64]) -> [i64] {
+    let mut out: [i64] = []
+    let n = len(p)
+    let mut i = 0
+    while i < n {
+        let c = url_fold(p[i])
+        i = i + 1
+        if c == -2 { return [-1] }
+        if c < 0 { continue }
+        if c >= 768 and c < 880 and len(out) > 0 {
+            let j = url_compose(out[len(out) - 1], c)
+            if j >= 0 { out[len(out) - 1] = j  continue }
+        }
+        push(out, c)
+    }
+    return out
+}
+
+fn url_mark(c: i64) -> bool { return (c >= 768 and c < 880) or (c >= 6832 and c < 6912) or (c >= 7616 and c < 7680) or (c >= 8400 and c < 8448) or (c >= 65056 and c < 65072) }
+// 1 written right to left, 0 left to right, -1 neither.
+fn url_side(c: i64) -> i64 {
+    if (c >= 1425 and c <= 2303) or (c >= 64285 and c <= 65023) or (c >= 65136 and c <= 65278) { return 1 }
+    if url_alpha(c) or (c >= 192 and c < 768 and c != 215 and c != 247) or (c >= 880 and c < 1425) or (c >= 2304 and c < 8192) or (c >= 12352 and c < 55296) { return 0 }
+    return -1
+}
+
+// The domain in its ASCII form, "" when it is not a valid name.
+fn url_ascii(p: [i64]) -> str {
+    if len(p) > 4000 { return "" }
+    let m = url_mapped(p)
+    if len(m) == 1 and m[0] == -1 { return "" }
+    let mut labels: [str] = []
+    let n = len(m)
+    let mut a = 0
+    let mut bidi = false
+    let mut i = 0
+    while i < n { if url_side(m[i]) == 1 { bidi = true }  i = i + 1 }
+    i = 0
+    while i <= n {
+        if i == n or m[i] == 46 {
+            let mut wide = false
+            let mut j = a
+            while j < i { if m[j] >= 128 { wide = true }  j = j + 1 }
+            let ace = i - a >= 4 and m[a] == 120 and m[a + 1] == 110 and m[a + 2] == 45 and m[a + 3] == 45
+            if i - a > 1000 and (wide or ace) { return "" }
+            let mut shown: [i64] = []
+            if ace {
+                if wide { return "" }
+                if i - a == 4 { push(labels, "xn--")  a = i + 1  i = i + 1  continue }
+                shown = url_unpuny(m, a + 4, i)
+                if len(shown) == 0 or (shown[0] == -1) { return "" }
+                let again = url_mapped(shown)
+                if len(again) != len(shown) { return "" }
+                let mut pure = true
+                j = 0
+                while j < len(shown) {
+                    if shown[j] != again[j] or shown[j] == 46 { return "" }
+                    if shown[j] >= 128 { pure = false }
+                    j = j + 1
+                }
+                if pure { return "" }
+                push(labels, url_text(m, a, i))
+            } else {
+                j = a
+                while j < i { push(shown, m[j])  j = j + 1 }
+                if wide { push(labels, "xn--" + url_puny(shown)) } else { push(labels, url_text(m, a, i)) }
+            }
+            if len(shown) > 0 and url_mark(shown[0]) { return "" }
+            if len(shown) > 0 and (wide or ace or bidi) and bidi {
+                let lead = url_side(shown[0])
+                if lead < 0 { return "" }
+                j = 0
+                while j < len(shown) {
+                    let s = url_side(shown[j])
+                    if s >= 0 and s != lead { return "" }
+                    j = j + 1
+                }
+            }
+            a = i + 1
+        }
+        i = i + 1
+    }
+    return join(labels, ".")
+}
+
+// --- hosts -------------------------------------------------------------------
+
+// One part of a dotted number: -1 not a number. Capped far above 2^32.
+fn url_num(p: [i64], a: i64, z: i64) -> i64 {
+    if a >= z { return -1 }
+    let mut i = a
+    let mut base = 10
+    if z - i >= 2 and p[i] == 48 and (p[i + 1] == 120 or p[i + 1] == 88) { base = 16  i = i + 2 }
+    elif z - i >= 2 and p[i] == 48 { base = 8  i = i + 1 }
+    let mut v = 0
+    while i < z {
+        let d = url_hexv(p[i])
+        if d < 0 or d >= base { return -1 }
+        if v < 68719476736 { v = v * base + d }
+        i = i + 1
+    }
+    return v
+}
+
+// The dotted form of a numeric host: "" broken, "-" not a number at all.
+fn url_ipv4(host: str) -> str {
+    let mut p = url_points(host)
+    let mut n = len(p)
+    if n > 0 and p[n - 1] == 46 { n = n - 1 }
+    let mut at = n - 1
+    while at >= 0 { if p[at] == 46 { break }  at = at - 1 }
+    let mut digits = n - at - 1 > 0
+    let mut i = at + 1
+    while i < n { if not url_digit(p[i]) { digits = false }  i = i + 1 }
+    if not digits and url_num(p, at + 1, n) < 0 { return "-" }
+    let mut nums: [i64] = []
+    let mut a = 0
+    i = 0
+    while i <= n {
+        if i == n or p[i] == 46 {
+            let v = url_num(p, a, i)
+            if v < 0 or len(nums) >= 4 { return "" }
+            push(nums, v)
+            a = i + 1
+        }
+        i = i + 1
+    }
+    let c = len(nums)
+    let mut all = nums[c - 1]
+    if all >= (1 << (8 * (5 - c))) { return "" }
+    i = 0
+    while i < c - 1 {
+        if nums[i] > 255 { return "" }
+        all = all + (nums[i] << (8 * (3 - i)))
+        i = i + 1
+    }
+    return "{(all >> 24) & 255}.{(all >> 16) & 255}.{(all >> 8) & 255}.{all & 255}"
+}
+
+// Eight numbers, or [-1].
+fn url_ipv6(p: [i64], from: i64, to: i64) -> [i64] {
+    let a = [0, 0, 0, 0, 0, 0, 0, 0]
+    let mut piece = 0
+    let mut squeeze = -1
+    let mut i = from
+    if i < to and p[i] == 58 {
+        if i + 1 >= to or p[i + 1] != 58 { return [-1] }
+        i = i + 2
+        piece = 1
+        squeeze = 1
+    }
+    while i < to {
+        if piece == 8 { return [-1] }
+        if p[i] == 58 {
+            if squeeze >= 0 { return [-1] }
+            i = i + 1
+            piece = piece + 1
+            squeeze = piece
+            continue
+        }
+        let mut v = 0
+        let mut n = 0
+        while n < 4 and i < to and url_hexv(p[i]) >= 0 { v = v * 16 + url_hexv(p[i])  i = i + 1  n = n + 1 }
+        if i < to and p[i] == 46 {
+            if n == 0 or piece > 6 { return [-1] }
+            i = i - n
+            let mut seen = 0
+            while i < to {
+                let mut q = -1
+                if seen > 0 {
+                    if p[i] != 46 or seen >= 4 { return [-1] }
+                    i = i + 1
+                }
+                if i >= to or not url_digit(p[i]) { return [-1] }
+                while i < to and url_digit(p[i]) {
+                    if q == 0 { return [-1] }
+                    q = if q < 0 { p[i] - 48 } else { q * 10 + p[i] - 48 }
+                    if q > 255 { return [-1] }
+                    i = i + 1
+                }
+                a[piece] = a[piece] * 256 + q
+                seen = seen + 1
+                if seen == 2 or seen == 4 { piece = piece + 1 }
+            }
+            if seen != 4 { return [-1] }
+            break
+        } elif i < to and p[i] == 58 {
+            i = i + 1
+            if i >= to { return [-1] }
+        } elif i < to { return [-1] }
+        a[piece] = v
+        piece = piece + 1
+    }
+    if squeeze >= 0 {
+        let mut swaps = piece - squeeze
+        piece = 7
+        while piece != 0 and swaps > 0 {
+            let t = a[squeeze + swaps - 1]
+            a[squeeze + swaps - 1] = a[piece]
+            a[piece] = t
+            piece = piece - 1
+            swaps = swaps - 1
+        }
+    } elif piece != 8 { return [-1] }
+    return a
+}
+
+fn url_ipv6_text(a: [i64]) -> str {
+    let mut best = -1
+    let mut size = 1
+    let mut i = 0
+    while i < 8 {
+        let mut j = i
+        while j < 8 { if a[j] != 0 { break }  j = j + 1 }
+        if j - i > size { best = i  size = j - i }
+        i = if j > i { j } else { i + 1 }
+    }
+    let d = "0123456789abcdef"
+    let mut out = "["
+    i = 0
+    while i < 8 {
+        if i == best {
+            out = out + (if i == 0 { "::" } else { ":" })
+            i = i + size
+            continue
+        }
+        let mut s = ""
+        let mut v = a[i]
+        loop {
+            s = substr(d, v & 15, (v & 15) + 1) + s
+            v = v >> 4
+            if v == 0 { break }
+        }
+        out = out + s + (if i < 7 { ":" } else { "" })
+        i = i + 1
+    }
+    return out + "]"
+}
+
+fn url_forbidden(c: i64) -> bool { return c == 0 or c == 9 or c == 10 or c == 13 or c == 32 or c == 35 or c == 47 or c == 58 or c == 60 or c == 62 or c == 63 or c == 64 or (c >= 91 and c <= 94) or c == 124 }
+
+// The host as it is written in a clean address; ["0"] broken, ["1", host] fine.
+fn url_host_of(p: [i64], special: bool) -> [str] {
+    let n = len(p)
+    if n > 0 and p[0] == 91 {
+        if p[n - 1] != 93 { return ["0"] }
+        let a = url_ipv6(p, 1, n - 1)
+        if a[0] == -1 { return ["0"] }
+        return ["1", url_ipv6_text(a)]
+    }
+    let mut i = 0
+    if not special {
+        while i < n { if url_forbidden(p[i]) { return ["0"] }  i = i + 1 }
+        return ["1", url_encode(p, 0, n, 0)]
+    }
+    // percent escapes are bytes of UTF-8
+    let mut bytes: [i64] = []
+    while i < n {
+        let c = p[i]
+        if c == 37 and i + 2 < n and url_hexv(p[i + 1]) >= 0 and url_hexv(p[i + 2]) >= 0 {
+            push(bytes, url_hexv(p[i + 1]) * 16 + url_hexv(p[i + 2]))
+            i = i + 3
+            continue
+        }
+        if c < 128 { push(bytes, c) }
+        elif c < 2048 { push(bytes, 192 | (c >> 6))  push(bytes, 128 | (c & 63)) }
+        elif c < 65536 { push(bytes, 224 | (c >> 12))  push(bytes, 128 | ((c >> 6) & 63))  push(bytes, 128 | (c & 63)) }
+        else { push(bytes, 240 | (c >> 18))  push(bytes, 128 | ((c >> 12) & 63))  push(bytes, 128 | ((c >> 6) & 63))  push(bytes, 128 | (c & 63)) }
+        i = i + 1
+    }
+    let a = url_ascii(url_utf8(bytes))
+    if len(a) == 0 { return ["0"] }
+    i = 0
+    while i < len(a) {
+        let c = char_code(substr(a, i, i + 1))
+        if url_forbidden(c) or c <= 32 or c == 37 or c == 127 { return ["0"] }
+        i = i + 1
+    }
+    let v = url_ipv4(a)
+    if v == "-" { return ["1", a] }
+    if len(v) == 0 { return ["0"] }
+    return ["1", v]
+}
+
+// --- the parser --------------------------------------------------------------
+
+fn url_drive(p: [i64], a: i64, z: i64, normal: bool) -> bool {
+    return z - a == 2 and url_alpha(p[a]) and (p[a + 1] == 58 or (not normal and p[a + 1] == 124))
+}
+// Does a drive letter start here (and end properly)?
+fn url_drive_at(p: [i64], i: i64) -> bool {
+    let n = len(p)
+    if n - i < 2 or not url_drive(p, i, i + 2, false) { return false }
+    if n - i == 2 { return true }
+    let c = p[i + 2]
+    return c == 47 or c == 92 or c == 63 or c == 35
+}
+fn url_is_drive_text(s: str) -> bool { return len(s) == 2 and url_alpha(char_code(substr(s, 0, 1))) and substr(s, 1, 2) == ":" }
+
+fn url_shorten(scheme: str, path: [str]) {
+    if scheme == "file" and len(path) == 1 and url_is_drive_text(path[0]) { return }
+    if len(path) > 0 { pop(path) }
+}
+
+fn url_copy(a: [str]) -> [str] {
+    let mut out: [str] = []
+    let mut i = 0
+    while i < len(a) { push(out, a[i])  i = i + 1 }
+    return out
+}
+
+// 0, -1 or the port number of a run of digits.
+fn url_portnum(p: [i64], a: i64, z: i64) -> i64 {
+    let mut v = 0
+    let mut i = a
+    while i < z {
+        v = v * 10 + p[i] - 48
+        if v > 65535 { return -1 }
+        i = i + 1
+    }
+    return v
+}
+
+// states
+let UR_SCHEME_START = 0
+let UR_SCHEME = 1
+let UR_NO_SCHEME = 2
+let UR_SPECIAL_OR_AUTH = 3
+let UR_PATH_OR_AUTH = 4
+let UR_RELATIVE = 5
+let UR_REL_SLASH = 6
+let UR_SLASHES = 7
+let UR_IGNORE_SLASHES = 8
+let UR_AUTHORITY = 9
+let UR_HOST = 10
+let UR_HOSTNAME = 11
+let UR_PORT = 12
+let UR_FILE = 13
+let UR_FILE_SLASH = 14
+let UR_FILE_HOST = 15
+let UR_PATH_START = 16
+let UR_PATH = 17
+let UR_OPAQUE = 18
+let UR_QUERY = 19
+let UR_FRAGMENT = 20
+
+// The basic URL parser. `over` is -1 to read a whole address, or the state a
+// setter starts in; then a failure gives back `was` unchanged.
+fn url_run(p: [i64], base: Url, was: Url, over: i64) -> Url {
+    let unchanged = if over >= 0 { was } else { url_none() }
+    let mut scheme = was.scheme
+    let mut user = was.user
+    let mut pass = was.pass
+    let mut host = was.host
+    let mut hashost = was.hashost
+    let mut port = was.port
+    let mut path = url_copy(was.path)
+    let mut opaque = was.opaque
+    let mut isopaque = was.isopaque
+    let mut query = was.query
+    let mut hasq = was.hasq
+    let mut frag = was.frag
+    let mut hasf = was.hasf
+    let n = len(p)
+    let mut state = if over >= 0 { over } else { UR_SCHEME_START }
+    let mut start = 0
+    let mut i = 0
+    let mut at_seen = false
+    let mut brackets = false
+    let mut userparts: [str] = []
+    let mut passparts: [str] = []
+    let mut tokened = false
+    let mut done = false
+    while i <= n and not done {
+        let c = if i < n { p[i] } else { -1 }
+        let special = url_special(scheme)
+        let slash = c == 47 or (special and c == 92)
+        if state == UR_SCHEME_START {
+            if url_alpha(c) { state = UR_SCHEME }
+            elif over < 0 { state = UR_NO_SCHEME  continue }
+            else { return unchanged }
+        } elif state == UR_SCHEME {
+            if url_alpha(c) or url_digit(c) or c == 43 or c == 45 or c == 46 {}
+            elif c == 58 {
+                let mut w: [str] = []
+                let mut k = 0
+                while k < i { push(w, char_from(url_low(p[k])))  k = k + 1 }
+                let s = join(w, "")
+                if over >= 0 {
+                    if url_special(scheme) != url_special(s) { return unchanged }
+                    if (len(user) > 0 or len(pass) > 0 or port >= 0) and s == "file" { return unchanged }
+                    if scheme == "file" and hashost and len(host) == 0 { return unchanged }
+                    scheme = s
+                    if port == url_defport(scheme) { port = -1 }
+                    done = true
+                    continue
+                }
+                scheme = s
+                if scheme == "file" { state = UR_FILE }
+                elif url_special(scheme) and base.ok and base.scheme == scheme { state = UR_SPECIAL_OR_AUTH }
+                elif url_special(scheme) { state = UR_SLASHES }
+                elif i + 1 < n and p[i + 1] == 47 { state = UR_PATH_OR_AUTH  i = i + 1 }
+                else { isopaque = true  state = UR_OPAQUE  start = i + 1 }
+            } elif over < 0 { state = UR_NO_SCHEME  i = 0  continue }
+            else { return unchanged }
+        } elif state == UR_NO_SCHEME {
+            if not base.ok or (base.isopaque and c != 35) { return unchanged }
+            if base.isopaque {
+                scheme = base.scheme
+                opaque = base.opaque
+                isopaque = true
+                query = base.query
+                hasq = base.hasq
+                frag = ""
+                hasf = true
+                state = UR_FRAGMENT
+                start = i + 1
+            } elif base.scheme != "file" { state = UR_RELATIVE  continue }
+            else { state = UR_FILE  continue }
+        } elif state == UR_SPECIAL_OR_AUTH {
+            if c == 47 and i + 1 < n and p[i + 1] == 47 { state = UR_IGNORE_SLASHES  i = i + 1 }
+            else { state = UR_RELATIVE  continue }
+        } elif state == UR_PATH_OR_AUTH {
+            if c == 47 { state = UR_AUTHORITY  start = i + 1 }
+            else { state = UR_PATH  start = i  continue }
+        } elif state == UR_RELATIVE {
+            scheme = base.scheme
+            if c == 47 { state = UR_REL_SLASH }
+            elif url_special(scheme) and c == 92 { state = UR_REL_SLASH }
+            else {
+                user = base.user
+                pass = base.pass
+                host = base.host
+                hashost = base.hashost
+                port = base.port
+                path = url_copy(base.path)
+                query = base.query
+                hasq = base.hasq
+                if c == 63 { query = ""  hasq = true  state = UR_QUERY  start = i + 1 }
+                elif c == 35 { frag = ""  hasf = true  state = UR_FRAGMENT  start = i + 1 }
+                elif c >= 0 {
+                    query = ""
+                    hasq = false
+                    url_shorten(scheme, path)
+                    state = UR_PATH
+                    start = i
+                    continue
+                }
+            }
+        } elif state == UR_REL_SLASH {
+            if url_special(scheme) and (c == 47 or c == 92) { state = UR_IGNORE_SLASHES }
+            elif c == 47 { state = UR_AUTHORITY  start = i + 1 }
+            else {
+                user = base.user
+                pass = base.pass
+                host = base.host
+                hashost = base.hashost
+                port = base.port
+                state = UR_PATH
+                start = i
+                continue
+            }
+        } elif state == UR_SLASHES {
+            if c == 47 and i + 1 < n and p[i + 1] == 47 { state = UR_IGNORE_SLASHES  i = i + 1 }
+            else { state = UR_IGNORE_SLASHES  continue }
+        } elif state == UR_IGNORE_SLASHES {
+            if c != 47 and c != 92 { state = UR_AUTHORITY  start = i  continue }
+        } elif state == UR_AUTHORITY {
+            if c == 64 {
+                // everything before the last @ is the sign-in
+                if at_seen { if tokened { push(passparts, "%40") } else { push(userparts, "%40") } }
+                at_seen = true
+                let mut k = start
+                while k < i {
+                    if p[k] == 58 and not tokened { tokened = true }
+                    else { if tokened { url_enc(passparts, p[k], 5) } else { url_enc(userparts, p[k], 5) } }
+                    k = k + 1
+                }
+                start = i + 1
+            } elif c < 0 or c == 47 or c == 63 or c == 35 or (special and c == 92) {
+                if at_seen and i == start { return unchanged }
+                if at_seen {
+                    user = join(userparts, "")
+                    pass = join(passparts, "")
+                }
+                i = start
+                state = UR_HOST
+                continue
+            }
+        } elif state == UR_HOST or state == UR_HOSTNAME {
+            if over >= 0 and scheme == "file" { state = UR_FILE_HOST  start = i  continue }
+            if c == 58 and not brackets {
+                if i == start { return unchanged }
+                if over == UR_HOSTNAME { return unchanged }
+                let h = url_host_of(url_cut(p, start, i), special)
+                if h[0] == "0" { return unchanged }
+                host = h[1]
+                hashost = true
+                state = UR_PORT
+                start = i + 1
+            } elif c < 0 or c == 47 or c == 63 or c == 35 or (special and c == 92) {
+                if special and i == start { return unchanged }
+                if over >= 0 and i == start and (len(user) > 0 or len(pass) > 0 or port >= 0) { return unchanged }
+                let h = url_host_of(url_cut(p, start, i), special)
+                if h[0] == "0" { return unchanged }
+                host = h[1]
+                hashost = true
+                state = UR_PATH_START
+                if over >= 0 { done = true }
+                continue
+            } else {
+                if c == 91 { brackets = true }
+                if c == 93 { brackets = false }
+            }
+        } elif state == UR_PORT {
+            if url_digit(c) {}
+            elif c < 0 or c == 47 or c == 63 or c == 35 or (special and c == 92) or over >= 0 {
+                if i > start {
+                    let v = url_portnum(p, start, i)
+                    if v < 0 { return if over >= 0 { url_with(was, scheme, user, pass, host, hashost, port) } else { unchanged } }
+                    port = if v == url_defport(scheme) { -1 } else { v }
+                    if over >= 0 { done = true  continue }
+                }
+                if over >= 0 { done = true  continue }
+                state = UR_PATH_START
+                continue
+            } else { return unchanged }
+        } elif state == UR_FILE {
+            scheme = "file"
+            host = ""
+            hashost = true
+            if c == 47 or c == 92 { state = UR_FILE_SLASH }
+            elif base.ok and base.scheme == "file" {
+                host = base.host
+                hashost = base.hashost
+                path = url_copy(base.path)
+                query = base.query
+                hasq = base.hasq
+                if c == 63 { query = ""  hasq = true  state = UR_QUERY  start = i + 1 }
+                elif c == 35 { frag = ""  hasf = true  state = UR_FRAGMENT  start = i + 1 }
+                elif c >= 0 {
+                    query = ""
+                    hasq = false
+                    if not url_drive_at(p, i) { url_shorten(scheme, path) } else { path = [] }
+                    state = UR_PATH
+                    start = i
+                    continue
+                }
+            } else { state = UR_PATH  start = i  continue }
+        } elif state == UR_FILE_SLASH {
+            if c == 47 or c == 92 { state = UR_FILE_HOST  start = i + 1 }
+            else {
+                if base.ok and base.scheme == "file" {
+                    host = base.host
+                    hashost = base.hashost
+                    if not url_drive_at(p, i) and len(base.path) > 0 {
+                        if url_is_drive_text(base.path[0]) { push(path, base.path[0]) }
+                    }
+                }
+                state = UR_PATH
+                start = i
+                continue
+            }
+        } elif state == UR_FILE_HOST {
+            if c < 0 or c == 47 or c == 92 or c == 63 or c == 35 {
+                if over < 0 and url_drive(p, start, i, false) {
+                    // "file://c:/x": the letter belongs to the path
+                    state = UR_PATH
+                    i = start
+                    continue
+                }
+                if i == start {
+                    host = ""
+                    hashost = true
+                    if over >= 0 { done = true  continue }
+                    state = UR_PATH_START
+                } else {
+                    let h = url_host_of(url_cut(p, start, i), true)
+                    if h[0] == "0" { return unchanged }
+                    host = if h[1] == "localhost" { "" } else { h[1] }
+                    hashost = true
+                    if over >= 0 { done = true  continue }
+                    state = UR_PATH_START
+                }
+                continue
+            }
+        } elif state == UR_PATH_START {
+            if special {
+                state = UR_PATH
+                if c != 47 and c != 92 { start = i  continue }
+                start = i + 1
+            } elif over < 0 and c == 63 { query = ""  hasq = true  state = UR_QUERY  start = i + 1 }
+            elif over < 0 and c == 35 { frag = ""  hasf = true  state = UR_FRAGMENT  start = i + 1 }
+            elif c >= 0 {
+                state = UR_PATH
+                if c != 47 { start = i  continue }
+                start = i + 1
+            } elif over >= 0 and not hashost { push(path, "") }
+        } elif state == UR_PATH {
+            if c < 0 or slash or (over < 0 and (c == 63 or c == 35)) {
+                let seg = url_encode(p, start, i, 4)
+                let low = if len(seg) <= 6 { to_lower(seg) } else { "" }
+                let two = low == ".." or low == ".%2e" or low == "%2e." or low == "%2e%2e"
+                let one = low == "." or low == "%2e"
+                if two {
+                    url_shorten(scheme, path)
+                    if not slash { push(path, "") }
+                } elif one {
+                    if not slash { push(path, "") }
+                } elif scheme == "file" and len(path) == 0 and url_drive(p, start, i, false) {
+                    push(path, char_from(p[start]) + ":")
+                } else { push(path, seg) }
+                start = i + 1
+                if c == 63 { query = ""  hasq = true  state = UR_QUERY }
+                if c == 35 { frag = ""  hasf = true  state = UR_FRAGMENT }
+            }
+        } elif state == UR_OPAQUE {
+            if c < 0 or c == 63 or c == 35 {
+                let mut w: [str] = []
+                let mut k = start
+                while k < i {
+                    // a space just before ? or # is escaped
+                    if p[k] == 32 and k + 1 == i and c >= 0 { push(w, "%20") } else { url_enc(w, p[k], 0) }
+                    k = k + 1
+                }
+                opaque = join(w, "")
+                if c == 63 { query = ""  hasq = true  state = UR_QUERY  start = i + 1 }
+                if c == 35 { frag = ""  hasf = true  state = UR_FRAGMENT  start = i + 1 }
+            }
+        } elif state == UR_QUERY {
+            if c < 0 or (over < 0 and c == 35) {
+                query = query + url_encode(p, start, i, if url_special(scheme) { 3 } else { 2 })
+                if c == 35 { frag = ""  hasf = true  state = UR_FRAGMENT  start = i + 1 }
+            }
+        } elif state == UR_FRAGMENT {
+            if c < 0 { frag = frag + url_encode(p, start, i, 1) }
+        }
+        i = i + 1
+    }
+    return Url { ok: true, scheme: scheme, user: user, pass: pass, host: host, hashost: hashost, port: port, path: path, opaque: opaque, isopaque: isopaque, query: query, hasq: hasq, frag: frag, hasf: hasf }
+}
+
+// A host setter keeps the new host even when the port after it is out of range.
+fn url_with(u: Url, scheme: str, user: str, pass: str, host: str, hashost: bool, port: i64) -> Url {
+    return Url { ok: true, scheme: scheme, user: user, pass: pass, host: host, hashost: hashost, port: port, path: url_copy(u.path), opaque: u.opaque, isopaque: u.isopaque, query: u.query, hasq: u.hasq, frag: u.frag, hasf: u.hasf }
+}
+
+fn url_cut(p: [i64], a: i64, z: i64) -> [i64] {
+    let mut out: [i64] = []
+    let mut i = a
+    while i < z { push(out, p[i])  i = i + 1 }
+    return out
+}
+
+// Outer spaces and controls, and every tab and newline, are dropped.
+fn url_clean(p: [i64], outer: bool) -> [i64] {
+    let mut a = 0
+    let mut z = len(p)
+    if outer {
+        while a < z and p[a] <= 32 { a = a + 1 }
+        while z > a and p[z - 1] <= 32 { z = z - 1 }
+    }
+    let mut out: [i64] = []
+    while a < z {
+        let c = p[a]
+        if c != 9 and c != 10 and c != 13 { push(out, c) }
+        a = a + 1
+    }
+    return out
+}
+
+// An address on its own, or relative to `base` ("" for none). Addresses over
+// 2 MB are refused.
+@capabilities(compute)
+fn url_parse(input: str, base: str) -> Url {
+    if len(input) > 2097152 or len(base) > 2097152 { return url_none() }
+    let mut b = url_none()
+    if len(base) > 0 {
+        b = url_run(url_clean(url_points(base), true), url_none(), url_none(), -1)
+        if not b.ok { return b }
+    }
+    return url_run(url_clean(url_points(input), true), b, url_none(), -1)
+}
+
+fn url_pathname(u: Url) -> str {
+    if u.isopaque { return u.opaque }
+    if len(u.path) == 0 { return "" }
+    return "/" + join(u.path, "/")
+}
+
+fn url_href_no_frag(u: Url) -> str {
+    let mut w: [str] = [u.scheme, ":"]
+    if u.hashost {
+        push(w, "//")
+        if len(u.user) > 0 or len(u.pass) > 0 {
+            push(w, u.user)
+            if len(u.pass) > 0 { push(w, ":")  push(w, u.pass) }
+            push(w, "@")
+        }
+        push(w, u.host)
+        if u.port >= 0 { push(w, ":{u.port}") }
+    } elif not u.isopaque and len(u.path) > 1 {
+        if len(u.path[0]) == 0 { push(w, "/.") }
+    }
+    push(w, url_pathname(u))
+    if u.hasq { push(w, "?")  push(w, u.query) }
+    return join(w, "")
+}
+
+@capabilities(compute)
+fn url_href(u: Url) -> str {
+    if not u.ok { return "" }
+    let s = url_href_no_frag(u)
+    if u.hasf { return s + "#" + u.frag }
+    return s
+}
+
+// The address a link on page `base` points to, "" when it is not an address.
+@capabilities(compute)
+fn url_join(base: str, rel: str) -> str { return url_href(url_parse(rel, base)) }
+
+fn url_protocol(u: Url) -> str { return u.scheme + ":" }
+fn url_hostport(u: Url) -> str {
+    if not u.hashost { return "" }
+    if u.port < 0 { return u.host }
+    return "{u.host}:{u.port}"
+}
+fn url_port_text(u: Url) -> str { return if u.port < 0 { "" } else { "{u.port}" } }
+fn url_search(u: Url) -> str { return if u.hasq and len(u.query) > 0 { "?" + u.query } else { "" } }
+fn url_hash(u: Url) -> str { return if u.hasf and len(u.frag) > 0 { "#" + u.frag } else { "" } }
+
+@capabilities(compute)
+fn url_origin(u: Url) -> str {
+    if not u.ok { return "null" }
+    if u.scheme == "blob" {
+        let i = url_parse(url_pathname(u), "")
+        if i.ok and (i.scheme == "http" or i.scheme == "https") { return i.scheme + "://" + url_hostport(i) }
+        return "null"
+    }
+    if url_defport(u.scheme) >= 0 { return u.scheme + "://" + url_hostport(u) }
+    return "null"
+}
+
+// A trailing space of an opaque path goes with the last of query and fragment.
+fn url_strip_opaque(u: Url) -> Url {
+    if not u.isopaque or u.hasf or u.hasq { return u }
+    let mut n = len(u.opaque)
+    while n > 0 { if substr(u.opaque, n - 1, n) != " " { break }  n = n - 1 }
+    return Url { ok: true, scheme: u.scheme, user: u.user, pass: u.pass, host: u.host, hashost: u.hashost, port: u.port, path: u.path, opaque: substr(u.opaque, 0, n), isopaque: true, query: u.query, hasq: u.hasq, frag: u.frag, hasf: u.hasf }
+}
+
+fn url_rebuild(u: Url, user: str, pass: str, port: i64, path: [str], query: str, hasq: bool, frag: str, hasf: bool) -> Url {
+    return Url { ok: true, scheme: u.scheme, user: user, pass: pass, host: u.host, hashost: u.hashost, port: port, path: path, opaque: u.opaque, isopaque: u.isopaque, query: query, hasq: hasq, frag: frag, hasf: hasf }
+}
+
+// What script does when it writes url.<what> = v. An invalid value changes
+// nothing (for "href" the result then has ok false, which script turns into an
+// error).
+@capabilities(compute)
+fn url_set(u: Url, what: str, v: str) -> Url {
+    if not u.ok or len(v) > 2097152 { return u }
+    if what == "href" { return url_parse(v, "") }
+    let p = url_points(v)
+    let blank = url_none()
+    let cred = u.hashost and len(u.host) > 0 and u.scheme != "file"
+    if what == "protocol" { return url_run(url_clean(url_points(v + ":"), false), blank, u, UR_SCHEME_START) }
+    if what == "username" {
+        if not cred { return u }
+        return url_rebuild(u, url_encode(p, 0, len(p), 5), u.pass, u.port, u.path, u.query, u.hasq, u.frag, u.hasf)
+    }
+    if what == "password" {
+        if not cred { return u }
+        return url_rebuild(u, u.user, url_encode(p, 0, len(p), 5), u.port, u.path, u.query, u.hasq, u.frag, u.hasf)
+    }
+    let q = url_clean(p, false)
+    if what == "host" or what == "hostname" {
+        if u.isopaque { return u }
+        return url_run(q, blank, u, if what == "host" { UR_HOST } else { UR_HOSTNAME })
+    }
+    if what == "port" {
+        if not cred { return u }
+        if len(v) == 0 { return url_rebuild(u, u.user, u.pass, -1, u.path, u.query, u.hasq, u.frag, u.hasf) }
+        if len(q) == 0 or not url_digit(q[0]) { return u }
+        return url_run(q, blank, u, UR_PORT)
+    }
+    if what == "pathname" {
+        if u.isopaque { return u }
+        let cleared = url_rebuild(u, u.user, u.pass, u.port, [], u.query, u.hasq, u.frag, u.hasf)
+        return url_run(q, blank, cleared, UR_PATH_START)
+    }
+    if what == "search" {
+        if len(v) == 0 { return url_strip_opaque(url_rebuild(u, u.user, u.pass, u.port, u.path, "", false, u.frag, u.hasf)) }
+        let s = if len(q) > 0 and q[0] == 63 { url_cut(q, 1, len(q)) } else { q }
+        return url_run(s, blank, url_rebuild(u, u.user, u.pass, u.port, u.path, "", true, u.frag, u.hasf), UR_QUERY)
+    }
+    if what == "hash" {
+        if len(v) == 0 { return url_strip_opaque(url_rebuild(u, u.user, u.pass, u.port, u.path, u.query, u.hasq, "", false)) }
+        let s = if len(q) > 0 and q[0] == 35 { url_cut(q, 1, len(q)) } else { q }
+        return url_run(s, blank, url_rebuild(u, u.user, u.pass, u.port, u.path, u.query, u.hasq, "", true), UR_FRAGMENT)
+    }
+    return u
+}
