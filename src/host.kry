@@ -65,6 +65,8 @@ let HX_OPEN = 11               // 1 page processes without the lock (looking for
 let HX_CORES = 12
 let HX_SPAREAT = 13
 let HX_LOG = 14                // the pages tell of every step that takes so many ms; 0 not
+let HX_OUT = 15                // where page processes print why they stopped (tests), 0 nowhere
+let HX_TRIED = 16              // answers of pages to PM_TRY
 let HX_SIZE = 32
 
 fn ho_no() -> i64 { HX[HX_NO] = HX[HX_NO] + 1  return HX[HX_NO] }
@@ -74,6 +76,12 @@ fn ho_no() -> i64 { HX[HX_NO] = HX[HX_NO] + 1  return HX[HX_NO] }
 fn ho_noproc() -> Proc { return Proc { process: 0, pid: 0, job: 0, map: 0, wake: 0 } }
 fn ho_nopage() -> Pg { let none_: [str] = []  return Pg { no: 0, kind: 0, tab: -1, win: -1, state: 0, proc: ho_noproc(), view: 0, url: "", origin: "", inside: false, private: 0, w: 0, h: 0, scale: 1000, bmp: 0, map: 0, pics: 0, born: 0, left: 0, sx: 0, sy: 0, dw: 0, dh: 0, canvas: 16777215, flags: 0, jar: "", keep: false, typing: false, doc: 0, heard: 0, asked: 0, up: -1, upno: 0, key: 0, lock: 0, box: 0, name: "", start: none_, body: 0, size: 0, fx: 0, fy: 0, fw: 0, fh: 0, shown: 0, order: 0, back: 16777215, hand: 0 } }
 // Starts a process that waits for a page. -1: it does not work.
+@capabilities(all)
+fn ho_loud() {
+    while len(HX) < HX_SIZE { push(HX, 0) }
+    let q = call1(wn_k("GetStdHandle"), 0 - 12)
+    if q > 0 { if (call3(wn_k("SetHandleInformation"), q, 1, 1) & 4294967295) != 0 { HX[HX_OUT] = q } }
+}
 @capabilities(all)
 fn ho_process() -> i64 {
     let mut s = 0
@@ -85,7 +93,7 @@ fn ho_process() -> i64 {
     let mut words = "--page {map} {ev} {HX[HX_WAKE]} \"{HS[0]}\""
     if HX[HX_OPEN] == 1 or HX[HX_LOG] > 0 { words = words + (if HX[HX_OPEN] == 1 { " open" } else { " shut" }) }
     if HX[HX_LOG] > 0 { words = words + " {HX[HX_LOG]}" }
-    let p = pr_start(HS[2], words, map, [map, ev, HX[HX_WAKE]], ev, 0, HX[HX_OPEN] == 1)
+    let p = pr_start(HS[2], words, map, [map, ev, HX[HX_WAKE]], ev, HX[HX_OUT], HX[HX_OPEN] == 1)
     if p.process == 0 { call1(wn_k("UnmapViewOfFile"), view)  wn_close(map)  wn_close(ev)  return -1 }
     let fresh = ho_nopage()
     HP[s] = fresh
@@ -111,6 +119,7 @@ fn ho_drop(p: i64) {
     if p < 0 { return }
     if HP[p].no == 0 { return }
     hf_orphans(p, true)
+    hf_unwire(p)
     hn_gone(p)
     if HP[p].body != 0 { free_bytes(HP[p].body, HP[p].size + 8) }
     pr_kill(HP[p].proc)
@@ -165,6 +174,7 @@ fn ho_flags(p: i64) -> i64 {
     let k = HP[p].win
     let mut f = (if HX[HX_DARK] == 1 { 4 } else { 0 }) | (if HX[HX_CALM] == 1 { 8 } else { 0 })
     if k < 0 { return f | 3 }
+    if HP[p].kind == 3 { return f }
     if wd_get(k, WV_MIN) == 1 { f = f | 1 }
     if HP[p].kind != 1 {
         if HW[k].tab != HP[p].tab { f = f | 3 }
@@ -192,14 +202,14 @@ fn ho_allflags() { let mut p = 0  while p < len(HP) { ho_tellflags(p)  p = p + 1
 fn ho_begin(p: i64, mode: i64, url: str, type_: str, charset: str, body: i64, size: i64, referrer: str, count: i64, at: i64, sx: i64, sy: i64, state: [i64]) {
     let k = HP[p].win
     let scale = HP[p].scale
-    let frame = HP[p].kind == 2
+    let frame = HP[p].kind == 2 or HP[p].kind == 3
     let w = if frame { HP[p].fw } elif mode == 2 { wd_get(k, WV_W) } else { HW[k].w }
     let h = if frame { HP[p].fh } elif mode == 2 { wd_get(k, WV_H) } else { HW[k].h }
     if contains(charset, "\n") and not frame { let r: [Rule] = []  pol_read(r, charset, false)  HP[p].box = pol_boxof(r) }
     let map = ho_canvas(p, w, h)
     let sc = wd_screen(k)
     HP[p].url = url
-    HP[p].inside = mode != 0
+    HP[p].inside = mode == 1 or mode == 2
     HP[p].state = PGS_RUNS
     HP[p].flags = ho_flags(p)
     let v = url_parse(url, "")
@@ -532,7 +542,8 @@ fn ho_arrived(t: i64, mode: i64, url: str, type_: str, charset: str, body: i64, 
     HT[t].menu = ""
     HT[t].icon = if mode == 0 { hs_iconof(url) } else { "" }
     HT[t].iconof = ""
-    HT[t].secure = if starts_with(url, "https:") { 1 } elif mode != 0 { 2 } else { 0 }
+    // 1 encrypted, 2 ours, 3 from this computer, 0 anybody on the way can read it
+    HT[t].secure = if starts_with(url, "https:") { 1 } elif mode != 0 { 2 } elif nx_trusted(url_parse(url, "")) { 3 } else { 0 }
     HW[k].stale = true
     ho_changed()
     ho_begin(p, mode, url, type_, charset, body, size, referrer, len(HT[t].steps), HT[t].at, sx, sy, state)
@@ -802,7 +813,7 @@ fn ho_died(p: i64, why: str) {
     let isnew = if t >= 0 { HT[t].next == p } else { false }
     hs_log("page ended: code {pr_code(HP[p].proc)} " + why)
     if p == HX[HX_SPARE] { HX[HX_SPARE] = -1  HX[HX_SPAREAT] = raw_ms() + 3000  ho_drop(p)  return }
-    if kind == 2 { hf_died(p)  return }
+    if kind == 2 or kind == 3 { hf_died(p)  return }
     if kind == 1 {
         // the bar itself: a new one takes over, but not for ever
         ho_drop(p)
@@ -828,9 +839,10 @@ fn ho_message(p: i64, m: i64) {
     if kind == HM_QUEUE { ho_queue(p, m)  return }
     if kind == HM_FONT { ho_font(p, ms_at(m, 0), ms_text(m, [1]))  return }
     if kind == HM_READY { if ms_at(m, 0) != 1 { ho_died(p, "the lock did not close") }  return }
+    if kind == HM_TRIED { HX[HX_TRIED] = HX[HX_TRIED] + 1  return }
     if kind == HM_LEFT { if HP[p].state == PGS_LEAVES { HP[p].left = 0 }  return }
     if kind == HM_ENDED { let e = ms_text(m, [0])  hs_log("page stopped: " + e)  ho_died(p, e)  return }
-    if HP[p].state != PGS_RUNS or k < 0 { return }
+    if HP[p].state != PGS_RUNS or k < 0 or HP[p].kind == 3 { return }
     if kind == HM_PICTURE {
         HP[p].pics = HP[p].pics + 1
         HP[p].dw = ms_at(m, 5)
@@ -982,6 +994,7 @@ fn ho_wish(p: i64, m: i64, kind: i64, i: i64, n: i64) {
     }
     if t < 0 { return }
     if HP[p].kind == 2 { if hf_wish(p, m, kind, i, n) { return } }
+    if HP[p].kind == 3 { if hf_workwish(p, m, kind, i, n) { return } }
     match kind {
         1 => { hn_load(p, a, b, ms_at(m, i + 2), ho_units(m, i + 4, ms_at(m, i + 3))) }
         2 => { if HX[HX_SEEN] == 0 { println("console " + ho_units(m, i + 2, b)) } }
@@ -1056,6 +1069,9 @@ fn ho_wish(p: i64, m: i64, kind: i64, i: i64, n: i64) {
         36 => { hf_places(p, m, i, n) }
         37 => { hf_mouse(p, m, i, n) }
         40 => { if HW[k].tab == t { hu_secret(k) } }
+        41 => { hf_worker(p, m, i) }
+        43 => { hf_port(p, m, i, n) }
+        44 => { hf_portshut(p, a * 2 + (b & 1)) }
         38 => { let q = if a == 0 { p } else { hf_child(p, a) }  if q >= 0 { hf_keys(t, q)  if b != 0 and a != 0 { ho_say(q, PM_TABIN, [b]) } } }
         _ => {}
     }

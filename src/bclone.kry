@@ -29,6 +29,9 @@ use bhtml
 use dom
 use jgc
 use jrealm
+use bwork
+use bbytes
+use bform
 
 let KT_UNDEF = 0
 let KT_NULL = 1
@@ -51,6 +54,9 @@ let KT_AGAIN = 17      // number of an object that was there before
 let KT_GIVEN = 18      // place in the list of things handed over
 let KT_WEB = 19        // an object of the platform: interface, count, values of its own words from 6 on
 let KT_END = 20
+let KT_BLOB = 21       // 1 a file, bytes, when it was changed, type, name, the bytes
+let KT_BITMAP = 22     // width, height, 1 it holds foreign pixels, the pixels
+let KT_FILES = 23      // count, files
 
 let PG_GIVEN = 44      // list block: what the last bk_write was given to hand over
 let PG_PORTS = 45
@@ -73,6 +79,7 @@ fn bk_write(h: [i64], w: World, v: i64, l: i64) -> [i64] {
             let c = (h[(o >> 3) + 1] >> 3) & 255
             if c != C_BUFFER and not bx_is(h, o, IF_MessagePort, IT_MessagePort) and not (bx_iface(h, o >> 3) > 0 and bk_giveable(bx_iface(h, o >> 3))) { bk_fail(h, "Value at index {i} does not have a transferable type.") }
             if c == C_BUFFER { if jt_isgone(h, o >> 3) { bk_fail(h, "An ArrayBuffer is detached and could not be cloned.") } }
+            elif bx_iface(h, o >> 3) == IF_ImageBitmap { if h[(o >> 3) + 8] == 0 { bk_fail(h, "An ImageBitmap is detached and could not be cloned.") } }
             if jcl_lookup(h, seen, o) != 0 { bk_fail(h, "Value at index {i} is a duplicate of an earlier one.") }
             jcl_put(h, seen, o, j_int(-1 - i))
             i = i + 1
@@ -96,6 +103,13 @@ fn bk_write(h: [i64], w: World, v: i64, l: i64) -> [i64] {
                 let nb = jt_bufobj(h, h[P_ArrayBufferPrototype], d, m, most, 0)
                 jt_detach(h, o)
                 jl_push(h, g, nb)
+            } elif bx_iface(h, o >> 3) == IF_ImageBitmap {
+                let b = o >> 3
+                let nb = bx_new(h, IF_ImageBitmap, 12)
+                let mut k = 6
+                while k < 10 { h[nb + k] = h[b + k]  k = k + 1 }
+                h[b + 8] = 0
+                jl_push(h, g, nb * 8 + 1)
             } else { jl_push(h, g, o) }
             i = i + 1
         }
@@ -105,7 +119,7 @@ fn bk_write(h: [i64], w: World, v: i64, l: i64) -> [i64] {
     return u
 }
 fn jt_isgone(h: [i64], b: i64) -> bool { return ((h[b + JAB_FLAGS] >> 3) & JAB_DETACHED) != 0 }
-fn bk_giveable(k: i64) -> bool { return k == IF_MessagePort }
+fn bk_giveable(k: i64) -> bool { return k == IF_MessagePort or k == IF_ImageBitmap }
 fn bk_text(h: [i64], u: [i64], v: i64) {
     let n = js_len(h, v)
     let f = js_flat(h, v)
@@ -208,6 +222,26 @@ fn bk_put(h: [i64], w: World, u: [i64], v: i64, seen: i64, count: [i64], depth: 
         return
     }
     let face = bx_iface(h, o)
+    if face == IF_Blob or face == IF_File {
+        let n = h[o + BB_SIZE] >> 3
+        push(u, KT_BLOB)
+        push(u, if face == IF_File { 1 } else { 0 })
+        push(u, n)
+        push(u, if face == IF_File { h[o + BB_TIME] } else { j_int(0) })
+        bk_text(h, u, h[o + BB_TYPE])
+        bk_text(h, u, if face == IF_File { h[o + BB_NAME] } else { h[H_BASE] })
+        bk_bytes(h, u, by_place(h, o), h[o + BB_FROM] >> 3, n)
+        return
+    }
+    if face == IF_FileList {
+        let l = h[o + LI_LIST] >> 3
+        push(u, KT_FILES)
+        push(u, jl_len(h, l))
+        let mut i = 0
+        while i < jl_len(h, l) { bk_put(h, w, u, h[l + 2 + i], seen, count, depth + 1)  i = i + 1 }
+        return
+    }
+    if face == IF_ImageBitmap { if h[o + 8] == 0 { bk_fail(h, "An ImageBitmap is detached and could not be cloned.") }  push(u, KT_BITMAP)  bk_bitmap(h, u, o)  return }
     if face != 0 {
         let n = bk_words(face)
         if n == 0 { bk_fail(h, bk_name(h, w, v) + " could not be cloned.") }
@@ -243,6 +277,25 @@ fn bk_put(h: [i64], w: World, u: [i64], v: i64, seen: i64, count: [i64], depth: 
     push(u, KT_END)
     h[H_SP] = sp
 }
+// n bytes from byte `from` of the block at d, eight in a word. What lies behind them stays here.
+fn bk_bytes(h: [i64], u: [i64], d: i64, from: i64, n: i64) {
+    let a = d + (from >> 3)
+    let s = (from & 7) * 8
+    let mut i = 0
+    while i < n {
+        let mut x = h[a + (i >> 3)]
+        if s != 0 { x = ((x >> s) & ((1 << (64 - s)) - 1)) | (if i + 8 - (from & 7) < n { h[a + (i >> 3) + 1] << (64 - s) } else { 0 }) }
+        if n - i < 8 { x = x & ((1 << ((n - i) * 8)) - 1) }
+        push(u, x)
+        i = i + 8
+    }
+}
+fn bk_bitmap(h: [i64], u: [i64], o: i64) {
+    push(u, j_toint(h[o + 6]))
+    push(u, j_toint(h[o + 7]))
+    push(u, if h[o + 9] == TRUE { 1 } else { 0 })
+    bk_bytes(h, u, (h[o + 8] >> 3) + 2, 0, j_toint(h[o + 6]) * j_toint(h[o + 7]) * 4)
+}
 fn bk_name(h: [i64], w: World, v: i64) -> str {
     let k = bx_iface(h, v >> 3)
     if k != 0 { return "#<" + js_str(h, h[bx_if(h, k) + BI_NAME]) + ">" }
@@ -251,6 +304,8 @@ fn bk_name(h: [i64], w: World, v: i64) -> str {
 // How many own words of a platform object are copied (0: it cannot be cloned).
 fn bk_words(k: i64) -> i64 {
     if k == IF_DOMException { return 3 }
+    if k == IF_DOMPoint or k == IF_DOMPointReadOnly or k == IF_DOMRect or k == IF_DOMRectReadOnly or k == IF_DOMQuad or k == IF_ImageData { return 4 }
+    if k == IF_DOMMatrix or k == IF_DOMMatrixReadOnly { return 17 }
     return bz_clonewords(k)
 }
 
@@ -258,7 +313,7 @@ fn bk_words(k: i64) -> i64 {
 fn bk_read(h: [i64], w: World, u: [i64]) -> i64 {
     if len(u) == 0 { return UNDEF }
     let sp = h[H_SP]
-    let at: [i64] = [0]
+    let at: [i64] = [0, 0]
     let l = jl_new(h, 16)
     let p = h[H_SP]
     j_hold(h, j_ref(l))
@@ -276,78 +331,160 @@ fn bk_read(h: [i64], w: World, u: [i64]) -> i64 {
     }
     return v
 }
+// The same for words that were outside this process. Damaged ones: null.
+fn bk_safe(h: [i64], w: World, u: [i64]) -> i64 {
+    let sp = h[H_SP]
+    let mut v = NULL
+    try { v = bk_read(h, w, u) } catch e {
+        if e == "js" { h[H_EXC] = 0 } elif e == "stop" { throw e }
+        v = NULL
+        bl_put(h, PG_GIVEN, 0)
+        bl_put(h, PG_PORTS, 0)
+    }
+    h[H_SP] = sp
+    return v
+}
 fn bk_ports(h: [i64]) -> i64 {
     let v = bl_pg(h, PG_PORTS)
     return if v == 0 { be_frozen(h, jl_new(h, 1)) } else { v }
 }
+// The words may come from the process of another site: nothing in them is taken as true. What does not fit
+// throws "damaged". at: where we are, how deep.
+fn bk_n(u: [i64], at: [i64]) -> i64 {
+    if at[0] >= len(u) { throw "damaged" }
+    at[0] = at[0] + 1
+    return u[at[0] - 1]
+}
+// A count of things that take at least 1/8 word each.
+fn bk_count(u: [i64], at: [i64]) -> i64 {
+    let n = bk_n(u, at)
+    if n < 0 or n > (len(u) - at[0]) * 8 { throw "damaged" }
+    return n
+}
 fn bk_gettext(h: [i64], u: [i64], at: [i64]) -> i64 {
-    let n = u[at[0]]
+    let n = bk_n(u, at)
+    if n < 0 or n > (len(u) - at[0]) * 4 { throw "damaged" }
     let v = js_blank(h, n)
-    let mut p = at[0] + 1
+    let mut p = at[0]
     let mut i = 0
     while i < n {
         js_put(h, v, i, (u[p] >> ((i & 3) * 16)) & 65535)
         i = i + 1
         if (i & 3) == 0 { p = p + 1 }
     }
-    at[0] = at[0] + 1 + ((n + 3) >> 2)
+    at[0] = at[0] + ((n + 3) >> 2)
     return v * 8 + 2
+}
+fn bk_texttoo(h: [i64], u: [i64], at: [i64]) -> i64 { if bk_n(u, at) != KT_TEXT { throw "damaged" }  return bk_gettext(h, u, at) }
+// The n bytes that come next, in a new block.
+fn bk_block(h: [i64], u: [i64], at: [i64], n: i64, room: i64) -> i64 {
+    if n < 0 or (n + 7) >> 3 > len(u) - at[0] or room < 0 or room > 2000000000 { throw "damaged" }
+    let d = jt_block(h, n, room)
+    let mut i = 0
+    while i < (n + 7) >> 3 { h[d + i] = u[at[0] + i]  i = i + 1 }
+    at[0] = at[0] + i
+    return d
+}
+// width, height, foreign, pixels
+fn bk_getbitmap(h: [i64], u: [i64], at: [i64]) -> i64 {
+    let wide = bk_n(u, at)
+    let high = bk_n(u, at)
+    let foreign = bk_n(u, at)
+    if wide <= 0 or high <= 0 or wide > 65535 or high > 65535 { throw "damaged" }
+    let d = bk_block(h, u, at, wide * high * 4, 0)
+    let o = bx_new(h, IF_ImageBitmap, 12)
+    h[o + 6] = j_int(wide)
+    h[o + 7] = j_int(high)
+    h[o + 8] = j_ref(d - 2)
+    h[o + 9] = j_bool(foreign != 0)
+    return o * 8 + 1
+}
+// Are the words of a platform object what they should be?
+fn bk_fits(h: [i64], face: i64, o: i64) -> bool {
+    if face == IF_DOMQuad {
+        let mut i = 6
+        while i < 10 { if not bx_is(h, h[o + i], IF_DOMPoint, IT_DOMPoint) { return false }  i = i + 1 }
+        return true
+    }
+    if face == IF_ImageData {
+        if not j_isint(h[o + 6]) or not j_isint(h[o + 7]) or not j_isobj(h[o + 8]) or not j_isstr(h[o + 9]) { return false }
+        let a = h[o + 8] >> 3
+        if ((h[a + 1] >> 3) & 255) != C_TYPED { return false }
+        return j_toint(h[o + 6]) > 0 and j_toint(h[o + 7]) > 0 and j_toint(h[o + 6]) * j_toint(h[o + 7]) * 4 == jt_len(h, a)
+    }
+    let n = bk_words(face)
+    let mut i = 0
+    while i < n {
+        let v = h[o + 6 + i]
+        if face == IF_DOMException { if v != 0 and not j_isstr(v) and not j_isint(v) { return false } }
+        elif i == 16 { if v != TRUE and v != FALSE { return false } }
+        elif not j_isnum(v) { return false }
+        i = i + 1
+    }
+    return face != IF_DOMException or j_isstr(h[o + 6]) and j_isstr(h[o + 7])
 }
 // l: place on the stack of the list of all objects so far
 fn bk_get(h: [i64], w: World, u: [i64], at: [i64], l: i64) -> i64 {
-    let k = u[at[0]]
-    at[0] = at[0] + 1
+    at[1] = at[1] + 1
+    if at[1] > 2100 { throw "damaged" }
+    let v = bk_getone(h, w, u, at, l)
+    at[1] = at[1] - 1
+    return v
+}
+fn bk_getone(h: [i64], w: World, u: [i64], at: [i64], l: i64) -> i64 {
+    let k = bk_n(u, at)
     match k {
         0 => { return UNDEF }
         1 => { return NULL }
         2 => { return TRUE }
         3 => { return FALSE }
-        4 => { at[0] = at[0] + 1  return u[at[0] - 1] }
+        4 => { let v = bk_n(u, at)  if not j_isnum(v) { throw "damaged" }  return v }
         5 => { return bk_gettext(h, u, at) }
         6 => {
             let m: [i64] = []
-            let neg = u[at[0]] == 1
-            let n = u[at[0] + 1]
+            let neg = bk_n(u, at) == 1
+            let n = bk_count(u, at)
             let mut i = 0
-            while i < n { push(m, u[at[0] + 2 + i])  i = i + 1 }
-            at[0] = at[0] + 2 + n
+            while i < n { let x = bk_n(u, at)  if x < 0 or x > 4294967295 { throw "damaged" }  push(m, x)  i = i + 1 }
             return bi_make(h, m, neg)
         }
         7 => {
             let o = jo_make(h, C_DATE, sh_root(h, h[P_DatePrototype]), 1, 2)
-            h[o + O_X] = u[at[0]]
-            at[0] = at[0] + 1
+            h[o + O_X] = bk_n(u, at)
+            if not j_isnum(h[o + O_X]) { throw "damaged" }
             return bk_new(h, l, o * 8 + 1)
         }
         8 => {
             let no = bk_new(h, l, UNDEF)
-            at[0] = at[0] + 1
-            let p = bk_gettext(h, u, at)
-            at[0] = at[0] + 1
-            let f = bk_gettext(h, u, at)
+            let p = bk_texttoo(h, u, at)
+            let f = bk_texttoo(h, u, at)
             return bk_fix(h, l, no, jrx_create(h, w, p, f))
         }
         9 => {
             let no = bk_new(h, l, UNDEF)
             let v = bk_get(h, w, u, at, l)
+            if v == UNDEF or v == NULL or j_isobj(v) { throw "damaged" }
             return bk_fix(h, l, no, jr_obj(h, v))
         }
         10 => {
-            let n = u[at[0]]
-            let most = u[at[0] + 1]
-            let d = jt_block(h, n, if most > n { most - n } else { 0 })
-            let mut i = 0
-            while i < (n + 7) >> 3 { h[d + i] = u[at[0] + 2 + i]  i = i + 1 }
-            at[0] = at[0] + 2 + i
+            let n = bk_n(u, at)
+            let most = bk_n(u, at)
+            if most != -1 and most < n { throw "damaged" }
+            let d = bk_block(h, u, at, n, if most > n { most - n } else { 0 })
             return bk_new(h, l, jt_bufobj(h, h[P_ArrayBufferPrototype], d, n, most, 0))
         }
         11 => {
             let no = bk_new(h, l, UNDEF)
-            let kind = u[at[0]]
-            let off = u[at[0] + 1]
-            let n = u[at[0] + 2]
-            at[0] = at[0] + 3
+            let kind = bk_n(u, at)
+            let off = bk_n(u, at)
+            let n = bk_n(u, at)
             let b = bk_get(h, w, u, at, l)
+            if not j_isobj(b) or kind < 0 or kind > 12 { throw "damaged" }
+            if ((h[(b >> 3) + 1] >> 3) & 255) != C_BUFFER { throw "damaged" }
+            let size = h[(b >> 3) + JAB_LEN] >> 3
+            let each = if kind == 0 { 1 } else { 1 << ((JT_SHIFTS >> (kind * 4)) & 15) }
+            if off < 0 or off > size or off % each != 0 or n < -1 or n > (size - off) / each { throw "damaged" }
+            if n == -1 and (h[(b >> 3) + JAB_MAX] >> 3) < 0 { throw "damaged" }
             if kind > 0 { return bk_fix(h, l, no, jt_newtyped(h, kind, b, off, n)) }
             let o = jo_make(h, C_VIEW, sh_root(h, h[P_DataViewPrototype]), 3, 1)
             h[o + JDV_BUF] = b
@@ -358,8 +495,7 @@ fn bk_get(h: [i64], w: World, u: [i64], at: [i64], l: i64) -> i64 {
         12 | 13 => {
             let o = jcl_make(h, if k == 12 { C_MAP } else { C_SET }, if k == 12 { h[P_MapPrototype] } else { h[P_SetPrototype] })
             bk_new(h, l, o * 8 + 1)
-            let n = u[at[0]]
-            at[0] = at[0] + 1
+            let n = bk_count(u, at)
             let mut i = 0
             while i < n {
                 let a = bk_get(h, w, u, at, l)
@@ -369,13 +505,17 @@ fn bk_get(h: [i64], w: World, u: [i64], at: [i64], l: i64) -> i64 {
         }
         14 | 15 => {
             let mut o = 0
-            if k == 14 { o = ja_new(h, min(u[at[0]], 4000)) } else { o = jo_new(h, h[P_ObjectPrototype]) }
+            let n = if k == 14 { bk_n(u, at) } else { 0 }
+            if n < 0 or n > 4294967295 { throw "damaged" }
+            if k == 14 { o = ja_new(h, min(n, 4000)) } else { o = jo_new(h, h[P_ObjectPrototype]) }
             bk_new(h, l, o * 8 + 1)
-            if k == 14 { ja_setlength(h, w, o, j_numi(u[at[0]]), false)  at[0] = at[0] + 1 }
-            while u[at[0]] != KT_END {
+            if k == 14 { ja_setlength(h, w, o, j_numi(n), false) }
+            while true {
+                if at[0] >= len(u) { throw "damaged" }
+                if u[at[0]] == KT_END { break }
                 let sp = h[H_SP]
                 let mut key = bk_get(h, w, u, at, l)
-                if j_isstr(key) { key = js_atom(h, key) }
+                if j_isstr(key) { key = jk_str(h, key) } elif not j_isint(key) or j_toint(key) < 0 { throw "damaged" }
                 j_hold(h, key)
                 let v = bk_get(h, w, u, at, l)
                 jp_plain(h, w, o, key, jk_index(key), 23, v, 0, A_ALL)
@@ -385,34 +525,68 @@ fn bk_get(h: [i64], w: World, u: [i64], at: [i64], l: i64) -> i64 {
             return o * 8 + 1
         }
         16 => {
-            let kind = u[at[0]]
-            at[0] = at[0] + 1
+            let kind = bk_n(u, at)
+            if kind < 0 or kind > 6 { throw "damaged" }
             let no = bk_new(h, l, UNDEF)
             let m = bk_get(h, w, u, at, l)
             j_hold(h, m)
             let s = bk_get(h, w, u, at, l)
+            if m != UNDEF and not j_isstr(m) or s != UNDEF and not j_isstr(s) { throw "damaged" }
             let e = jr_error(h, jr_errproto(h, kind), m)
             if s != UNDEF { jp_plain(h, w, e >> 3, h[K_stack], -1, 23, s, 0, A_W | A_C) }
             return bk_fix(h, l, no, e)
         }
-        17 => { at[0] = at[0] + 1  return h[(h[l] >> 3) + 2 + u[at[0] - 1]] }
+        17 => {
+            let i = bk_n(u, at)
+            if i < 0 or i >= jl_len(h, h[l] >> 3) { throw "damaged" }
+            return h[(h[l] >> 3) + 2 + i]
+        }
         18 => {
-            at[0] = at[0] + 1
+            let i = bk_n(u, at)
             let g = if h[H_PAGE] == 0 { 0 } else { bl_pg(h, PG_GIVEN) >> 3 }
             if g == 0 { return NULL }
-            return h[g + 2 + u[at[0] - 1]]
+            if i < 0 or i >= jl_len(h, g) { throw "damaged" }
+            return h[g + 2 + i]
         }
         19 => {
-            let face = u[at[0]]
-            let n = u[at[0] + 1]
-            at[0] = at[0] + 2
-            let o = if face == IF_DOMException { bx_newas(h, face, C_ERROR, 9) } else { bx_new(h, face, max(n + 6, ET_WORDS)) }
+            let face = bk_n(u, at)
+            let n = bk_n(u, at)
+            if face <= 0 or face > IF_COUNT or n <= 0 { throw "damaged" }
+            if bk_words(face) != n { throw "damaged" }
+            let o = if face == IF_DOMException { bx_newas(h, face, C_ERROR, 9) } else { bx_new(h, face, max(n + 7, ET_WORDS)) }
             bk_new(h, l, o * 8 + 1)
             let mut i = 0
             while i < n { let v = bk_get(h, w, u, at, l)  h[o + 6 + i] = if v == UNDEF { 0 } else { v }  i = i + 1 }
+            if not bk_fits(h, face, o) { throw "damaged" }
             return o * 8 + 1
         }
-        _ => { return UNDEF }
+        21 => {
+            let file = bk_n(u, at) == 1
+            let n = bk_n(u, at)
+            let time = bk_n(u, at)
+            if not j_isnum(time) { throw "damaged" }
+            let type_ = bk_texttoo(h, u, at)
+            let name = bk_texttoo(h, u, at)
+            let d = bk_block(h, u, at, n, 0)
+            let mut o = by_blob(h, d, 0, n, type_)
+            if file { o = by_file(h, w, o, name)  h[o + BB_TIME] = time }
+            return bk_new(h, l, o * 8 + 1)
+        }
+        22 => { let v = bk_getbitmap(h, u, at)  return bk_new(h, l, v) }
+        23 => {
+            let no = bk_new(h, l, UNDEF)
+            let n = bk_count(u, at)
+            let mut q = jl_new(h, n)
+            let mut i = 0
+            while i < n {
+                let f = bk_get(h, w, u, at, l)
+                if not bx_is(h, f, IF_File, IT_File) { throw "damaged" }
+                q = jl_push(h, q, f)
+                i = i + 1
+            }
+            return bk_fix(h, l, no, bf_filelist(h, j_ref(q)))
+        }
+        _ => { throw "damaged" }
     }
     return UNDEF
 }
@@ -424,7 +598,7 @@ fn bk_new(h: [i64], l: i64, v: i64) -> i64 {
 fn bk_fix(h: [i64], l: i64, no: i64, v: i64) -> i64 { h[(h[l] >> 3) + 2 + no] = v  return v }
 
 // --- message channels --------------------------------------------------------
-// MessagePort: 14 the other port, 15 list block of messages that wait (value, ports ...), 16 number * 8: 1 started, 2 closed
+// MessagePort (one whose other end is in another process: bwork.kry): 14 the other port, 15 list block of messages that wait (value, ports ...), 16 number * 8: 1 started, 2 closed
 
 let MP_OTHER = 14
 let MP_WAIT = 15
@@ -432,8 +606,8 @@ let MP_BITS = 16
 //web new MessageChannel
 fn b_newChannel(h: [i64], w: World, at: i64, n: i64) -> i64 {
     let c = bx_made(h, w, at, IF_MessageChannel, 8)
-    let a = bx_new(h, IF_MessagePort, 17)
-    let b = bx_new(h, IF_MessagePort, 17)
+    let a = bx_new(h, IF_MessagePort, 18)
+    let b = bx_new(h, IF_MessagePort, 18)
     h[a + MP_OTHER] = b * 8 + 1
     h[b + MP_OTHER] = a * 8 + 1
     h[c + 6] = a * 8 + 1
@@ -448,16 +622,23 @@ fn b_port_post(h: [i64], w: World, at: i64, n: i64) -> i64 {
     if j_isobj(t) { let it = jp_get(h, w, t, h[Y_iterator], t)  if it == UNDEF or it == NULL { t = bd_get(h, w, t, h[K_transfer]) } } else { t = UNDEF }
     let l = if t == UNDEF { 0 } else { bx_list(h, w, t) >> 3 }
     if l != 0 { if bn_tokenhas(h, l, h[at - 5]) { bk_fail(h, "Port at index 0 contains the source port.") } }
+    if h[p + MP_WIRE] != 0 { let u = bk_away(h, w, h[at], l)  wk_send(h, w, (h[p + MP_WIRE] >> 3) ^ 1, u)  return UNDEF }
     let u = bk_write(h, w, h[at], l)
     let o = h[p + MP_OTHER] >> 3
     if o == 0 { return UNDEF }
     let v = bk_read(h, w, u)
+    bk_queue(h, o, v)
+    return UNDEF
+}
+// Value v (just read) waits for its turn at port o.
+fn bk_queue(h: [i64], o: i64, v: i64) {
+    j_hold(h, v)
     let mut q = if h[o + MP_WAIT] == 0 { jl_new(h, 4) } else { h[o + MP_WAIT] >> 3 }
     q = jl_push(h, q, v)
     q = jl_push(h, q, bk_ports(h))
     h[o + MP_WAIT] = j_ref(q)
     if (h[o + MP_BITS] & 8) != 0 { bl_task(h, TK_INTERNAL, BT_PORT * 8, o * 8 + 1, 0) }
-    return UNDEF
+    h[H_SP] = h[H_SP] - 1
 }
 let BT_PORT = 7
 // One message for port o.
@@ -487,6 +668,7 @@ fn b_port_close(h: [i64], w: World, at: i64, n: i64) -> i64 {
     let p = h[at - 5] >> 3
     let o = h[p + MP_OTHER] >> 3
     if o != 0 { h[o + MP_OTHER] = 0  h[p + MP_OTHER] = 0  bl_fire(h, o, h[K_close]) }
+    if h[p + MP_WIRE] != 0 { wk_shut(h, w, p) }
     return UNDEF
 }
 //web set MessagePort.onmessage
@@ -509,17 +691,31 @@ fn b_cast(h: [i64], w: World, at: i64, n: i64) -> i64 {
     let c = h[at - 5] >> 3
     if h[c + 15] != 0 { bx_error(h, at, "InvalidStateError", "Channel is closed") }
     let u = bk_write(h, w, h[at], 0)
+    bk_hear(h, w, c, h[c + 14], u)
+    let mut i = 0
+    let k: [i64] = [js_len(h, h[c + 14])]
+    let f = js_flat(h, h[c + 14])
+    i = 0
+    while i < js_len(h, h[c + 14]) { push(k, js_get(h, f, i))  i = i + 1 }
+    i = 0
+    while i < len(u) { push(k, u[i])  i = i + 1 }
+    bq_say(h, w, QM_CAST, k, 0)
+    return UNDEF
+}
+// All channels called `name` in this process hear the words u, except c.
+fn bk_hear(h: [i64], w: World, c: i64, name: i64, u: [i64]) {
     let l = bl_list(h, PG_CASTS)
     let m = jl_len(h, l)
+    let sp = h[H_SP]
     let mut i = 0
     while i < m {
         let o = h[l + 2 + i] >> 3
-        if o != c { if js_same(h, h[o + 14], h[c + 14]) {
+        if o != c { if js_same(h, h[o + 14], name) {
             // the message is made in the window that hears it
             let home = h[H_HERE]
             let there = if home == 0 { 0 } else { jw_block(h, h[o + 1] >> 35) }
             if there != 0 { jw_go(h, w, there) }
-            let v = bk_read(h, w, u)
+            let v = bk_safe(h, w, u)
             j_hold(h, v)
             let e = be_new(h, w, IF_MessageEvent, h[K_message], false, false)
             h[e + EF_MessageEvent_data] = v
@@ -529,14 +725,7 @@ fn b_cast(h: [i64], w: World, at: i64, n: i64) -> i64 {
         } }
         i = i + 1
     }
-    let k: [i64] = [js_len(h, h[c + 14])]
-    let f = js_flat(h, h[c + 14])
-    i = 0
-    while i < js_len(h, h[c + 14]) { push(k, js_get(h, f, i))  i = i + 1 }
-    i = 0
-    while i < len(u) { push(k, u[i])  i = i + 1 }
-    bq_say(h, w, QM_CAST, k, 0)
-    return UNDEF
+    h[H_SP] = sp
 }
 let QM_CAST = 20       // length of the name, name, words: for the other pages of this origin
 //web BroadcastChannel.close

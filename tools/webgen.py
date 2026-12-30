@@ -257,6 +257,16 @@ class Web:
         self.ifaces += [self.name(n), self.no.get(d.get("p"), 0) * 8, self.size.get(n, 0) * 8, fl * 8, ctor * 8, clen * 8, (len(mem) + len(al)) * 8]
         for a in al: self.ifaces += [8 * 8, self.name(a), 0, 0, 0]
         for q in mem: self.ifaces += [q[0] * 8, *q[1:4], q[4] * 8]
+    # names of the global object that a worker does not have
+    def windowonly(self, fac):
+        l = list(fac)
+        for n in self.order:
+            x = self.D[n].get("x", {}); e = x.get("Exposed", "Window"); e = e if isinstance(e, list) else [e]
+            if not {"*", "Worker", "DedicatedWorker"} & set(e): a = x.get("LegacyWindowAlias", []); l += [n] + (a if isinstance(a, list) else [a])
+        keep = {"self", "name", "location", "navigator", "onerror", "onlanguagechange", "onoffline", "ononline", "onrejectionhandled", "onunhandledrejection"}
+        for n in ["Window"] + [i for i in self.D["Window"]["i"] if i not in ("WindowOrWorkerGlobalScope", "AnimationFrameProvider")]:
+            l += [m["n"] for m in self.D[n]["m"] if m["k"] in ("attr", "op") and m.get("n") and m["n"] not in keep]
+        return list(dict.fromkeys(l))
     def code(self):
         fac = {n: i for (k, n), i in self.impl.items() if k == "factory"}
         o = ["// Made by tools/webgen.py from res/webidl.json and the //web lines. Do not edit.", "use js", "use jsk", "use jworld"] + [f"use {u}" for u in self.uses]
@@ -274,6 +284,7 @@ class Web:
             o.extend([f"fn {f}() -> [str] {{", "    return ["] + [f'        "{sep.join(p)}",' for p in parts] + ["    ]", "}"])
         text("bt_names", [n.replace(" ", "~") or "~~" for n in self.names]); text("bt_ops", self.ops); text("bt_ifaces", self.ifaces); text("bt_enums", self.enumlist)
         text("bt_factories", [f"{n} {i}" for n, i in fac.items()] or ["~ 0"])
+        text("bt_windowonly", self.windowonly(fac))
         return "\n".join(o) + "\n"
 def make(src):
     w = Web(src); p = src / "btab.kry"; new = w.code()

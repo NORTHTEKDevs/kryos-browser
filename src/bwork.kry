@@ -1,0 +1,511 @@
+// The web platform for scripts, part 27: workers, and message ports whose other end is in another process.
+// A worker is a locked process of its own, started by the browser like a frame elsewhere (hframe.kry). In it runs
+// the same engine with a page that stays empty; what only windows have is taken away before its script starts.
+// Prefix wk_.
+use js
+use jsk
+use jval
+use jprop
+use jrun
+use jtab
+use jworld
+use jrealm
+use jmod
+use jtbuffer
+use jtyped
+use dom
+use url
+use csp
+use raw
+use prc
+use bweb
+use btab
+use bnode
+use bevent
+use bload
+use bpage
+use bwin
+use bframe
+use bclone
+use bbytes
+use bmod
+use bcsp
+use bfar
+use bwait
+use pgproc
+use encode
+
+let LD_WORKER = 11         // the script of a worker
+let QM_WORKER = 41         // start one: its number, 1 a module; text: name, policies, address, then the script
+let QM_OOPS = 42           // from a worker: an error nobody caught: line, column; text: message, address
+let QM_PORT = 43           // for the end `side` of a wire: wire, side, how many words, they
+let QM_PORTSHUT = 44       // the end `side` of a wire is closed: wire, side
+let BT_WORK = 19           // task: the script of this worker runs: its text, 8 a module
+let PG_WORKS = 95          // of all windows: list, 3 words each: number * 8, the Worker, the window it is in
+let PG_WIRES = 96          // of all windows: list, 2 words each: (wire * 2 + side) * 8, the port that is this end
+let MP_WIRE = 17           // MessagePort: (wire * 2 + side) * 8 of this end when the other is in another process
+let WKNO = 6               // Worker: number * 8 it is known by; 7: its state
+let WKSTATE = 7            // 0 it loads, 8 it runs, 16 over
+let WK: [i64] = [0, 0]     // 1 this process is a worker; 1 its script has run
+let WKQ: [[i64]] = []      // messages that wait: [number of the worker, words ...], in a worker [0 or the end of a wire, words ...]
+
+// --- in the page: new Worker() ----------------------------------------------------
+
+//web new Worker
+fn b_newWorker(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let u = url_parse(trim(js_str(h, h[at])), js_str(h, bh_base(h, h[H_DOC] >> 3)))
+    if not u.ok { bx_error(h, at, "SyntaxError", "'" + js_str(h, h[at]) + "' is not a valid URL.") }
+    let href = url_href(u)
+    let near = u.scheme == "blob" or u.scheme == "data"
+    if not near and url_origin(u) != js_str(h, bw_origin(h)) { bx_error(h, at, "SecurityError", "Script at '" + href + "' cannot be accessed from origin '" + js_str(h, bw_origin(h)) + "'.") }
+    let type_ = js_str(h, bd_str(h, w, h[at + 1], h[K_type], js_text(h, "classic")))
+    if type_ != "classic" and type_ != "module" { bx_type(h, at, "The provided value '" + type_ + "' is not a valid enum value of type WorkerType.") }
+    let name = bd_str(h, w, h[at + 1], h[K_name], h[H_BASE])
+    let o = bx_made(h, w, at, IF_Worker, 16)
+    j_hold(h, o * 8 + 1)
+    if near {
+        // read now: the address may be given back right after this
+        let no = (bl_pg(h, PG_LOADNO) >> 3) + 1
+        bl_put(h, PG_LOADNO, no * 8)
+        h[o + WKNO] = no * 8
+        let mut b: [i64] = []
+        let mut good = cy_url(h, w, "worker-src", href, 0, false)
+        if good {
+            if u.scheme == "data" { let v = by_data(h, href)  good = v.ok  b = v.bytes } else {
+                let f = by_find(h, w, href)
+                good = f != 0
+                if good { b = by_list(h, by_place(h, f), h[f + BB_FROM] >> 3, h[f + BB_SIZE] >> 3) }
+            }
+        }
+        if good { wk_begin(h, w, o, name, type_ == "module", href, b) } else { h[o + WKSTATE] = 16  bl_fire(h, o, h[K_error]) }
+        return o * 8 + 1
+    }
+    let no = bl_ask(h, w, LD_WORKER, js_text(h, href), o * 8 + 1, name, if type_ == "module" { 8 } else { 0 }, 0)
+    h[o + WKNO] = no * 8
+    return o * 8 + 1
+}
+fn wk_answer(h: [i64], w: World, o: i64, name: i64, module: i64, status: i64, type_: str, url: str, bytes: [i64]) {
+    if h[o + WKSTATE] == 16 { return }
+    if status < 200 or status > 299 or not bl_isjs(type_) or url_origin(url_parse(url, "")) != js_str(h, bw_origin(h)) { h[o + WKSTATE] = 16  wk_unqueue(h[o + WKNO] >> 3)  bl_fire(h, o, h[K_error])  return }
+    wk_begin(h, w, o, name, module != 0, url, bytes)
+}
+fn wk_begin(h: [i64], w: World, o: i64, name: i64, module: bool, url: str, bytes: [i64]) {
+    let no = h[o + WKNO] >> 3
+    let t = bl_decode(h, w, bytes, "utf-8", "")
+    let head = js_text(h, replace(js_str(h, name), "\n", " ") + "\n" + replace(cy_text(h), "\n", char_from(1)) + "\n" + url + "\n")
+    bq_say(h, w, QM_WORKER, [no, if module { 1 } else { 0 }], js_join(h, head, t))
+    h[o + WKSTATE] = 8
+    let mut l = bl_list(h, PG_WORKS)
+    l = jl_push(h, l, no * 8)
+    l = jl_push(h, l, o * 8 + 1)
+    l = jl_push(h, l, h[H_HERE])
+    bl_put(h, PG_WORKS, j_ref(l))
+    // what was said to it while its script was on the way
+    let mut i = 0
+    while i < len(WKQ) {
+        if WKQ[i][0] == no { let u = wk_tail(WKQ[i])  bw_sendwords(h, w, no, u, js_text(h, "*")) }
+        i = i + 1
+    }
+    wk_unqueue(no)
+}
+fn wk_tail(l: [i64]) -> [i64] { let r: [i64] = []  let mut i = 1  while i < len(l) { push(r, l[i])  i = i + 1 }  return r }
+fn wk_unqueue(no: i64) {
+    let mut to = 0
+    let mut i = 0
+    while i < len(WKQ) { if WKQ[i][0] != no { if to != i { let q = WKQ[i]  WKQ[to] = q }  to = to + 1 }  i = i + 1 }
+    while len(WKQ) > to { pop(WKQ) }
+}
+// The list a call names as its things to hand over: postMessage(x, [..]) or postMessage(x, {transfer: [..]}).
+fn wk_given(h: [i64], w: World, v: i64) -> i64 {
+    if not j_isobj(v) { return 0 }
+    let mut t = v
+    let it = jp_get(h, w, v, h[Y_iterator], v)
+    if it == UNDEF or it == NULL { t = bd_get(h, w, v, h[K_transfer]) }
+    return if t == UNDEF { 0 } else { bx_list(h, w, t) >> 3 }
+}
+//web Worker.postMessage
+fn b_wk_post(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let o = h[at - 5] >> 3
+    let l = wk_given(h, w, h[at + 1])
+    let u = bk_away(h, w, h[at], l)
+    if h[o + WKSTATE] == 16 { return UNDEF }
+    if h[o + WKSTATE] == 8 { bw_sendwords(h, w, h[o + WKNO] >> 3, u, js_text(h, "*"))  return UNDEF }
+    let q: [i64] = [h[o + WKNO] >> 3]
+    let mut i = 0
+    while i < len(u) { push(q, u[i])  i = i + 1 }
+    push(WKQ, q)
+    return UNDEF
+}
+//web Worker.terminate
+fn b_wk_end(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let o = h[at - 5] >> 3
+    if h[o + WKSTATE] == 8 { bq_say(h, w, QM_FRAMEGONE, [h[o + WKNO] >> 3], 0)  wk_forget(h, h[o + WKNO] >> 3) }
+    h[o + WKSTATE] = 16
+    wk_unqueue(h[o + WKNO] >> 3)
+    return UNDEF
+}
+fn wk_place(h: [i64], no: i64) -> i64 {
+    let l = bl_pg(h, PG_WORKS) >> 3
+    if l == 0 { return -1 }
+    let mut i = 0
+    while i < jl_len(h, l) { if h[l + 2 + i] == no * 8 { return i }  i = i + 3 }
+    return -1
+}
+fn wk_forget(h: [i64], no: i64) { let i = wk_place(h, no)  if i >= 0 { bl_cut(h, bl_pg(h, PG_WORKS) >> 3, i, 3) } }
+// News of a worker of ours (see fa_came): 2 it is gone, 6 an error nobody caught in it (line a, column b). False: it is no worker.
+fn wk_came(h: [i64], w: World, no: i64, what: i64, a: i64, b: i64, text: str) -> bool {
+    let i = wk_place(h, no)
+    if i < 0 { return false }
+    let l = bl_pg(h, PG_WORKS) >> 3
+    let o = h[l + 3 + i] >> 3
+    let sp = h[H_SP]
+    j_hold(h, o * 8 + 1)
+    jw_to(h, w, h[l + 4 + i])
+    if what == 2 { h[o + WKSTATE] = 16  wk_forget(h, no) }
+    if what == 6 {
+        let s = split(text + "\n", "\n")
+        let e = be_new(h, w, IF_ErrorEvent, h[K_error], false, true)
+        h[e + EF_ErrorEvent_message] = js_text(h, s[0])
+        h[e + EF_ErrorEvent_filename] = js_text(h, s[1])
+        h[e + EF_ErrorEvent_lineno] = j_int(a)
+        h[e + EF_ErrorEvent_colno] = j_int(b)
+        h[e + EF_ErrorEvent_error] = NULL
+        if be_send(h, w, e, o) { bp_console(h, w, 3, js_text(h, s[0] + " (in a worker, " + s[1] + ":{a}:{b})")) }
+        be_rest(h, w)
+    }
+    jw_to(h, w, 0)
+    h[H_SP] = sp
+    return true
+}
+// Words from another page. True: they came from a worker of ours, or this is one.
+fn wk_posted(h: [i64], w: World, u: [i64], from: i64) -> bool {
+    if WK[0] == 1 {
+        if from != -1 { return false }
+        if WK[1] == 0 { let q: [i64] = [0]  let mut i = 0  while i < len(u) { push(q, u[i])  i = i + 1 }  push(WKQ, q)  return true }
+        wk_message(h, w, u, h[H_GLOBAL] >> 3)
+        return true
+    }
+    let i = wk_place(h, from)
+    if i < 0 { return false }
+    let l = bl_pg(h, PG_WORKS) >> 3
+    let o = h[l + 3 + i] >> 3
+    jw_to(h, w, h[l + 4 + i])
+    wk_message(h, w, u, o)
+    jw_to(h, w, 0)
+    return true
+}
+fn wk_message(h: [i64], w: World, u: [i64], target: i64) {
+    let sp = h[H_SP]
+    let v = bk_come(h, w, u)
+    j_hold(h, v)
+    let e = be_new(h, w, IF_MessageEvent, h[K_message], false, false)
+    h[e + EF_MessageEvent_data] = v
+    h[e + EF_MessageEvent_ports] = bk_ports(h)
+    bl_task(h, TK_INTERNAL, BT_SEND * 8, e * 8 + 1, target * 8 + 1)
+    h[H_SP] = sp
+}
+
+// --- in the worker -------------------------------------------------------------------
+
+// Makes a window into the scope of a worker. how: "classic" or "module".
+fn wk_start(h: [i64], w: World, how: str, name: str, charset: str, bytes: [i64]) {
+    WK[0] = 1
+    let g = h[H_GLOBAL] >> 3
+    // what only windows have
+    for part in bt_windowonly() {
+        for x in split(part, " ") {
+            let q = if x == "" { -1 } else { sh_find(h, h[g + 2] >> 3, js_atomof(h, x)) }
+            if q >= 0 { jo_drop(h, g, q >> 4) }
+        }
+    }
+    jo_tidy(h, g)
+    // the scope's own kind: self instanceof WorkerGlobalScope, and nothing says Window
+    let up = jo_make(h, C_OBJECT, sh_root(h, bx_proto(h, IF_EventTarget)), 0, 4)
+    let own = jo_make(h, C_OBJECT, sh_root(h, up * 8 + 1), 0, 4)
+    wk_kind(h, w, "WorkerGlobalScope", up)
+    wk_kind(h, w, "DedicatedWorkerGlobalScope", own)
+    let shape = sh_own(h, g)
+    h[shape + S_PROTO] = own * 8 + 1
+    jo_touched(h, g)
+    wk_fn(h, w, g, NATIVE_workpost, "postMessage", 1)
+    wk_fn(h, w, g, NATIVE_workclose, "close", 0)
+    wk_fn(h, w, g, NATIVE_workimport, "importScripts", 0)
+    if name != "" { bl_put(h, PG_NAME, js_text(h, name)) }
+    let none_: [i64] = []
+    let text = bl_decode(h, w, bytes, "utf-8", "")
+    j_hold(h, text)
+    bl_page(h, w, "text/html", charset, none_)
+    bl_task(h, TK_INTERNAL, BT_WORK * 8, text, if how == "module" { 8 } else { 0 })
+}
+fn wk_kind(h: [i64], w: World, name: str, proto: i64) {
+    let f = jr_native(h, NATIVE_workscope, js_atomof(h, name), 0, true)
+    jo_add(h, f, h[K_prototype], proto * 8 + 1, 0)
+    jo_add(h, proto, h[K_constructor], f * 8 + 1, A_W | A_C)
+    jo_add(h, proto, h[Y_toStringTag], js_atomof(h, name), A_C)
+    bx_global(h, w, js_atomof(h, name), f * 8 + 1, A_W | A_C)
+}
+fn wk_fn(h: [i64], w: World, g: i64, id: i64, name: str, length: i64) {
+    let k = js_atomof(h, name)
+    bx_global(h, w, k, jr_native(h, id, k, length, false) * 8 + 1, A_ALL)
+}
+//js hidden workscope/0
+fn n_workscope(h: [i64], w: World, at: i64, n: i64) -> i64 { return jr_type(h, "Illegal constructor") }
+//js hidden workpost/1
+fn n_workpost(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    if n == 0 { return jr_type(h, "Failed to execute 'postMessage' on 'DedicatedWorkerGlobalScope': 1 argument required, but only 0 present.") }
+    let l = if n > 1 { wk_given(h, w, h[at + 1]) } else { 0 }
+    let u = bk_away(h, w, h[at], l)
+    bw_sendwords(h, w, -1, u, js_text(h, "*"))
+    return UNDEF
+}
+//js hidden workclose/0
+fn n_workclose(h: [i64], w: World, at: i64, n: i64) -> i64 { bq_say(h, w, QM_CLOSE, [], 0)  WK[1] = 2  return UNDEF }
+//js hidden workimport/0
+fn n_workimport(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    // all addresses first, then one after the other
+    let urls: [str] = []
+    let mut i = 0
+    while i < n {
+        let u = url_parse(jr_strof(h, w, h[at + i]), js_str(h, bh_base(h, h[H_DOC] >> 3)))
+        if not u.ok { bx_fail(h, "SyntaxError", "Failed to execute 'importScripts' on 'WorkerGlobalScope': an address is not valid.") }
+        push(urls, cy_upgrade(h, url_href(u)))
+        i = i + 1
+    }
+    for url in urls {
+        let mut b: [i64] = []
+        let mut set = ""
+        let mut good = cy_url(h, w, "script-src-elem", url, 0, false)
+        if good {
+            if starts_with(url, "data:") { let v = by_data(h, url)  good = v.ok  b = v.bytes }
+            elif starts_with(url, "blob:") {
+                let f = by_find(h, w, url)
+                good = f != 0
+                if good { b = by_list(h, by_place(h, f), h[f + BB_FROM] >> 3, h[f + BB_SIZE] >> 3) }
+            } else {
+                let no = (bl_pg(h, PG_LOADNO) >> 3) + 1
+                bl_put(h, PG_LOADNO, no * 8)
+                bq_say(h, w, QM_LOAD, [no, LD_SCRIPT, 1], js_text(h, url))
+                let m = bw_until(w, PM_LOADED, PM_LOADED, no)
+                let s = ms_at(m, 1)
+                good = s >= 200 and s < 300
+                let p = [2]
+                let type_ = ms_text(m, p)
+                set = ms_text(m, p)
+                b = ms_bytes(m)
+                ms_free(m)
+            }
+        }
+        if not good { bx_fail(h, "NetworkError", "Failed to execute 'importScripts' on 'WorkerGlobalScope': The script at '" + url + "' failed to load.") }
+        let sp = h[H_SP]
+        let t = bl_decode(h, w, b, set, "")
+        j_hold(h, t)
+        let r = jr_script(h, w, t, js_text(h, url))
+        h[H_SP] = sp
+    }
+    return UNDEF
+}
+fn jr_strof(h: [i64], w: World, v: i64) -> str { return js_str(h, jr_str(h, w, v)) }
+// Its script runs. Messages for it wait until then.
+fn wk_run(h: [i64], w: World, text: i64, module: bool) {
+    let url = h[(h[H_DOC] >> 3) + DN_URL]
+    if module {
+        let m = jm_new(h, url, 0)
+        j_hold(h, j_ref(m))
+        jm_text(h, w, m, text)
+        jm_want(h, 0, h[H_GLOBAL], m)
+        bl_task(h, TK_INTERNAL, BT_MODULES * 8, 0, 0)
+        return
+    }
+    let sp = h[H_SP]
+    j_hold(h, text)
+    be_enter(w)
+    let sp2 = h[H_SP]
+    try { let r = jr_script(h, w, text, url) } catch x { h[H_SP] = sp2  be_failed(h, w, x) }
+    h[H_SP] = sp2
+    be_leave(h, w)
+    h[H_SP] = sp
+    wk_open(h, w)
+}
+fn wk_moduleready(h: [i64], w: World, m: i64, good: bool) {
+    if good { mx_run(h, w, j_ref(m)) } else { bq_say(h, w, QM_OOPS, [0, 0], js_text(h, "A module of the worker could not be loaded.\n" + js_str(h, h[m + MD_URL]))) }
+    wk_open(h, w)
+}
+fn wk_open(h: [i64], w: World) {
+    if WK[1] == 0 { WK[1] = 1 }
+    let mut i = 0
+    while i < len(WKQ) { let u = wk_tail(WKQ[i])  if WKQ[i][0] == 0 { wk_message(h, w, u, h[H_GLOBAL] >> 3) } else { wk_ported(h, w, WKQ[i][0], u) }  i = i + 1 }
+    while len(WKQ) > 0 { pop(WKQ) }
+}
+// An error of a worker that none of its own listeners took goes to whoever made it.
+fn wk_oops(h: [i64], w: World, msg: i64, e: i64) {
+    let line = if e == 0 { 0 } else { j_toint(h[e + EF_ErrorEvent_lineno]) }
+    let col = if e == 0 { 0 } else { j_toint(h[e + EF_ErrorEvent_colno]) }
+    let file = if e == 0 { h[(h[H_DOC] >> 3) + DN_URL] } else { h[e + EF_ErrorEvent_filename] }
+    bq_say(h, w, QM_OOPS, [line, col], js_text(h, split(js_str(h, msg), "\n")[0] + "\n" + js_str(h, file)))
+}
+
+// --- wires: ports whose two ends are in different processes ------------------------------
+
+// Words for another process. What is handed over goes in front: how many things, of each 0, length, most, its
+// words (bytes of an ArrayBuffer), or 1, wire, side (a port).
+fn bk_away(h: [i64], w: World, v: i64, l: i64) -> [i64] {
+    let t = bk_write(h, w, v, l)
+    let g = if l == 0 { 0 } else { bl_pg(h, PG_GIVEN) >> 3 }
+    bl_put(h, PG_GIVEN, 0)
+    let n = if g == 0 { 0 } else { jl_len(h, g) }
+    let u: [i64] = [n]
+    let mut i = 0
+    while i < n {
+        let o = h[g + 2 + i] >> 3
+        i = i + 1
+        if ((h[o + 1] >> 3) & 255) == C_BUFFER {
+            let m = h[o + JAB_LEN] >> 3
+            let d = (h[o + JAB_DATA] >> 3) + 2
+            push(u, 0)
+            push(u, m)
+            push(u, h[o + JAB_MAX] >> 3)
+            let mut k = 0
+            while k < (m + 7) >> 3 { push(u, h[d + k])  k = k + 1 }
+            continue
+        }
+        if bx_iface(h, o) == IF_ImageBitmap { push(u, 2)  bk_bitmap(h, u, o)  continue }
+        let e = wk_give(h, w, o)
+        push(u, 1)
+        push(u, e >> 1)
+        push(u, e & 1)
+    }
+    i = 0
+    while i < len(t) { push(u, t[i])  i = i + 1 }
+    return u
+}
+// Port p leaves this process: what its end is called now (wire * 2 + side).
+fn wk_give(h: [i64], w: World, p: i64) -> i64 {
+    let mut e = h[p + MP_WIRE] >> 3
+    if e != 0 { wk_unwire(h, e) } else {
+        let r = net_random(7)
+        let mut wire = 0
+        for x in r { wire = wire << 8 | x }
+        wire = wire | 1
+        e = wire * 2 + 1
+        // the other end stays, or it was closed and nobody will hear
+        let o = h[p + MP_OTHER] >> 3
+        if o != 0 { h[o + MP_OTHER] = 0  wk_wire(h, o, wire * 2) }
+    }
+    h[p + MP_OTHER] = 0
+    h[p + MP_WIRE] = 0
+    // what waited in it goes along
+    let q = h[p + MP_WAIT] >> 3
+    h[p + MP_WAIT] = 0
+    h[p + MP_BITS] = h[p + MP_BITS] | 16
+    let mut i = 0
+    while i < (if q == 0 { 0 } else { jl_len(h, q) }) {
+        let u = bk_away(h, w, h[q + 2 + i], 0)
+        let k: [i64] = [e]
+        let mut j = 0
+        while j < len(u) { push(k, u[j])  j = j + 1 }
+        push(WKLATE, k)
+        i = i + 2
+    }
+    return e
+}
+let WKLATE: [[i64]] = []     // messages that waited in a port that moved on: [its end, words ...]. They follow it as soon as the browser knows where it went
+fn wk_late(h: [i64], w: World) {
+    let mut i = 0
+    while i < len(WKLATE) { let u = wk_tail(WKLATE[i])  wk_send(h, w, WKLATE[i][0], u)  i = i + 1 }
+    while len(WKLATE) > 0 { pop(WKLATE) }
+}
+fn wk_wire(h: [i64], p: i64, e: i64) {
+    h[p + MP_WIRE] = e * 8
+    let mut l = bl_list(h, PG_WIRES)
+    l = jl_push(h, l, e * 8)
+    l = jl_push(h, l, p * 8 + 1)
+    bl_put(h, PG_WIRES, j_ref(l))
+}
+fn wk_wired(h: [i64], e: i64) -> i64 {
+    let l = bl_pg(h, PG_WIRES) >> 3
+    if l == 0 { return -1 }
+    let mut i = 0
+    while i < jl_len(h, l) { if h[l + 2 + i] == e * 8 { return i }  i = i + 2 }
+    return -1
+}
+fn wk_unwire(h: [i64], e: i64) { let i = wk_wired(h, e)  if i >= 0 { bl_cut(h, bl_pg(h, PG_WIRES) >> 3, i, 2) } }
+fn wk_send(h: [i64], w: World, e: i64, u: [i64]) {
+    let k: [i64] = [e >> 1, e & 1, len(u)]
+    let mut i = 0
+    while i < len(u) { push(k, u[i])  i = i + 1 }
+    bq_say(h, w, QM_PORT, k, 0)
+    wk_late(h, w)
+}
+// The value of words from another process, in the running window. Damaged ones (see bk_get): null.
+fn bk_come(h: [i64], w: World, u: [i64]) -> i64 {
+    if len(u) == 0 { return UNDEF }
+    let sp = h[H_SP]
+    let mut v = NULL
+    try { v = wk_come(h, w, u) } catch e {
+        if e == "js" { h[H_EXC] = 0 } elif e == "stop" { throw e }
+        v = NULL
+        bl_put(h, PG_GIVEN, 0)
+        bl_put(h, PG_PORTS, 0)
+    }
+    h[H_SP] = sp
+    return v
+}
+fn wk_come(h: [i64], w: World, u: [i64]) -> i64 {
+    let at: [i64] = [0, 0]
+    let n = bk_count(u, at)
+    let mut g = jl_new(h, 4)
+    let p = h[H_SP]
+    j_hold(h, j_ref(g))
+    let mut i = 0
+    while i < n {
+        i = i + 1
+        let what = bk_n(u, at)
+        let mut o = 0
+        if what == 0 {
+            let m = bk_n(u, at)
+            let most = bk_n(u, at)
+            if most != -1 and most < m { throw "damaged" }
+            let d = bk_block(h, u, at, m, if most > m { most - m } else { 0 })
+            o = jt_bufobj(h, h[P_ArrayBufferPrototype], d, m, most, 0)
+        } elif what == 1 {
+            let wire = bk_n(u, at)
+            let side = bk_n(u, at) & 1
+            if wire <= 0 or wire > 72057594037927935 { throw "damaged" }
+            let q = bx_new(h, IF_MessagePort, 18)
+            wk_wire(h, q, wire * 2 + side)
+            o = q * 8 + 1
+        } elif what == 2 { o = bk_getbitmap(h, u, at) } else { throw "damaged" }
+        g = jl_push(h, g, o)
+        h[p] = j_ref(g)
+    }
+    bl_put(h, PG_GIVEN, if n == 0 { 0 } else { j_ref(g) })
+    let t: [i64] = []
+    while at[0] < len(u) { push(t, u[at[0]])  at[0] = at[0] + 1 }
+    return bk_read(h, w, t)
+}
+// Words came for one end of a wire. One that moved on meanwhile: the browser knows where to.
+fn wk_ported(h: [i64], w: World, e: i64, u: [i64]) {
+    if WK[0] == 1 and WK[1] == 0 { let q: [i64] = [e]  let mut i = 0  while i < len(u) { push(q, u[i])  i = i + 1 }  push(WKQ, q)  return }
+    let i = wk_wired(h, e)
+    if i < 0 { wk_send(h, w, e, u)  return }
+    let o = h[(bl_pg(h, PG_WIRES) >> 3) + 3 + i] >> 3
+    let there = if h[H_HERE] == 0 { 0 } else { jw_block(h, h[o + 1] >> 35) }
+    if there != 0 { jw_go(h, w, there) }
+    let v = bk_come(h, w, u)
+    bk_queue(h, o, v)
+    if there != 0 { jw_to(h, w, 0) }
+}
+fn wk_shut(h: [i64], w: World, p: i64) {
+    let e = h[p + MP_WIRE] >> 3
+    wk_unwire(h, e)
+    h[p + MP_WIRE] = 0
+    bq_say(h, w, QM_PORTSHUT, [e >> 1, e & 1 ^ 1], 0)
+}
+fn wk_portshut(h: [i64], w: World, e: i64) {
+    let i = wk_wired(h, e)
+    if i < 0 { return }
+    let o = h[(bl_pg(h, PG_WIRES) >> 3) + 3 + i] >> 3
+    wk_unwire(h, e)
+    h[o + MP_WIRE] = 0
+    bl_fire(h, o, h[K_close])
+}

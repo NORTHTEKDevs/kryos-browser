@@ -31,6 +31,7 @@ use jtab
 use bcsp
 use bfar
 use csp
+use bwork
 
 let C_NAMED = 49       // the object behind Window.prototype whose properties are named elements
 let C_STORE = 50       // Storage: 6 its texts (an object without prototype), 7 number * 8: size in letters, 8 number * 8: 1 local 2 session
@@ -268,7 +269,7 @@ fn bw_moved(h: [i64], w: World, url: str, state: [i64], place: i64, count: i64) 
     if js_same(h, h[d + DN_BASE], old) { h[d + DN_BASE] = now }
     w[WN][WN_HISTAT] = place
     w[WN][WN_HISTLEN] = count
-    let v = if len(state) == 0 { NULL } else { bk_read(h, w, state) }
+    let v = if len(state) == 0 { NULL } else { bk_safe(h, w, state) }
     bl_put(h, PG_STATE, v)
     bm_tofragment(h, w)
     bl_task(h, TK_INTERNAL, BT_POP * 8, v, 0)
@@ -832,8 +833,23 @@ fn bw_marktime(h: [i64], w: World, at: i64, v: i64) -> f64 {
     let l = bl_pg(h, PG_MARKS) >> 3
     let mut i = if l == 0 { -1 } else { jl_len(h, l) - 1 }
     while i >= 0 { let e = h[l + 2 + i] >> 3  if h[e + 7] == h[K_mark] { if js_same(h, h[e + 6], s) { return j_f64(h[e + 8]) } }  i = i - 1 }
-    bx_error(h, at, "SyntaxError", "The mark '" + js_str(h, s) + "' does not exist.")
+    // the old names of what happens while a page loads count as marks too
+    let name = js_str(h, s)
+    let t = bw_milestone(h, w, name)
+    if t >= 0.0 { return t }
+    if t == -2.0 { bx_error(h, at, "InvalidAccessError", "'" + name + "' is empty: either the event hasn't happened yet, or it would provide cross-origin timing information.") }
+    bx_error(h, at, "SyntaxError", "The mark '" + name + "' does not exist.")
     return 0.0
+}
+// When the page reached a place of performance.timing, from the start of the page. -1: no such place, -2: not yet.
+fn bw_milestone(h: [i64], w: World, name: str) -> f64 {
+    if name == "navigationStart" { return 0.0 }
+    if not contains(" unloadEventStart unloadEventEnd redirectStart redirectEnd fetchStart domainLookupStart domainLookupEnd connectStart connectEnd secureConnectionStart requestStart responseStart responseEnd domLoading domInteractive domContentLoadedEventStart domContentLoadedEventEnd domComplete loadEventStart loadEventEnd ", " " + name + " ") { return -1.0 }
+    let p = jp_get(h, w, h[H_GLOBAL], js_atomof(h, "performance"), h[H_GLOBAL])
+    let t = jp_get(h, w, p, js_atomof(h, "timing"), p)
+    if not j_isobj(t) { return 0.0 }
+    let v = jr_f64(h, w, jp_get(h, w, t, js_atomof(h, name), t))
+    return if v > 0.0 { v - jr_f64(h, w, jp_get(h, w, p, js_atomof(h, "timeOrigin"), p)) } else { -2.0 }
 }
 //web Performance.measure
 fn b_perf_measure(h: [i64], w: World, at: i64, n: i64) -> i64 {
@@ -843,11 +859,14 @@ fn b_perf_measure(h: [i64], w: World, at: i64, n: i64) -> i64 {
     let mut len_ = UNDEF
     if j_isobj(a) {
         let d = a
-        if z != UNDEF { bx_type(h, at, "If a non-empty PerformanceMeasureOptions object was passed, |end_mark| must not be passed.") }
+        let mark = z
         a = bd_get(h, w, d, h[K_start])
         z = bd_get(h, w, d, h[K_end])
         len_ = bd_get(h, w, d, h[K_duration])
         let dt = bd_get(h, w, d, h[K_detail])
+        if a == UNDEF and z == UNDEF and len_ == UNDEF and dt == UNDEF { z = mark }
+        elif mark != UNDEF { bx_type(h, at, "If a non-empty PerformanceMeasureOptions object was passed, |end_mark| must not be passed.") }
+        elif a == UNDEF and z == UNDEF { bx_type(h, at, "If a non-empty PerformanceMeasureOptions object was passed, at least one of its 'start' or 'end' properties must be present.") }
         if a != UNDEF and z != UNDEF and len_ != UNDEF { bx_type(h, at, "If a non-empty PerformanceMeasureOptions object was passed, it must not have all of its 'start', 'duration', and 'end' properties defined") }
         if dt != UNDEF and dt != NULL { let u = bk_write(h, w, dt, 0)  detail = bk_read(h, w, u)  j_hold(h, detail) }
     }
@@ -1090,11 +1109,18 @@ let QM_POST = 19       // to which page (-1 the one around, -2 that of the tab, 
 fn bw_post(h: [i64], w: World, no: i64, v: i64, origin: i64, transfer: i64) {
     j_hold(h, origin)
     let l = if transfer == UNDEF { 0 } else { bx_list(h, w, transfer) >> 3 }
-    let u = bk_write(h, w, v, l)
+    let to = bw_target(h, origin)
+    j_hold(h, to)
+    let u = bk_away(h, w, v, l)
+    bw_sendwords(h, w, no, u, to)
+}
+// Words made by bk_away go to page `no`.
+fn bw_sendwords(h: [i64], w: World, no: i64, u: [i64], origin: i64) {
     let k: [i64] = [no, len(u)]
     let mut i = 0
     while i < len(u) { push(k, u[i])  i = i + 1 }
-    bq_say(h, w, QM_POST, k, bw_target(h, origin))
+    bq_say(h, w, QM_POST, k, origin)
+    wk_late(h, w)
 }
 // "*", or the origin a message is for.
 fn bw_target(h: [i64], v: i64) -> i64 {
@@ -1132,11 +1158,12 @@ fn bw_message(h: [i64], w: World, v: i64, origin: i64, source: i64) {
     h[e + EF_MessageEvent_ports] = bk_ports(h)
     bl_task(h, TK_INTERNAL, BT_SEND * 8, e * 8 + 1, h[H_GLOBAL])
 }
-// From another page: words made by its bk_write. mine: the frame whose window it is for, 0 the page's own.
+// From another page: words made by its bk_away. mine: the frame whose window it is for, 0 the page's own.
 fn bw_posted(h: [i64], w: World, u: [i64], origin: str, from: i64, mine: i64) {
+    if wk_posted(h, w, u, from) { return }
     let sp = h[H_SP]
     if mine != 0 { let i = fa_place(h, mine)  if i < 0 { return }  jw_to(h, w, h[(bl_pg(h, PG_FAR) >> 3) + 4 + i]) }
-    let v = bk_read(h, w, u)
+    let v = bk_come(h, w, u)
     j_hold(h, v)
     bw_message(h, w, v, js_text(h, origin), bm_framewindow(h, from))
     if mine != 0 { jw_to(h, w, 0) }
