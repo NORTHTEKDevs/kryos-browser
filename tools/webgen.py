@@ -26,6 +26,9 @@ class Web:
         self.D = {}
         for l in open(root / "res/webidl.json", encoding="utf8"):
             if l[0] == "{": d = json.loads(l); self.D[d["n"]] = d
+        # and the HTML standard that this one is never 0 and usually 20
+        for m in self.D["HTMLInputElement"]["m"]:
+            if m.get("n") == "size": m["x"] = {"CEReactions": True, "ReflectPositive": True, "ReflectDefault": "20"}
         # the DOM standard says in words that these mirror their attribute
         for m in self.D["Element"]["m"]:
             if m.get("n") in ("id", "className", "classList", "slot"): m.setdefault("x", {})["Reflect"] = {"className": "class", "classList": "class"}.get(m["n"], True)
@@ -89,7 +92,7 @@ class Web:
         if d in ("true", "false", "null", "undefined"): return {"true": TRUE, "false": FALSE, "null": NULL, "undefined": UNDEF}[d]
         if d[0] == '"': return self.name(d[1:-1])
         if d in ("{}", "[]"): return UNDEF
-        try: return jint(int(d, 0))
+        try: return jint(int(d, 0)) if -2 ** 31 <= int(d, 0) < 2 ** 31 else jdbl(float(int(d, 0)))
         except ValueError:
             try: f = float(d); return jint(int(f)) if f == int(f) else jdbl(f)
             except ValueError: return UNDEF
@@ -108,7 +111,7 @@ class Web:
         q = [f"{n}.{m.get('n')}", f"{owner}.{m.get('n')}"]
         return any((k, x) in self.impl for k in ("op", "get", "set", "static") for x in q) or any(x in self.fields or x in self.enums for x in q)
     def choose(self):
-        inter = {n for n, d in self.D.items() if d["k"] == "interface"}
+        inter = {n for n, d in self.D.items() if d["k"] == "interface" or (d["k"] == "callback interface" and any(m["k"] == "const" for m in d["m"]))}
         want = {n for n in inter if any(fnmatch.fnmatchcase(n, p) for p in self.show) or any(self.written(o, n, m) for o, m in self.members(n) if o == n)}
         for n in list(want):
             p = self.D[n].get("p")
@@ -237,9 +240,9 @@ class Web:
             elif k == "op" and m.get("sp") == "getter" and m["a"][0]["t"] == "unsigned long": pass
             if k == "op" and m.get("sp") == "getter" and m["a"][0]["t"] == "unsigned long" and not any(q["k"] == "iterable" for _, q in ms): mem.append((4, self.name("values"), 0, 0, 7))
         if unscop: mem.append((7, self.name(" ".join(unscop)), 0, 0, 0))
-        if ctor < 0 and d["k"] == "interface": ctor = self.op("illegal", 0, n, 32, 0, n, [])
+        if ctor < 0 and d["k"] in ("interface", "callback interface"): ctor = self.op("illegal", 0, n, 32, 0, n, [])
         for f in d.get("x", {}).get("LegacyFactoryFunction", []) if isinstance(d.get("x", {}).get("LegacyFactoryFunction"), list) else []: pass
-        fl = (1 if d["k"] == "interface" else 0) | (2 if ev else 0) | (4 if glob else 0)
+        fl = (1 if d["k"] != "namespace" else 0) | (2 if ev else 0) | (4 if glob else 0)
         al = d.get("x", {}).get("LegacyWindowAlias"); al = al if isinstance(al, list) else [al] if al else []
         self.ifaces += [self.name(n), self.no.get(d.get("p"), 0) * 8, self.size.get(n, 0) * 8, fl * 8, ctor * 8, clen * 8, (len(mem) + len(al)) * 8]
         for a in al: self.ifaces += [8 * 8, self.name(a), 0, 0, 0]

@@ -1,0 +1,775 @@
+// What a form field holds: its kind, value, whether it is ticked, disabled and valid, its form.
+// Scripts (bform.kry), selectors (cssel.kry) and the layout all ask here.
+use js
+use jsk
+use jval
+use jnum
+use jdate
+use dom
+use url
+
+// What a field remembers (DN_MORE of its element), a block of these
+let FM_VALUE = 1       // its value once a script or the user set it (FB_DIRTY)
+let FM_BITS = 2        // number * 8
+let FM_ERROR = 3       // text of setCustomValidity or 0
+let FM_FROM = 4        // selection, number * 8
+let FM_TO = 5
+let FM_DIR = 6         // number * 8: 0 none, 1 forward, 2 backward
+let FM_FILES = 7       // FileList object or 0
+let FM_LAST = 8        // the value when it got the focus
+let FM_VALID = 9       // its ValidityState object
+let FM_PICK = 10       // select: the option chosen last
+let FM_KIND = 11       // number * 8: input: the kind it had (to see a change)
+let FM_SEEN = 12       // select: H_TREECHANGED when its options were last looked at
+let FM_FILEOBJ = 13    // the FileList object of FM_FILES (a list block of File objects)
+let FM_RULE = 14       // list block: text of the pattern, its RegExp or NULL
+let FM_WORDS = 15
+let DB_SEEN = 262144   // an option its select knows
+let FB_DIRTY = 1
+let FB_USER = 2        // the user worked with it (:user-valid)
+let FB_HALF = 4        // indeterminate
+let FB_TYPED = 8       // the user made the last change
+let FB_BAD = 16        // what the user typed is no value of this kind
+let FB_ODD = 32        // the value does not fit its pattern (bform keeps this up to date)
+let FB_BUSY = 64       // form: it is being sent or reset, its data is being collected
+let FB_RESETTING = 128
+let FB_FACE = 512      // a custom element with ElementInternals that takes part in forms (256 is FB_SENDING)
+let FB_FACEBAD = 1024  // and its setValidity said it is not valid
+
+let FT_TEXT = 1
+let FT_SEARCH = 2
+let FT_TEL = 3
+let FT_URL = 4
+let FT_EMAIL = 5
+let FT_PASSWORD = 6
+let FT_DATE = 7
+let FT_MONTH = 8
+let FT_WEEK = 9
+let FT_TIME = 10
+let FT_LOCAL = 11      // datetime-local
+let FT_NUMBER = 12
+let FT_RANGE = 13
+let FT_COLOR = 14
+let FT_CHECK = 15
+let FT_RADIO = 16
+let FT_FILE = 17
+let FT_SUBMIT = 18
+let FT_IMAGE = 19
+let FT_RESET = 20
+let FT_BUTTON = 21
+let FT_HIDDEN = 22
+let FT_AREA = 23
+let FT_SELECT = 24
+let FT_BSUBMIT = 25    // <button>
+let FT_BRESET = 26
+let FT_BPLAIN = 27
+
+fn fd_word(s: str) -> i64 {
+    return match s {
+        "text" => 1
+        "search" => 2
+        "tel" => 3
+        "url" => 4
+        "email" => 5
+        "password" => 6
+        "date" => 7
+        "month" => 8
+        "week" => 9
+        "time" => 10
+        "datetime-local" => 11
+        "number" => 12
+        "range" => 13
+        "color" => 14
+        "checkbox" => 15
+        "radio" => 16
+        "file" => 17
+        "submit" => 18
+        "image" => 19
+        "reset" => 20
+        "button" => 21
+        "hidden" => 22
+        _ => 1
+    }
+}
+// FT_... of an element, 0 when it is no field
+fn fd_kind(h: [i64], e: i64) -> i64 {
+    if not dm_iselement(h, e) or h[e + DN_SPACE] != 0 { return 0 }
+    let n = h[e + DN_NAME]
+    if n == h[K_input] {
+        let a = dm_attr(h, e, h[K_type])
+        if a == 0 { return FT_TEXT }
+        if js_len(h, a) > 14 { return FT_TEXT }
+        return fd_word(to_lower(js_str(h, a)))
+    }
+    if n == h[K_textarea] { return FT_AREA }
+    if n == h[K_select] { return FT_SELECT }
+    if n == h[K_button] {
+        let a = dm_attr(h, e, h[K_type])
+        if a == 0 { return FT_BSUBMIT }
+        let s = to_lower(js_str(h, a))
+        return if s == "reset" { FT_BRESET } elif s == "button" { FT_BPLAIN } else { FT_BSUBMIT }
+    }
+    return 0
+}
+// where the value is: 0 the field has it, 1 the attribute, 2 the attribute or "on", 3 a file name
+fn fd_mode(k: i64) -> i64 { return if k <= FT_COLOR { 0 } elif k == FT_CHECK or k == FT_RADIO { 2 } elif k == FT_FILE { 3 } elif k == FT_AREA or k == FT_SELECT { 0 } else { 1 } }
+fn fd_more(h: [i64], e: i64) -> i64 { return h[e + DN_MORE] >> 3 }
+fn fd_need(h: [i64], e: i64) -> i64 {
+    if h[e + DN_MORE] == 0 { h[e + DN_MORE] = j_ref(j_alloc(h, FM_WORDS, T_VALS)) }
+    return h[e + DN_MORE] >> 3
+}
+fn fd_has(h: [i64], e: i64, bit: i64) -> bool { let b = h[e + DN_MORE] >> 3  return if b == 0 { false } else { (h[b + FM_BITS] & (bit * 8)) != 0 } }
+fn fd_mark(h: [i64], e: i64, bit: i64, on: bool) {
+    if not on and h[e + DN_MORE] == 0 { return }
+    let b = fd_need(h, e)
+    if on { h[b + FM_BITS] = h[b + FM_BITS] | (bit * 8) } else { h[b + FM_BITS] = h[b + FM_BITS] & ~(bit * 8) }
+}
+
+// --- the tree around it ------------------------------------------------------
+
+fn fd_root(h: [i64], n: i64) -> i64 { let mut r = n  while h[r + DN_PARENT] != 0 { r = h[r + DN_PARENT] >> 3 }  return r }
+fn fd_isoff(h: [i64], e: i64) -> bool {
+    if not dm_iselement(h, e) or h[e + DN_SPACE] != 0 { return false }
+    let n = h[e + DN_NAME]
+    let opt = n == h[K_option]
+    if not (n == h[K_input] or n == h[K_button] or n == h[K_select] or n == h[K_textarea] or n == h[K_fieldset] or opt or n == h[K_optgroup]) { return false }
+    if dm_hasattr(h, e, h[K_disabled]) { return true }
+    if n == h[K_optgroup] { return false }
+    if opt { let p = dm_parent(h, e)  return if p == 0 { false } else { dm_is(h, p, h[K_optgroup]) and dm_hasattr(h, p, h[K_disabled]) } }
+    return fd_below(h, e)
+}
+// Is it in a disabled fieldset? (Its first legend does not count.)
+fn fd_below(h: [i64], e: i64) -> bool {
+    let mut c = e
+    let mut p = dm_parent(h, e)
+    while p != 0 {
+        if dm_is(h, p, h[K_fieldset]) { if dm_hasattr(h, p, h[K_disabled]) {
+            let mut l = dm_firstel(h, p)
+            while l != 0 and not dm_is(h, l, h[K_legend]) { l = dm_nextel(h, l) }
+            if l == 0 or l != c { return true }
+        } }
+        c = p
+        p = dm_parent(h, p)
+    }
+    return false
+}
+fn fd_formgiven(h: [i64], e: i64) -> i64 {
+    let l = h[e + DN_EXTRA] >> 3
+    if l == 0 { return 0 }
+    let n = jl_len(h, l)
+    let mut i = 0
+    while i < n { if h[l + 2 + i] == 17 * 8 { return h[l + 3 + i] >> 3 }  i = i + 2 }    // EX_FORM
+    return 0
+}
+// The form of a field (or of an output, object, fieldset, img), or 0.
+fn fd_owner(h: [i64], e: i64) -> i64 {
+    let a = dm_attr(h, e, h[K_form])
+    if a != 0 and dm_bit(h, e, DB_IN) and not dm_is(h, e, h[K_img]) {
+        if js_len(h, a) == 0 { return 0 }
+        let key = js_atom(h, a)
+        let top = fd_root(h, e)
+        let mut n = dm_walk(h, top, top)
+        while n != 0 {
+            if dm_iselement(h, n) { if h[n + DN_ID] == key { return if dm_is(h, n, h[K_form]) { n } else { 0 } } }
+            n = dm_walk(h, n, top)
+        }
+        return 0
+    }
+    // the reader can give a field to a form it is not inside of
+    let given = fd_formgiven(h, e)
+    if given != 0 { if fd_root(h, given) == fd_root(h, e) { return given } }
+    let mut p = dm_parent(h, e)
+    while p != 0 { if dm_is(h, p, h[K_form]) { return p }  p = dm_parent(h, p) }
+    return 0
+}
+// Text right below n (not deeper).
+fn fd_childtext(h: [i64], n: i64) -> i64 {
+    let mut s = h[H_BASE]
+    let mut c = dm_first(h, n)
+    while c != 0 { if dm_istext(h, c) { s = if js_len(h, s) == 0 { h[c + DN_DATA] } else { js_join(h, s, h[c + DN_DATA]) } }  c = dm_next(h, c) }
+    return s
+}
+// Every end of line as one \n.
+fn fd_lines(h: [i64], s: i64) -> i64 {
+    let n = js_len(h, s)
+    let f = js_flat(h, s)
+    let mut i = 0
+    while i < n and js_get(h, f, i) != 13 { i = i + 1 }
+    if i == n { return s }
+    let u: [i64] = []
+    i = 0
+    while i < n {
+        let c = js_get(h, f, i)
+        if c == 13 { push(u, 10)  if i + 1 < n { if js_get(h, f, i + 1) == 10 { i = i + 1 } } } else { push(u, c) }
+        i = i + 1
+    }
+    return js_from(h, u, 0, len(u))
+}
+// Without line ends (how 1), and without blanks around (how 2).
+fn fd_strip(h: [i64], s: i64, how: i64) -> i64 {
+    let n = js_len(h, s)
+    let f = js_flat(h, s)
+    let mut i = 0
+    let mut odd = false
+    while i < n { let c = js_get(h, f, i)  if c == 10 or c == 13 { odd = true  break }  i = i + 1 }
+    let mut v = s
+    if odd {
+        let u: [i64] = []
+        i = 0
+        while i < n { let c = js_get(h, f, i)  if c != 10 and c != 13 { push(u, c) }  i = i + 1 }
+        v = js_from(h, u, 0, len(u))
+    }
+    if how < 2 { return v }
+    let g = js_flat(h, v)
+    let mut a = 0
+    let mut z = js_len(h, v)
+    while a < z and dm_blank(js_get(h, g, a)) { a = a + 1 }
+    while z > a and dm_blank(js_get(h, g, z - 1)) { z = z - 1 }
+    return if a == 0 and z == js_len(h, v) { v } else { js_part(h, v, a, z) }
+}
+
+// --- options -----------------------------------------------------------------
+
+fn fd_selectof(h: [i64], o: i64) -> i64 {
+    let mut p = dm_parent(h, o)
+    if p == 0 { return 0 }
+    if dm_is(h, p, h[K_optgroup]) { p = dm_parent(h, p) }
+    return if p == 0 { 0 } elif dm_is(h, p, h[K_select]) { p } else { 0 }
+}
+// The option after o in select s (0: the first), or 0.
+fn fd_nextoption(h: [i64], s: i64, o: i64) -> i64 {
+    let mut n = if o == 0 { dm_firstel(h, s) } else { dm_nextel(h, o) }
+    let mut p = if o == 0 { s } else { dm_parent(h, o) }
+    while true {
+        while n != 0 {
+            if dm_is(h, n, h[K_option]) { return n }
+            if p == s and dm_is(h, n, h[K_optgroup]) { let c = dm_firstel(h, n)  if c != 0 { p = n  n = c  continue } }
+            n = dm_nextel(h, n)
+        }
+        if p == s { return 0 }
+        n = dm_nextel(h, p)
+        p = s
+    }
+    return 0
+}
+fn fd_many(h: [i64], s: i64) -> bool { return dm_hasattr(h, s, h[K_multiple]) }
+fn fd_size(h: [i64], s: i64) -> i64 {
+    let a = dm_attr(h, s, h[K_size])
+    let n = if a == 0 { 0 } else { fd_whole(h, a) }
+    return if n > 0 { n } elif fd_many(h, s) { 4 } else { 1 }
+}
+// Options can have come and gone since the last look: of a select for one choice only the newest
+// chosen one stays, and a closed one without any gets its first.
+fn fd_settle(h: [i64], s: i64) {
+    let b = fd_need(h, s)
+    if h[b + FM_SEEN] == h[H_TREECHANGED] + 8 { return }
+    h[b + FM_SEEN] = h[H_TREECHANGED] + 8
+    let many = fd_many(h, s)
+    let old = h[b + FM_PICK] >> 3
+    let mut pick = 0
+    let mut last = 0
+    let mut first = 0
+    let mut o = fd_nextoption(h, s, 0)
+    while o != 0 {
+        if dm_bit(h, o, DB_CHECKED) {
+            last = o
+            if not dm_bit(h, o, DB_SEEN) { pick = o } elif o == old and pick == 0 { pick = o }
+        }
+        if first == 0 { if not fd_isoff(h, o) { first = o } }
+        if not dm_bit(h, o, DB_SEEN) { dm_setbit(h, o, DB_SEEN) }
+        o = fd_nextoption(h, s, o)
+    }
+    if many { return }
+    if pick == 0 { pick = last }
+    if pick == 0 and first != 0 { if fd_size(h, s) == 1 { pick = first  dm_setbit(h, pick, DB_CHECKED) } }
+    h[b + FM_PICK] = if pick == 0 { 0 } else { pick * 8 + 1 }
+    if pick != 0 { fd_only(h, s, pick) }
+}
+fn fd_only(h: [i64], s: i64, pick: i64) {
+    let mut o = fd_nextoption(h, s, 0)
+    while o != 0 { if o != pick and dm_bit(h, o, DB_CHECKED) { dm_clearbit(h, o, DB_CHECKED) }  o = fd_nextoption(h, s, o) }
+}
+// Is a check box ticked, a radio button on, an option chosen?
+fn fd_checked(h: [i64], e: i64) -> bool {
+    if dm_is(h, e, h[K_option]) { let s = fd_selectof(h, e)  if s != 0 { fd_settle(h, s) } }
+    return dm_bit(h, e, DB_CHECKED)
+}
+// The first option that is chosen, or 0.
+fn fd_chosen(h: [i64], s: i64) -> i64 {
+    fd_settle(h, s)
+    let b = fd_more(h, s)
+    if b != 0 and not fd_many(h, s) { let p = h[b + FM_PICK] >> 3  if p != 0 { if dm_bit(h, p, DB_CHECKED) { if fd_selectof(h, p) == s { return p } } } }
+    let mut o = fd_nextoption(h, s, 0)
+    while o != 0 { if dm_bit(h, o, DB_CHECKED) { return o }  o = fd_nextoption(h, s, o) }
+    return 0
+}
+// Text of an option without the blanks that are too many.
+fn fd_optiontext(h: [i64], o: i64) -> i64 {
+    let u: [i64] = []
+    let mut n = dm_walk(h, o, o)
+    let mut gap = false
+    while n != 0 {
+        if dm_iselement(h, n) { if h[n + DN_NAME] == h[K_script] { n = dm_over(h, n, o)  continue } }
+        if dm_istext(h, n) {
+            let s = h[n + DN_DATA]
+            let f = js_flat(h, s)
+            let c = js_len(h, s)
+            let mut i = 0
+            while i < c {
+                let x = js_get(h, f, i)
+                if dm_blank(x) { gap = true } else { if gap and len(u) > 0 { push(u, 32) }  gap = false  push(u, x) }
+                i = i + 1
+            }
+        }
+        n = dm_walk(h, n, o)
+    }
+    return js_from(h, u, 0, len(u))
+}
+fn fd_optionvalue(h: [i64], o: i64) -> i64 { let a = dm_attr(h, o, h[K_value])  return if a != 0 { a } else { fd_optiontext(h, o) } }
+fn fd_optionlabel(h: [i64], o: i64) -> i64 { let a = dm_attr(h, o, h[K_label])  if a != 0 { if js_len(h, a) > 0 { return a } }  return fd_optiontext(h, o) }
+
+// --- values ------------------------------------------------------------------
+
+fn fd_value(h: [i64], e: i64) -> i64 {
+    let k = fd_kind(h, e)
+    return fd_valueas(h, e, k)
+}
+fn fd_valueas(h: [i64], e: i64, k: i64) -> i64 {
+    if k == FT_SELECT { let o = fd_chosen(h, e)  return if o == 0 { h[H_BASE] } else { fd_optionvalue(h, o) } }
+    let mode = fd_mode(k)
+    if mode == 0 {
+        if fd_has(h, e, FB_DIRTY) { return h[fd_more(h, e) + FM_VALUE] }
+        if k == FT_AREA { return fd_lines(h, fd_childtext(h, e)) }
+        let a = dm_attr(h, e, h[K_value])
+        return fd_clean(h, e, k, if a == 0 { h[H_BASE] } else { a })
+    }
+    let a = dm_attr(h, e, h[K_value])
+    if mode == 3 { return h[H_BASE] }
+    return if a != 0 { a } elif mode == 2 { js_text(h, "on") } else { h[H_BASE] }
+}
+// The value as this kind of field keeps it (the value sanitization algorithm).
+fn fd_clean(h: [i64], e: i64, k: i64, s: i64) -> i64 {
+    if k == FT_AREA { return fd_lines(h, s) }
+    if k <= FT_TEL or k == FT_PASSWORD { return fd_strip(h, s, 1) }
+    if k == FT_URL { return fd_strip(h, s, 2) }
+    if k == FT_EMAIL {
+        if not dm_hasattr(h, e, h[K_multiple]) { return fd_strip(h, s, 2) }
+        let p = split(js_str(h, s), ",")
+        let r: [str] = []
+        for x in p { push(r, js_str(h, fd_strip(h, js_text(h, x), 2))) }
+        return js_text(h, join(r, ","))
+    }
+    if k >= FT_DATE and k <= FT_TIME { return if jn_isnan(fd_number(h, k, s)) { h[H_BASE] } else { s } }
+    if k == FT_LOCAL {
+        let x = fd_number(h, k, s)
+        return if jn_isnan(x) { h[H_BASE] } else { fd_shown(h, k, x) }
+    }
+    if k == FT_NUMBER { return if jn_isnan(fd_float(h, s)) { h[H_BASE] } else { s } }
+    if k == FT_RANGE {
+        let lo = fd_min(h, e, k)
+        let hi = fd_more_of(lo, fd_max(h, e, k))
+        let x0 = fd_float(h, s)
+        let mut x = if jn_isnan(x0) { if fd_max(h, e, k) < lo { lo } else { lo + (hi - lo) / 2.0 } } else { x0 }
+        x = if x < lo { lo } elif x > hi { hi } else { x }
+        let st = fd_step(h, e, k)
+        if not jn_isnan(st) {
+            let base = fd_stepbase(h, e, k)
+            if fd_off_step(x, base, st) {
+                let mut y = base + jn_floor((x - base) / st + 0.5) * st
+                if y > hi { y = y - st }
+                if y < lo { y = y + st }
+                if y <= hi { x = fd_neat(y, st, base) }
+            }
+        }
+        return if x == x0 { s } else { fd_shown(h, k, x) }
+    }
+    if k == FT_COLOR {
+        let t = js_str(h, s)
+        let l = to_lower(t)
+        if len(l) == 7 and starts_with(l, "#") {
+            let mut i = 1
+            while i < 7 { let c = byte_at(l, i)  if not ((c >= 48 and c <= 57) or (c >= 97 and c <= 102)) { return js_text(h, "#000000") }  i = i + 1 }
+            return if l == t { s } else { js_text(h, l) }
+        }
+        return js_text(h, "#000000")
+    }
+    return s
+}
+// Sums of steps like 0.1 leave dust behind: as many digits as the step and the base have.
+fn fd_neat(x: f64, step: f64, base: f64) -> f64 {
+    let mut p = 1.0
+    let mut i = 0
+    while i < 12 {
+        let a = step * p
+        let b = base * p
+        if jn_abs(a - jn_round(a)) < 0.000001 and jn_abs(b - jn_round(b)) < 0.000001 { return jn_round(x * p) / p }
+        p = p * 10.0
+        i = i + 1
+    }
+    return x
+}
+// A whole number that is not negative, or -1.
+fn fd_whole(h: [i64], v: i64) -> i64 {
+    let n = js_len(h, v)
+    let f = js_flat(h, v)
+    let mut i = 0
+    while i < n and dm_blank(js_get(h, f, i)) { i = i + 1 }
+    if i < n { if js_get(h, f, i) == 43 { i = i + 1 } }
+    let mut x = 0
+    let mut d = 0
+    while i < n {
+        let c = js_get(h, f, i)
+        if c < 48 or c > 57 { break }
+        x = x * 10 + c - 48
+        if x > 2147483647 { return -1 }
+        d = d + 1
+        i = i + 1
+    }
+    return if d == 0 { -1 } else { x }
+}
+// A number as HTML wants it written, or NaN.
+fn fd_float(h: [i64], v: i64) -> f64 {
+    let n = js_len(h, v)
+    if n == 0 or n > 400 { return jn_nan() }
+    let f = js_flat(h, v)
+    let mut i = 0
+    if js_get(h, f, 0) == 45 { i = 1 }
+    let mut d = 0
+    while i < n { let c = js_get(h, f, i)  if c < 48 or c > 57 { break }  d = d + 1  i = i + 1 }
+    if i < n { if js_get(h, f, i) == 46 {
+        i = i + 1
+        d = 0
+        while i < n { let c = js_get(h, f, i)  if c < 48 or c > 57 { break }  d = d + 1  i = i + 1 }
+    } }
+    if d == 0 { return jn_nan() }
+    if i < n { if (js_get(h, f, i) | 32) == 101 {
+        i = i + 1
+        if i < n { let c = js_get(h, f, i)  if c == 43 or c == 45 { i = i + 1 } }
+        d = 0
+        while i < n { let c = js_get(h, f, i)  if c < 48 or c > 57 { break }  d = d + 1  i = i + 1 }
+        if d == 0 { return jn_nan() }
+    } }
+    if i < n { return jn_nan() }
+    let x = j_f64(jn_parse(h, v))
+    return if jn_finite(x) { x } else { jn_nan() }
+}
+
+// --- days and times ----------------------------------------------------------
+
+// n digits of s from a as a number, or -1
+fn fd_digits(s: str, a: i64, n: i64) -> i64 {
+    if a + n > len(s) or n <= 0 or n > 9 { return -1 }
+    let mut x = 0
+    let mut i = 0
+    while i < n { let c = byte_at(s, a + i)  if c < 48 or c > 57 { return -1 }  x = x * 10 + c - 48  i = i + 1 }
+    return x
+}
+fn fd_dash(s: str) -> i64 { let mut i = 0  while i < len(s) { if byte_at(s, i) == 45 { return i }  i = i + 1 }  return -1 }
+let FD_NONE = -9000000000000
+fn fd_monthof(s: str) -> i64 {
+    let k = fd_dash(s)
+    if k < 4 or len(s) != k + 3 { return FD_NONE }
+    let y = fd_digits(s, 0, k)
+    let m = fd_digits(s, k + 1, 2)
+    if y < 1 or m < 1 or m > 12 or y > 275760 { return FD_NONE }
+    return (y - 1970) * 12 + m - 1
+}
+fn fd_dayof(s: str) -> i64 {
+    let k = fd_dash(s)
+    if k < 4 or len(s) != k + 6 { return FD_NONE }
+    if byte_at(s, k + 3) != 45 { return FD_NONE }
+    let m = fd_monthof(substr(s, 0, k + 3))
+    let d = fd_digits(s, k + 4, 2)
+    if m == FD_NONE or d < 1 { return FD_NONE }
+    let y = fd_digits(s, 0, k)
+    let mo = fd_digits(s, k + 1, 2) - 1
+    let leap = jd_leap(y)
+    let end = if mo == 11 { 31 } else { jd_month_start(mo + 1, leap) - jd_month_start(mo, leap) }
+    if d > end { return FD_NONE }
+    let day = jd_year_start(y) + jd_month_start(mo, leap) + d - 1
+    return if day > 100000000 { FD_NONE } else { day }
+}
+fn fd_weekday(day: i64) -> i64 { let r = (day + 3) % 7  return if r < 0 { r + 7 } else { r } }    // 0 Monday
+fn fd_weekone(y: i64) -> i64 { let j = jd_year_start(y) + 3  return j - fd_weekday(j) }             // Monday of week 1
+fn fd_weekof(s: str) -> i64 {
+    let k = fd_dash(s)
+    if k < 4 or len(s) != k + 4 { return FD_NONE }
+    let y = fd_digits(s, 0, k)
+    let w = fd_digits(s, k + 2, 2)
+    if byte_at(s, k + 1) != 87 or y < 1 or y > 275760 or w < 1 { return FD_NONE }
+    let d = fd_weekone(y) + (w - 1) * 7
+    return if d >= fd_weekone(y + 1) { FD_NONE } else { d }
+}
+// ms since midnight, or -1
+fn fd_timeof(s: str) -> i64 {
+    let n = len(s)
+    if n != 5 and n != 8 and (n < 10 or n > 12) { return -1 }
+    let a = fd_digits(s, 0, 2)
+    let b = fd_digits(s, 3, 2)
+    if a < 0 or b < 0 or a > 23 or b > 59 or byte_at(s, 2) != 58 { return -1 }
+    let mut ms = (a * 60 + b) * 60000
+    if n > 5 {
+        let c = fd_digits(s, 6, 2)
+        if c < 0 or c > 59 or byte_at(s, 5) != 58 { return -1 }
+        ms = ms + c * 1000
+    }
+    if n > 8 {
+        let d = fd_digits(s, 9, n - 9)
+        if d < 0 or byte_at(s, 8) != 46 { return -1 }
+        ms = ms + (if n == 10 { d * 100 } elif n == 11 { d * 10 } else { d })
+    }
+    return ms
+}
+// The value as a number (NaN when it is none): days and times in ms, months since 1970.
+fn fd_number(h: [i64], k: i64, v: i64) -> f64 {
+    if k == FT_NUMBER or k == FT_RANGE { return fd_float(h, v) }
+    let n = js_len(h, v)
+    if n == 0 or n > 40 { return jn_nan() }
+    let s = js_str(h, v)
+    if len(s) != n { return jn_nan() }
+    let mut x = FD_NONE
+    if k == FT_DATE { x = fd_dayof(s)  if x != FD_NONE { x = x * 86400000 } }
+    if k == FT_MONTH { x = fd_monthof(s) }
+    if k == FT_WEEK { x = fd_weekof(s)  if x != FD_NONE { x = x * 86400000 } }
+    if k == FT_TIME { x = fd_timeof(s)  if x < 0 { x = FD_NONE } }
+    if k == FT_LOCAL {
+        let mut c = 0
+        while c < n { let b = byte_at(s, c)  if b == 84 or b == 32 { break }  c = c + 1 }
+        if c < n {
+            let d = fd_dayof(substr(s, 0, c))
+            let t = fd_timeof(substr(s, c + 1, n))
+            if d != FD_NONE and t >= 0 { x = d * 86400000 + t }
+        }
+    }
+    return if x == FD_NONE { jn_nan() } else { x as f64 }
+}
+fn fd_pad(n: i64, w: i64) -> str { let mut s = "{n}"  while len(s) < w { s = "0" + s }  return s }
+fn fd_clock(ms: i64) -> str {
+    let r = fd_pad(ms / 3600000, 2) + ":" + fd_pad(ms / 60000 % 60, 2)
+    if ms % 60000 == 0 { return r }
+    let q = r + ":" + fd_pad(ms / 1000 % 60, 2)
+    if ms % 1000 == 0 { return q }
+    let f = fd_pad(ms % 1000, 3)
+    return q + "." + (if ends_with(f, "00") { substr(f, 0, 1) } elif ends_with(f, "0") { substr(f, 0, 2) } else { f })
+}
+// A number as this kind of field writes it, "" when it cannot.
+fn fd_shown(h: [i64], k: i64, x: f64) -> i64 {
+    if not jn_finite(x) { return h[H_BASE] }
+    if k == FT_NUMBER or k == FT_RANGE { return js_ofnum(h, j_num(x)) }
+    if k == FT_TIME { let d = jd_msday(x)  return js_text(h, fd_clock(d)) }
+    if k == FT_MONTH {
+        let m = jn_floor(x) as i64
+        let y = 1970 + jd_fdiv(m, 12)
+        return if y < 1 or y > 275760 { h[H_BASE] } else { js_text(h, fd_pad(y, 4) + "-" + fd_pad(m - jd_fdiv(m, 12) * 12 + 1, 2)) }
+    }
+    if jn_abs(x) > 8640000000000000.0 { return h[H_BASE] }
+    let p = jd_parts(x)
+    if p[0] < 1 { return h[H_BASE] }
+    if k == FT_WEEK {
+        let d = jd_days(x)
+        let mut y = p[0] + 1
+        while fd_weekone(y) > d { y = y - 1 }
+        return if y < 1 { h[H_BASE] } else { js_text(h, fd_pad(y, 4) + "-W" + fd_pad((d - fd_weekone(y)) / 7 + 1, 2)) }
+    }
+    let day = fd_pad(p[0], 4) + "-" + fd_pad(p[1] + 1, 2) + "-" + fd_pad(p[2], 2)
+    return js_text(h, if k == FT_LOCAL { day + "T" + fd_clock(jd_msday(x)) } else { day })
+}
+
+// --- limits and steps --------------------------------------------------------
+
+fn fd_isnumeric(k: i64) -> bool { return k >= FT_DATE and k <= FT_RANGE }
+fn fd_attrnumber(h: [i64], e: i64, k: i64, name: i64) -> f64 { let a = dm_attr(h, e, name)  return if a == 0 { jn_nan() } else { fd_number(h, k, a) } }
+// NaN: there is no limit
+fn fd_min(h: [i64], e: i64, k: i64) -> f64 { let x = fd_attrnumber(h, e, k, h[K_min])  return if jn_isnan(x) and k == FT_RANGE { 0.0 } else { x } }
+fn fd_max(h: [i64], e: i64, k: i64) -> f64 { let x = fd_attrnumber(h, e, k, h[K_max])  return if jn_isnan(x) and k == FT_RANGE { 100.0 } else { x } }
+fn fd_scale(k: i64) -> f64 { return if k == FT_DATE { 86400000.0 } elif k == FT_WEEK { 604800000.0 } elif k == FT_TIME or k == FT_LOCAL { 1000.0 } else { 1.0 } }
+// NaN: any value will do
+fn fd_step(h: [i64], e: i64, k: i64) -> f64 {
+    let usual = if k == FT_TIME or k == FT_LOCAL { 60000.0 } else { fd_scale(k) }
+    let a = dm_attr(h, e, h[K_step])
+    if a == 0 { return usual }
+    if js_len(h, a) == 3 { if to_lower(js_str(h, a)) == "any" { return jn_nan() } }
+    let x = fd_float(h, a)
+    if jn_isnan(x) or x <= 0.0 { return usual }
+    if k == FT_DATE or k == FT_WEEK or k == FT_MONTH { return fd_more_of(1.0, jn_round(x)) * fd_scale(k) }
+    return if k == FT_TIME or k == FT_LOCAL { fd_more_of(1.0, jn_round(x * 1000.0)) } else { x }
+}
+fn fd_stepbase(h: [i64], e: i64, k: i64) -> f64 {
+    let a = fd_attrnumber(h, e, k, h[K_min])
+    if not jn_isnan(a) { return a }
+    let b = fd_attrnumber(h, e, k, h[K_value])
+    if not jn_isnan(b) { return b }
+    return if k == FT_WEEK { -259200000.0 } else { 0.0 }
+}
+fn fd_off_step(x: f64, base: f64, step: f64) -> bool {
+    let r = jn_abs((x - base) % step)
+    let ok = step / 16777216.0
+    return r > ok and step - r > ok
+}
+
+// --- is it valid? ------------------------------------------------------------
+
+let FV_MISSING = 1
+let FV_TYPE = 2
+let FV_PATTERN = 4
+let FV_LONG = 8
+let FV_SHORT = 16
+let FV_UNDER = 32
+let FV_OVER = 64
+let FV_STEP = 128
+let FV_BAD = 256
+let FV_CUSTOM = 512
+
+fn fd_editable(k: i64) -> bool { return (k >= FT_TEXT and k <= FT_NUMBER) or k == FT_AREA }
+// Is it a field that is checked at all (willValidate)?
+fn fd_judged(h: [i64], e: i64, k: i64) -> bool {
+    if k == 0 or k == FT_RESET or k == FT_BUTTON or k == FT_HIDDEN or k == FT_BRESET or k == FT_BPLAIN { return false }
+    if fd_isoff(h, e) { return false }
+    if fd_editable(k) { if dm_hasattr(h, e, h[K_readonly]) { return false } }
+    let mut p = dm_parent(h, e)
+    while p != 0 { if dm_is(h, p, h[K_datalist]) { return false }  p = dm_parent(h, p) }
+    return true
+}
+fn fd_flaws(h: [i64], e: i64, k: i64) -> i64 {
+    let mut r = 0
+    if k == 0 { return 0 }
+    let b = fd_more(h, e)
+    if b != 0 { let m = h[b + FM_ERROR]  if m != 0 { if js_len(h, m) > 0 { r = FV_CUSTOM } } }
+    if k >= FT_SUBMIT and k <= FT_HIDDEN or k >= FT_BSUBMIT { return r }
+    let need = dm_hasattr(h, e, h[K_required])
+    if k == FT_CHECK { return if need and not dm_bit(h, e, DB_CHECKED) { r | FV_MISSING } else { r } }
+    if k == FT_RADIO { return if fd_groupmissing(h, e) { r | FV_MISSING } else { r } }
+    if k == FT_FILE {
+        let have = if b == 0 { false } elif h[b + FM_FILES] == 0 { false } else { jl_len(h, h[b + FM_FILES] >> 3) > 0 }
+        return if need and not have { r | FV_MISSING } else { r }
+    }
+    if k == FT_SELECT { return if need and fd_nochoice(h, e) { r | FV_MISSING } else { r } }
+    let v = fd_valueas(h, e, k)
+    let n = js_len(h, v)
+    if n == 0 {
+        if fd_has(h, e, FB_BAD) { return r | FV_BAD }
+        return if need and k != FT_RANGE and k != FT_COLOR and not fd_isoff(h, e) and not dm_hasattr(h, e, h[K_readonly]) { r | FV_MISSING } else { r }
+    }
+    if k == FT_EMAIL and not fd_isemails(h, e, js_str(h, v)) { r = r | FV_TYPE }
+    if k == FT_URL { let u = url_parse(js_str(h, v), "")  if not u.ok { r = r | FV_TYPE } }
+    if k <= FT_PASSWORD or k == FT_AREA {
+        if k != FT_AREA and fd_has(h, e, FB_ODD) and dm_hasattr(h, e, h[K_pattern]) { r = r | FV_PATTERN }
+        if fd_has(h, e, FB_TYPED) {
+            let a = dm_attr(h, e, h[K_maxlength])
+            if a != 0 { let m = fd_whole(h, a)  if m >= 0 and n > m { r = r | FV_LONG } }
+            let c = dm_attr(h, e, h[K_minlength])
+            if c != 0 { let m = fd_whole(h, c)  if m >= 0 and n < m { r = r | FV_SHORT } }
+        }
+    }
+    if fd_isnumeric(k) {
+        let x = fd_number(h, k, v)
+        let lo = fd_min(h, e, k)
+        let hi = fd_max(h, e, k)
+        if k == FT_TIME and hi < lo { if x > hi and x < lo { r = r | FV_UNDER | FV_OVER } } else {
+            if x < lo { r = r | FV_UNDER }
+            if x > hi { r = r | FV_OVER }
+        }
+        let st = fd_step(h, e, k)
+        if not jn_isnan(st) { if fd_off_step(x, fd_stepbase(h, e, k), st) { r = r | FV_STEP } }
+    }
+    return r
+}
+// 0 valid, 1 not valid, -1 it is not judged; forms and fieldsets are as good as what is in them
+// The same for a custom element that takes part in forms (its ElementInternals set the bits).
+fn fd_faceverdict(h: [i64], e: i64) -> i64 {
+    if not dm_dashed(h, h[e + DN_NAME]) or h[e + DN_SPACE] != 0 { return -1 }
+    if not fd_has(h, e, FB_FACE) or dm_hasattr(h, e, h[K_disabled]) or dm_hasattr(h, e, h[K_readonly]) or fd_below(h, e) { return -1 }
+    return if fd_has(h, e, FB_FACEBAD) { 1 } else { 0 }
+}
+fn fd_verdict(h: [i64], e: i64) -> i64 {
+    let k = fd_kind(h, e)
+    if k != 0 { return if not fd_judged(h, e, k) { -1 } elif fd_flaws(h, e, k) != 0 { 1 } else { 0 } }
+    let isform = dm_is(h, e, h[K_form])
+    if not isform and not dm_is(h, e, h[K_fieldset]) { return fd_faceverdict(h, e) }
+    let top = if isform { fd_root(h, e) } else { e }
+    let mut c = dm_walk(h, top, top)
+    while c != 0 {
+        let q = fd_kind(h, c)
+        if q != 0 { if (not isform or fd_owner(h, c) == e) { if fd_judged(h, c, q) { if fd_flaws(h, c, q) != 0 { return 1 } } } }
+        elif h[c + DN_MORE] != 0 { if (not isform or fd_owner(h, c) == e) { if fd_faceverdict(h, c) == 1 { return 1 } } }
+        c = dm_walk(h, c, top)
+    }
+    return 0
+}
+// No option is chosen, or only the first one that stands for "please choose".
+fn fd_nochoice(h: [i64], s: i64) -> bool {
+    let o = fd_chosen(h, s)
+    if o == 0 { return true }
+    if fd_many(h, s) or fd_size(h, s) != 1 or fd_nextoption(h, s, 0) != o or dm_parent(h, o) != s { return false }
+    return js_len(h, fd_optionvalue(h, o)) == 0
+}
+// Do radio buttons a and b belong together? (own: the form of a)
+fn fd_together(h: [i64], a: i64, own: i64, name: i64, b: i64) -> bool {
+    if not dm_is(h, b, h[K_input]) { return false }
+    let v = dm_attr(h, b, h[K_name])
+    if v == 0 { return false }
+    if not js_same(h, v, name) { return false }
+    return fd_kind(h, b) == FT_RADIO and fd_owner(h, b) == own
+}
+// The next radio button of the group of e after c (0: the first), or 0; e itself comes too.
+fn fd_nextradio(h: [i64], e: i64, c: i64) -> i64 {
+    let a = dm_attr(h, e, h[K_name])
+    if a == 0 { return if c == 0 { e } else { 0 } }
+    if js_len(h, a) == 0 { return if c == 0 { e } else { 0 } }
+    let own = fd_owner(h, e)
+    let top = fd_root(h, e)
+    let mut n = dm_walk(h, if c == 0 { top } else { c }, top)
+    while n != 0 { if fd_together(h, e, own, a, n) { return n }  n = dm_walk(h, n, top) }
+    return if c == 0 and top == e { e } else { 0 }
+}
+fn fd_groupmissing(h: [i64], e: i64) -> bool {
+    let mut need = false
+    let mut c = fd_nextradio(h, e, 0)
+    while c != 0 {
+        if dm_bit(h, c, DB_CHECKED) { return false }
+        if dm_hasattr(h, c, h[K_required]) { need = true }
+        c = fd_nextradio(h, e, c)
+    }
+    return need
+}
+fn fd_isemails(h: [i64], e: i64, s: str) -> bool {
+    if not dm_hasattr(h, e, h[K_multiple]) { return fd_isemail(s) }
+    for x in split(s, ",") { if not fd_isemail(x) { return false } }
+    return true
+}
+fn fd_isemail(s: str) -> bool {
+    let n = len(s)
+    let mut i = 0
+    while i < n {
+        let c = byte_at(s, i)
+        if c == 64 { break }
+        if not (fd_alnum(c) or (c >= 33 and c <= 47 and c != 34 and c != 40 and c != 41 and c != 44) or c == 61 or c == 63 or (c >= 94 and c <= 96) or (c >= 123 and c <= 126)) { return false }
+        i = i + 1
+    }
+    if i == 0 or i >= n - 1 { return false }
+    let mut from = i + 1
+    i = from
+    while i <= n {
+        let c = if i == n { 46 } else { byte_at(s, i) }
+        if c == 46 {
+            if i == from or i - from > 63 { return false }
+            if byte_at(s, from) == 45 or byte_at(s, i - 1) == 45 { return false }
+            from = i + 1
+        } elif not fd_alnum(c) and c != 45 { return false }
+        i = i + 1
+    }
+    return true
+}
+fn fd_alnum(c: i64) -> bool { return (c >= 48 and c <= 57) or (c >= 65 and c <= 90) or (c >= 97 and c <= 122) }
+// The button that a form is sent with when Enter is pressed, or 0.
+fn fd_default(h: [i64], f: i64) -> i64 {
+    let top = fd_root(h, f)
+    let mut c = dm_walk(h, top, top)
+    while c != 0 {
+        let k = fd_kind(h, c)
+        if k == FT_SUBMIT or k == FT_IMAGE or k == FT_BSUBMIT { if fd_owner(h, c) == f { return c } }
+        c = dm_walk(h, c, top)
+    }
+    return 0
+}
+fn fd_more_of(a: f64, b: f64) -> f64 { return if b > a { b } else { a } }
