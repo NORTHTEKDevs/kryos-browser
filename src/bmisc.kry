@@ -1,0 +1,561 @@
+// Geolocation (always refused), ClipboardItem and Clipboard.write/read, TrustedTypes without
+// enforcement, Highlight and CSS.highlights (kept, not painted), and the fullscreen API.
+use js
+use jsk
+use jval
+use jprop
+use jrun
+use jgen
+use jnum
+use jworld
+use jbase
+use dom
+use cshost
+use bevent
+use bload
+use bnode
+use btab
+use bweb
+use bwin
+use bpage
+
+//web show Geolocation GeolocationPositionError ClipboardItem TrustedTypePolicyFactory TrustedTypePolicy TrustedHTML TrustedScript TrustedScriptURL Highlight HighlightRegistry
+
+let PG_GEO = 115
+let PG_WATCH = 114       // how many positions were asked for * 8
+let PG_TRUSTED = 113
+let PG_HIGHLIGHTS = 112
+let PG_FULL = 111        // the element shown on the whole screen, or 0
+let QM_FULLSCREEN = 45   // to the browser: [1] the page wants the whole screen, [0] no longer
+
+fn pm_promise(h: [i64]) -> i64 {
+    let p = jq_new(h)
+    j_hold(h, p * 8 + 1)
+    return p
+}
+fn pm_obj(h: [i64]) -> i64 { return jo_new(h, h[P_ObjectPrototype]) }
+fn pm_put(h: [i64], o: i64, name: str, v: i64) { jo_add(h, o, js_atomof(h, name), v, A_ALL) }
+fn pm_native(h: [i64], id: i64, a: i64, b: i64) -> i64 {
+    j_hold(h, a)
+    j_hold(h, b)
+    let f = jr_native(h, id, h[H_BASE], 1, false)
+    h[f + NX_A] = a
+    h[f + NX_B] = b
+    j_hold(h, f * 8 + 1)
+    return f * 8 + 1
+}
+fn pm_refused(h: [i64], w: World, name: str, msg: str) -> i64 {
+    let p = pm_promise(h)
+    jq_reject(h, w, p, bx_exception(h, js_text(h, name), js_text(h, msg)))
+    return p * 8 + 1
+}
+
+// Our own arrays: no script sees them, so they stay without holes.
+fn pm_len(h: [i64], a: i64) -> i64 { return h[a + 5] >> 3 }
+fn pm_at(h: [i64], a: i64, i: i64) -> i64 { return h[(h[a + 4] >> 3) + 1 + i] }
+
+// --- geolocation -------------------------------------------------------------
+
+//web get Navigator.geolocation
+fn b_geolocation(h: [i64], w: World, at: i64, n: i64) -> i64 { return bw_single(h, PG_GEO, IF_Geolocation, 7) }
+//web field GeolocationPositionError code=6 message=7
+fn pm_denied(h: [i64], w: World, callback: i64) {
+    if not jr_callable(h, callback) { return }
+    let e = bx_new(h, IF_GeolocationPositionError, 8)
+    h[e + 6] = j_int(1)
+    h[e + 7] = js_text(h, "User denied Geolocation")
+    // later, as a task
+    let l = jl_new(h, 1)
+    h[l + 2] = e * 8 + 1
+    h[l + 1] = 8
+    bl_task(h, TK_CALL, callback, 0, j_ref(l))
+}
+//web Geolocation.getCurrentPosition
+//web Geolocation.watchPosition #1
+fn b_position(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    if n < 1 or not jr_callable(h, h[at]) { return bx_type(h, at, "The success callback is not a function.") }
+    pm_denied(h, w, if n > 1 { h[at + 1] } else { UNDEF })
+    if bx_k(h, at) != 1 { return UNDEF }
+    let no = (bl_pg(h, PG_WATCH) >> 3) + 1
+    bl_put(h, PG_WATCH, no * 8)
+    return j_int(no)
+}
+//web Geolocation.clearWatch
+fn b_clearWatch(h: [i64], w: World, at: i64, n: i64) -> i64 { return UNDEF }
+
+// --- clipboard ---------------------------------------------------------------
+
+// ClipboardItem: 6 the object given (type to data), 7 types
+//web new ClipboardItem
+fn b_newClipboardItem(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    if n < 1 or not j_isobj(h[at]) { return bx_type(h, at, "An object of types and their data is needed.") }
+    let keys_ = jp_keys(h, w, h[at] >> 3, 1)
+    j_hold(h, j_ref(keys_))
+    let c = jl_len(h, keys_)
+    if c == 0 { return bx_type(h, at, "Empty dictionary argument.") }
+    if c > 100 { return jr_range(h, "Too many types.") }
+    let data = pm_obj(h)
+    j_hold(h, data * 8 + 1)
+    let types = ja_new(h, c)
+    j_hold(h, types * 8 + 1)
+    let mut i = 0
+    while i < c {
+        let k = h[keys_ + 2 + i]
+        i = i + 1
+        if not j_isstr(k) { continue }
+        let v = jp_get(h, w, h[at], k, h[at])
+        j_hold(h, v)
+        jo_add(h, data, k, v, A_ALL)
+        ja_push(h, types, k)
+    }
+    let o = bx_made(h, w, at, IF_ClipboardItem, 8)
+    h[o + 6] = data * 8 + 1
+    h[o + 7] = types * 8 + 1
+    return o * 8 + 1
+}
+//web get ClipboardItem.types
+fn b_ci_types(h: [i64], w: World, at: i64, n: i64) -> i64 { return h[(h[at - 5] >> 3) + 7] }
+//web get ClipboardItem.presentationStyle
+fn b_ci_style(h: [i64], w: World, at: i64, n: i64) -> i64 { return js_text(h, "unspecified") }
+//web static ClipboardItem.supports
+fn b_ci_supports(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let t = jr_str(h, w, h[at])
+    let s = js_str(h, t)
+    return j_bool(s == "text/plain" or s == "text/html")
+}
+//web ClipboardItem.getType
+fn b_ci_get(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let o = h[at - 5] >> 3
+    let t = jr_str(h, w, h[at])
+    j_hold(h, t)
+    let k = js_atom(h, t)
+    j_hold(h, k)
+    let data = h[o + 6]
+    if not jp_own(h, w, data >> 3, k) { return pm_refused(h, w, "NotFoundError", "The type was not found.") }
+    let v = jp_get(h, w, data, k, data)
+    j_hold(h, v)
+    let p = pm_promise(h)
+    jq_resolve(h, w, p, v)
+    return p * 8 + 1
+}
+//web Clipboard.read
+fn b_clip_readitems(h: [i64], w: World, at: i64, n: i64) -> i64 { return pm_refused(h, w, "NotAllowedError", "Read permission denied.") }
+//web Clipboard.write
+fn b_clip_writeitems(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let v = h[at]
+    if not j_isobj(v) { return bx_type(h, at, "parameter 1 is not a sequence.") }
+    if w[WN][WN_USER] == 0 and w[WN][WN_LINE] != 0 { return pm_refused(h, w, "NotAllowedError", "Write permission denied.") }
+    let k = js_atomof(h, "0")
+    j_hold(h, k)
+    let item = jp_get(h, w, v, k, v)
+    j_hold(h, item)
+    if not bx_is(h, item, IF_ClipboardItem, IT_ClipboardItem) { return bx_type(h, at, "parameter 1 holds something that is not a ClipboardItem.") }
+    let data = h[(item >> 3) + 6]
+    let plain = js_atomof(h, "text/plain")
+    j_hold(h, plain)
+    let text = jp_get(h, w, data, plain, data)
+    j_hold(h, text)
+    let p = pm_promise(h)
+    if text == UNDEF { jq_reject(h, w, p, bx_exception(h, js_text(h, "NotAllowedError"), js_text(h, "Only plain text can be written to the clipboard.")))  return p * 8 + 1 }
+    let q = pm_promise(h)
+    jq_resolve(h, w, q, text)
+    jq_wait(h, q, 15, p * 8 + 1, 0, 0)
+    return p * 8 + 1
+}
+// What write() was given has arrived: text goes out, a Blob is read first.
+fn pm_clipdata(h: [i64], w: World, promise: i64, v: i64, bad: bool) {
+    let p = promise >> 3
+    if bad { jq_reject(h, w, p, v)  return }
+    j_hold(h, promise)
+    j_hold(h, v)
+    if j_isobj(v) {
+        let k = js_atomof(h, "text")
+        j_hold(h, k)
+        let f = jp_get(h, w, v, k, v)
+        if jr_callable(h, f) {
+            j_hold(h, f)
+            let got = jc_call0(h, w, f, v)
+            j_hold(h, got)
+            let q = pm_promise(h)
+            jq_resolve(h, w, q, got)
+            jq_wait(h, q, 15, promise, 0, 0)
+            return
+        }
+    }
+    let t = jr_str(h, w, v)
+    j_hold(h, t)
+    bq_say(h, w, QM_CLIP, [], t)
+    jq_fulfill(h, p, UNDEF)
+}
+
+// --- trusted types -------------------------------------------------------------
+
+//web get Window.trustedTypes
+fn b_trustedTypes(h: [i64], w: World, at: i64, n: i64) -> i64 { return bw_single(h, PG_TRUSTED, IF_TrustedTypePolicyFactory, 8) }
+//web get TrustedTypePolicyFactory.defaultPolicy
+fn b_tt_default(h: [i64], w: World, at: i64, n: i64) -> i64 { let v = h[(h[at - 5] >> 3) + 6]  return if v == 0 { NULL } else { v } }
+//web get TrustedTypePolicyFactory.emptyHTML #4
+//web get TrustedTypePolicyFactory.emptyScript #5
+fn b_tt_empty(h: [i64], w: World, at: i64, n: i64) -> i64 { return pm_trusted(h, bx_k(h, at), h[H_BASE]) }
+//web TrustedTypePolicyFactory.isHTML #4
+//web TrustedTypePolicyFactory.isScript #5
+//web TrustedTypePolicyFactory.isScriptURL #6
+fn b_tt_is(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let k = bx_k(h, at)
+    let v = h[at]
+    if k == 4 { return j_bool(bx_is(h, v, IF_TrustedHTML, IT_TrustedHTML)) }
+    if k == 5 { return j_bool(bx_is(h, v, IF_TrustedScript, IT_TrustedScript)) }
+    return j_bool(bx_is(h, v, IF_TrustedScriptURL, IT_TrustedScriptURL))
+}
+//web TrustedTypePolicyFactory.getAttributeType
+//web TrustedTypePolicyFactory.getPropertyType
+fn b_tt_typeof(h: [i64], w: World, at: i64, n: i64) -> i64 { return NULL }
+// k: 4 TrustedHTML, 5 TrustedScript, 6 TrustedScriptURL. Word 6 is the text.
+fn pm_trusted(h: [i64], k: i64, text: i64) -> i64 {
+    j_hold(h, text)
+    let o = bx_new(h, if k == 4 { IF_TrustedHTML } elif k == 5 { IF_TrustedScript } else { IF_TrustedScriptURL }, 7)
+    h[o + 6] = text
+    return o * 8 + 1
+}
+//web TrustedHTML.toString
+//web TrustedHTML.toJSON
+//web TrustedScript.toString
+//web TrustedScript.toJSON
+//web TrustedScriptURL.toString
+//web TrustedScriptURL.toJSON
+fn b_tt_text(h: [i64], w: World, at: i64, n: i64) -> i64 { return h[(h[at - 5] >> 3) + 6] }
+// TrustedTypePolicy: 6 name, 7 the rules
+//web TrustedTypePolicyFactory.createPolicy
+fn b_createPolicy(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let name = jr_str(h, w, h[at])
+    j_hold(h, name)
+    let rules = if n > 1 { h[at + 1] } else { UNDEF }
+    let kept = pm_obj(h)
+    j_hold(h, kept * 8 + 1)
+    for key in ["createHTML", "createScript", "createScriptURL"] {
+        let k = js_atomof(h, key)
+        j_hold(h, k)
+        let f = if j_isobj(rules) { jp_get(h, w, rules, k, rules) } else { UNDEF }
+        if f != UNDEF and f != NULL {
+            if not jr_callable(h, f) { return bx_type(h, at, "The rule " + key + " is not a function.") }
+            j_hold(h, f)
+            jo_add(h, kept, k, f, A_ALL)
+        }
+    }
+    let o = bx_new(h, IF_TrustedTypePolicy, 8)
+    h[o + 6] = name
+    h[o + 7] = kept * 8 + 1
+    if js_str(h, name) == "default" {
+        let me = h[at - 5] >> 3
+        if h[me + 6] != 0 { return bx_type(h, at, "A policy named 'default' exists already.") }
+        h[me + 6] = o * 8 + 1
+    }
+    return o * 8 + 1
+}
+//web get TrustedTypePolicy.name
+fn b_tt_name(h: [i64], w: World, at: i64, n: i64) -> i64 { return h[(h[at - 5] >> 3) + 6] }
+//web TrustedTypePolicy.createHTML #4
+//web TrustedTypePolicy.createScript #5
+//web TrustedTypePolicy.createScriptURL #6
+fn b_tt_create(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let k = bx_k(h, at)
+    let rules = h[(h[at - 5] >> 3) + 7]
+    let key = js_atomof(h, if k == 4 { "createHTML" } elif k == 5 { "createScript" } else { "createScriptURL" })
+    j_hold(h, key)
+    let f = jp_get(h, w, rules, key, rules)
+    if not jr_callable(h, f) { return bx_type(h, at, "The policy has no rule for this.") }
+    j_hold(h, f)
+    let inval = jr_str(h, w, if n > 0 { h[at] } else { UNDEF })
+    j_hold(h, inval)
+    let l = jl_new(h, min(n + 1, 16))
+    let mut i = 0
+    while i < n and i < 16 { h[l + 2 + i] = if i == 0 { inval } else { h[at + i] }  h[l + 1] = (i + 1) * 8  i = i + 1 }
+    j_hold(h, j_ref(l))
+    let got = jc_apply(h, w, f, NULL, l + 2, jl_len(h, l), UNDEF)
+    j_hold(h, got)
+    let t = if got == NULL or got == UNDEF { h[H_BASE] } else { jr_str(h, w, got) }
+    return pm_trusted(h, k, t)
+}
+
+// --- highlights --------------------------------------------------------------
+
+// Highlight: 6 priority, 7 type, 8 the ranges (array). HighlightRegistry: 6 names (array), 7 highlights (array).
+fn pm_items(h: [i64], o: i64, at: i64) -> i64 { return h[o + at] >> 3 }
+fn pm_find(h: [i64], a: i64, v: i64, byname: bool) -> i64 {
+    let n = pm_len(h, a)
+    let mut i = 0
+    while i < n {
+        let x = pm_at(h, a, i)
+        if x == v or (byname and js_same(h, x, v)) { return i }
+        i = i + 1
+    }
+    return -1
+}
+fn pm_without(h: [i64], a: i64, k: i64) -> i64 {
+    let n = pm_len(h, a)
+    let out = ja_new(h, n)
+    let mut i = 0
+    while i < n { if i != k { ja_push(h, out, pm_at(h, a, i)) }  i = i + 1 }
+    return out
+}
+//web new Highlight
+fn b_newHighlight(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let ranges = ja_new(h, 0)
+    j_hold(h, ranges * 8 + 1)
+    let mut i = 0
+    while i < n and i < 10000 {
+        if not j_isobj(h[at + i]) { return bx_type(h, at, "An argument is not a range.") }
+        if pm_find(h, ranges, h[at + i], false) < 0 { ja_push(h, ranges, h[at + i]) }
+        i = i + 1
+    }
+    let o = bx_made(h, w, at, IF_Highlight, 9)
+    h[o + 6] = JZERO
+    h[o + 7] = js_text(h, "highlight")
+    h[o + 8] = ranges * 8 + 1
+    return o * 8 + 1
+}
+//web get Highlight.priority #6
+//web get Highlight.type #7
+fn b_hl_get(h: [i64], w: World, at: i64, n: i64) -> i64 { return h[(h[at - 5] >> 3) + bx_k(h, at)] }
+//web set Highlight.priority #6
+//web set Highlight.type #7
+fn b_hl_set(h: [i64], w: World, at: i64, n: i64) -> i64 { h[(h[at - 5] >> 3) + bx_k(h, at)] = h[at]  return UNDEF }
+//web get Highlight.size
+fn b_hl_size(h: [i64], w: World, at: i64, n: i64) -> i64 { return j_int(pm_len(h, pm_items(h, h[at - 5] >> 3, 8))) }
+//web Highlight.add
+fn b_hl_add(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    if not j_isobj(h[at]) { return bx_type(h, at, "parameter 1 is not a range.") }
+    let a = pm_items(h, h[at - 5] >> 3, 8)
+    if pm_find(h, a, h[at], false) < 0 and pm_len(h, a) < 100000 { ja_push(h, a, h[at]) }
+    return h[at - 5]
+}
+//web Highlight.has
+fn b_hl_has(h: [i64], w: World, at: i64, n: i64) -> i64 { return j_bool(pm_find(h, pm_items(h, h[at - 5] >> 3, 8), h[at], false) >= 0) }
+//web Highlight.delete
+fn b_hl_delete(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let o = h[at - 5] >> 3
+    let a = pm_items(h, o, 8)
+    let k = pm_find(h, a, h[at], false)
+    if k < 0 { return FALSE }
+    let less = pm_without(h, a, k)
+    h[o + 8] = less * 8 + 1
+    return TRUE
+}
+//web Highlight.clear
+fn b_hl_clear(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let o = h[at - 5] >> 3
+    let a = ja_new(h, 0)
+    h[o + 8] = a * 8 + 1
+    return UNDEF
+}
+// An iterator over a copy of array a; kind 1: pairs, the second from b.
+fn pm_iterator(h: [i64], w: World, a: i64, b: i64, kind: i64) -> i64 {
+    let n = pm_len(h, a)
+    let out = ja_new(h, n)
+    j_hold(h, out * 8 + 1)
+    let mut i = 0
+    while i < n {
+        if kind == 1 {
+            let pair = ja_new(h, 2)
+            ja_push(h, pair, pm_at(h, a, i))
+            ja_push(h, pair, pm_at(h, b, i))
+            ja_push(h, out, pair * 8 + 1)
+        } else { ja_push(h, out, pm_at(h, a, i)) }
+        i = i + 1
+    }
+    let k = js_atomof(h, "values")
+    j_hold(h, k)
+    let f = jp_getv(h, w, out * 8 + 1, k)
+    j_hold(h, f)
+    return jc_call0(h, w, f, out * 8 + 1)
+}
+//web Highlight.values
+fn b_hl_values(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let a = pm_items(h, h[at - 5] >> 3, 8)
+    return pm_iterator(h, w, a, a, 0)
+}
+//web Highlight.entries
+fn b_hl_entries(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let a = pm_items(h, h[at - 5] >> 3, 8)
+    return pm_iterator(h, w, a, a, 1)
+}
+//web Highlight.forEach
+fn b_hl_each(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    if not jr_callable(h, h[at]) { return bx_type(h, at, "parameter 1 is not of type 'Function'.") }
+    let me = h[at - 5]
+    let this_ = if n > 1 { h[at + 1] } else { UNDEF }
+    let mut i = 0
+    while i < pm_len(h, pm_items(h, me >> 3, 8)) and i < 100000 {
+        let v = pm_at(h, pm_items(h, me >> 3, 8), i)
+        j_hold(h, v)
+        let r = jc_call3(h, w, h[at], this_, v, v, me)
+        i = i + 1
+    }
+    return UNDEF
+}
+//web get CSS.highlights
+fn b_highlights(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let v = bl_pg(h, PG_HIGHLIGHTS)
+    if v != 0 { return v }
+    let o = bx_new(h, IF_HighlightRegistry, 8)
+    j_hold(h, o * 8 + 1)
+    let a = ja_new(h, 0)
+    h[o + 6] = a * 8 + 1
+    let b = ja_new(h, 0)
+    h[o + 7] = b * 8 + 1
+    bl_put(h, PG_HIGHLIGHTS, o * 8 + 1)
+    return o * 8 + 1
+}
+//web get HighlightRegistry.size
+fn b_hr_size(h: [i64], w: World, at: i64, n: i64) -> i64 { return j_int(pm_len(h, pm_items(h, h[at - 5] >> 3, 6))) }
+fn pm_key(h: [i64], w: World, v: i64) -> i64 { let t = jr_str(h, w, v)  j_hold(h, t)  return t }
+//web HighlightRegistry.get #0
+//web HighlightRegistry.has #1
+fn b_hr_get(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let o = h[at - 5] >> 3
+    let t = pm_key(h, w, h[at])
+    let k = pm_find(h, pm_items(h, o, 6), t, true)
+    if bx_k(h, at) == 1 { return j_bool(k >= 0) }
+    return if k < 0 { UNDEF } else { pm_at(h, pm_items(h, o, 7), k) }
+}
+//web HighlightRegistry.set
+fn b_hr_set(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let o = h[at - 5] >> 3
+    let t = pm_key(h, w, h[at])
+    if not bx_is(h, h[at + 1], IF_Highlight, IT_Highlight) { return bx_type(h, at, "parameter 2 is not of type 'Highlight'.") }
+    let k = pm_find(h, pm_items(h, o, 6), t, true)
+    if k >= 0 {
+        let names = pm_without(h, pm_items(h, o, 6), k)
+        h[o + 6] = names * 8 + 1
+        let values = pm_without(h, pm_items(h, o, 7), k)
+        h[o + 7] = values * 8 + 1
+    }
+    if pm_len(h, pm_items(h, o, 6)) < 10000 {
+        ja_push(h, pm_items(h, o, 6), t)
+        ja_push(h, pm_items(h, o, 7), h[at + 1])
+    }
+    return h[at - 5]
+}
+//web HighlightRegistry.delete
+fn b_hr_delete(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let o = h[at - 5] >> 3
+    let t = pm_key(h, w, h[at])
+    let k = pm_find(h, pm_items(h, o, 6), t, true)
+    if k < 0 { return FALSE }
+    let names = pm_without(h, pm_items(h, o, 6), k)
+    h[o + 6] = names * 8 + 1
+    let values = pm_without(h, pm_items(h, o, 7), k)
+    h[o + 7] = values * 8 + 1
+    return TRUE
+}
+//web HighlightRegistry.clear
+fn b_hr_clear(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let o = h[at - 5] >> 3
+    let a = ja_new(h, 0)
+    h[o + 6] = a * 8 + 1
+    let b = ja_new(h, 0)
+    h[o + 7] = b * 8 + 1
+    return UNDEF
+}
+//web HighlightRegistry.keys #6
+//web HighlightRegistry.values #7
+fn b_hr_keys(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let a = pm_items(h, h[at - 5] >> 3, bx_k(h, at))
+    return pm_iterator(h, w, a, a, 0)
+}
+//web HighlightRegistry.entries
+fn b_hr_entries(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let o = h[at - 5] >> 3
+    return pm_iterator(h, w, pm_items(h, o, 6), pm_items(h, o, 7), 1)
+}
+//web HighlightRegistry.forEach
+fn b_hr_each(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    if not jr_callable(h, h[at]) { return bx_type(h, at, "parameter 1 is not of type 'Function'.") }
+    let me = h[at - 5]
+    let this_ = if n > 1 { h[at + 1] } else { UNDEF }
+    let mut i = 0
+    while i < pm_len(h, pm_items(h, me >> 3, 6)) and i < 10000 {
+        let name = pm_at(h, pm_items(h, me >> 3, 6), i)
+        let v = pm_at(h, pm_items(h, me >> 3, 7), i)
+        j_hold(h, v)
+        let r = jc_call3(h, w, h[at], this_, v, name, me)
+        i = i + 1
+    }
+    return UNDEF
+}
+
+// --- fullscreen --------------------------------------------------------------
+
+// The element on the whole screen, when it is still in the document.
+fn pm_full(h: [i64]) -> i64 {
+    let v = bl_pg(h, PG_FULL)
+    if v == 0 { return 0 }
+    let e = v >> 3
+    return if dm_bit(h, e, DB_IN) { e } else { 0 }
+}
+fn pm_fullchange(h: [i64], w: World, e: i64, on: bool) {
+    bl_put(h, PG_FULL, if on { e * 8 + 1 } else { 0 })
+    if on { dm_setbit(h, e, 262144) } else { dm_clearbit(h, e, 262144) }
+    cs_state(h, w[h[373] >> 3], e)
+    dm_restyle(h, e)
+    bq_say(h, w, QM_FULLSCREEN, [if on { 1 } else { 0 }], h[H_BASE])
+    bl_fire(h, if dm_bit(h, e, DB_IN) { e } else { h[H_DOC] >> 3 }, h[js_atomof(h, "fullscreenchange") >> 3])
+}
+//web Element.requestFullscreen
+fn b_requestFullscreen(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let e = h[at - 5] >> 3
+    // only for an element of this document, after something the person did
+    if not dm_bit(h, e, DB_IN) or (w[WN][WN_USER] == 0 and w[WN][WN_LINE] != 0) {
+        let ev = be_new(h, w, IF_Event, js_atomof(h, "fullscreenerror"), true, false)
+        bl_task(h, TK_INTERNAL, BT_SEND * 8, ev * 8 + 1, if dm_bit(h, e, DB_IN) { e * 8 + 1 } else { h[H_DOC] })
+        let p = pm_promise(h)
+        jq_reject(h, w, p, jr_error(h, h[P_TypeErrorPrototype], js_text(h, "Permissions check failed")))
+        return p * 8 + 1
+    }
+    let old = pm_full(h)
+    if old != 0 and old != e { bl_put(h, PG_FULL, 0)  dm_clearbit(h, old, 262144)  cs_state(h, w[h[373] >> 3], old) }
+    if old != e { pm_fullchange(h, w, e, true) }
+    let p = pm_promise(h)
+    jq_fulfill(h, p, UNDEF)
+    return p * 8 + 1
+}
+fn pm_leave(h: [i64], w: World) -> bool {
+    let v = bl_pg(h, PG_FULL)
+    if v == 0 { return false }
+    pm_fullchange(h, w, v >> 3, false)
+    return true
+}
+//web Document.exitFullscreen
+fn b_exitFullscreen(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    if not pm_leave(h, w) {
+        let p = pm_promise(h)
+        jq_reject(h, w, p, jr_error(h, h[P_TypeErrorPrototype], js_text(h, "Document not active")))
+        return p * 8 + 1
+    }
+    let p = pm_promise(h)
+    jq_fulfill(h, p, UNDEF)
+    return p * 8 + 1
+}
+//web get Document.fullscreenElement
+//web get ShadowRoot.fullscreenElement
+fn b_fullscreenElement(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let e = pm_full(h)
+    if e == 0 { return NULL }
+    // as seen from this root
+    let mine = h[at - 5] >> 3
+    let want = if mine == (h[H_DOC] >> 3) { 0 } else { mine }
+    let mut x = e
+    let mut k = 0
+    while k < 200 {
+        let r = bn_root(h, x, false)
+        if (want == 0 and not bn_isshadow(h, r)) or r == want { return x * 8 + 1 }
+        if not bn_isshadow(h, r) { return NULL }
+        x = h[r + SR_HOST] >> 3
+        k = k + 1
+    }
+    return NULL
+}
+//web get Document.fullscreenEnabled
+fn b_fullscreenEnabled(h: [i64], w: World, at: i64, n: i64) -> i64 { return TRUE }
+//web get Document.fullscreen
+fn b_fullscreenbool(h: [i64], w: World, at: i64, n: i64) -> i64 { return j_bool(pm_full(h) != 0) }

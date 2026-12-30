@@ -10,7 +10,8 @@ def together():  # pages end when this script ends, however it ends
 here = pathlib.Path(__file__).resolve().parent; root = here.parent.parent
 wpt = pathlib.Path(os.environ.get("WPT", str(pathlib.Path.home() / "kryos-tools/suites/wpt")))
 exe = pathlib.Path(os.environ.get("PAGE", str(root / "out/page/page.exe"))); gen = root / "out/page/gen"
-HOST = "http://web-platform.test:8000"; MS = int(os.environ.get("MS", 8000)); N = int(os.environ.get("N", 3)); STRESS = os.environ.get("STRESS", "")
+HTTPS = os.environ.get("HTTPS", "")
+HOST = "https://web-platform.test:8443" if HTTPS else "http://web-platform.test:8000"; MS = int(os.environ.get("MS", 8000)); N = int(os.environ.get("N", 3)); STRESS = os.environ.get("STRESS", "")
 REPORT = """add_completion_callback(function(tests, status) {
   var s = function(x) { return JSON.stringify(x === undefined || x === null ? "" : String(x)); };
   for (var i = 0; i < tests.length; i++) console.log("@T " + tests[i].status + " " + s(tests[i].name) + " " + s(tests[i].message));
@@ -27,7 +28,8 @@ def pages(args):
         fs = [p] if p.is_file() else sorted(q for q in p.rglob("*") if q.is_file())
         for f in fs:
             r = f.relative_to(top).as_posix(); parts = r.split("/")
-            if any(x in ("resources", "support", "tools", "crashtests", "reftest") for x in parts[:-1]) or re.search(r"-ref\.|-manual\.|\.tentative|\.https|\.serviceworker|\.sharedworker|\.worker\.|\.headers$", r): continue
+            if any(x in ("resources", "support", "tools", "crashtests", "reftest") for x in parts[:-1]) or re.search(r"-ref\.|-manual\.|\.tentative|\.serviceworker|\.sharedworker|\.worker\.|\.headers$", r): continue
+            if not HTTPS and ".https" in r: continue
             if r.endswith((".any.js", ".window.js")):
                 t = f.read_text(encoding="utf8", errors="replace"); meta = re.findall(r"^// META: (\w+)=(.*)$", t, re.M)
                 if r.endswith(".any.js") and any(k == "global" and "window" not in v and "!" not in v for k, v in meta): continue

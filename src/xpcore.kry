@@ -1,0 +1,340 @@
+// XPath 1.0: the text of an expression to a tree of small lists. An item of the tree is
+// [kind, text (place in strs), number (place in nums), parts ...]. Errors are thrown as text.
+use std::math::{floor}
+
+let XP_OR = 1
+let XP_AND = 2
+let XP_EQ = 3
+let XP_NE = 4
+let XP_LT = 5
+let XP_LE = 6
+let XP_GT = 7
+let XP_GE = 8
+let XP_ADD = 9
+let XP_SUB = 10
+let XP_MUL = 11
+let XP_DIV = 12
+let XP_MOD = 13
+let XP_NEG = 14
+let XP_UNION = 15
+let XP_NUM = 16
+let XP_STR = 17
+let XP_VAR = 18
+let XP_CALL = 19      // text: function, parts: arguments
+let XP_PATH = 20      // number: 1 from the root; parts: start (-1 the context node), steps
+let XP_FILTER = 21    // parts: expression, predicates
+let XP_STEP = 22      // text: the name; number: axis * 16 + test; parts: predicates
+
+let XA_CHILD = 0
+let XA_DESC = 1
+let XA_PARENT = 2
+let XA_ANC = 3
+let XA_FSIB = 4
+let XA_PSIB = 5
+let XA_FOLLOWING = 6
+let XA_PRECEDING = 7
+let XA_ATTR = 8
+let XA_NS = 9
+let XA_SELF = 10
+let XA_DOS = 11
+let XA_AOS = 12
+
+let XT_NAME = 0       // text: prefix:local or local
+let XT_ANY = 1        // *
+let XT_NSANY = 2      // prefix:*
+let XT_NODE = 3
+let XT_TEXT = 4
+let XT_COMMENT = 5
+let XT_PI = 6         // text: the target, may be empty
+
+let XP_DEEP = 120     // brackets within brackets
+let XP_MOSTITEMS = 4000
+
+// Tokens: "n" number, "s" string, "w" name (with a prefix, or prefix:*), "v" variable, else the sign itself.
+struct XpToks {
+    kinds: [str],
+    texts: [str],
+}
+
+fn xp_isdigit(c: str) -> bool { return contains("0123456789", c) }
+fn xp_isname(c: str) -> bool {
+    let k = char_code(c)
+    return (k >= 65 and k <= 90) or (k >= 97 and k <= 122) or k == 95 or k > 127
+}
+fn xp_isnamerest(c: str) -> bool { return xp_isname(c) or xp_isdigit(c) or c == "." or c == "-" }
+
+fn xp_chars(s: str) -> [str] {
+    let out: [str] = []
+    for c in split(s, "") { if c != "" { push(out, c) } }
+    return out
+}
+
+@capabilities(compute)
+fn xp_tokens(src: str) -> XpToks {
+    let c = xp_chars(src)
+    let n = len(c)
+    if n > 20000 { throw "The expression is too long." }
+    let mut t = XpToks { kinds: [], texts: [] }
+    let mut i = 0
+    while i < n {
+        let ch = c[i]
+        if ch == " " or ch == "\t" or ch == "\n" or ch == "\r" { i = i + 1  continue }
+        let two = if i + 1 < n { ch + c[i + 1] } else { ch }
+        if xp_isdigit(ch) or (ch == "." and i + 1 < n and xp_isdigit(c[i + 1])) {
+            let out: [str] = []
+            while i < n and xp_isdigit(c[i]) { push(out, c[i])  i = i + 1 }
+            if i < n and c[i] == "." { push(out, ".")  i = i + 1  while i < n and xp_isdigit(c[i]) { push(out, c[i])  i = i + 1 } }
+            push(t.kinds, "n")
+            push(t.texts, join(out, ""))
+        } elif ch == "\"" or ch == "'" {
+            let out: [str] = []
+            i = i + 1
+            while i < n and c[i] != ch { push(out, c[i])  i = i + 1 }
+            if i >= n { throw "A string is not closed." }
+            i = i + 1
+            push(t.kinds, "s")
+            push(t.texts, join(out, ""))
+        } elif two == "//" or two == "::" or two == "!=" or two == "<=" or two == ">=" or two == ".." {
+            push(t.kinds, two)
+            push(t.texts, two)
+            i = i + 2
+        } elif contains("()[]@,/|+-=<>*.", ch) {
+            push(t.kinds, ch)
+            push(t.texts, ch)
+            i = i + 1
+        } elif xp_isname(ch) or ch == "$" {
+            let var = ch == "$"
+            if var { i = i + 1  if i >= n or not xp_isname(c[i]) { throw "A variable needs a name." } }
+            let out: [str] = []
+            while i < n and xp_isnamerest(c[i]) { push(out, c[i])  i = i + 1 }
+            if i + 1 < n and c[i] == ":" and c[i + 1] == "*" { push(out, ":*")  i = i + 2 }
+            elif i + 1 < n and c[i] == ":" and xp_isname(c[i + 1]) {
+                push(out, ":")
+                i = i + 1
+                while i < n and xp_isnamerest(c[i]) { push(out, c[i])  i = i + 1 }
+            }
+            push(t.kinds, if var { "v" } else { "w" })
+            push(t.texts, join(out, ""))
+        } else { throw "The expression holds a character that does not belong there." }
+        if len(t.kinds) > XP_MOSTITEMS { throw "The expression is too long." }
+    }
+    push(t.kinds, "end")
+    push(t.texts, "")
+    return t
+}
+
+// The parser keeps its place in at[0] and the depth in at[1].
+fn xp_peek(t: XpToks, at: [i64]) -> str { return t.kinds[at[0]] }
+fn xp_word(t: XpToks, at: [i64]) -> str { return t.texts[at[0]] }
+fn xp_after(t: XpToks, at: [i64]) -> str { return if at[0] + 1 < len(t.kinds) { t.kinds[at[0] + 1] } else { "end" } }
+fn xp_next(at: [i64]) { at[0] = at[0] + 1 }
+fn xp_want(t: XpToks, at: [i64], k: str) {
+    if xp_peek(t, at) != k { throw "Expected '" + k + "' in the expression." }
+    xp_next(at)
+}
+fn xp_item(items: [[i64]], strs: [str], nums: [f64], kind: i64, text: str, num: f64, parts: [i64]) -> i64 {
+    push(strs, text)
+    push(nums, num)
+    let it: [i64] = [kind, len(strs) - 1, len(nums) - 1]
+    for p in parts { push(it, p) }
+    push(items, it)
+    return len(items) - 1
+}
+fn xp_two(items: [[i64]], strs: [str], nums: [f64], kind: i64, a: i64, b: i64) -> i64 { return xp_item(items, strs, nums, kind, "", 0.0, [a, b]) }
+
+// The level of the binary sign at the place, 0 none; after a whole operand names like "and" are signs.
+fn xp_sign(t: XpToks, at: [i64]) -> [i64] {
+    let k = xp_peek(t, at)
+    let w = xp_word(t, at)
+    if k == "w" {
+        if w == "or" { return [1, XP_OR] }
+        if w == "and" { return [2, XP_AND] }
+        if w == "div" { return [6, XP_DIV] }
+        if w == "mod" { return [6, XP_MOD] }
+        return [0, 0]
+    }
+    if k == "=" { return [3, XP_EQ] }
+    if k == "!=" { return [3, XP_NE] }
+    if k == "<" { return [4, XP_LT] }
+    if k == "<=" { return [4, XP_LE] }
+    if k == ">" { return [4, XP_GT] }
+    if k == ">=" { return [4, XP_GE] }
+    if k == "+" { return [5, XP_ADD] }
+    if k == "-" { return [5, XP_SUB] }
+    if k == "*" { return [6, XP_MUL] }
+    return [0, 0]
+}
+fn xp_expr(t: XpToks, items: [[i64]], strs: [str], nums: [f64], at: [i64], level: i64) -> i64 {
+    at[1] = at[1] + 1
+    if at[1] > XP_DEEP { throw "The expression is nested too deeply." }
+    let mut left = xp_unary(t, items, strs, nums, at)
+    let mut chain = 0
+    while true {
+        let s = xp_sign(t, at)
+        if s[0] == 0 or s[0] < level { break }
+        xp_next(at)
+        let right = xp_expr(t, items, strs, nums, at, s[0] + 1)
+        left = xp_two(items, strs, nums, s[1], left, right)
+        chain = chain + 1
+        if chain > XP_DEEP { throw "The expression is too long." }
+    }
+    at[1] = at[1] - 1
+    return left
+}
+fn xp_unary(t: XpToks, items: [[i64]], strs: [str], nums: [f64], at: [i64]) -> i64 {
+    let mut minus = 0
+    while xp_peek(t, at) == "-" { xp_next(at)  minus = minus + 1 }
+    let mut e = xp_union(t, items, strs, nums, at)
+    if minus > 0 {
+        e = xp_item(items, strs, nums, XP_NEG, "", 0.0, [e])
+        if minus % 2 == 0 { e = xp_item(items, strs, nums, XP_NEG, "", 0.0, [e]) }
+    }
+    return e
+}
+fn xp_union(t: XpToks, items: [[i64]], strs: [str], nums: [f64], at: [i64]) -> i64 {
+    let mut e = xp_path(t, items, strs, nums, at)
+    let mut chain = 0
+    while xp_peek(t, at) == "|" {
+        xp_next(at)
+        e = xp_two(items, strs, nums, XP_UNION, e, xp_path(t, items, strs, nums, at))
+        chain = chain + 1
+        if chain > XP_DEEP { throw "The expression is too long." }
+    }
+    return e
+}
+fn xp_isnodetype(w: str) -> bool { return w == "node" or w == "text" or w == "comment" or w == "processing-instruction" }
+fn xp_predicates(t: XpToks, items: [[i64]], strs: [str], nums: [f64], at: [i64]) -> [i64] {
+    let out: [i64] = []
+    while xp_peek(t, at) == "[" {
+        xp_next(at)
+        push(out, xp_expr(t, items, strs, nums, at, 1))
+        xp_want(t, at, "]")
+        if len(out) > XP_DEEP { throw "The expression is too long." }
+    }
+    return out
+}
+fn xp_startsstep(k: str) -> bool { return k == "w" or k == "@" or k == "." or k == ".." or k == "*" }
+fn xp_step(t: XpToks, items: [[i64]], strs: [str], nums: [f64], at: [i64]) -> i64 {
+    let k = xp_peek(t, at)
+    if k == "." { xp_next(at)  return xp_item(items, strs, nums, XP_STEP, "", (XA_SELF * 16 + XT_NODE) as f64, []) }
+    if k == ".." { xp_next(at)  return xp_item(items, strs, nums, XP_STEP, "", (XA_PARENT * 16 + XT_NODE) as f64, []) }
+    let mut axis = XA_CHILD
+    if k == "@" { xp_next(at)  axis = XA_ATTR }
+    elif k == "w" and xp_after(t, at) == "::" {
+        let a = xp_word(t, at)
+        let names = split("child descendant parent ancestor following-sibling preceding-sibling following preceding attribute namespace self descendant-or-self ancestor-or-self", " ")
+        let mut i = 0
+        while i < len(names) and names[i] != a { i = i + 1 }
+        if i == len(names) { throw "'" + a + "' is not an axis." }
+        axis = i
+        xp_next(at)
+        xp_next(at)
+    }
+    let mut test = XT_NAME
+    let mut name = ""
+    if xp_peek(t, at) == "*" { xp_next(at)  test = XT_ANY }
+    elif xp_peek(t, at) == "w" {
+        name = xp_word(t, at)
+        xp_next(at)
+        if xp_peek(t, at) == "(" {
+            if not xp_isnodetype(name) { throw "'" + name + "' cannot be used as a node test." }
+            xp_next(at)
+            test = if name == "node" { XT_NODE } elif name == "text" { XT_TEXT } elif name == "comment" { XT_COMMENT } else { XT_PI }
+            name = ""
+            if test == XT_PI and xp_peek(t, at) == "s" { name = xp_word(t, at)  xp_next(at) }
+            xp_want(t, at, ")")
+        } elif ends_with(name, ":*") {
+            test = XT_NSANY
+            name = substr(name, 0, len(name) - 2)
+        }
+    } else { throw "A node test is missing." }
+    let preds = xp_predicates(t, items, strs, nums, at)
+    return xp_item(items, strs, nums, XP_STEP, name, (axis * 16 + test) as f64, preds)
+}
+fn xp_steps(t: XpToks, items: [[i64]], strs: [str], nums: [f64], at: [i64], parts: [i64]) {
+    push(parts, xp_step(t, items, strs, nums, at))
+    while xp_peek(t, at) == "/" or xp_peek(t, at) == "//" {
+        if xp_peek(t, at) == "//" { push(parts, xp_item(items, strs, nums, XP_STEP, "", (XA_DOS * 16 + XT_NODE) as f64, [])) }
+        xp_next(at)
+        push(parts, xp_step(t, items, strs, nums, at))
+        if len(parts) > XP_DEEP * 2 { throw "The path is too long." }
+    }
+}
+fn xp_path(t: XpToks, items: [[i64]], strs: [str], nums: [f64], at: [i64]) -> i64 {
+    let k = xp_peek(t, at)
+    if k == "/" or k == "//" {
+        let parts: [i64] = [-1]
+        if k == "//" {
+            xp_next(at)
+            push(parts, xp_item(items, strs, nums, XP_STEP, "", (XA_DOS * 16 + XT_NODE) as f64, []))
+            xp_steps(t, items, strs, nums, at, parts)
+        } else {
+            xp_next(at)
+            if xp_startsstep(xp_peek(t, at)) { xp_steps(t, items, strs, nums, at, parts) }
+        }
+        return xp_item(items, strs, nums, XP_PATH, "", 1.0, parts)
+    }
+    let primary = k == "v" or k == "(" or k == "s" or k == "n" or (k == "w" and xp_after(t, at) == "(" and not xp_isnodetype(xp_word(t, at)))
+    if not primary {
+        if not xp_startsstep(k) { throw "The expression is not complete." }
+        let parts: [i64] = [-1]
+        xp_steps(t, items, strs, nums, at, parts)
+        return xp_item(items, strs, nums, XP_PATH, "", 0.0, parts)
+    }
+    let mut e = 0
+    let w = xp_word(t, at)
+    if k == "v" { xp_next(at)  e = xp_item(items, strs, nums, XP_VAR, w, 0.0, []) }
+    elif k == "s" { xp_next(at)  e = xp_item(items, strs, nums, XP_STR, w, 0.0, []) }
+    elif k == "n" { xp_next(at)  e = xp_item(items, strs, nums, XP_NUM, "", parse_float(w), []) }
+    elif k == "(" { xp_next(at)  e = xp_expr(t, items, strs, nums, at, 1)  xp_want(t, at, ")") }
+    else {
+        xp_next(at)
+        xp_next(at)
+        let args: [i64] = []
+        if xp_peek(t, at) != ")" {
+            push(args, xp_expr(t, items, strs, nums, at, 1))
+            while xp_peek(t, at) == "," {
+                xp_next(at)
+                push(args, xp_expr(t, items, strs, nums, at, 1))
+                if len(args) > XP_DEEP { throw "Too many arguments." }
+            }
+        }
+        xp_want(t, at, ")")
+        xp_checkcall(w, len(args))
+        e = xp_item(items, strs, nums, XP_CALL, w, 0.0, args)
+    }
+    let preds = xp_predicates(t, items, strs, nums, at)
+    if len(preds) > 0 {
+        let parts: [i64] = [e]
+        for p in preds { push(parts, p) }
+        e = xp_item(items, strs, nums, XP_FILTER, "", 0.0, parts)
+    }
+    if xp_peek(t, at) == "/" or xp_peek(t, at) == "//" {
+        let parts: [i64] = [e]
+        if xp_peek(t, at) == "//" { push(parts, xp_item(items, strs, nums, XP_STEP, "", (XA_DOS * 16 + XT_NODE) as f64, [])) }
+        xp_next(at)
+        xp_steps(t, items, strs, nums, at, parts)
+        e = xp_item(items, strs, nums, XP_PATH, "", 0.0, parts)
+    }
+    return e
+}
+fn xp_checkcall(name: str, n: i64) {
+    let table = "last 0 0,position 0 0,count 1 1,id 1 1,local-name 0 1,namespace-uri 0 1,name 0 1,string 0 1,concat 2 200,starts-with 2 2,contains 2 2,substring-before 2 2,substring-after 2 2,substring 2 3,string-length 0 1,normalize-space 0 1,translate 3 3,boolean 1 1,not 1 1,true 0 0,false 0 0,lang 1 1,number 0 1,sum 1 1,floor 1 1,ceiling 1 1,round 1 1"
+    for row in split(table, ",") {
+        let p = split(row, " ")
+        if p[0] == name {
+            if n < parse_int(p[1]) or n > parse_int(p[2]) { throw "Wrong number of arguments for " + name + "()." }
+            return
+        }
+    }
+    throw "'" + name + "' is not a function of XPath."
+}
+// The whole text; the last item made is the whole expression, its number is given back in root[0].
+@capabilities(compute)
+fn xp_parse(src: str, items: [[i64]], strs: [str], nums: [f64]) -> i64 {
+    let t = xp_tokens(src)
+    let at: [i64] = [0, 0]
+    let e = xp_expr(t, items, strs, nums, at, 1)
+    if xp_peek(t, at) != "end" { throw "There is more behind the expression." }
+    return e
+}

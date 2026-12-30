@@ -1,0 +1,456 @@
+// URLPattern: every part of an address has its own pattern, turned into a regular expression.
+use js
+use jsk
+use jval
+use jprop
+use jrun
+use jgen
+use jnum
+use jworld
+use jbase
+use url
+use btab
+use bweb
+use bwin
+
+//web show URLPattern
+
+let UP_LONGEST = 2000
+// URLPattern: 6 to 13 the patterns of the parts, 14 to 21 their expressions (0: anything), 22 to 29 the
+// names of their groups (list blocks), 30 ignoreCase
+let UP_WORDS = 31
+
+fn up_part(k: i64) -> str {
+    return if k == 0 { "protocol" } elif k == 1 { "username" } elif k == 2 { "password" } elif k == 3 { "hostname" } elif k == 4 { "port" } elif k == 5 { "pathname" } elif k == 6 { "search" } else { "hash" }
+}
+fn up_chars(s: str) -> [str] {
+    let out: [str] = []
+    for c in split(s, "") { if c != "" { push(out, c) } }
+    return out
+}
+fn up_namechar(c: str) -> bool {
+    let k = char_code(c)
+    return (k >= 65 and k <= 90) or (k >= 97 and k <= 122) or (k >= 48 and k <= 57) or k == 95 or k == 36 or k > 127
+}
+fn up_literal(out: [str], c: str) {
+    if contains("\\^$.|?*+()[]\{\}/", c) { push(out, "\\") }
+    push(out, c)
+}
+// The expression for pattern text; names get the group names in order. slash: "/" paths, "." hosts.
+@capabilities(compute)
+fn up_compile(src: str, slash: str, names: [str]) -> str {
+    let c = up_chars(src)
+    let n = len(c)
+    if n > UP_LONGEST { throw "The pattern is too long." }
+    let segment = if slash == "/" { "[^\\/]+?" } elif slash == "." { "[^\\.]+?" } else { "[\\s\\S]+?" }
+    let out: [str] = ["^"]
+    let mut i = 0
+    let mut braces = 0
+    while i < n {
+        let ch = c[i]
+        if ch == "\\" {
+            if i + 1 >= n { throw "A trailing backslash." }
+            up_literal(out, c[i + 1])
+            i = i + 2
+            continue
+        }
+        if ch == "{" {
+            if braces > 0 { throw "Braces cannot be nested." }
+            braces = 1
+            push(out, "(?:")
+            i = i + 1
+            continue
+        }
+        if ch == "}" {
+            if braces == 0 { throw "A brace is not open." }
+            braces = 0
+            push(out, ")")
+            i = i + 1
+            if i < n and (c[i] == "?" or c[i] == "+" or c[i] == "*") { push(out, c[i])  i = i + 1 }
+            continue
+        }
+        if ch == ":" or ch == "(" or ch == "*" {
+            let mut name = ""
+            let mut body = segment
+            if ch == ":" {
+                i = i + 1
+                let word: [str] = []
+                while i < n and up_namechar(c[i]) { push(word, c[i])  i = i + 1 }
+                name = join(word, "")
+                if name == "" { throw "A group needs a name." }
+                for have in names { if have == name { throw "The name '" + name + "' is used twice." } }
+            }
+            if i < n and c[i] == "(" {
+                // the page's own expression
+                i = i + 1
+                let inner: [str] = []
+                let mut depth = 1
+                while i < n {
+                    if c[i] == "\\" and i + 1 < n { push(inner, c[i])  push(inner, c[i + 1])  i = i + 2  continue }
+                    if c[i] == "(" {
+                        if i + 1 >= n or c[i + 1] != "?" { throw "Groups inside a group must not capture." }
+                        depth = depth + 1
+                    }
+                    if c[i] == ")" { depth = depth - 1  if depth == 0 { break } }
+                    push(inner, c[i])
+                    i = i + 1
+                }
+                if depth != 0 { throw "A bracket is not closed." }
+                if len(inner) == 0 { throw "An empty group." }
+                i = i + 1
+                body = join(inner, "")
+                if name == "" { name = "#" }
+            } elif ch == "*" and name == "" {
+                i = i + 1
+                body = "[\\s\\S]*"
+                name = "#"
+            }
+            push(names, name)
+            let mut mark = ""
+            if i < n and (c[i] == "?" or c[i] == "+" or c[i] == "*") { mark = c[i]  i = i + 1 }
+            // a "/" before a group of a path belongs to it
+            let mut prefix = ""
+            if slash == "/" and len(out) >= 2 and braces == 0 and out[len(out) - 1] == "/" and out[len(out) - 2] == "\\" { pop(out)  pop(out)  prefix = "\\/" }
+            if mark == "" { push(out, prefix + "(" + body + ")") }
+            elif mark == "?" { push(out, "(?:" + prefix + "(" + body + "))?") }
+            else {
+                let many = "((?:" + body + ")(?:" + prefix + "(?:" + body + "))*)"
+                push(out, "(?:" + prefix + many + ")" + (if mark == "*" { "?" } else { "" }))
+            }
+            continue
+        }
+        if ch == "?" or ch == "+" { throw "A modifier stands alone." }
+        up_literal(out, ch)
+        i = i + 1
+    }
+    if braces != 0 { throw "A brace is not closed." }
+    push(out, "$")
+    return join(out, "")
+}
+
+// The parts of a whole address written as one pattern.
+@capabilities(compute)
+fn up_cut(src: str) -> [str] {
+    let parts: [str] = ["", "*", "*", "", "", "", "*", "*"]
+    let c = up_chars(src)
+    let n = len(c)
+    if n > UP_LONGEST * 4 { throw "The pattern is too long." }
+    // the colon after the protocol
+    let mut i = 0
+    let mut depth = 0
+    let mut colon = -1
+    while i < n {
+        if c[i] == "\\" { i = i + 2  continue }
+        if c[i] == "(" or c[i] == "{" { depth = depth + 1 }
+        if c[i] == ")" or c[i] == "}" { depth = depth - 1 }
+        if c[i] == ":" and depth == 0 and i + 1 < n and c[i + 1] == "/" { colon = i  break }
+        if c[i] == "/" { break }
+        i = i + 1
+    }
+    let mut at = 0
+    if colon >= 0 {
+        parts[0] = up_slice(c, 0, colon)
+        at = colon + 1
+        let authority = at + 1 < n and c[at] == "/" and c[at + 1] == "/"
+        if authority { at = at + 2 }
+        if authority {
+            let mut end = at
+            let mut d = 0
+            let mut sign = -1
+            let mut port = -1
+            let mut pass = -1
+            while end < n {
+                if c[end] == "\\" { end = end + 2  continue }
+                if c[end] == "(" or c[end] == "{" or c[end] == "[" { d = d + 1 }
+                if c[end] == ")" or c[end] == "}" or c[end] == "]" { d = d - 1 }
+                if d == 0 and (c[end] == "/" or c[end] == "#") { break }
+                if d == 0 and c[end] == "?" and end > at and c[end - 1] != ")" and c[end - 1] != "\}" and c[end - 1] != "*" { break }
+                if d == 0 and c[end] == "@" { sign = end  port = -1 }
+                if d == 0 and c[end] == ":" {
+                    // ":name" is a group; a port follows a host
+                    if end + 1 >= n or not up_namechar(c[end + 1]) or contains("0123456789", c[end + 1]) { if sign < 0 and pass < 0 { pass = end }  port = end }
+                    elif end > at and c[end - 1] != "." and c[end - 1] != "/" { if sign < 0 and pass < 0 { pass = end }  port = end }
+                }
+                end = end + 1
+            }
+            end = min(end, n)
+            let mut host = at
+            if sign >= 0 {
+                if pass >= 0 and pass < sign { parts[1] = up_slice(c, at, pass)  parts[2] = up_slice(c, pass + 1, sign) } else { parts[1] = up_slice(c, at, sign) }
+                host = sign + 1
+            }
+            if port >= host { parts[3] = up_slice(c, host, port)  parts[4] = up_slice(c, port + 1, end) } else { parts[3] = up_slice(c, host, end) }
+            at = end
+        }
+    } else { throw "A relative pattern needs a base address." }
+    up_rest(c, at, parts)
+    return parts
+}
+// pathname, search and hash from place at.
+fn up_rest(c: [str], at: i64, parts: [str]) {
+    let n = len(c)
+    let mut i = at
+    let mut d = 0
+    let mut q = -1
+    let mut frag = -1
+    while i < n {
+        if c[i] == "\\" { i = i + 2  continue }
+        if c[i] == "(" or c[i] == "{" { d = d + 1 }
+        if c[i] == ")" or c[i] == "}" { d = d - 1 }
+        if d == 0 and c[i] == "#" { frag = i  break }
+        if d == 0 and q < 0 and c[i] == "?" {
+            // after a group it is "optional"
+            let p = if i > at { c[i - 1] } else { "" }
+            let mut group = p == ")" or p == "\}" or p == "*"
+            let mut k = i - 1
+            while k > at and up_namechar(c[k]) { k = k - 1 }
+            if k < i - 1 and c[k] == ":" { group = true }
+            if not group { q = i }
+        }
+        i = i + 1
+    }
+    let end = if q >= 0 { q } elif frag >= 0 { frag } else { n }
+    parts[5] = up_slice(c, at, end)
+    if q >= 0 { parts[6] = up_slice(c, q + 1, if frag >= 0 { frag } else { n }) }
+    if frag >= 0 { parts[7] = up_slice(c, frag + 1, n) }
+}
+fn up_slice(c: [str], from: i64, to: i64) -> str {
+    let out: [str] = []
+    let mut i = from
+    while i < to and i < len(c) { push(out, c[i])  i = i + 1 }
+    return join(out, "")
+}
+// The values of an address.
+fn up_values(u: Url) -> [str] {
+    let port = if u.port < 0 { "" } else { "{u.port}" }
+    let path = if u.isopaque { u.opaque } else { "/" + join(u.path, "/") }
+    return [u.scheme, u.user, u.pass, u.host, port, path, u.query, u.frag]
+}
+
+// --- the interface -------------------------------------------------------------
+
+fn up_text(h: [i64], w: World, o: i64, name: str) -> [str] {
+    let k = js_atomof(h, name)
+    j_hold(h, k)
+    let v = jp_get(h, w, o, k, o)
+    if v == UNDEF { return [] }
+    j_hold(h, v)
+    let t = jr_str(h, w, v)
+    j_hold(h, t)
+    return [js_str(h, t)]
+}
+// The eight parts of a pattern or of an input given as a string or an object; [] a bad input.
+fn up_input(h: [i64], w: World, v: i64, base: i64, pattern: bool) -> [str] {
+    let none_: [str] = []
+    if j_isobj(v) and not bx_is(h, v, IF_URL, IT_URL) {
+        if base != UNDEF { jr_type(h, "A base address cannot be given with an object.") }
+        let given: [str] = []
+        let have: [bool] = []
+        let mut k = 0
+        while k < 8 {
+            let t = up_text(h, w, v, up_part(k))
+            push(have, len(t) > 0)
+            push(given, if len(t) > 0 { t[0] } else { "" })
+            k = k + 1
+        }
+        let b = up_text(h, w, v, "baseURL")
+        let mut from: [str] = []
+        if len(b) > 0 {
+            let u = url_parse(b[0], "")
+            if not u.ok { if pattern { jr_type(h, "Invalid base URL.") }  return none_ }
+            from = up_values(u)
+        }
+        // the base fills what comes before the first part that is given
+        let out: [str] = []
+        let mut seen = false
+        k = 0
+        while k < 8 {
+            if have[k] { seen = true }
+            let mut x = given[k]
+            if not have[k] {
+                x = if pattern { "*" } else { "" }
+                if len(from) == 8 and not seen and k != 1 and k != 2 { x = from[k] }
+            } elif k == 5 and len(from) == 8 and not starts_with(x, "/") and len(x) > 0 {
+                let p = from[5]
+                let mut i = len(p) - 1
+                while i >= 0 and substr(p, i, i + 1) != "/" { i = i - 1 }
+                x = substr(p, 0, i + 1) + x
+            }
+            if have[k] and k == 0 and ends_with(x, ":") { x = substr(x, 0, len(x) - 1) }
+            if have[k] and k == 6 and starts_with(x, "?") { x = substr(x, 1, len(x)) }
+            if have[k] and k == 7 and starts_with(x, "#") { x = substr(x, 1, len(x)) }
+            push(out, x)
+            k = k + 1
+        }
+        return out
+    }
+    let t = jr_str(h, w, v)
+    j_hold(h, t)
+    let s = js_str(h, t)
+    let mut bs = ""
+    if base != UNDEF { let b = jr_str(h, w, base)  j_hold(h, b)  bs = js_str(h, b) }
+    if len(s) > UP_LONGEST * 4 { if pattern { jr_type(h, "The pattern is too long.") }  return none_ }
+    if not pattern {
+        let u = url_parse(s, bs)
+        return if u.ok { up_values(u) } else { none_ }
+    }
+    let mut why = ""
+    let mut parts: [str] = []
+    try {
+        if bs != "" and index_of(s, "://") < 0 {
+            let u = url_parse(bs, "")
+            if not u.ok { throw "Invalid base URL." }
+            let from = up_values(u)
+            parts = [from[0], "*", "*", from[3], from[4], "", "*", "*"]
+            let c = up_chars(s)
+            if len(c) > 0 and (c[0] == "?" or c[0] == "#") { parts[5] = from[5]  up_rest(c, 0, parts)  if parts[5] == "" { parts[5] = from[5] } }
+            else {
+                up_rest(c, 0, parts)
+                if not starts_with(parts[5], "/") {
+                    let p = from[5]
+                    let mut i = len(p) - 1
+                    while i >= 0 and substr(p, i, i + 1) != "/" { i = i - 1 }
+                    parts[5] = substr(p, 0, i + 1) + parts[5]
+                }
+            }
+        } else { parts = up_cut(s) }
+    } catch e { why = e }
+    if why != "" { jr_type(h, "Failed to construct 'URLPattern': " + why) }
+    return parts
+}
+//web new URLPattern
+fn b_newURLPattern(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let first = if n > 0 { h[at] } else { UNDEF }
+    let second = if n > 1 { h[at + 1] } else { UNDEF }
+    let mut base = UNDEF
+    let mut options = UNDEF
+    if n > 2 { base = second  options = h[at + 2] }
+    elif j_isobj(second) { options = second }
+    else { base = second }
+    let inval = if first == UNDEF { jo_new(h, h[P_ObjectPrototype]) * 8 + 1 } else { first }
+    j_hold(h, inval)
+    let parts = up_input(h, w, inval, base, true)
+    let ic = bd_bool(h, w, options, js_atomof(h, "ignoreCase"), false)
+    let o = bx_made(h, w, at, IF_URLPattern, UP_WORDS)
+    j_hold(h, o * 8 + 1)
+    let rx = js_atomof(h, "RegExp")
+    j_hold(h, rx)
+    let ctor = jp_getv(h, w, h[H_GLOBAL], rx)
+    j_hold(h, ctor)
+    let mut k = 0
+    while k < 8 {
+        let mut p = parts[k]
+        if k == 0 { p = to_lower(p) }
+        // the usual port of the protocol is no port
+        if k == 4 and ((parts[0] == "http" and p == "80") or (parts[0] == "https" and p == "443")) { p = "" }
+        let text = js_text(h, p)
+        h[o + 6 + k] = text
+        let names: [str] = []
+        let mut expr = ""
+        let mut why = ""
+        try { expr = up_compile(p, if k == 5 { "/" } elif k == 3 { "." } else { "" }, names) } catch e { why = e }
+        if why != "" { jr_type(h, "Failed to construct 'URLPattern': " + why) }
+        let l = jl_new(h, len(names))
+        h[o + 22 + k] = j_ref(l)
+        let mut i = 0
+        let mut unnamed = 0
+        while i < len(names) {
+            let mut name = names[i]
+            if name == "#" { name = "{unnamed}"  unnamed = unnamed + 1 }
+            h[l + 2 + i] = js_text(h, name)
+            h[l + 1] = (i + 1) * 8
+            i = i + 1
+        }
+        h[o + 14 + k] = 0
+        if p != "*" {
+            let source = js_text(h, expr)
+            j_hold(h, source)
+            let args = jl_new(h, 2)
+            h[args + 2] = source
+            h[args + 3] = js_text(h, if ic and k >= 5 { "i" } else { "" })
+            h[args + 1] = 16
+            j_hold(h, j_ref(args))
+            h[o + 14 + k] = jc_new(h, w, ctor, args, ctor)
+        }
+        k = k + 1
+    }
+    return o * 8 + 1
+}
+//web get URLPattern.protocol #0
+//web get URLPattern.username #1
+//web get URLPattern.password #2
+//web get URLPattern.hostname #3
+//web get URLPattern.port #4
+//web get URLPattern.pathname #5
+//web get URLPattern.search #6
+//web get URLPattern.hash #7
+fn b_up_get(h: [i64], w: World, at: i64, n: i64) -> i64 { return h[(h[at - 5] >> 3) + 6 + bx_k(h, at)] }
+//web get URLPattern.hasRegExpGroups
+fn b_up_hasre(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let o = h[at - 5] >> 3
+    let mut k = 0
+    while k < 8 {
+        let t = js_str(h, h[o + 6 + k])
+        if contains(t, "(") { return TRUE }
+        k = k + 1
+    }
+    return FALSE
+}
+//web URLPattern.test #0
+//web URLPattern.exec #1
+fn b_up_exec(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let o = h[at - 5] >> 3
+    let want = bx_k(h, at) == 1
+    let inval = if n > 0 and h[at] != UNDEF { h[at] } else { jo_new(h, h[P_ObjectPrototype]) * 8 + 1 }
+    j_hold(h, inval)
+    let parts = up_input(h, w, inval, if n > 1 { h[at + 1] } else { UNDEF }, false)
+    if len(parts) != 8 { return if want { NULL } else { FALSE } }
+    let exname = js_atomof(h, "exec")
+    j_hold(h, exname)
+    let result = jo_new(h, h[P_ObjectPrototype])
+    j_hold(h, result * 8 + 1)
+    if want {
+        let inputs = ja_new(h, 2)
+        jo_add(h, result, js_atomof(h, "inputs"), inputs * 8 + 1, A_ALL)
+        ja_push(h, inputs, inval)
+        if n > 1 and h[at + 1] != UNDEF { ja_push(h, inputs, h[at + 1]) }
+    }
+    let mut k = 0
+    while k < 8 {
+        let text = js_text(h, parts[k])
+        j_hold(h, text)
+        let rx = h[o + 14 + k]
+        let mut found = UNDEF
+        if rx != 0 {
+            let f = jp_getv(h, w, rx, exname)
+            j_hold(h, f)
+            found = jc_call1(h, w, f, rx, text)
+            if found == NULL { return if want { NULL } else { FALSE } }
+            j_hold(h, found)
+        }
+        if want {
+            let part = jo_new(h, h[P_ObjectPrototype])
+            jo_add(h, result, js_atomof(h, up_part(k)), part * 8 + 1, A_ALL)
+            jo_add(h, part, js_atomof(h, "input"), text, A_ALL)
+            let groups = jo_new(h, h[P_ObjectPrototype])
+            jo_add(h, part, js_atomof(h, "groups"), groups * 8 + 1, A_ALL)
+            let l = h[o + 22 + k] >> 3
+            let mut i = 0
+            while i < jl_len(h, l) {
+                let mut v = text
+                if rx != 0 {
+                    let idx = js_atomof(h, "{i + 1}")
+                    j_hold(h, idx)
+                    v = jp_getv(h, w, found, idx)
+                    j_hold(h, v)
+                }
+                let key = js_atom(h, h[l + 2 + i])
+                j_hold(h, key)
+                jp_set(h, w, groups * 8 + 1, key, v, groups * 8 + 1)
+                i = i + 1
+            }
+        }
+        k = k + 1
+    }
+    return if want { result * 8 + 1 } else { TRUE }
+}
