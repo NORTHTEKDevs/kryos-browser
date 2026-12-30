@@ -1,0 +1,418 @@
+// SVG group effects: opacity and blending, clip paths, masks and filters.
+use js
+use jsk
+use dom
+use style
+use jworld
+use bnode
+use cssel
+use la
+use font
+use path
+use pict
+use svg
+use svgtext
+use svgfilter
+use svgfile
+
+// --- where a group reaches -------------------------------------------------------
+
+// Grows box by the geometry of what is below e (and e), in the units m maps to.
+// e's own transform is already in m. Strokes and markers are not counted.
+fn sv_geom(h: [i64], y: [i64], x: [La], fs: Fonts, ctx: [i64], e: i64, m: [f64], box: [f64], vp: [f64], depth: i64) {
+    if depth > 32 or ctx[SX_BUDGET] <= 0 { return }
+    ctx[SX_BUDGET] = ctx[SX_BUDGET] - 1
+    let name = h[e + DN_NAME]
+    let s = h[e + DN_STYLE] >> 3
+    if s == 0 or y[s + SP_display] == V_none { return }
+    if sv_isshape(h, name) { sv_extend(box, sv_outline(h, y, e, vp[0], vp[1]), m) }
+    elif name == h[K_text] { sv_textreach(h, y, x, fs, ctx, e, m, box, vp) }
+    elif name == h[K_image] or name == h[K_foreignObject] {
+        let w = sv_sl(y, y[s + SP_width], vp[0])
+        let hh = sv_sl(y, y[s + SP_height], vp[1])
+        if w > 0.0 and hh > 0.0 {
+            let r: [f64] = []
+            pa_rect(r, sv_al(h, e, h[K_x], vp[0], sv_em(y, s), 0.0), sv_al(h, e, h[K_y], vp[1], sv_em(y, s), 0.0), w, hh)
+            sv_extend(box, r, m)
+        }
+    } elif name == h[K_use] {
+        let t = sv_target(h, e, sv_href(h, e))
+        if t != 0 and t != e and h[t + DN_SPACE] == DS_SVG * 8 {
+            let inner = pa_translate(m, sv_al(h, e, h[K_x], vp[0], sv_em(y, s), 0.0), sv_al(h, e, h[K_y], vp[1], sv_em(y, s), 0.0))
+            if h[t + DN_NAME] == h[K_symbol] or h[t + DN_NAME] == h[K_svg] {
+                let w = sv_al(h, e, h[K_width], vp[0], 16.0, sv_al(h, t, h[K_width], vp[0], 16.0, vp[0]))
+                let hh = sv_al(h, e, h[K_height], vp[1], 16.0, sv_al(h, t, h[K_height], vp[1], 16.0, vp[1]))
+                let r: [f64] = []
+                pa_rect(r, 0.0, 0.0, w, hh)
+                sv_extend(box, r, inner)
+            } else {
+                let ts = h[t + DN_STYLE] >> 3
+                if ts != 0 { sv_geom(h, y, x, fs, ctx, t, sv_local(h, y, t, inner, vp[0], vp[1]), box, vp, depth + 1) }
+            }
+        }
+    } elif sv_group(h, name) or sv_hidden(h, name) {
+        let mut c = dm_firstel(h, e)
+        while c != 0 {
+            if h[c + DN_SPACE] == DS_SVG * 8 and not sv_hidden(h, h[c + DN_NAME]) and (h[c + DN_STYLE] >> 3) != 0 {
+                sv_geom(h, y, x, fs, ctx, c, sv_local(h, y, c, m, vp[0], vp[1]), box, vp, depth + 1)
+            }
+            c = dm_nextel(h, c)
+        }
+    }
+}
+// the widest stroke below e, in its units
+fn sv_widest(h: [i64], y: [i64], e: i64, vp: [f64], depth: i64, left: [i64]) -> f64 {
+    if depth > 32 or left[0] <= 0 { return 0.0 }
+    left[0] = left[0] - 1
+    let s = h[e + DN_STYLE] >> 3
+    if s == 0 { return 0.0 }
+    let mut r = 0.0
+    if y[s + SP_stroke] != 0 {
+        r = max(0.0, sv_sl(y, y[s + SP_stroke_width], sv_diag(vp[0], vp[1]))) * max(1.5, min(10.0, (y[s + SP_stroke_miterlimit] as f64) / 1000.0))
+    }
+    // markers may stick out a long way
+    if y[s + SP_marker_start] != 0 or y[s + SP_marker_mid] != 0 or y[s + SP_marker_end] != 0 or h[e + DN_NAME] == h[K_use] { r = 100000.0 }
+    let mut c = dm_firstel(h, e)
+    while c != 0 and left[0] > 0 {
+        r = max(r, sv_widest(h, y, c, vp, depth + 1, left))
+        c = dm_nextel(h, c)
+    }
+    return r
+}
+
+// --- clip paths ------------------------------------------------------------------
+
+// the outline of a CSS clip-path basic shape, in the units of the element
+fn sv_basic(y: [i64], h: [i64], c: i64, box: [f64], vp: [f64], out: [f64]) -> bool {
+    let kind = y[c]
+    let ref_ = y[c + 1]
+    // SVG elements take percentages of the object box or of the view box
+    let view = ref_ == V_view_box
+    let bx = if view { 0.0 } else { box[0] }
+    let by = if view { 0.0 } else { box[1] }
+    let bw = if view { vp[0] } else { max(0.0, box[2] - box[0]) }
+    let bh = if view { vp[1] } else { max(0.0, box[3] - box[1]) }
+    let a = c + 2
+    if kind == 2 {
+        let t = sv_sl(y, y[a], bh)
+        let r = sv_sl(y, y[a + 1], bw)
+        let b = sv_sl(y, y[a + 2], bh)
+        let l = sv_sl(y, y[a + 3], bw)
+        let rad: [f64] = []
+        let mut i = 0
+        while i < 8 { push(rad, max(0.0, sv_sl(y, y[a + 4 + i], if i % 2 == 0 { bw } else { bh })))  i = i + 1 }
+        pa_round_rect(out, bx + l, by + t, max(0.0, bw - l - r), max(0.0, bh - t - b), rad)
+        return true
+    }
+    if kind == 3 or kind == 4 {
+        let n = if kind == 3 { 1 } else { 2 }
+        let cx = sv_sl(y, y[a + n], bw)
+        let cy = sv_sl(y, y[a + n + 1], bh)
+        let mut rx = 0.0
+        let mut ry = 0.0
+        let mut i = 0
+        while i < n {
+            let v = y[a + i]
+            let across = i == 0
+            let mut r = 0.0
+            if (v & 15) == 14 {
+                let near_ = (v >> 4) == V_closest_side
+                let dx0 = pa_absf(cx)
+                let dx1 = pa_absf(bw - cx)
+                let dy0 = pa_absf(cy)
+                let dy1 = pa_absf(bh - cy)
+                let ax = if near_ { min(dx0, dx1) } else { max(dx0, dx1) }
+                let ay = if near_ { min(dy0, dy1) } else { max(dy0, dy1) }
+                r = if kind == 3 { if near_ { min(ax, ay) } else { max(ax, ay) } } elif across { ax } else { ay }
+            } else { r = sv_sl(y, v, if kind == 3 { sv_diag(bw, bh) } elif across { bw } else { bh }) }
+            if across { rx = r } else { ry = r }
+            i = i + 1
+        }
+        if kind == 3 { ry = rx }
+        pa_ellipse(out, bx + cx, by + cy, max(0.0, rx), max(0.0, ry), 0.0, 0.0, 2.0 * SV_PI, false)
+        pa_close(out)
+        return true
+    }
+    if kind == 5 {
+        let n = min(y[a + 1], 100000)
+        let mut i = 0
+        while i < n {
+            let px = bx + sv_sl(y, y[a + 2 + i * 2], bw)
+            let py = by + sv_sl(y, y[a + 3 + i * 2], bh)
+            if i == 0 { pa_move(out, px, py) } else { pa_line(out, px, py) }
+            i = i + 1
+        }
+        pa_close(out)
+        return true
+    }
+    if kind == 6 {
+        let t: [f64] = []
+        sv_d(sv_cps(h, y[a + 1], 1000000), t)
+        sv_append(out, t, [1.0, 0.0, 0.0, 1.0, bx, by])
+        return true
+    }
+    return false
+}
+
+// Narrows the clip of g by the clip-path of e. m: e's units to the canvas.
+// The clip must be undone by the caller with pa_clip_back.
+fn sv_clip(h: [i64], w: World, y: [i64], x: [La], fs: Fonts, ctx: [i64], g: [Gfx], e: i64, m: [f64], vp: [f64]) {
+    let s = h[e + DN_STYLE] >> 3
+    let c = y[s + SP_clip_path]
+    if c == 0 or ctx[SX_DEPTH] > 24 { return }
+    let box = sv_nobox()
+    sv_geom(h, y, x, fs, ctx, e, pa_identity(), box, vp, 0)
+    if y[c] != 1 {
+        let out: [f64] = []
+        if sv_basic(y, h, c, box, vp, out) { pa_clip_path(g, out, m, y[c] == 5 and y[c + 2] == V_evenodd) }
+        return
+    }
+    let t = sv_target(h, e, sv_cps(h, y[c + 2], 4000))
+    if t == 0 or h[t + DN_NAME] != h[K_clipPath] { return }
+    let ts = h[t + DN_STYLE] >> 3
+    if ts == 0 { return }
+    let mut cm = sv_local(h, y, t, m, vp[0], vp[1])
+    if sv_is(h, t, h[K_clipPathUnits], "objectBoundingBox") {
+        if not (box[2] > box[0] and box[3] > box[1]) { pa_clip_rect(g, 0, 0, 0, 0)  return }
+        cm = pa_mul(cm, [box[2] - box[0], 0.0, 0.0, box[3] - box[1], box[0], box[1]])
+    }
+    // the clip path may itself be clipped
+    ctx[SX_DEPTH] = ctx[SX_DEPTH] + 1
+    if y[ts + SP_clip_path] != 0 { sv_clip(h, w, y, x, fs, ctx, g, t, m, vp) }
+    // one plain shape is a path clip; anything else is drawn into a mask
+    let mut only = 0
+    let mut count = 0
+    let mut k = dm_firstel(h, t)
+    while k != 0 {
+        if h[k + DN_SPACE] == DS_SVG * 8 and not sv_hidden(h, h[k + DN_NAME]) {
+            let ks = h[k + DN_STYLE] >> 3
+            if ks != 0 and y[ks + SP_display] != V_none and y[ks + SP_visibility] == V_visible { only = k  count = count + 1 }
+        }
+        k = dm_nextel(h, k)
+    }
+    if count == 0 { pa_clip_rect(g, 0, 0, 0, 0) }
+    elif count == 1 and sv_isshape(h, h[only + DN_NAME]) and y[(h[only + DN_STYLE] >> 3) + SP_clip_path] == 0 {
+        let p = sv_outline(h, y, only, vp[0], vp[1])
+        if len(p) == 0 { pa_clip_rect(g, 0, 0, 0, 0) }
+        else { pa_clip_path(g, p, sv_local(h, y, only, cm, vp[0], vp[1]), y[(h[only + DN_STYLE] >> 3) + SP_clip_rule] == V_evenodd) }
+    } else {
+        let gw = g[0].w
+        let gh = g[0].h
+        if gw * gh <= ctx[SX_PIXELS] {
+            ctx[SX_PIXELS] = ctx[SX_PIXELS] - gw * gh
+            let layer = pa_new(gw, gh, true)
+            let pix = pa_layer(layer)
+            let was = ctx[SX_CLIP]
+            ctx[SX_CLIP] = 1
+            let none_: [i64] = []
+            let rec = sv_rec(h, y, t, none_, ctx)
+            let mut q = dm_firstel(h, t)
+            while q != 0 {
+                sv_node(h, w, y, x, fs, ctx, layer, pix, q, cm, rec, vp)
+                q = dm_nextel(h, q)
+            }
+            ctx[SX_CLIP] = was
+            sv_maskclip(g, pix, gw, gh)
+        }
+    }
+    ctx[SX_DEPTH] = ctx[SX_DEPTH] - 1
+}
+// narrows the clip mask of g by the alpha of pix (a picture the size of g)
+fn sv_maskclip(g: [Gfx], pix: [i64], gw: i64, gh: i64) {
+    let n = gw * gh
+    let mask: [i64] = []
+    let had = len(g[0].mask) == n
+    let mut x0 = gw
+    let mut y0 = gh
+    let mut x1 = 0
+    let mut y1 = 0
+    let mut yy = 0
+    while yy < gh {
+        let mut xx = 0
+        while xx < gw {
+            let i = yy * gw + xx
+            let mut a = pix[i] >> 24
+            if had and a > 0 { a = (a * g[0].mask[i] + 127) / 255 }
+            push(mask, a)
+            if a > 0 {
+                if xx < x0 { x0 = xx }
+                if yy < y0 { y0 = yy }
+                if xx >= x1 { x1 = xx + 1 }
+                if yy >= y1 { y1 = yy + 1 }
+            }
+            xx = xx + 1
+        }
+        yy = yy + 1
+    }
+    g[0].mask = mask
+    pa_clip_rect(g, x0, y0, max(0, x1 - x0), max(0, y1 - y0))
+}
+
+// --- the layer of a group ---------------------------------------------------------
+
+fn sv_blendop(v: i64) -> i64 {
+    if v == V_multiply { return 11 }
+    if v == V_screen { return 12 }
+    if v == V_overlay { return 13 }
+    if v == V_darken { return 14 }
+    if v == V_lighten { return 15 }
+    if v == V_color_dodge { return 16 }
+    if v == V_color_burn { return 17 }
+    if v == V_hard_light { return 18 }
+    if v == V_soft_light { return 19 }
+    if v == V_difference { return 20 }
+    if v == V_exclusion { return 21 }
+    if v == V_hue { return 22 }
+    if v == V_saturation { return 23 }
+    if v == V_color { return 24 }
+    if v == V_luminosity { return 25 }
+    if v == V_plus_lighter { return 8 }
+    return 0
+}
+
+// Draws e through a layer of its own. m: e's units to the canvas.
+fn sv_effects(h: [i64], w: World, y: [i64], x: [La], fs: Fonts, ctx: [i64], g: [Gfx], px: [i64], e: i64, m: [f64], rec: [i64], vp: [f64]) {
+    let s = h[e + DN_STYLE] >> 3
+    let opacity = sv_frac(y[s + SP_opacity])
+    let blend = sv_blendop(y[s + SP_mix_blend_mode])
+    let filter = y[s + SP_filter]
+    let mask = y[s + SP_mask]
+    let clip = y[s + SP_clip_path]
+    if ctx[SX_DEPTH] > 24 { return }
+    if opacity >= 1.0 and blend == 0 and filter == 0 and mask == 0 {
+        let cs = pa_clip_save(g)
+        sv_clip(h, w, y, x, fs, ctx, g, e, m, vp)
+        sv_content(h, w, y, x, fs, ctx, g, px, e, m, rec, vp)
+        pa_clip_back(g, cs)
+        return
+    }
+    // the part of the canvas the group can reach
+    let ub = sv_nobox()
+    sv_geom(h, y, x, fs, ctx, e, pa_identity(), ub, vp, 0)
+    let gw = g[0].w
+    let gh = g[0].h
+    let mut x0 = 0.0
+    let mut y0 = 0.0
+    let mut x1 = gw as f64
+    let mut y1 = gh as f64
+    // only what the clip of the canvas lets through, plus room for what a filter looks at
+    let margin = if filter != 0 { 64 } else { 0 }
+    let limit: [i64] = [max(0, g[0].x0 - margin), max(0, g[0].y0 - margin), min(gw, g[0].x1 + margin), min(gh, g[0].y1 + margin)]
+    let mut region: [f64] = []
+    if filter != 0 { region = sv_region(h, y, e, filter, ub, vp) }
+    let room = sv_nobox()
+    if len(region) == 4 {
+        let r: [f64] = []
+        pa_rect(r, region[0], region[1], region[2], region[3])
+        sv_extend(room, r, m)
+    } elif ub[2] >= ub[0] {
+        let count: [i64] = [2000]
+        let wide = sv_widest(h, y, e, vp, 0, count) + 2.0
+        let r: [f64] = []
+        let spread = if filter != 0 { 100000.0 } else { wide }
+        pa_rect(r, ub[0] - spread, ub[1] - spread, ub[2] - ub[0] + 2.0 * spread, ub[3] - ub[1] + 2.0 * spread)
+        sv_extend(room, r, m)
+    } else { room[0] = 0.0  room[1] = 0.0  room[2] = x1  room[3] = y1 }
+    x0 = max(limit[0] as f64, min(limit[2] as f64, room[0]))
+    y0 = max(limit[1] as f64, min(limit[3] as f64, room[1]))
+    x1 = max(x0, min(limit[2] as f64, room[2]))
+    y1 = max(y0, min(limit[3] as f64, room[3]))
+    let bx = x0 as i64
+    let by = y0 as i64
+    let bw = min(gw, (x1 + 0.999) as i64) - bx
+    let bh = min(gh, (y1 + 0.999) as i64) - by
+    if bw <= 0 or bh <= 0 or bw * bh * 2 > ctx[SX_PIXELS] { return }
+    ctx[SX_PIXELS] = ctx[SX_PIXELS] - bw * bh * 2
+    let layer = pa_new(bw, bh, true)
+    let mut pix = pa_layer(layer)
+    let lm: [f64] = [m[0], m[1], m[2], m[3], m[4] - (bx as f64), m[5] - (by as f64)]
+    ctx[SX_DEPTH] = ctx[SX_DEPTH] + 1
+    sv_content(h, w, y, x, fs, ctx, layer, pix, e, lm, rec, vp)
+    if filter != 0 { pix = sv_filtered(h, y, x, fs, ctx, e, filter, pix, bw, bh, lm, ub, vp) }
+    if clip != 0 {
+        let cs = pa_clip_save(layer)
+        sv_clip(h, w, y, x, fs, ctx, layer, e, lm, vp)
+        // keep what is inside the clip, rub out the rest
+        let other = pa_layer(layer)
+        pa_box(layer, other, 0, 0, bw, bh, 4294967295)
+        pa_clip_back(layer, cs)
+        sv_keep(pix, other, false)
+    }
+    if mask != 0 { sv_mask(h, w, y, x, fs, ctx, e, mask, pix, bw, bh, lm, ub, vp) }
+    ctx[SX_DEPTH] = ctx[SX_DEPTH] - 1
+    let op = g[0].op
+    let alpha = g[0].alpha
+    g[0].op = if blend != 0 { blend } else { op }
+    g[0].alpha = (((alpha as f64) * opacity) + 0.5) as i64
+    pa_composite(g, px, pix, bw, bh, bx, by)
+    g[0].op = op
+    g[0].alpha = alpha
+}
+// pix times the alpha (or the brightness) of by
+fn sv_keep(pix: [i64], by: [i64], light: bool) {
+    let n = min(len(pix), len(by))
+    let mut i = 0
+    while i < n {
+        let c = pix[i]
+        if c != 0 {
+            let v = by[i]
+            // brightness of a multiplied pixel already includes its alpha
+            let a = if light { (((v >> 16) & 255) * 54 + ((v >> 8) & 255) * 183 + (v & 255) * 19 + 128) >> 8 } else { v >> 24 }
+            if a < 255 {
+                pix[i] = ((((c >> 24) * a + 127) / 255) << 24) | (((((c >> 16) & 255) * a + 127) / 255) << 16) | (((((c >> 8) & 255) * a + 127) / 255) << 8) | (((c & 255) * a + 127) / 255)
+            }
+        }
+        i = i + 1
+    }
+}
+
+// --- masks -----------------------------------------------------------------------
+
+fn sv_mask(h: [i64], w: World, y: [i64], x: [La], fs: Fonts, ctx: [i64], e: i64, mask: i64, pix: [i64], bw: i64, bh: i64, m: [f64], ub: [f64], vp: [f64]) {
+    if y[mask] < 1 { return }
+    // the first layer's image is the reference
+    let image = y[mask + 1]
+    if image == 0 or y[image] != 1 { return }
+    let t = sv_target(h, e, sv_cps(h, y[image + 2], 4000))
+    if t == 0 or h[t + DN_NAME] != h[K_mask] { return }
+    let ts = h[t + DN_STYLE] >> 3
+    if ts == 0 { return }
+    let boxed = not sv_is(h, t, h[K_maskUnits], "userSpaceOnUse")
+    let ow = ub[2] - ub[0]
+    let oh = ub[3] - ub[1]
+    let mut rx = sv_maskside(h, t, h[K_x], boxed, vp[0], -10.0)
+    let mut ry = sv_maskside(h, t, h[K_y], boxed, vp[1], -10.0)
+    let mut rw = sv_maskside(h, t, h[K_width], boxed, vp[0], 120.0)
+    let mut rh = sv_maskside(h, t, h[K_height], boxed, vp[1], 120.0)
+    if boxed {
+        rx = ub[0] + rx * ow
+        ry = ub[1] + ry * oh
+        rw = rw * ow
+        rh = rh * oh
+    }
+    if not (rw > 0.0 and rh > 0.0) { sv_keep(pix, pc_zeros(bw * bh), false)  return }
+    let layer = pa_new(bw, bh, true)
+    let mp = pa_layer(layer)
+    let r: [f64] = []
+    pa_rect(r, rx, ry, rw, rh)
+    pa_clip_path(layer, r, m, false)
+    let mut cm = m
+    if sv_is(h, t, h[K_maskContentUnits], "objectBoundingBox") { cm = pa_mul(m, [ow, 0.0, 0.0, oh, ub[0], ub[1]]) }
+    let used = ctx[SX_USED]
+    ctx[SX_USED] = 0
+    let none_: [i64] = []
+    let rec = sv_rec(h, y, t, none_, ctx)
+    let mut c = dm_firstel(h, t)
+    while c != 0 {
+        sv_node(h, w, y, x, fs, ctx, layer, mp, c, cm, rec, vp)
+        c = dm_nextel(h, c)
+    }
+    ctx[SX_USED] = used
+    let sheet = sm_attrs(h, t, "style")
+    let alpha = sv_wordeq(sv_named(h, t, "mask-type"), "alpha") or (sheet != 0 and contains(replace(js_str(h, sheet), " ", ""), "mask-type:alpha"))
+    sv_keep(pix, mp, not alpha)
+}
+fn sv_maskside(h: [i64], e: i64, name: i64, boxed: bool, base: f64, missing: f64) -> f64 {
+    if not sv_has(h, e, name) { return if boxed { missing / 100.0 } else { missing * base / 100.0 } }
+    return sv_al(h, e, name, if boxed { 1.0 } else { base }, 16.0, 0.0)
+}
