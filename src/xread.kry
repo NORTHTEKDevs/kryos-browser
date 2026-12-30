@@ -1,0 +1,1112 @@
+// XML reader with namespaces, for SVG pictures, XHTML pages, DOMParser and
+// XMLHttpRequest. It checks well-formedness; a broken text gives a document
+// with a parsererror element. It never loads anything from outside, and
+// entities that grow without bound are refused. No recursion.
+use js
+use jsk
+use dom
+use hread
+
+let XR_DEPTH = 1000          // open elements
+let XR_ENTDEPTH = 24         // entities inside entities
+let XR_GROW = 1000000        // letters entities may add (plus 10 per input letter)
+let XR_MOSTATTR = 2000       // attributes of one element
+
+// places in the state list
+let XR_POS = 0
+let XR_END = 1
+let XR_USED = 2              // letters added by entities
+let XR_BAD = 3               // 1 when an error was found
+let XR_DOC = 4
+let XR_STANDALONE = 5
+let XR_OUTSIDE = 6           // the DTD has parts we do not read
+let XR_NAMED = 7             // XHTML doctype: the HTML names are known
+let XR_SCRATCH = 8           // a flat text for making names
+let XR_LASTPOS = 9           // where the input was left for an entity
+let XR_SIZE = 10
+
+let XR_SCRLEN = 256
+
+// --- errors ---------------------------------------------------------------------
+
+fn xr_fail(r: [i64], msg: [str], what: str) {
+    if r[XR_BAD] == 0 {
+        r[XR_BAD] = 1
+        push(msg, what)
+    }
+}
+
+// --- letters -------------------------------------------------------------------
+
+fn xr_at(u: [i64], r: [i64], i: i64) -> i64 {
+    let p = r[XR_POS] + i
+    if p < r[XR_END] { return u[p] }
+    return -1
+}
+fn xr_ws(c: i64) -> bool { return c == 32 or c == 10 or c == 9 or c == 13 }
+fn xr_skip(u: [i64], r: [i64]) -> bool {
+    let from = r[XR_POS]
+    let mut p = from
+    let end = r[XR_END]
+    while p < end and xr_ws(u[p]) { p = p + 1 }
+    r[XR_POS] = p
+    return p > from
+}
+fn xr_need(u: [i64], r: [i64], msg: [str]) {
+    if not xr_skip(u, r) { xr_fail(r, msg, "space expected") }
+}
+// Reads the word when it is next.
+fn xr_eat(u: [i64], r: [i64], word: str) -> bool {
+    let n = len(word)
+    let p = r[XR_POS]
+    if p + n > r[XR_END] { return false }
+    let mut i = 0
+    while i < n { if u[p + i] != byte_at(word, i) { return false }  i = i + 1 }
+    r[XR_POS] = p + n
+    return true
+}
+fn xr_expect(u: [i64], r: [i64], msg: [str], word: str) {
+    if not xr_eat(u, r, word) { xr_fail(r, msg, "'{word}' expected") }
+}
+
+fn xr_start_char(c: i64) -> bool {
+    if c < 128 { return (c >= 97 and c <= 122) or (c >= 65 and c <= 90) or c == 95 or c == 58 }
+    if c < 192 { return false }
+    if c <= 767 { return c != 215 and c != 247 }
+    if c < 880 { return false }
+    if c <= 8191 { return c != 894 }
+    if c < 8192 { return false }
+    if c == 8204 or c == 8205 { return true }
+    if c >= 8304 and c <= 8591 { return true }
+    if c >= 11264 and c <= 12271 { return true }
+    if c >= 12289 and c <= 55295 { return true }
+    if c >= 63744 and c <= 64975 { return true }
+    if c >= 65008 and c <= 65533 { return true }
+    return c >= 65536 and c <= 983039
+}
+fn xr_name_char(c: i64) -> bool {
+    if xr_start_char(c) { return true }
+    if c == 45 or c == 46 or c == 183 or (c >= 48 and c <= 57) { return true }
+    return (c >= 768 and c <= 879) or c == 8255 or c == 8256
+}
+// The end of the name (or name token) that starts at the position; 0 length: none.
+fn xr_name_end(u: [i64], r: [i64], token: bool) -> i64 {
+    let mut p = r[XR_POS]
+    let end = r[XR_END]
+    let first = p
+    while p < end {
+        let mut c = u[p]
+        let mut k = 1
+        if c >= 55296 and c < 56320 and p + 1 < end {
+            c = 65536 + ((c - 55296) << 10) + (u[p + 1] - 56320)
+            k = 2
+        }
+        if c < 128 and c >= 97 and c <= 122 { p = p + 1  continue }
+        let ok = if p == first and not token { xr_start_char(c) } else { xr_name_char(c) }
+        if not ok { break }
+        p = p + k
+    }
+    return p
+}
+
+// The unique text of u[a..z].
+fn xr_atom(h: [i64], r: [i64], u: [i64], a: i64, z: i64) -> i64 {
+    let n = z - a
+    if n > XR_SCRLEN {
+        let v = js_from(h, u, a, z)
+        return js_atom(h, v)
+    }
+    let s = r[XR_SCRATCH]
+    let mut i = 0
+    while i < n { js_put(h, s, i, u[a + i])  i = i + 1 }
+    return js_atom_at(h, s, 0, n)
+}
+// Reads a name; 0 (and an error) when there is none.
+fn xr_name(h: [i64], r: [i64], u: [i64], msg: [str]) -> i64 {
+    let a = r[XR_POS]
+    let z = xr_name_end(u, r, false)
+    if z == a { xr_fail(r, msg, "name expected")  return 0 }
+    if z - a > 50000 { xr_fail(r, msg, "name too long")  return 0 }
+    r[XR_POS] = z
+    return xr_atom(h, r, u, a, z)
+}
+// Colons in a name: -1 none, else where the single good one is, -2 wrongly placed.
+fn xr_colon(h: [i64], name: i64) -> i64 {
+    let n = js_len(h, name)
+    let f = js_flat(h, name)
+    let mut at = -1
+    let mut i = 0
+    while i < n {
+        if js_get(h, f, i) == 58 {
+            if at >= 0 or i == 0 or i == n - 1 { return -2 }
+            at = i
+        }
+        i = i + 1
+    }
+    if at >= 0 {
+        let c = js_get(h, f, at + 1)
+        if not (xr_start_char(c) or (c >= 55296 and c < 56320)) { return -2 }
+    }
+    return at
+}
+fn xr_plain_name(h: [i64], r: [i64], u: [i64], msg: [str]) -> i64 {
+    let n = xr_name(h, r, u, msg)
+    if n != 0 and xr_colon(h, n) != -1 { xr_fail(r, msg, "colon in a name that may not have one") }
+    return n
+}
+
+// --- references ------------------------------------------------------------------
+
+fn xr_char_ok(c: i64) -> bool {
+    return c == 9 or c == 10 or c == 13 or (c >= 32 and c <= 55295) or (c >= 57344 and c <= 65533) or (c >= 65536 and c <= 1114111)
+}
+fn xr_push_cp(out: [i64], c: i64) {
+    if c > 65535 {
+        push(out, 55296 + ((c - 65536) >> 10))
+        push(out, 56320 + ((c - 65536) & 1023))
+    } else { push(out, c) }
+}
+// After "&#": the code point, -1 when wrong.
+fn xr_number(u: [i64], r: [i64], msg: [str]) -> i64 {
+    let hex = xr_eat(u, r, "x")
+    let mut v = 0
+    let mut n = 0
+    while true {
+        let c = xr_at(u, r, 0)
+        let mut d = -1
+        if c >= 48 and c <= 57 { d = c - 48 }
+        elif hex and c >= 65 and c <= 70 { d = c - 55 }
+        elif hex and c >= 97 and c <= 102 { d = c - 87 }
+        if d < 0 { break }
+        v = v * (if hex { 16 } else { 10 }) + d
+        if v > 1114111 { v = 1114112 }
+        n = n + 1
+        r[XR_POS] = r[XR_POS] + 1
+    }
+    if n == 0 or not xr_eat(u, r, ";") or not xr_char_ok(v) {
+        xr_fail(r, msg, "bad character reference")
+        return -1
+    }
+    return v
+}
+// lt gt amp apos quot
+fn xr_predefined(h: [i64], name: i64) -> i64 {
+    let n = js_len(h, name)
+    if n < 2 or n > 4 { return 0 }
+    let f = js_flat(h, name)
+    let a = js_get(h, f, 0)
+    let b = js_get(h, f, 1)
+    if n == 2 and b == 116 { if a == 108 { return 60 }  if a == 103 { return 62 } }
+    if n == 3 and a == 97 and b == 109 and js_get(h, f, 2) == 112 { return 38 }
+    if n == 4 and a == 97 and b == 112 and js_get(h, f, 2) == 111 and js_get(h, f, 3) == 115 { return 39 }
+    if n == 4 and a == 113 and b == 117 and js_get(h, f, 2) == 111 and js_get(h, f, 3) == 116 { return 34 }
+    return 0
+}
+// An HTML name (XHTML doctypes): appends its letters; false when unknown.
+fn xr_html_name(h: [i64], name: i64, out: [i64]) -> bool {
+    let n = js_len(h, name)
+    if n > 40 { return false }
+    let f = js_flat(h, name)
+    let mut k = 0
+    let mut i = 0
+    while i < n { k = (k * 131 + js_get(h, f, i)) & 18014398509481983  i = i + 1 }
+    let v = hr_entity(k)
+    if v == 0 { return false }
+    xr_push_cp(out, v & 16777215)
+    let c = (v >> 24) & 16777215
+    if c != 0 { xr_push_cp(out, c) }
+    return true
+}
+
+// The entities of the DTD: ent[i*4] name, from, to, kind (0 inside, 1 outside,
+// 2 unparsed, 3 parameter, 4 outside parameter).
+fn xr_find(ent: [i64], map_: map<str, i64>, key: str) -> i64 {
+    if contains(map_, key) { return map_[key] }
+    return -1
+}
+fn xr_count(r: [i64], msg: [str], n: i64) {
+    r[XR_USED] = r[XR_USED] + n + 1
+    if r[XR_USED] > XR_GROW { xr_fail(r, msg, "entities grow too large") }
+}
+// Goes into the replacement text of entity e. frames: entity, position, end, depth.
+fn xr_enter(r: [i64], msg: [str], ent: [i64], frames: [i64], e: i64, depth: i64) {
+    let mut i = 0
+    while i < len(frames) {
+        if frames[i] == e { xr_fail(r, msg, "entity refers to itself")  return }
+        i = i + 4
+    }
+    if len(frames) >= XR_ENTDEPTH * 4 { xr_fail(r, msg, "entities nested too deeply")  return }
+    xr_count(r, msg, ent[e * 4 + 2] - ent[e * 4 + 1])
+    if r[XR_BAD] != 0 { return }
+    if len(frames) == 0 { r[XR_LASTPOS] = r[XR_POS] }
+    push(frames, e)
+    push(frames, r[XR_POS])
+    push(frames, r[XR_END])
+    push(frames, depth)
+    r[XR_POS] = ent[e * 4 + 1]
+    r[XR_END] = ent[e * 4 + 2]
+}
+fn xr_leave(r: [i64], frames: [i64]) {
+    pop(frames)
+    r[XR_END] = pop(frames)
+    r[XR_POS] = pop(frames)
+    pop(frames)
+}
+
+// An attribute value from the quote on, references replaced, blanks made spaces.
+fn xr_value(h: [i64], r: [i64], u: [i64], msg: [str], ent: [i64], names: map<str, i64>, out: [i64]) {
+    let q = xr_at(u, r, 0)
+    if q != 34 and q != 39 { xr_fail(r, msg, "quote expected")  return }
+    r[XR_POS] = r[XR_POS] + 1
+    let frames: [i64] = []
+    while r[XR_BAD] == 0 {
+        if r[XR_POS] >= r[XR_END] {
+            if len(frames) == 0 { xr_fail(r, msg, "attribute value not closed")  return }
+            xr_leave(r, frames)
+            continue
+        }
+        let c = u[r[XR_POS]]
+        r[XR_POS] = r[XR_POS] + 1
+        if c == q and len(frames) == 0 { return }
+        if c == 60 { xr_fail(r, msg, "'<' in an attribute value")  return }
+        if c == 38 {
+            if xr_eat(u, r, "#") {
+                let v = xr_number(u, r, msg)
+                if v >= 0 { xr_push_cp(out, v) }
+                continue
+            }
+            let name = xr_name(h, r, u, msg)
+            if name == 0 { return }
+            xr_expect(u, r, msg, ";")
+            let p = xr_predefined(h, name)
+            if p != 0 { push(out, p)  continue }
+            let e = xr_find(ent, names, "&{name}")
+            if e >= 0 {
+                if ent[e * 4 + 3] != 0 { xr_fail(r, msg, "outside entity in an attribute") }
+                else { xr_enter(r, msg, ent, frames, e, 0) }
+            } elif r[XR_NAMED] != 0 and xr_html_name(h, name, out) {
+            } elif r[XR_OUTSIDE] == 0 or r[XR_STANDALONE] != 0 { xr_fail(r, msg, "unknown entity") }
+            continue
+        }
+        push(out, if c == 9 or c == 10 or c == 13 { 32 } else { c })
+    }
+}
+
+// --- comments, processing instructions, CDATA ----------------------------------------
+
+// After "<!--": the position of the closing "-->"; -1 on error.
+fn xr_comment_end(u: [i64], r: [i64], msg: [str]) -> i64 {
+    let mut p = r[XR_POS]
+    let end = r[XR_END]
+    while p + 1 < end {
+        if u[p] == 45 and u[p + 1] == 45 {
+            if p + 2 < end and u[p + 2] == 62 { return p }
+            xr_fail(r, msg, "'--' inside a comment")
+            return -1
+        }
+        p = p + 1
+    }
+    xr_fail(r, msg, "comment not closed")
+    return -1
+}
+fn xr_find_end(u: [i64], r: [i64], a: i64, b: i64) -> i64 {
+    let mut p = r[XR_POS]
+    let end = r[XR_END]
+    let n = if b < 0 { 2 } else { 3 }
+    while p + n <= end {
+        if b < 0 { if u[p] == a and u[p + 1] == 62 { return p } }
+        elif u[p] == a and u[p + 1] == b and u[p + 2] == 62 { return p }
+        p = p + 1
+    }
+    return -1
+}
+// A comment or processing instruction node under parent (0: only checked).
+fn xr_comment(h: [i64], r: [i64], u: [i64], msg: [str], parent: i64) {
+    let z = xr_comment_end(u, r, msg)
+    if z < 0 { return }
+    if parent != 0 {
+        let v = js_from(h, u, r[XR_POS], z)
+        let c = dm_comment(h, r[XR_DOC], v)
+        dm_append(h, parent, c)
+    }
+    r[XR_POS] = z + 3
+}
+fn xr_pi(h: [i64], r: [i64], u: [i64], msg: [str], parent: i64) {
+    let target = xr_plain_name(h, r, u, msg)
+    if target == 0 { return }
+    if js_len(h, target) == 3 {
+        let f = js_flat(h, target)
+        if (js_get(h, f, 0) | 32) == 120 and (js_get(h, f, 1) | 32) == 109 and (js_get(h, f, 2) | 32) == 108 {
+            xr_fail(r, msg, "xml declaration only at the start")
+            return
+        }
+    }
+    let spaced = xr_skip(u, r)
+    let z = xr_find_end(u, r, 63, -1)
+    if z < 0 { xr_fail(r, msg, "processing instruction not closed")  return }
+    if not spaced and z != r[XR_POS] { xr_fail(r, msg, "space expected")  return }
+    if parent != 0 {
+        let v = js_from(h, u, r[XR_POS], z)
+        let n = dm_chars(h, r[XR_DOC], C_PI, v)
+        h[n + DN_TARGET] = target
+        dm_append(h, parent, n)
+    }
+    r[XR_POS] = z + 2
+}
+
+// --- the XML declaration --------------------------------------------------------------
+
+fn xr_pseudo(u: [i64], r: [i64], msg: [str], out: [i64]) {
+    while len(out) > 0 { pop(out) }
+    xr_skip(u, r)
+    xr_expect(u, r, msg, "=")
+    xr_skip(u, r)
+    let q = xr_at(u, r, 0)
+    if q != 34 and q != 39 { xr_fail(r, msg, "quote expected")  return }
+    r[XR_POS] = r[XR_POS] + 1
+    while true {
+        let c = xr_at(u, r, 0)
+        if c < 0 { xr_fail(r, msg, "declaration not closed")  return }
+        r[XR_POS] = r[XR_POS] + 1
+        if c == q { return }
+        push(out, c)
+    }
+}
+fn xr_is(a: [i64], word: str) -> bool {
+    if len(a) != len(word) { return false }
+    let mut i = 0
+    while i < len(a) { if a[i] != byte_at(word, i) { return false }  i = i + 1 }
+    return true
+}
+fn xr_decl(u: [i64], r: [i64], msg: [str]) {
+    if not (xr_at(u, r, 0) == 60 and xr_at(u, r, 1) == 63 and xr_at(u, r, 2) == 120 and xr_at(u, r, 3) == 109 and xr_at(u, r, 4) == 108 and xr_ws(xr_at(u, r, 5))) { return }
+    r[XR_POS] = r[XR_POS] + 5
+    let v: [i64] = []
+    xr_skip(u, r)
+    xr_expect(u, r, msg, "version")
+    xr_pseudo(u, r, msg, v)
+    if r[XR_BAD] != 0 { return }
+    let mut good = len(v) >= 3 and v[0] == 49 and v[1] == 46
+    let mut i = 2
+    while good and i < len(v) { good = v[i] >= 48 and v[i] <= 57  i = i + 1 }
+    if not good { xr_fail(r, msg, "bad XML version")  return }
+    let mut spaced = xr_skip(u, r)
+    if spaced and xr_eat(u, r, "encoding") {
+        xr_pseudo(u, r, msg, v)
+        if r[XR_BAD] != 0 { return }
+        good = len(v) > 0 and ((v[0] | 32) >= 97 and (v[0] | 32) <= 122)
+        i = 1
+        while good and i < len(v) {
+            let c = v[i]
+            good = ((c | 32) >= 97 and (c | 32) <= 122) or (c >= 48 and c <= 57) or c == 46 or c == 95 or c == 45
+            i = i + 1
+        }
+        if not good { xr_fail(r, msg, "bad encoding name")  return }
+        spaced = xr_skip(u, r)
+    }
+    if spaced and xr_eat(u, r, "standalone") {
+        xr_pseudo(u, r, msg, v)
+        if r[XR_BAD] != 0 { return }
+        if xr_is(v, "yes") { r[XR_STANDALONE] = 1 }
+        elif not xr_is(v, "no") { xr_fail(r, msg, "standalone is yes or no")  return }
+        xr_skip(u, r)
+    }
+    xr_expect(u, r, msg, "?>")
+}
+
+// --- the document type declaration ------------------------------------------------------
+
+fn xr_quoted(u: [i64], r: [i64], msg: [str], public: bool, out: [i64]) {
+    let q = xr_at(u, r, 0)
+    if q != 34 and q != 39 { xr_fail(r, msg, "quote expected")  return }
+    r[XR_POS] = r[XR_POS] + 1
+    while true {
+        let c = xr_at(u, r, 0)
+        if c < 0 { xr_fail(r, msg, "literal not closed")  return }
+        r[XR_POS] = r[XR_POS] + 1
+        if c == q { return }
+        if public {
+            let ok = (c < 128 and xr_start_char(c)) or (c >= 48 and c <= 57) or c == 32 or c == 10 or c == 13 or c == 45 or c == 39 or c == 40 or c == 41 or c == 43 or c == 44 or c == 46 or c == 47 or c == 61 or c == 63 or c == 59 or c == 33 or c == 42 or c == 35 or c == 64 or c == 36 or c == 37
+            if not ok { xr_fail(r, msg, "bad public identifier")  return }
+        }
+        push(out, c)
+    }
+}
+// SYSTEM "..." or PUBLIC "..." "..."; returns false when neither is there.
+fn xr_external(u: [i64], r: [i64], msg: [str], public: [i64], system: [i64], alone: bool) -> bool {
+    if xr_eat(u, r, "SYSTEM") {
+        xr_need(u, r, msg)
+        xr_quoted(u, r, msg, false, system)
+        return true
+    }
+    if not xr_eat(u, r, "PUBLIC") { return false }
+    xr_need(u, r, msg)
+    xr_quoted(u, r, msg, true, public)
+    if r[XR_BAD] != 0 { return true }
+    let spaced = xr_skip(u, r)
+    let q = xr_at(u, r, 0)
+    if q == 34 or q == 39 {
+        if not spaced { xr_fail(r, msg, "space expected") }
+        xr_quoted(u, r, msg, false, system)
+    } elif not alone { xr_fail(r, msg, "system literal expected") }
+    return true
+}
+fn xr_xhtml(public: [i64]) -> bool {
+    return xr_is(public, "-//W3C//DTD XHTML 1.0 Transitional//EN") or xr_is(public, "-//W3C//DTD XHTML 1.1//EN") or xr_is(public, "-//W3C//DTD XHTML 1.0 Strict//EN") or xr_is(public, "-//W3C//DTD XHTML 1.0 Frameset//EN") or xr_is(public, "-//W3C//DTD XHTML Basic 1.0//EN") or xr_is(public, "-//W3C//DTD XHTML 1.1 plus MathML 2.0//EN") or xr_is(public, "-//W3C//DTD XHTML 1.1 plus MathML 2.0 plus SVG 1.1//EN") or xr_is(public, "-//W3C//DTD MathML 2.0//EN") or xr_is(public, "-//WAPFORUM//DTD XHTML Mobile 1.0//EN")
+}
+
+fn xr_entity_decl(h: [i64], r: [i64], u: [i64], msg: [str], ent: [i64], names: map<str, i64>, keep: bool) {
+    xr_need(u, r, msg)
+    let mut param = false
+    if xr_eat(u, r, "%") { param = true  xr_need(u, r, msg) }
+    let name = xr_plain_name(h, r, u, msg)
+    if name == 0 { return }
+    xr_need(u, r, msg)
+    let mut kind = if param { 3 } else { 0 }
+    let value: [i64] = []
+    let q = xr_at(u, r, 0)
+    if q == 34 or q == 39 {
+        r[XR_POS] = r[XR_POS] + 1
+        while r[XR_BAD] == 0 {
+            let c = xr_at(u, r, 0)
+            if c < 0 { xr_fail(r, msg, "entity value not closed")  return }
+            r[XR_POS] = r[XR_POS] + 1
+            if c == q { break }
+            if c == 37 { xr_fail(r, msg, "'%' in an entity value inside the DTD")  return }
+            if c == 38 {
+                if xr_eat(u, r, "#") {
+                    let v = xr_number(u, r, msg)
+                    if v >= 0 { xr_push_cp(value, v) }
+                } else {
+                    // other references stay as written until the entity is used
+                    let a = r[XR_POS]
+                    if xr_name(h, r, u, msg) == 0 { return }
+                    xr_expect(u, r, msg, ";")
+                    push(value, 38)
+                    let mut i = a
+                    while i < r[XR_POS] { push(value, u[i])  i = i + 1 }
+                }
+                continue
+            }
+            push(value, c)
+        }
+    } else {
+        let public: [i64] = []
+        let system: [i64] = []
+        if not xr_external(u, r, msg, public, system, false) { xr_fail(r, msg, "entity value expected")  return }
+        kind = if param { 4 } else { 1 }
+        let spaced = xr_skip(u, r)
+        if xr_eat(u, r, "NDATA") {
+            if not spaced or param { xr_fail(r, msg, "NDATA not allowed here")  return }
+            xr_need(u, r, msg)
+            if xr_plain_name(h, r, u, msg) == 0 { return }
+            kind = 2
+        }
+    }
+    xr_skip(u, r)
+    xr_expect(u, r, msg, ">")
+    if r[XR_BAD] != 0 or not keep { return }
+    let key = if param { "%{name}" } else { "&{name}" }
+    if contains(names, key) { return }
+    if len(ent) >= 40000 { xr_fail(r, msg, "too many entities")  return }
+    names[key] = len(ent) / 4
+    // the replacement text is kept behind the input
+    let from = len(u)
+    let mut i = 0
+    while i < len(value) { push(u, value[i])  i = i + 1 }
+    push(ent, name)
+    push(ent, from)
+    push(ent, len(u))
+    push(ent, kind)
+}
+
+// The content rule of <!ELEMENT>, without recursion.
+fn xr_model(h: [i64], r: [i64], u: [i64], msg: [str]) {
+    if xr_eat(u, r, "EMPTY") or xr_eat(u, r, "ANY") { return }
+    xr_expect(u, r, msg, "(")
+    xr_skip(u, r)
+    if xr_eat(u, r, "#PCDATA") {
+        let mut n = 0
+        while r[XR_BAD] == 0 {
+            xr_skip(u, r)
+            if xr_eat(u, r, ")") {
+                if not xr_eat(u, r, "*") and n > 0 { xr_fail(r, msg, "'*' expected") }
+                return
+            }
+            xr_expect(u, r, msg, "|")
+            xr_skip(u, r)
+            xr_name(h, r, u, msg)
+            n = n + 1
+        }
+        return
+    }
+    // one entry per open group: the separator used in it (0 none yet)
+    let seps: [i64] = [0]
+    let mut item = true
+    while r[XR_BAD] == 0 and len(seps) > 0 {
+        xr_skip(u, r)
+        if item {
+            if xr_eat(u, r, "(") {
+                if len(seps) > 200 { xr_fail(r, msg, "content rule too deep")  return }
+                push(seps, 0)
+                continue
+            }
+            xr_name(h, r, u, msg)
+            if not xr_eat(u, r, "?") and not xr_eat(u, r, "*") { xr_eat(u, r, "+") }
+            item = false
+            continue
+        }
+        let c = xr_at(u, r, 0)
+        r[XR_POS] = r[XR_POS] + 1
+        if c == 41 {
+            pop(seps)
+            if not xr_eat(u, r, "?") and not xr_eat(u, r, "*") { xr_eat(u, r, "+") }
+        } elif c == 124 or c == 44 {
+            let top = len(seps) - 1
+            if seps[top] != 0 and seps[top] != c { xr_fail(r, msg, "mixed ',' and '|'") }
+            seps[top] = c
+            item = true
+        } else { xr_fail(r, msg, "bad content rule") }
+    }
+}
+
+// Attribute rules: att[i*4] element name, attribute name, is CDATA, default (0 none).
+fn xr_attlist(h: [i64], r: [i64], u: [i64], msg: [str], ent: [i64], names: map<str, i64>, att: [i64], seen: map<str, i64>, keep: bool) {
+    xr_need(u, r, msg)
+    let el = xr_name(h, r, u, msg)
+    while r[XR_BAD] == 0 {
+        let spaced = xr_skip(u, r)
+        if xr_eat(u, r, ">") { return }
+        if not spaced { xr_fail(r, msg, "space expected")  return }
+        let name = xr_name(h, r, u, msg)
+        if name == 0 { return }
+        xr_need(u, r, msg)
+        let mut cdata = 0
+        if xr_eat(u, r, "CDATA") { cdata = 1 }
+        elif xr_eat(u, r, "IDREFS") or xr_eat(u, r, "IDREF") or xr_eat(u, r, "ID") or xr_eat(u, r, "ENTITIES") or xr_eat(u, r, "ENTITY") or xr_eat(u, r, "NMTOKENS") or xr_eat(u, r, "NMTOKEN") {
+        } else {
+            let notation = xr_eat(u, r, "NOTATION")
+            if notation { xr_need(u, r, msg) }
+            xr_expect(u, r, msg, "(")
+            while r[XR_BAD] == 0 {
+                xr_skip(u, r)
+                let z = xr_name_end(u, r, not notation)
+                if z == r[XR_POS] { xr_fail(r, msg, "name expected")  return }
+                r[XR_POS] = z
+                xr_skip(u, r)
+                if xr_eat(u, r, ")") { break }
+                xr_expect(u, r, msg, "|")
+            }
+        }
+        xr_need(u, r, msg)
+        let mut def = 0
+        if xr_eat(u, r, "#REQUIRED") or xr_eat(u, r, "#IMPLIED") {
+        } else {
+            if xr_eat(u, r, "#FIXED") { xr_need(u, r, msg) }
+            let value: [i64] = []
+            xr_value(h, r, u, msg, ent, names, value)
+            if r[XR_BAD] != 0 { return }
+            if cdata == 0 { xr_collapse(value) }
+            def = js_from(h, value, 0, len(value))
+        }
+        if keep and len(att) < 40000 {
+            let key = "{el} {name}"
+            if not contains(seen, key) {
+                seen[key] = 1
+                push(att, el)
+                push(att, name)
+                push(att, cdata)
+                push(att, def)
+            }
+        }
+    }
+}
+// Non-CDATA values: no spaces at the ends, one between words.
+fn xr_collapse(v: [i64]) {
+    let mut k = 0
+    let mut i = 0
+    while i < len(v) {
+        if v[i] == 32 {
+            if k > 0 and v[k - 1] != 32 { v[k] = 32  k = k + 1 }
+        } else {
+            v[k] = v[i]
+            k = k + 1
+        }
+        i = i + 1
+    }
+    if k > 0 and v[k - 1] == 32 { k = k - 1 }
+    while len(v) > k { pop(v) }
+}
+
+// From after "<!DOCTYPE" to after its ">".
+fn xr_doctype(h: [i64], r: [i64], u: [i64], msg: [str], ent: [i64], names: map<str, i64>, att: [i64], seen: map<str, i64>) {
+    xr_need(u, r, msg)
+    let name = xr_name(h, r, u, msg)
+    if name == 0 { return }
+    if xr_colon(h, name) == -2 { xr_fail(r, msg, "bad name")  return }
+    let public: [i64] = []
+    let system: [i64] = []
+    let spaced = xr_skip(u, r)
+    if spaced and xr_external(u, r, msg, public, system, false) {
+        r[XR_OUTSIDE] = 1
+        if xr_xhtml(public) { r[XR_NAMED] = 1 }
+        xr_skip(u, r)
+    }
+    if r[XR_BAD] != 0 { return }
+    let pv = js_from(h, public, 0, len(public))
+    let sv = js_from(h, system, 0, len(system))
+    let node = dm_doctype(h, r[XR_DOC], name, pv, sv)
+    dm_append(h, r[XR_DOC], node)
+    if xr_eat(u, r, "[") {
+        let frames: [i64] = []
+        let mut keep = true
+        while r[XR_BAD] == 0 {
+            xr_skip(u, r)
+            if r[XR_POS] >= r[XR_END] {
+                if len(frames) == 0 { xr_fail(r, msg, "DTD not closed")  return }
+                xr_leave(r, frames)
+                continue
+            }
+            if len(frames) == 0 and xr_eat(u, r, "]") { break }
+            if xr_eat(u, r, "<!--") { xr_comment(h, r, u, msg, 0) }
+            elif xr_eat(u, r, "<?") { xr_pi(h, r, u, msg, 0) }
+            elif xr_eat(u, r, "<!ENTITY") { xr_entity_decl(h, r, u, msg, ent, names, keep) }
+            elif xr_eat(u, r, "<!ATTLIST") { xr_attlist(h, r, u, msg, ent, names, att, seen, keep) }
+            elif xr_eat(u, r, "<!ELEMENT") {
+                xr_need(u, r, msg)
+                xr_name(h, r, u, msg)
+                xr_need(u, r, msg)
+                xr_model(h, r, u, msg)
+                xr_skip(u, r)
+                xr_expect(u, r, msg, ">")
+            } elif xr_eat(u, r, "<!NOTATION") {
+                xr_need(u, r, msg)
+                xr_plain_name(h, r, u, msg)
+                xr_need(u, r, msg)
+                let a: [i64] = []
+                let b: [i64] = []
+                if not xr_external(u, r, msg, a, b, true) { xr_fail(r, msg, "identifier expected") }
+                xr_skip(u, r)
+                xr_expect(u, r, msg, ">")
+            } elif xr_eat(u, r, "%") {
+                let pe = xr_plain_name(h, r, u, msg)
+                if pe == 0 { return }
+                xr_expect(u, r, msg, ";")
+                r[XR_OUTSIDE] = 1
+                let e = xr_find(ent, names, "%{pe}")
+                if e >= 0 and ent[e * 4 + 3] == 3 { xr_enter(r, msg, ent, frames, e, 0) }
+                elif r[XR_STANDALONE] == 0 { keep = false }
+            } else { xr_fail(r, msg, "unknown declaration in the DTD") }
+        }
+        xr_skip(u, r)
+    }
+    xr_expect(u, r, msg, ">")
+}
+
+// --- elements ---------------------------------------------------------------------------
+
+// The namespace of a prefix: the newest binding in ns (prefix, address) pairs.
+fn xr_lookup(ns: [i64], prefix: i64) -> i64 {
+    let mut i = len(ns) - 2
+    while i >= 0 {
+        if ns[i] == prefix { return ns[i + 1] }
+        i = i - 2
+    }
+    return -1
+}
+fn xr_text_is(h: [i64], v: i64, word: str) -> bool {
+    let n = len(word)
+    if v == 0 or js_len(h, v) != n { return false }
+    let f = js_flat(h, v)
+    let mut i = 0
+    while i < n { if js_get(h, f, i) != byte_at(word, i) { return false }  i = i + 1 }
+    return true
+}
+let XR_NS_XML = "http://www.w3.org/XML/1998/namespace"
+let XR_NS_XMLNS = "http://www.w3.org/2000/xmlns/"
+let XR_NS_ERROR = "http://www.mozilla.org/newlayout/xml/parsererror.xml"
+
+// Where children of an element go (templates have a fragment of their own).
+fn xr_into(h: [i64], e: i64) -> i64 {
+    if dm_class(h, e) == C_ELEMENT and h[e + DN_SHADOW] != 0 and h[e + DN_SPACE] == 0 { return h[e + DN_SHADOW] >> 3 }
+    return e
+}
+
+fn xr_flush(h: [i64], r: [i64], text: [i64], parent: i64) {
+    if len(text) == 0 { return }
+    let v = js_from(h, text, 0, len(text))
+    let t = dm_text(h, r[XR_DOC], v)
+    let into = xr_into(h, parent)
+    dm_append(h, into, t)
+    while len(text) > 0 { pop(text) }
+}
+
+// A start tag after "<". Returns the element (0 on error); closed[0] = 1 for "<a/>".
+fn xr_tag(h: [i64], r: [i64], u: [i64], msg: [str], ent: [i64], names: map<str, i64>, att: [i64], ns: [i64], parent: i64, qnames: [i64], closed: [i64]) -> i64 {
+    let qname = xr_name(h, r, u, msg)
+    if qname == 0 { return 0 }
+    let attrs: [i64] = []       // name, value (0 for those the DTD added later)
+    let seen: map<str, i64> = {}
+    let value: [i64] = []
+    closed[0] = 0
+    while r[XR_BAD] == 0 {
+        let spaced = xr_skip(u, r)
+        if xr_eat(u, r, ">") { break }
+        if xr_eat(u, r, "/>") { closed[0] = 1  break }
+        if not spaced { xr_fail(r, msg, "space expected")  return 0 }
+        let name = xr_name(h, r, u, msg)
+        if name == 0 { return 0 }
+        xr_skip(u, r)
+        xr_expect(u, r, msg, "=")
+        xr_skip(u, r)
+        while len(value) > 0 { pop(value) }
+        xr_value(h, r, u, msg, ent, names, value)
+        if r[XR_BAD] != 0 { return 0 }
+        let key = "{name}"
+        if contains(seen, key) { xr_fail(r, msg, "attribute given twice")  return 0 }
+        seen[key] = 1
+        if len(attrs) >= XR_MOSTATTR * 2 { xr_fail(r, msg, "too many attributes")  return 0 }
+        if len(att) > 0 and xr_tokenized(att, qname, name) { xr_collapse(value) }
+        let v = js_from(h, value, 0, len(value))
+        push(attrs, name)
+        push(attrs, v)
+    }
+    if r[XR_BAD] != 0 { return 0 }
+    // defaults of the DTD
+    let mut i = 0
+    while i < len(att) {
+        if att[i] == qname and att[i + 3] != 0 and not contains(seen, "{att[i + 1]}") {
+            xr_count(r, msg, js_len(h, att[i + 3]))
+            if r[XR_BAD] != 0 { return 0 }
+            push(attrs, att[i + 1])
+            push(attrs, att[i + 3])
+        }
+        i = i + 4
+    }
+    // namespace declarations first
+    i = 0
+    while i < len(attrs) {
+        let name = attrs[i]
+        let v = attrs[i + 1]
+        let colon = xr_colon(h, name)
+        if colon == -2 { xr_fail(r, msg, "bad qualified name")  return 0 }
+        let mut prefix = -1
+        if xr_text_is(h, name, "xmlns") { prefix = 0 }
+        elif colon == 5 {
+            let p = js_part(h, name, 0, 5)
+            if xr_text_is(h, p, "xmlns") {
+                let local = js_part(h, name, 6, js_len(h, name))
+                prefix = js_atom(h, local)
+            }
+        }
+        if prefix >= 0 {
+            let is_xml = xr_text_is(h, v, XR_NS_XML)
+            if xr_text_is(h, v, XR_NS_XMLNS) { xr_fail(r, msg, "reserved namespace")  return 0 }
+            if prefix != 0 and xr_text_is(h, prefix, "xmlns") { xr_fail(r, msg, "xmlns cannot be declared")  return 0 }
+            let named_xml = prefix != 0 and xr_text_is(h, prefix, "xml")
+            if named_xml != is_xml { xr_fail(r, msg, "the xml namespace and prefix belong together")  return 0 }
+            if prefix != 0 and js_len(h, v) == 0 { xr_fail(r, msg, "empty namespace for a prefix")  return 0 }
+            push(ns, prefix)
+            push(ns, if js_len(h, v) == 0 { 0 } else { v })
+        }
+        i = i + 2
+    }
+    // the element's own name
+    let colon = xr_colon(h, qname)
+    if colon == -2 { xr_fail(r, msg, "bad qualified name")  return 0 }
+    let mut prefix = 0
+    let mut local = qname
+    if colon > 0 {
+        let p = js_part(h, qname, 0, colon)
+        prefix = js_atom(h, p)
+        let l = js_part(h, qname, colon + 1, js_len(h, qname))
+        local = js_atom(h, l)
+        if xr_text_is(h, prefix, "xmlns") { xr_fail(r, msg, "xmlns is no element prefix")  return 0 }
+    }
+    let mut uri = xr_lookup(ns, prefix)
+    if uri < 0 {
+        if prefix != 0 {
+            if xr_text_is(h, prefix, "xml") { uri = js_atomof(h, XR_NS_XML) }
+            else { xr_fail(r, msg, "prefix without a namespace")  return 0 }
+        } else { uri = 0 }
+    }
+    // attribute prefixes, and no two names that mean the same
+    let meant: map<str, i64> = {}
+    i = 0
+    while i < len(attrs) {
+        let name = attrs[i]
+        let c = xr_colon(h, name)
+        if c > 0 {
+            let p0 = js_part(h, name, 0, c)
+            let p = js_atom(h, p0)
+            if not xr_text_is(h, p, "xmlns") {
+                let l0 = js_part(h, name, c + 1, js_len(h, name))
+                let l = js_atom(h, l0)
+                let mut where = xr_lookup(ns, p)
+                if where < 0 and xr_text_is(h, p, "xml") { where = js_atomof(h, XR_NS_XML) }
+                if where <= 0 { xr_fail(r, msg, "prefix without a namespace")  return 0 }
+                let w = js_atom(h, where)
+                let key = "{l} {w}"
+                if contains(meant, key) { xr_fail(r, msg, "attribute given twice")  return 0 }
+                meant[key] = 1
+            }
+        }
+        i = i + 2
+    }
+    let mut space = DS_OTHER
+    if xr_text_is(h, uri, "http://www.w3.org/1999/xhtml") { space = DS_HTML }
+    elif xr_text_is(h, uri, "http://www.w3.org/2000/svg") { space = DS_SVG }
+    elif xr_text_is(h, uri, "http://www.w3.org/1998/Math/MathML") { space = DS_MATH }
+    let doc = r[XR_DOC]
+    let e = dm_element(h, doc, local, space)
+    if space == DS_OTHER and uri != 0 {
+        let a = js_atom(h, uri)
+        h[e + DN_MORE] = a
+    }
+    if prefix != 0 { h[e + DN_PREFIX] = prefix }
+    if len(attrs) > 0 {
+        let mut l = jl_new(h, len(attrs))
+        i = 0
+        while i < len(attrs) {
+            l = jl_push(h, l, attrs[i])
+            i = i + 1
+        }
+        h[e + DN_ATTRS] = l * 8 + 5
+        i = 0
+        while i < len(attrs) {
+            if attrs[i] == h[K_id] or attrs[i] == h[K_class] { dm_attrchanged(h, e, attrs[i], attrs[i + 1]) }
+            i = i + 2
+        }
+    }
+    let into = xr_into(h, parent)
+    dm_append(h, into, e)
+    if space == DS_HTML and dm_tag(h, local) == TAG_template {
+        let f = dm_fragment(h, doc)
+        h[e + DN_SHADOW] = f * 8 + 1
+    }
+    push(qnames, qname)
+    return e
+}
+fn xr_tokenized(att: [i64], el: i64, name: i64) -> bool {
+    let mut i = 0
+    while i < len(att) {
+        if att[i] == el and att[i + 1] == name { return att[i + 2] == 0 }
+        i = i + 4
+    }
+    return false
+}
+
+// Everything inside and including the root element, from after its "<".
+fn xr_tree(h: [i64], r: [i64], u: [i64], msg: [str], ent: [i64], names: map<str, i64>, att: [i64]) {
+    let open: [i64] = []        // elements
+    let qnames: [i64] = []      // their names as written
+    let marks: [i64] = []       // length of ns before each
+    let ns: [i64] = []
+    let text: [i64] = []
+    let frames: [i64] = []
+    let closed: [i64] = [0]
+    let doc = r[XR_DOC]
+    let mut mark = len(ns)
+    let root = xr_tag(h, r, u, msg, ent, names, att, ns, doc, qnames, closed)
+    if root == 0 { return }
+    dm_setbit(h, root, DB_PARSED)
+    if closed[0] != 0 { return }
+    push(open, root)
+    push(marks, mark)
+    while r[XR_BAD] == 0 and len(open) > 0 {
+        let mut p = r[XR_POS]
+        let end = r[XR_END]
+        let parent = open[len(open) - 1]
+        // plain letters
+        while p < end {
+            let c = u[p]
+            if c == 60 or c == 38 { break }
+            if c == 62 and p - r[XR_POS] >= 2 and u[p - 1] == 93 and u[p - 2] == 93 { r[XR_POS] = p  xr_fail(r, msg, "']]>' in text")  return }
+            push(text, c)
+            p = p + 1
+        }
+        r[XR_POS] = p
+        if p >= end {
+            if len(frames) == 0 { xr_fail(r, msg, "element not closed")  return }
+            if len(open) != frames[len(frames) - 1] { xr_fail(r, msg, "entity does not nest well")  return }
+            xr_leave(r, frames)
+            continue
+        }
+        if u[p] == 38 {
+            r[XR_POS] = p + 1
+            if xr_eat(u, r, "#") {
+                let v = xr_number(u, r, msg)
+                if v >= 0 { xr_push_cp(text, v) }
+                continue
+            }
+            let name = xr_name(h, r, u, msg)
+            if name == 0 { return }
+            xr_expect(u, r, msg, ";")
+            if r[XR_BAD] != 0 { return }
+            let pre = xr_predefined(h, name)
+            if pre != 0 { push(text, pre)  continue }
+            let e = xr_find(ent, names, "&{name}")
+            if e >= 0 {
+                let kind = ent[e * 4 + 3]
+                if kind == 2 { xr_fail(r, msg, "unparsed entity used as text") }
+                elif kind == 0 { xr_enter(r, msg, ent, frames, e, len(open)) }
+            } elif r[XR_NAMED] != 0 and xr_html_name(h, name, text) {
+            } elif r[XR_OUTSIDE] == 0 or r[XR_STANDALONE] != 0 { xr_fail(r, msg, "unknown entity") }
+            continue
+        }
+        r[XR_POS] = p + 1
+        if xr_eat(u, r, "/") {
+            let name = xr_name(h, r, u, msg)
+            if name == 0 { return }
+            xr_skip(u, r)
+            xr_expect(u, r, msg, ">")
+            if r[XR_BAD] != 0 { return }
+            if name != qnames[len(qnames) - 1] { xr_fail(r, msg, "end tag does not match")  return }
+            if len(frames) > 0 and len(open) <= frames[len(frames) - 1] { xr_fail(r, msg, "entity does not nest well")  return }
+            xr_flush(h, r, text, parent)
+            dm_setbit(h, parent, DB_PARSED)
+            pop(open)
+            pop(qnames)
+            let m = pop(marks)
+            while len(ns) > m { pop(ns) }
+        } elif xr_eat(u, r, "!--") {
+            xr_flush(h, r, text, parent)
+            let into = xr_into(h, parent)
+            xr_comment(h, r, u, msg, into)
+        } elif xr_eat(u, r, "![CDATA[") {
+            let z = xr_find_end(u, r, 93, 93)
+            if z < 0 { xr_fail(r, msg, "CDATA section not closed")  return }
+            xr_flush(h, r, text, parent)
+            let v = js_from(h, u, r[XR_POS], z)
+            let node = dm_chars(h, doc, C_CDATA, v)
+            let into = xr_into(h, parent)
+            dm_append(h, into, node)
+            r[XR_POS] = z + 3
+        } elif xr_eat(u, r, "?") {
+            xr_flush(h, r, text, parent)
+            let into = xr_into(h, parent)
+            xr_pi(h, r, u, msg, into)
+        } else {
+            xr_flush(h, r, text, parent)
+            if len(open) >= XR_DEPTH { xr_fail(r, msg, "elements nested too deeply")  return }
+            mark = len(ns)
+            let e = xr_tag(h, r, u, msg, ent, names, att, ns, parent, qnames, closed)
+            if e == 0 { return }
+            if closed[0] != 0 {
+                dm_setbit(h, e, DB_PARSED)
+                pop(qnames)
+                while len(ns) > mark { pop(ns) }
+            } else {
+                push(open, e)
+                push(marks, mark)
+            }
+        }
+    }
+}
+
+// Line and column of a position of the input.
+fn xr_where(u: [i64], pos: i64) -> str {
+    let mut line = 1
+    let mut col = 1
+    let mut i = 0
+    while i < pos and i < len(u) {
+        if u[i] == 10 { line = line + 1  col = 1 } else { col = col + 1 }
+        i = i + 1
+    }
+    return "line {line} column {col}"
+}
+
+fn xr_error_tree(h: [i64], doc: i64, text: str) {
+    while dm_first(h, doc) != 0 { let c = dm_first(h, doc)  dm_remove(h, c) }
+    let name = js_atomof(h, "parsererror")
+    let e = dm_element(h, doc, name, DS_OTHER)
+    let uri = js_atomof(h, XR_NS_ERROR)
+    h[e + DN_MORE] = uri
+    let aname = js_atomof(h, "xmlns")
+    dm_setattr(h, e, aname, uri)
+    dm_append(h, doc, e)
+    let units: [i64] = []
+    js_units(text, units)
+    let v = js_from(h, units, 0, len(units))
+    let t = dm_text(h, doc, v)
+    dm_append(h, e, t)
+    dm_setbit(h, e, DB_PARSED)
+}
+
+// Reads a whole XML text (UTF-16 units, decoded already) into an empty
+// document. 1: well formed. 0: the document holds a parsererror element.
+@capabilities(compute)
+fn xr_parse(h: [i64], doc: i64, input: [i64]) -> i64 {
+    h[doc + DN_KIND] = 8
+    let r: [i64] = []
+    let mut i = 0
+    while i < XR_SIZE { push(r, 0)  i = i + 1 }
+    r[XR_DOC] = doc
+    let msg: [str] = []
+    // line ends, and only characters XML allows
+    let u: [i64] = []
+    let n = len(input)
+    i = 0
+    if n > 0 and input[0] == 65279 { i = 1 }
+    let mut badat = -1
+    while i < n {
+        let c = input[i]
+        if c >= 32 and c < 55296 { push(u, c)  i = i + 1  continue }
+        if c == 13 {
+            push(u, 10)
+            if i + 1 < n and input[i + 1] == 10 { i = i + 1 }
+        } elif c == 9 or c == 10 or (c >= 57344 and c <= 65533) { push(u, c) }
+        elif c >= 55296 and c < 56320 and i + 1 < n and input[i + 1] >= 56320 and input[i + 1] < 57344 {
+            push(u, c)
+            push(u, input[i + 1])
+            i = i + 1
+        } else { badat = len(u)  break }
+        i = i + 1
+    }
+    let size = len(u)
+    r[XR_USED] = -10 * size
+    let scratch = js_blank(h, XR_SCRLEN)
+    r[XR_SCRATCH] = scratch
+    let ent: [i64] = []
+    let names: map<str, i64> = {}
+    let att: [i64] = []
+    let seen: map<str, i64> = {}
+    r[XR_END] = size
+    if badat >= 0 {
+        xr_fail(r, msg, "character not allowed in XML")
+        r[XR_POS] = badat
+    } else { xr_decl(u, r, msg) }
+    let mut had_type = false
+    let mut had_root = false
+    while r[XR_BAD] == 0 {
+        xr_skip(u, r)
+        if r[XR_POS] >= r[XR_END] { break }
+        if xr_eat(u, r, "<!--") { xr_comment(h, r, u, msg, doc) }
+        elif xr_eat(u, r, "<?") { xr_pi(h, r, u, msg, doc) }
+        elif xr_eat(u, r, "<!DOCTYPE") {
+            if had_type or had_root { xr_fail(r, msg, "DOCTYPE in the wrong place") }
+            else { xr_doctype(h, r, u, msg, ent, names, att, seen) }
+            had_type = true
+        } elif xr_eat(u, r, "<") {
+            if had_root { xr_fail(r, msg, "content after the document element") }
+            else { xr_tree(h, r, u, msg, ent, names, att) }
+            had_root = true
+        } else { xr_fail(r, msg, "content outside the document element") }
+    }
+    if r[XR_BAD] == 0 and not had_root { xr_fail(r, msg, "no element found") }
+    if r[XR_BAD] == 0 { return 1 }
+    let mut pos = r[XR_POS]
+    if pos > size { pos = r[XR_LASTPOS] }
+    xr_error_tree(h, doc, xr_where(u, pos) + ": " + msg[0])
+    return 0
+}
+// The same from a text value of the script world.
+@capabilities(compute)
+fn xr_parse_text(h: [i64], doc: i64, text: i64) -> i64 {
+    let n = js_len(h, text)
+    let f = js_flat(h, text)
+    let u: [i64] = []
+    let mut i = 0
+    while i < n { push(u, js_get(h, f, i))  i = i + 1 }
+    return xr_parse(h, doc, u)
+}

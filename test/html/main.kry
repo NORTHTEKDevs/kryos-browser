@@ -1,0 +1,461 @@
+// Test driver: reads cases from a file, prints what the parser builds.
+// Case: words of 32 bits: kind, chunking, scripting, n1, units..., n2, units...
+use js
+use jsk
+use dom
+use raw
+use hread
+use encode
+use xread
+use hwrite
+use std::string
+
+fn t_u32(b: [i64], p: i64) -> i64 { return b[p] | (b[p + 1] << 8) | (b[p + 2] << 16) | (b[p + 3] << 24) }
+
+fn t_str(h: [i64], v: i64, out: [str]) {
+    if v == 0 { return }
+    push(out, js_str(h, v))
+}
+
+fn t_dump(h: [i64], n: i64, depth: i64, out: [str]) {
+    // without recursion
+    let stack: [i64] = [n * 1000 + depth]
+    while len(stack) > 0 {
+        let x = pop(stack)
+        let e = x / 1000
+        let d = x % 1000
+        let c = dm_class(h, e)
+        let pad = "| " + repeat("  ", d)
+        if c == C_ELEMENT {
+            let space = h[e + DN_SPACE] >> 3
+            let ns = if space == DS_SVG { "svg " } elif space == DS_MATH { "math " } else { "" }
+            push(out, pad + "<" + ns + js_str(h, h[e + DN_NAME]) + ">\n")
+            let l = h[e + DN_ATTRS] >> 3
+            if l != 0 {
+                let lines: [str] = []
+                let mut i = 0
+                while i < jl_len(h, l) {
+                    let mut name = js_str(h, h[l + 2 + i])
+                    if space != DS_HTML {
+                        if starts_with(name, "xlink:") or name == "xml:lang" or name == "xml:space" or name == "xmlns:xlink" { name = replace(name, ":", " ") }
+                    }
+                    push(lines, name + "=\"" + js_str(h, h[l + 3 + i]) + "\"")
+                    i = i + 2
+                }
+                sort_strs(lines)
+                let mut k = 0
+                while k < len(lines) { push(out, pad + "  " + lines[k] + "\n")  k = k + 1 }
+            }
+        } elif c == C_TEXT { push(out, pad + "\"" + js_str(h, h[e + DN_DATA]) + "\"\n") }
+        elif c == C_COMMENT { push(out, pad + "<!-- " + js_str(h, h[e + DN_DATA]) + " -->\n") }
+        elif c == C_PI { push(out, pad + "<?" + js_str(h, h[e + DN_TARGET]) + " " + js_str(h, h[e + DN_DATA]) + "?>\n") }
+        elif c == C_DOCTYPE {
+            let p = js_str(h, h[e + DN_PUBLIC])
+            let s = js_str(h, h[e + DN_SYSTEM])
+            let ids = if len(p) > 0 or len(s) > 0 { " \"" + p + "\" \"" + s + "\"" } else { "" }
+            push(out, pad + "<!DOCTYPE " + js_str(h, h[e + DN_DATA]) + ids + ">\n")
+        }
+        // children, last first
+        let mut kids: [i64] = []
+        let mut k = dm_last(h, e)
+        while k != 0 { push(stack, k * 1000 + min(d + 1, 999))  k = dm_prev(h, k) }
+        if c == C_ELEMENT and h[e + DN_SHADOW] != 0 {
+            // template contents
+            let f = h[e + DN_SHADOW] >> 3
+            push(stack, f * 1000 + min(d + 1, 999))
+        } elif c == C_FRAGMENT { push(out, pad + "content\n") }
+    }
+}
+fn sort_strs(a: [str]) {
+    let mut i = 1
+    while i < len(a) {
+        let mut k = i
+        while k > 0 and str_less(a[k], a[k - 1]) { let t = a[k]  a[k] = a[k - 1]  a[k - 1] = t  k = k - 1 }
+        i = i + 1
+    }
+}
+fn str_less(a: str, b: str) -> bool {
+    let u: [i64] = []
+    let v: [i64] = []
+    js_units(a, u)
+    js_units(b, v)
+    let mut i = 0
+    while i < len(u) and i < len(v) { if u[i] != v[i] { return u[i] < v[i] }  i = i + 1 }
+    return len(u) < len(v)
+}
+
+// A test "script" writes its own text, with { } read as < >.
+fn t_script(h: [i64], r: [i64], s: i64, single: bool, depth: i64) {
+    let v = dm_alltext(h, s)
+    let n = js_len(h, v)
+    let f = js_flat(h, v)
+    let u: [i64] = []
+    let mut i = 0
+    while i < n {
+        let c = js_get(h, f, i)
+        push(u, if c == 123 { 60 } elif c == 125 { 62 } else { c })
+        i = i + 1
+    }
+    let step = if single { 1 } else { max(1, len(u)) }
+    let mut at = 0
+    while at < len(u) {
+        let piece = js_from(h, u, at, min(at + step, len(u)))
+        let mut got = hr_insert(h, r, piece)
+        while got > 0 {
+            if depth < 20 { t_script(h, r, got, single, depth + 1) }
+            got = hr_written(h, r)
+        }
+        at = at + step
+    }
+}
+
+// Runs a page whose scripts write, or (wild) move and remove things.
+fn t_scripts(h: [i64], r: [i64], doc: i64, data: [i64], chunking: i64, wild: bool) {
+    let n = len(data)
+    let mut at = 0
+    let mut turn = 0
+    while at <= n {
+        if at < n {
+            let k = if chunking == 1 { 1 } else { n }
+            hr_feed(h, r, data, at, at + k)
+            at = at + k
+        } else {
+            hr_end(h, r)
+            at = n + 1
+        }
+        let mut g = 0
+        while g < 1000000 {
+            g = g + 1
+            let got = hr_run(h, r, 1000000000)
+            if got == 0 or got == -1 { break }
+            if got > 0 {
+                turn = turn + 1
+                if wild { t_wild(h, doc, got, turn) }
+                if turn < 200 { t_script(h, r, got, chunking != 0, 0) }
+            }
+        }
+    }
+}
+
+fn t_wild(h: [i64], doc: i64, s: i64, turn: i64) {
+    let root = dm_firstel(h, doc)
+    if root == 0 { return }
+    let k = turn % 4
+    if k == 0 { dm_remove(h, root) }
+    elif k == 1 {
+        let p = dm_parent(h, s)
+        if p != 0 { dm_remove(h, p) }
+    } elif k == 2 {
+        // move an ancestor of the script below the script's sibling
+        let p = dm_parent(h, s)
+        if p != 0 and dm_class(h, p) == C_ELEMENT and dm_parent(h, p) != 0 {
+            let q = dm_parent(h, p)
+            if dm_class(h, q) == C_ELEMENT { dm_remove(h, p)  dm_append(h, root, p) }
+        }
+    } else {
+        let mut n = dm_first(h, root)
+        while n != 0 { let nx = dm_next(h, n)  dm_remove(h, n)  n = nx }
+    }
+}
+
+// Count of nodes and greatest depth, without recursion.
+fn t_shape(h: [i64], top: i64, out: [str]) {
+    let mut n = dm_first(h, top)
+    let mut count = 0
+    let mut depth = 1
+    let mut deepest = 0
+    while n != 0 {
+        count = count + 1
+        deepest = max(deepest, depth)
+        if dm_first(h, n) != 0 { n = dm_first(h, n)  depth = depth + 1  continue }
+        while n != 0 and dm_next(h, n) == 0 {
+            n = dm_parent(h, n)
+            depth = depth - 1
+            if n == top { n = 0 }
+        }
+        if n != 0 { n = dm_next(h, n) }
+    }
+    push(out, "nodes {count} depth {deepest}\n")
+}
+
+fn t_heap() -> [i64] {
+    let h = j_new_heap(400000000)
+    js_words(h)
+    dm_words(h)
+    jk_init(h)
+    return h
+}
+
+// feeds in the asked pieces; returns how many scripts were reported
+fn t_parse(h: [i64], r: [i64], data: [i64], chunking: i64) -> i64 {
+    let n = len(data)
+    let mut scripts = 0
+    let mut at = 0
+    let mut seed = 12345 + n
+    let mut budget = 1000000000
+    while at < n {
+        let mut k = n
+        if chunking == 1 { k = 1 }
+        elif chunking >= 2 {
+            seed = (seed * 1103515245 + 12345) & 2147483647
+            k = 1 + (seed >> 16) % 7
+            budget = 1 + (seed >> 8) % 5
+        }
+        hr_feed(h, r, data, at, at + k)
+        at = at + k
+        let mut g = 0
+        while g < 100000000 {
+            let got = hr_run(h, r, budget)
+            if got == 0 or got == -1 { break }
+            if got > 0 { scripts = scripts + 1 }
+            g = g + 1
+        }
+    }
+    hr_end(h, r)
+    let mut g = 0
+    while g < 100000000 {
+        let got = hr_run(h, r, 1000000000)
+        if got == -1 { break }
+        if got > 0 { scripts = scripts + 1 }
+        g = g + 1
+    }
+    return scripts
+}
+
+@capabilities(all)
+fn main() {
+    let a = args()
+    let b = raw_load(a[1])
+    let mut h = t_heap()
+    let mut p = 0
+    let mut case = 0
+    let en = en_load(if len(a) > 2 { raw_load(a[2]) } else { let e: [i64] = []  e })
+    while p + 12 <= len(b) {
+        let kind = t_u32(b, p)
+        let chunking = t_u32(b, p + 4)
+        let scripting = t_u32(b, p + 8) != 0
+        p = p + 12
+        let ctx: [i64] = []
+        let data: [i64] = []
+        let mut n = t_u32(b, p)
+        p = p + 4
+        let mut i = 0
+        while i < n { push(ctx, b[p] | (b[p + 1] << 8))  p = p + 2  i = i + 1 }
+        n = t_u32(b, p)
+        p = p + 4
+        i = 0
+        while i < n { push(data, b[p] | (b[p + 1] << 8))  p = p + 2  i = i + 1 }
+        println("#case {case}")
+        case = case + 1
+        if len(h) > 20000000 { h = t_heap() }
+        let out: [str] = []
+        let url = js_atomof(h, "about:blank")
+        let doc = dm_document(h, url)
+        if kind == 15 or kind == 16 {
+            // written back: 15 an HTML page, 16 an XML text
+            if kind == 15 {
+                let r = hr_new(h, doc, scripting)
+                t_parse(h, r, data, chunking)
+            } else { xr_parse(h, doc, data) }
+            let root = dm_firstel(h, doc)
+            if root != 0 {
+                t_nums(hw_outer(h, root, scripting), out)
+                t_nums(hw_inner(h, root, scripting), out)
+                t_nums(hw_xml(h, doc), out)
+                t_nums(hw_xml(h, root), out)
+            }
+        } elif kind == 14 {
+            let ok = xr_parse(h, doc, data)
+            push(out, "{ok}\n")
+            t_xml(h, doc, out)
+        } elif kind >= 10 {
+            t_enc(h, en, kind, chunking, scripting, ctx, data, out)
+        } elif kind == 0 {
+            let r = hr_new(h, doc, scripting)
+            t_parse(h, r, data, chunking)
+            let mut c = dm_first(h, doc)
+            while c != 0 { t_dump(h, c, 0, out)  c = dm_next(h, c) }
+        } elif kind == 1 {
+            // context: units "name", "svg name" or "math name"
+            let full = js_str(h, js_from(h, ctx, 0, len(ctx)))
+            let mut space = DS_HTML
+            let mut name = full
+            if starts_with(full, "svg ") { space = DS_SVG  name = substr(full, 4, len(full)) }
+            if starts_with(full, "math ") { space = DS_MATH  name = substr(full, 5, len(full)) }
+            let aname = js_atomof(h, name)
+            let cx = dm_element(h, doc, aname, space)
+            let text = js_from(h, data, 0, len(data))
+            let f = hr_fragment(h, doc, cx, text, scripting)
+            let mut c = dm_first(h, f)
+            while c != 0 { t_dump(h, c, 0, out)  c = dm_next(h, c) }
+        } elif kind == 7 or kind == 8 {
+            let r = hr_new(h, doc, true)
+            t_scripts(h, r, doc, data, chunking, kind == 8)
+            let mut c = dm_first(h, doc)
+            while c != 0 { t_dump(h, c, 0, out)  c = dm_next(h, c) }
+        } elif kind == 9 {
+            let t0 = raw_ms()
+            if len(ctx) == 0 {
+                let r = hr_new(h, doc, true)
+                t_parse(h, r, data, chunking)
+                t_shape(h, doc, out)
+            } else {
+                let aname = js_atom(h, js_from(h, ctx, 0, len(ctx)))
+                let cx = dm_element(h, doc, aname, DS_HTML)
+                let text = js_from(h, data, 0, len(data))
+                let f = hr_fragment(h, doc, cx, text, true)
+                t_shape(h, f, out)
+                // a second one on the same document uses the kept buffers
+                let again = hr_fragment(h, doc, cx, text, true)
+                t_shape(h, again, out)
+            }
+            push(out, "ms {raw_ms() - t0}\n")
+        } elif kind == 2 {
+            // tokenizer: ctx = start state number letter, then the last start tag
+            let r = hr_new(h, doc, scripting)
+            r[HR_SPY] = 1
+            r[HR_ST] = ctx[0]
+            if len(ctx) > 1 {
+                let root = r[HR_ROOT] >> 3
+                let last = js_atom(h, js_from(h, ctx, 1, len(ctx)))
+                h[root + 2 + HS_LAST] = last
+            }
+            t_parse(h, r, data, chunking)
+            let n2 = r[HR_SPYN]
+            let parts: [str] = []
+            let root = r[HR_ROOT] >> 3
+            let s = h[root + 2 + HS_SPY] >> 3
+            let mut k = 0
+            while k < n2 { push(parts, "{h[s + 2 + k]}")  k = k + 1 }
+            push(out, join(parts, " ") + "\n")
+        } else {
+            // timing: the data parsed over and over
+            let text = js_from(h, data, 0, len(data))
+            let times = t_u32_of(ctx)
+            let t0 = raw_ms()
+            if kind == 3 {
+                let aname = js_atomof(h, "div")
+                let cx = dm_element(h, doc, aname, DS_HTML)
+                let mut k = 0
+                while k < times { hr_fragment(h, doc, cx, text, true)  k = k + 1 }
+                push(out, "ms {raw_ms() - t0}\n")
+            } else {
+                let mut k = 0
+                while k < times {
+                    let d2 = dm_document(h, url)
+                    let r = hr_new(h, d2, true)
+                    hr_feed(h, r, data, 0, len(data))
+                    hr_end(h, r)
+                    while hr_run(h, r, 1000000000) != -1 { }
+                    k = k + 1
+                }
+                push(out, "ms {raw_ms() - t0}\n")
+            }
+        }
+        print(join(out, ""))
+    }
+    println("#done {case}")
+}
+fn t_label(h: [i64], u: [i64]) -> str {
+    let v = js_from(h, u, 0, len(u))
+    return js_str(h, v)
+}
+fn t_nums(u: [i64], out: [str]) {
+    let parts: [str] = []
+    let mut i = 0
+    while i < len(u) { push(parts, "{u[i]}")  i = i + 1 }
+    push(out, join(parts, " ") + "\n")
+}
+// 10 decode (scripting: fatal), 11 encode (chunking: mode), 12 sniff, 13 speed
+fn t_enc(h: [i64], en: [i64], kind: i64, chunking: i64, fatal: bool, ctx: [i64], data: [i64], out: [str]) {
+    if kind == 10 {
+        let d = en_decoder(en_for_label(t_label(h, ctx)), fatal)
+        let got: [i64] = []
+        let n = len(data)
+        let mut at = 0
+        let mut seed = 12345
+        let mut ok = true
+        while at < n {
+            seed = (seed * 1103515245 + 12345) & 1073741823
+            let k = if chunking == 0 { n } elif chunking == 1 { 1 } else { (seed >> 8) % 7 }
+            if not en_decode(en, d, data, at, at + k, false, got) { ok = false  break }
+            at = at + k
+        }
+        if ok { ok = en_decode(en, d, data, n, n, true, got) }
+        if not ok { push(out, "fatal\n") } else { t_nums(got, out) }
+        if ok and chunking == 0 and not fatal {
+            let whole = en_decode_all(en, en_for_label(t_label(h, ctx)), data, 0)
+            let mut same = len(whole) == len(got)
+            let mut k = 0
+            while same and k < len(got) { same = whole[k] == got[k]  k = k + 1 }
+            if not same { push(out, "differs at once\n") }
+        }
+    } elif kind == 11 {
+        t_nums(en_encode_mode(en, en_for_label(t_label(h, ctx)), data, 0, len(data), chunking), out)
+    } elif kind == 12 {
+        let r = en_sniff(data, t_label(h, ctx))
+        push(out, en_name(r[0]) + " {r[1]}\n")
+    } else {
+        let times = t_u32_of(ctx)
+        let id = en_for_label("utf-8")
+        let t0 = raw_ms()
+        let mut k = 0
+        let mut total = 0
+        while k < times {
+            let d = en_decoder(id, false)
+            let mut got: [i64] = []
+            if chunking == 0 { got = en_decode_all(en, id, data, 0) } else { en_decode(en, d, data, 0, len(data), true, got) }
+            total = total + len(got)
+            k = k + 1
+        }
+        push(out, "ms {raw_ms() - t0} letters {total}\n")
+    }
+}
+// escaped on one line: units as decimal where not plain letters
+fn t_esc(h: [i64], v: i64) -> str {
+    if v == 0 { return "" }
+    let n = js_len(h, v)
+    let f = js_flat(h, v)
+    let parts: [str] = []
+    let mut i = 0
+    while i < n {
+        let c = js_get(h, f, i)
+        push(parts, "{c}")
+        i = i + 1
+    }
+    return join(parts, ",")
+}
+fn t_xml(h: [i64], doc: i64, out: [str]) {
+    let stack: [i64] = []
+    let mut c = dm_last(h, doc)
+    while c != 0 { push(stack, c)  c = dm_prev(h, c) }
+    while len(stack) > 0 {
+        let e = pop(stack)
+        if e < 0 { push(out, "E\n")  continue }
+        let k = dm_class(h, e)
+        if k == C_ELEMENT {
+            let space = h[e + DN_SPACE] >> 3
+            let uri = if space == DS_HTML { "h" } elif space == DS_SVG { "s" } elif space == DS_MATH { "m" } else { "o" + t_esc(h, h[e + DN_MORE]) }
+            let pre = t_esc(h, h[e + DN_PREFIX])
+            push(out, "S {uri} {t_esc(h, h[e + DN_NAME])} {pre}\n")
+            let l = h[e + DN_ATTRS] >> 3
+            if l != 0 {
+                let mut i = 0
+                while i < jl_len(h, l) {
+                    push(out, "A {t_esc(h, h[l + 2 + i])} {t_esc(h, h[l + 3 + i])}\n")
+                    i = i + 2
+                }
+            }
+            push(stack, -1)
+        } elif k == C_TEXT or k == C_CDATA { push(out, "T {t_esc(h, h[e + DN_DATA])}\n") }
+        elif k == C_COMMENT { push(out, "C {t_esc(h, h[e + DN_DATA])}\n") }
+        elif k == C_PI { push(out, "P {t_esc(h, h[e + DN_TARGET])} {t_esc(h, h[e + DN_DATA])}\n") }
+        elif k == C_DOCTYPE { push(out, "D {t_esc(h, h[e + DN_DATA])} {t_esc(h, h[e + DN_PUBLIC])} {t_esc(h, h[e + DN_SYSTEM])}\n") }
+        let kids = if k == C_ELEMENT and h[e + DN_SHADOW] != 0 { h[e + DN_SHADOW] >> 3 } else { e }
+        if k == C_ELEMENT {
+            let mut x = dm_last(h, kids)
+            while x != 0 { push(stack, x)  x = dm_prev(h, x) }
+        }
+    }
+}
+fn t_u32_of(c: [i64]) -> i64 { let mut v = 0  let mut i = 0  while i < len(c) { v = v * 10 + c[i] - 48  i = i + 1 }  return v }

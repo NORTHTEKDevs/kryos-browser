@@ -1,0 +1,1278 @@
+// Character encodings of the WHATWG Encoding Standard: finding out which one a
+// page uses, turning bytes into UTF-16 letters and back. No file, network or
+// memory reach: the host loads res/encodings.bin and passes it to en_load.
+// UTF-8, UTF-16, x-user-defined and replacement work without the tables.
+use std::string
+
+let EN_UTF8 = 1
+let EN_8I = 10
+let EN_WIN1252 = 22
+let EN_GBK = 30
+let EN_GB18030 = 31
+let EN_BIG5 = 32
+let EN_EUCJP = 33
+let EN_2022JP = 34
+let EN_SJIS = 35
+let EN_EUCKR = 36
+let EN_REPLACEMENT = 37
+let EN_UTF16BE = 38
+let EN_UTF16LE = 39
+let EN_USER = 40
+
+// sections of the table file
+let EN_SEC_BIG5 = 27
+let EN_SEC_EUCKR = 28
+let EN_SEC_GB = 29
+let EN_SEC_0208 = 30
+let EN_SEC_0212 = 31
+let EN_SEC_RANGES = 32
+let EN_SEC_KATA = 33
+let EN_SECTIONS = 34
+// after the sections: tables from code point to pointer + 1
+let EN_REV_BIG5 = 34
+let EN_REV_EUCKR = 35
+let EN_REV_GB = 36
+let EN_REV_0208 = 37
+let EN_REV_SJIS = 38
+let EN_HEAD = 40
+
+fn en_fill(t: [i64], n: i64) {
+    let mut i = 0
+    while i < n { push(t, 0)  i = i + 1 }
+}
+
+// The tables from the bytes of res/encodings.bin; empty when the file is damaged.
+// t[s] is where section s starts, t[EN_HEAD + s] how long it is.
+@capabilities(compute)
+fn en_load(b: [i64]) -> [i64] {
+    let nothing: [i64] = []
+    let n = len(b)
+    if n < 8 or b[0] != 75 or b[1] != 69 or b[2] != 78 or b[3] != 67 { return nothing }
+    if b[4] != EN_SECTIONS { return nothing }
+    let t: [i64] = []
+    en_fill(t, EN_HEAD * 2)
+    let mut p = 8
+    let mut s = 0
+    while s < EN_SECTIONS {
+        if p + 4 > n { return nothing }
+        let count = b[p] | (b[p + 1] << 8) | (b[p + 2] << 16) | (b[p + 3] << 24)
+        p = p + 4
+        if count < 0 or count > 100000 or p + count * 3 > n { return nothing }
+        if s < EN_SEC_BIG5 and count != 128 { return nothing }
+        t[s] = len(t)
+        t[EN_HEAD + s] = count
+        let mut i = 0
+        while i < count {
+            let v = b[p] | (b[p + 1] << 8) | (b[p + 2] << 16)
+            if v > 1114111 and s != EN_SEC_RANGES { return nothing }
+            push(t, v)
+            p = p + 3
+            i = i + 1
+        }
+        s = s + 1
+    }
+    en_reverse(t, EN_SEC_BIG5, EN_REV_BIG5, 196608)
+    en_reverse(t, EN_SEC_EUCKR, EN_REV_EUCKR, 65536)
+    en_reverse(t, EN_SEC_GB, EN_REV_GB, 65536)
+    en_reverse(t, EN_SEC_0208, EN_REV_0208, 65536)
+    en_reverse(t, EN_SEC_0208, EN_REV_SJIS, 65536)
+    return t
+}
+
+fn en_reverse(t: [i64], sec: i64, rev: i64, size: i64) {
+    let at = len(t)
+    en_fill(t, size)
+    t[rev] = at
+    t[EN_HEAD + rev] = size
+    let from = t[sec]
+    let n = t[EN_HEAD + sec]
+    let mut i = 0
+    while i < n {
+        let c = t[from + i]
+        let mut use_it = c != 0 and c < size
+        // the first pointer counts, with the exceptions of the standard
+        if rev == EN_REV_SJIS and i >= 8272 and i <= 8835 { use_it = false }
+        if rev == EN_REV_BIG5 and i < 5024 { use_it = false }
+        if use_it {
+            let last = c == 9552 or c == 9566 or c == 9569 or c == 9578 or c == 21313 or c == 21317
+            if t[at + c] == 0 or (rev == EN_REV_BIG5 and last) { t[at + c] = i + 1 }
+        }
+        i = i + 1
+    }
+}
+
+// Code point at pointer p of a section, 0 when there is none.
+fn en_index(t: [i64], sec: i64, p: i64) -> i64 {
+    if len(t) == 0 or p < 0 or p >= t[EN_HEAD + sec] { return 0 }
+    return t[t[sec] + p]
+}
+// Pointer of code point c, -1 when there is none.
+fn en_pointer(t: [i64], rev: i64, c: i64) -> i64 {
+    if len(t) == 0 or c < 0 or c >= t[EN_HEAD + rev] { return -1 }
+    return t[t[rev] + c] - 1
+}
+fn en_sbsec(id: i64) -> i64 {
+    if id <= 9 { return id - 2 }
+    if id == EN_8I { return 7 }
+    return id - 3
+}
+
+// --- names and labels -----------------------------------------------------------
+
+fn en_key(k: i64, c: i64) -> i64 { return (k * 131 + c) & 18014398509481983 }
+fn en_ws(c: i64) -> bool { return c == 9 or c == 10 or c == 12 or c == 13 or c == 32 }
+
+// "Get an encoding" from letters or bytes u[from..to]; 0: unknown.
+fn en_label(u: [i64], from: i64, to: i64) -> i64 {
+    let mut a = from
+    let mut z = to
+    while a < z and en_ws(u[a]) { a = a + 1 }
+    while z > a and en_ws(u[z - 1]) { z = z - 1 }
+    if z - a > 32 or z <= a { return 0 }
+    let mut k = 0
+    while a < z {
+        let mut c = u[a]
+        if c >= 65 and c <= 90 { c = c + 32 }
+        if c <= 32 or c > 126 { return 0 }
+        k = en_key(k, c)
+        a = a + 1
+    }
+    return en_bykey(k)
+}
+@capabilities(compute)
+fn en_for_label(label: str) -> i64 {
+    let n = len(label)
+    if n > 100 { return 0 }
+    let u: [i64] = []
+    let mut i = 0
+    while i < n { push(u, byte_at(label, i))  i = i + 1 }
+    return en_label(u, 0, len(u))
+}
+// What a form or a URL query of a page in this encoding is written in.
+fn en_output(id: i64) -> i64 {
+    if id == EN_REPLACEMENT or id == EN_UTF16BE or id == EN_UTF16LE or id <= 0 or id > EN_USER { return EN_UTF8 }
+    return id
+}
+
+// --- decoding -------------------------------------------------------------------
+// A decoder is a list: the words below. It can be fed in pieces of any size.
+
+let DC_ID = 0
+let DC_FATAL = 1
+let DC_ERR = 2       // fatal decoders: damaged input was seen
+let DC_A = 3         // leading byte / UTF-8 code point / gb first
+let DC_B = 4         // bytes needed / gb second / lead surrogate
+let DC_C = 5         // bytes seen / gb third / jis0212
+let DC_LO = 6
+let DC_HI = 7
+let DC_QN = 8        // bytes put back (at most 3)
+let DC_Q = 9
+let DC_STATE = 13    // ISO-2022-JP
+let DC_OUT = 14
+let DC_FLAG = 15
+let DC_ENDED = 16
+let DC_SIZE = 17
+
+// A decoder for encoding id. It does not look for a byte order mark.
+@capabilities(compute)
+fn en_decoder(id: i64, fatal: bool) -> [i64] {
+    let d: [i64] = []
+    en_fill(d, DC_SIZE)
+    d[DC_ID] = if id > 0 and id <= EN_USER { id } else { EN_UTF8 }
+    d[DC_FATAL] = if fatal { 1 } else { 0 }
+    d[DC_LO] = 128
+    d[DC_HI] = 191
+    return d
+}
+
+fn en_out(out: [i64], c: i64) {
+    if c > 65535 {
+        push(out, 55296 + ((c - 65536) >> 10))
+        push(out, 56320 + ((c - 65536) & 1023))
+    } else { push(out, c) }
+}
+fn en_error(d: [i64], out: [i64]) {
+    if d[DC_FATAL] != 0 { d[DC_ERR] = 1 } else { push(out, 65533) }
+}
+fn en_unread1(d: [i64], a: i64) {
+    let n = d[DC_QN]
+    if n >= 4 { return }
+    let mut i = n
+    while i > 0 { d[DC_Q + i] = d[DC_Q + i - 1]  i = i - 1 }
+    d[DC_Q] = a
+    d[DC_QN] = n + 1
+}
+
+// Appends the letters of bytes b[from..to] to out. last: no more bytes follow.
+// Returns false when a fatal decoder met damaged input (it stops there).
+@capabilities(compute)
+fn en_decode(t: [i64], d: [i64], b: [i64], from: i64, to: i64, last: bool, out: [i64]) -> bool {
+    let mut i = max(0, from)
+    let end = min(to, len(b))
+    let id = d[DC_ID]
+    if d[DC_ERR] != 0 { return false }
+    while true {
+        let mut c = -1
+        if d[DC_QN] > 0 {
+            c = d[DC_Q]
+            d[DC_Q] = d[DC_Q + 1]
+            d[DC_Q + 1] = d[DC_Q + 2]
+            d[DC_Q + 2] = d[DC_Q + 3]
+            d[DC_QN] = d[DC_QN] - 1
+        } elif i < end {
+            if id == EN_UTF8 and d[DC_B] == 0 {
+                i = en_utf8(b, i, end, out)
+                if i >= end { continue }
+            }
+            c = b[i] & 255
+            i = i + 1
+        } elif not last or d[DC_ENDED] != 0 { break }
+        if id == EN_UTF8 { en_utf8_step(d, c, out) }
+        elif id < EN_GBK { en_single(t, d, c, out) }
+        elif id <= EN_GB18030 { en_gb(t, d, c, out) }
+        elif id == EN_BIG5 or id == EN_EUCKR { en_pair(t, d, c, out) }
+        elif id == EN_EUCJP { en_eucjp(t, d, c, out) }
+        elif id == EN_2022JP { en_iso(t, d, c, out) }
+        elif id == EN_SJIS { en_sjis(t, d, c, out) }
+        elif id == EN_REPLACEMENT { if c >= 0 and d[DC_FLAG] == 0 { d[DC_FLAG] = 1  en_error(d, out) } }
+        elif id == EN_USER { if c >= 0 { push(out, if c < 128 { c } else { 63232 + c }) } }
+        else { en_utf16(d, c, out) }
+        if d[DC_ERR] != 0 { return false }
+        if c < 0 and d[DC_QN] == 0 { d[DC_ENDED] = 1  break }
+    }
+    return true
+}
+
+// A whole text at once, from byte `from` on. Plain and well formed UTF-8 takes
+// no push per letter: the letters are the bytes themselves, or are written over
+// a private copy of them. Everything else goes through the streaming decoder.
+@capabilities(compute)
+fn en_decode_all(t: [i64], id: i64, b: [i64], from: i64) -> [i64] {
+    let n = len(b)
+    let start = min(max(0, from), n)
+    if id == EN_UTF8 {
+        let mut i = start
+        while i < n and (b[i] & -128) == 0 { i = i + 1 }
+        if i == n and start == 0 { return b }
+        let mut w: [i64] = b
+        let mut k = 0
+        i = start
+        while i < n {
+            let c = w[i] & 255
+            if c < 128 { w[k] = c  k = k + 1  i = i + 1  continue }
+            let need = if c < 194 { 0 } elif c < 224 { 1 } elif c < 240 { 2 } elif c < 245 { 3 } else { 0 }
+            if need == 0 or i + need >= n { break }
+            let mut v = c & (63 >> need)
+            let mut j = 1
+            while j <= need and (w[i + j] & 192) == 128 { v = (v << 6) | (w[i + j] & 63)  j = j + 1 }
+            if j <= need { break }
+            if (need == 2 and (v < 2048 or (v >= 55296 and v < 57344))) or (need == 3 and (v < 65536 or v > 1114111)) { break }
+            if v > 65535 {
+                w[k] = 55296 + ((v - 65536) >> 10)
+                w[k + 1] = 56320 + ((v - 65536) & 1023)
+                k = k + 2
+            } else {
+                w[k] = v
+                k = k + 1
+            }
+            i = i + need + 1
+        }
+        if i == n {
+            while len(w) > k { pop(w) }
+            return w
+        }
+    }
+    let d = en_decoder(id, false)
+    let out: [i64] = []
+    en_decode(t, d, b, start, n, true, out)
+    return out
+}
+
+// The fast way through whole, well formed UTF-8. Returns where it stopped.
+fn en_utf8(b: [i64], from: i64, end: i64, out: [i64]) -> i64 {
+    let mut i = from
+    while i < end {
+        let c = b[i] & 255
+        if c < 128 { push(out, c)  i = i + 1  continue }
+        if c < 194 { return i }
+        if c < 224 {
+            if i + 1 >= end { return i }
+            let x = b[i + 1] & 255
+            if (x & 192) != 128 { return i }
+            push(out, ((c & 31) << 6) | (x & 63))
+            i = i + 2
+        } elif c < 240 {
+            if i + 2 >= end { return i }
+            let x = b[i + 1] & 255
+            let y = b[i + 2] & 255
+            if (x & 192) != 128 or (y & 192) != 128 { return i }
+            let v = ((c & 15) << 12) | ((x & 63) << 6) | (y & 63)
+            if v < 2048 or (v >= 55296 and v < 57344) { return i }
+            push(out, v)
+            i = i + 3
+        } elif c < 245 {
+            if i + 3 >= end { return i }
+            let x = b[i + 1] & 255
+            let y = b[i + 2] & 255
+            let z = b[i + 3] & 255
+            if (x & 192) != 128 or (y & 192) != 128 or (z & 192) != 128 { return i }
+            let v = ((c & 7) << 18) | ((x & 63) << 12) | ((y & 63) << 6) | (z & 63)
+            if v < 65536 or v > 1114111 { return i }
+            en_out(out, v)
+            i = i + 4
+        } else { return i }
+    }
+    return i
+}
+
+fn en_utf8_step(d: [i64], c: i64, out: [i64]) {
+    if c < 0 {
+        if d[DC_B] != 0 { d[DC_B] = 0  d[DC_C] = 0  d[DC_LO] = 128  d[DC_HI] = 191  en_error(d, out) }
+        return
+    }
+    if d[DC_B] == 0 {
+        if c < 128 { push(out, c) }
+        elif c >= 194 and c <= 223 { d[DC_B] = 1  d[DC_A] = c & 31 }
+        elif c >= 224 and c <= 239 {
+            if c == 224 { d[DC_LO] = 160 }
+            if c == 237 { d[DC_HI] = 159 }
+            d[DC_B] = 2
+            d[DC_A] = c & 15
+        } elif c >= 240 and c <= 244 {
+            if c == 240 { d[DC_LO] = 144 }
+            if c == 244 { d[DC_HI] = 143 }
+            d[DC_B] = 3
+            d[DC_A] = c & 7
+        } else { en_error(d, out) }
+        return
+    }
+    if c < d[DC_LO] or c > d[DC_HI] {
+        d[DC_A] = 0
+        d[DC_B] = 0
+        d[DC_C] = 0
+        d[DC_LO] = 128
+        d[DC_HI] = 191
+        en_unread1(d, c)
+        en_error(d, out)
+        return
+    }
+    d[DC_LO] = 128
+    d[DC_HI] = 191
+    d[DC_A] = (d[DC_A] << 6) | (c & 63)
+    d[DC_C] = d[DC_C] + 1
+    if d[DC_C] != d[DC_B] { return }
+    en_out(out, d[DC_A])
+    d[DC_A] = 0
+    d[DC_B] = 0
+    d[DC_C] = 0
+}
+
+fn en_single(t: [i64], d: [i64], c: i64, out: [i64]) {
+    if c < 0 { return }
+    if c < 128 { push(out, c)  return }
+    let v = en_index(t, en_sbsec(d[DC_ID]), c - 128)
+    if v == 0 { en_error(d, out) } else { push(out, v) }
+}
+
+fn en_ranges_cp(t: [i64], p: i64) -> i64 {
+    if (p > 39419 and p < 189000) or p > 1237575 { return -1 }
+    if p == 7457 { return 59335 }
+    if len(t) == 0 { return -1 }
+    let at = t[EN_SEC_RANGES]
+    let mut lo = 0
+    let mut hi = t[EN_HEAD + EN_SEC_RANGES] / 2 - 1
+    while lo < hi {
+        let mid = (lo + hi + 1) / 2
+        if t[at + mid * 2] <= p { lo = mid } else { hi = mid - 1 }
+    }
+    return t[at + lo * 2 + 1] + p - t[at + lo * 2]
+}
+fn en_ranges_pointer(t: [i64], c: i64) -> i64 {
+    if c == 59335 { return 7457 }
+    let at = t[EN_SEC_RANGES]
+    let mut lo = 0
+    let mut hi = t[EN_HEAD + EN_SEC_RANGES] / 2 - 1
+    while lo < hi {
+        let mid = (lo + hi + 1) / 2
+        if t[at + mid * 2 + 1] <= c { lo = mid } else { hi = mid - 1 }
+    }
+    return t[at + lo * 2] + c - t[at + lo * 2 + 1]
+}
+
+// gb18030 (also reads GBK)
+fn en_gb(t: [i64], d: [i64], c: i64, out: [i64]) {
+    if c < 0 {
+        if d[DC_A] != 0 or d[DC_B] != 0 or d[DC_C] != 0 { d[DC_A] = 0  d[DC_B] = 0  d[DC_C] = 0  en_error(d, out) }
+        return
+    }
+    if d[DC_C] != 0 {
+        if c < 48 or c > 57 {
+            en_unread1(d, c)
+            en_unread1(d, d[DC_C])
+            en_unread1(d, d[DC_B])
+            d[DC_A] = 0
+            d[DC_B] = 0
+            d[DC_C] = 0
+            en_error(d, out)
+            return
+        }
+        let v = en_ranges_cp(t, (d[DC_A] - 129) * 12600 + (d[DC_B] - 48) * 1260 + (d[DC_C] - 129) * 10 + c - 48)
+        d[DC_A] = 0
+        d[DC_B] = 0
+        d[DC_C] = 0
+        if v < 0 { en_error(d, out) } else { en_out(out, v) }
+        return
+    }
+    if d[DC_B] != 0 {
+        if c >= 129 and c <= 254 { d[DC_C] = c  return }
+        en_unread1(d, c)
+        en_unread1(d, d[DC_B])
+        d[DC_A] = 0
+        d[DC_B] = 0
+        en_error(d, out)
+        return
+    }
+    if d[DC_A] != 0 {
+        if c >= 48 and c <= 57 { d[DC_B] = c  return }
+        let lead = d[DC_A]
+        d[DC_A] = 0
+        let offset = if c < 127 { 64 } else { 65 }
+        let mut v = 0
+        if (c >= 64 and c <= 126) or (c >= 128 and c <= 254) { v = en_index(t, EN_SEC_GB, (lead - 129) * 190 + c - offset) }
+        if v != 0 { en_out(out, v)  return }
+        if c < 128 { en_unread1(d, c) }
+        en_error(d, out)
+        return
+    }
+    if c < 128 { push(out, c) }
+    elif c == 128 { push(out, 8364) }
+    elif c <= 254 { d[DC_A] = c }
+    else { en_error(d, out) }
+}
+
+// Big5 and EUC-KR: a leading byte and a second one.
+fn en_pair(t: [i64], d: [i64], c: i64, out: [i64]) {
+    let big = d[DC_ID] == EN_BIG5
+    if c < 0 {
+        if d[DC_A] != 0 { d[DC_A] = 0  en_error(d, out) }
+        return
+    }
+    if d[DC_A] != 0 {
+        let lead = d[DC_A]
+        d[DC_A] = 0
+        let mut p = -1
+        if big {
+            let offset = if c < 127 { 64 } else { 98 }
+            if (c >= 64 and c <= 126) or (c >= 161 and c <= 254) { p = (lead - 129) * 157 + c - offset }
+            if p == 1133 { push(out, 202)  push(out, 772)  return }
+            if p == 1135 { push(out, 202)  push(out, 780)  return }
+            if p == 1164 { push(out, 234)  push(out, 772)  return }
+            if p == 1166 { push(out, 234)  push(out, 780)  return }
+        } elif c >= 65 and c <= 254 { p = (lead - 129) * 190 + c - 65 }
+        let v = if p < 0 { 0 } else { en_index(t, if big { EN_SEC_BIG5 } else { EN_SEC_EUCKR }, p) }
+        if v != 0 { en_out(out, v)  return }
+        if c < 128 { en_unread1(d, c) }
+        en_error(d, out)
+        return
+    }
+    if c < 128 { push(out, c) }
+    elif c >= 129 and c <= 254 { d[DC_A] = c }
+    else { en_error(d, out) }
+}
+
+fn en_eucjp(t: [i64], d: [i64], c: i64, out: [i64]) {
+    let lead = d[DC_A]
+    if c < 0 {
+        if lead != 0 { d[DC_A] = 0  en_error(d, out) }
+        return
+    }
+    if lead == 142 and c >= 161 and c <= 223 { d[DC_A] = 0  push(out, 65377 - 161 + c)  return }
+    if lead == 143 and c >= 161 and c <= 254 { d[DC_C] = 1  d[DC_A] = c  return }
+    if lead != 0 {
+        d[DC_A] = 0
+        let mut v = 0
+        if lead >= 161 and lead <= 254 and c >= 161 and c <= 254 {
+            v = en_index(t, if d[DC_C] != 0 { EN_SEC_0212 } else { EN_SEC_0208 }, (lead - 161) * 94 + c - 161)
+        }
+        d[DC_C] = 0
+        if v != 0 { en_out(out, v)  return }
+        if c < 128 { en_unread1(d, c) }
+        en_error(d, out)
+        return
+    }
+    if c < 128 { push(out, c) }
+    elif c == 142 or c == 143 or (c >= 161 and c <= 254) { d[DC_A] = c }
+    else { en_error(d, out) }
+}
+
+// states: 0 ASCII, 1 Roman, 2 katakana, 3 leading byte, 4 trailing byte,
+// 5 escape start, 6 escape
+fn en_iso(t: [i64], d: [i64], c: i64, out: [i64]) {
+    let st = d[DC_STATE]
+    if st <= 2 {
+        if c == 27 { d[DC_STATE] = 5  return }
+        if c < 0 { return }
+        d[DC_FLAG] = 0
+        if st == 2 {
+            if c >= 33 and c <= 95 { push(out, 65377 - 33 + c) } else { en_error(d, out) }
+        } elif c < 128 and c != 14 and c != 15 {
+            if st == 1 and c == 92 { push(out, 165) }
+            elif st == 1 and c == 126 { push(out, 8254) }
+            else { push(out, c) }
+        } else { en_error(d, out) }
+    } elif st == 3 {
+        if c == 27 { d[DC_STATE] = 5  return }
+        if c < 0 { return }
+        d[DC_FLAG] = 0
+        if c >= 33 and c <= 126 { d[DC_A] = c  d[DC_STATE] = 4 } else { en_error(d, out) }
+    } elif st == 4 {
+        if c == 27 { d[DC_STATE] = 5  en_error(d, out)  return }
+        d[DC_STATE] = 3
+        if c >= 33 and c <= 126 {
+            let v = en_index(t, EN_SEC_0208, (d[DC_A] - 33) * 94 + c - 33)
+            if v == 0 { en_error(d, out) } else { en_out(out, v) }
+        } else { en_error(d, out) }
+    } elif st == 5 {
+        if c == 36 or c == 40 { d[DC_A] = c  d[DC_STATE] = 6  return }
+        if c >= 0 { en_unread1(d, c) }
+        d[DC_FLAG] = 0
+        d[DC_STATE] = d[DC_OUT]
+        en_error(d, out)
+    } else {
+        let lead = d[DC_A]
+        d[DC_A] = 0
+        let mut s = -1
+        if lead == 40 and c == 66 { s = 0 }
+        if lead == 40 and c == 74 { s = 1 }
+        if lead == 40 and c == 73 { s = 2 }
+        if lead == 36 and (c == 64 or c == 66) { s = 3 }
+        if s >= 0 {
+            d[DC_STATE] = s
+            d[DC_OUT] = s
+            let had = d[DC_FLAG]
+            d[DC_FLAG] = 1
+            if had != 0 { en_error(d, out) }
+            return
+        }
+        if c >= 0 { en_unread1(d, c) }
+        en_unread1(d, lead)
+        d[DC_FLAG] = 0
+        d[DC_STATE] = d[DC_OUT]
+        en_error(d, out)
+    }
+}
+
+fn en_sjis(t: [i64], d: [i64], c: i64, out: [i64]) {
+    let lead = d[DC_A]
+    if c < 0 {
+        if lead != 0 { d[DC_A] = 0  en_error(d, out) }
+        return
+    }
+    if lead != 0 {
+        d[DC_A] = 0
+        let offset = if c < 127 { 64 } else { 65 }
+        let lo = if lead < 160 { 129 } else { 193 }
+        let mut p = -1
+        if (c >= 64 and c <= 126) or (c >= 128 and c <= 252) { p = (lead - lo) * 188 + c - offset }
+        if p >= 8836 and p <= 10715 { push(out, 57344 - 8836 + p)  return }
+        let v = if p < 0 { 0 } else { en_index(t, EN_SEC_0208, p) }
+        if v != 0 { en_out(out, v)  return }
+        if c < 128 { en_unread1(d, c) }
+        en_error(d, out)
+        return
+    }
+    if c <= 128 { push(out, c) }
+    elif c >= 161 and c <= 223 { push(out, 65377 - 161 + c) }
+    elif (c >= 129 and c <= 159) or (c >= 224 and c <= 252) { d[DC_A] = c }
+    else { en_error(d, out) }
+}
+
+// DC_A: first byte of a unit + 1; DC_B: waiting high surrogate
+fn en_utf16(d: [i64], c: i64, out: [i64]) {
+    if c < 0 {
+        if d[DC_A] != 0 or d[DC_B] != 0 { d[DC_A] = 0  d[DC_B] = 0  en_error(d, out) }
+        return
+    }
+    if d[DC_A] == 0 { d[DC_A] = c + 1  return }
+    let first = d[DC_A] - 1
+    d[DC_A] = 0
+    let be = d[DC_ID] == EN_UTF16BE
+    let u = if be { (first << 8) | c } else { (c << 8) | first }
+    if d[DC_B] != 0 {
+        let high = d[DC_B]
+        d[DC_B] = 0
+        if u >= 56320 and u < 57344 { push(out, high)  push(out, u)  return }
+        en_unread1(d, if be { u & 255 } else { u >> 8 })
+        en_unread1(d, if be { u >> 8 } else { u & 255 })
+        en_error(d, out)
+        return
+    }
+    if u >= 55296 and u < 56320 { d[DC_B] = u  return }
+    if u >= 56320 and u < 57344 { en_error(d, out)  return }
+    push(out, u)
+}
+
+// --- encoding ---------------------------------------------------------------------
+
+fn en_ascii(out: [i64], s: str) {
+    let mut i = 0
+    while i < len(s) { push(out, byte_at(s, i))  i = i + 1 }
+}
+
+fn en_esc(out: [i64], a: i64, b: i64) { push(out, 27)  push(out, a)  push(out, b) }
+
+// One code point in the multi byte or single byte encoding id. false: it has none.
+fn en_put(t: [i64], id: i64, c: i64, out: [i64]) -> bool {
+    if c < 128 { push(out, c)  return true }
+    if id == EN_UTF8 {
+        if c < 2048 { push(out, 192 | (c >> 6))  push(out, 128 | (c & 63)) }
+        elif c < 65536 { push(out, 224 | (c >> 12))  push(out, 128 | ((c >> 6) & 63))  push(out, 128 | (c & 63)) }
+        else { push(out, 240 | (c >> 18))  push(out, 128 | ((c >> 12) & 63))  push(out, 128 | ((c >> 6) & 63))  push(out, 128 | (c & 63)) }
+        return true
+    }
+    if id == EN_USER {
+        if c >= 63360 and c <= 63487 { push(out, c - 63232)  return true }
+        return false
+    }
+    if len(t) == 0 { return false }
+    if id < EN_GBK {
+        let at = t[en_sbsec(id)]
+        let mut i = 0
+        while i < 128 { if t[at + i] == c { push(out, i + 128)  return true }  i = i + 1 }
+        return false
+    }
+    if id == EN_GBK or id == EN_GB18030 { return en_put_gb(t, id == EN_GBK, c, out) }
+    if id == EN_BIG5 {
+        let p = en_pointer(t, EN_REV_BIG5, c)
+        if p < 0 { return false }
+        let tr = p % 157
+        push(out, p / 157 + 129)
+        push(out, tr + (if tr < 63 { 64 } else { 98 }))
+        return true
+    }
+    if id == EN_EUCKR {
+        let p = en_pointer(t, EN_REV_EUCKR, c)
+        if p < 0 { return false }
+        push(out, p / 190 + 129)
+        push(out, p % 190 + 65)
+        return true
+    }
+    if id == EN_EUCJP {
+        if c == 165 { push(out, 92)  return true }
+        if c == 8254 { push(out, 126)  return true }
+        if c >= 65377 and c <= 65439 { push(out, 142)  push(out, c - 65377 + 161)  return true }
+        let p = en_pointer(t, EN_REV_0208, if c == 8722 { 65293 } else { c })
+        if p < 0 { return false }
+        push(out, p / 94 + 161)
+        push(out, p % 94 + 161)
+        return true
+    }
+    if id == EN_SJIS {
+        if c == 128 { push(out, 128)  return true }
+        if c == 165 { push(out, 92)  return true }
+        if c == 8254 { push(out, 126)  return true }
+        if c >= 65377 and c <= 65439 { push(out, c - 65377 + 161)  return true }
+        let p = en_pointer(t, EN_REV_SJIS, if c == 8722 { 65293 } else { c })
+        if p < 0 { return false }
+        let lead = p / 188
+        let tr = p % 188
+        push(out, lead + (if lead < 31 { 129 } else { 193 }))
+        push(out, tr + (if tr < 63 { 64 } else { 65 }))
+        return true
+    }
+    return false
+}
+
+fn en_put_gb(t: [i64], gbk: bool, c: i64, out: [i64]) -> bool {
+    if c == 58853 { return false }
+    if gbk and c == 8364 { push(out, 128)  return true }
+    // characters that moved in the 2022 edition keep their old bytes
+    let mut old = -1
+    if c >= 59277 and c <= 59286 {
+        let t2 = [42713, 42714, 42715, 42716, 42717, 42718, 42719, 42732, 42733, 42739]
+        old = t2[c - 59277]
+    }
+    if c == 59422 { old = 65113 }
+    if c == 59430 { old = 65121 }
+    if c == 59435 { old = 65126 }
+    if c == 59436 { old = 65127 }
+    if c == 59442 { old = 65133 }
+    if c == 59459 { old = 65150 }
+    if c == 59476 { old = 65168 }
+    if c == 59492 { old = 65184 }
+    if old >= 0 { push(out, old >> 8)  push(out, old & 255)  return true }
+    let p = en_pointer(t, EN_REV_GB, c)
+    if p >= 0 {
+        let tr = p % 190
+        push(out, p / 190 + 129)
+        push(out, tr + (if tr < 63 { 64 } else { 65 }))
+        return true
+    }
+    if gbk { return false }
+    let q = en_ranges_pointer(t, c)
+    push(out, q / 12600 + 129)
+    push(out, q % 12600 / 1260 + 48)
+    push(out, q % 1260 / 10 + 129)
+    push(out, q % 10 + 48)
+    return true
+}
+
+// ISO-2022-JP keeps a state: 0 ASCII, 1 Roman, 2 jis0208. Returns -1 when
+// the code point has no bytes (reported as *bad), else the new state.
+fn en_put_iso(t: [i64], st: i64, c0: i64, out: [i64]) -> i64 {
+    let mut c = c0
+    let mut s = st
+    if s != 2 and (c == 14 or c == 15 or c == 27) { return -1 }
+    if s == 0 and c < 128 { push(out, c)  return 0 }
+    if s == 1 and ((c < 128 and c != 92 and c != 126) or c == 165 or c == 8254) {
+        push(out, if c == 165 { 92 } elif c == 8254 { 126 } else { c })
+        return 1
+    }
+    if c < 128 { en_esc(out, 40, 66)  return en_put_iso(t, 0, c, out) }
+    if c == 165 or c == 8254 { en_esc(out, 40, 74)  return en_put_iso(t, 1, c, out) }
+    if c == 8722 { c = 65293 }
+    if c >= 65377 and c <= 65439 { c = en_index(t, EN_SEC_KATA, c - 65377) }
+    let p = en_pointer(t, EN_REV_0208, c)
+    if p < 0 { return -1 }
+    if s != 2 { push(out, 27)  push(out, 36)  push(out, 66) }
+    push(out, p / 94 + 33)
+    push(out, p % 94 + 33)
+    return 2
+}
+
+// Letters u[from..to] in encoding id. A character the encoding lacks becomes
+// &#N; (mode 1, forms) or %26%23N%3B (mode 2, URL queries).
+@capabilities(compute)
+fn en_encode_mode(t: [i64], id0: i64, u: [i64], from: i64, to: i64, mode: i64) -> [i64] {
+    let id = en_output(id0)
+    let out: [i64] = []
+    let mut i = max(0, from)
+    let end = min(to, len(u))
+    let mut st = 0
+    while i < end {
+        let mut c = u[i] & 65535
+        i = i + 1
+        if c >= 55296 and c < 56320 and i < end and (u[i] & 65535) >= 56320 and (u[i] & 65535) < 57344 {
+            c = 65536 + ((c - 55296) << 10) + (u[i] & 65535) - 56320
+            i = i + 1
+        } elif c >= 55296 and c < 57344 { c = 65533 }
+        let mut bad = -1
+        if id == EN_2022JP {
+            let next = en_put_iso(t, st, c, out)
+            if next >= 0 { st = next } else {
+                bad = if c == 14 or c == 15 or c == 27 { 65533 } else { c }
+                if st == 2 { en_esc(out, 40, 66)  st = 0 }
+            }
+        } elif not en_put(t, id, c, out) { bad = c }
+        if bad >= 0 {
+            en_ascii(out, if mode == 2 { "%26%23" } else { "&#" })
+            en_ascii(out, "{bad}")
+            en_ascii(out, if mode == 2 { "%3B" } else { ";" })
+        }
+    }
+    if st != 0 { en_esc(out, 40, 66) }
+    return out
+}
+// Encodes units for a form in the encoding with this label (UTF-8 when unknown).
+@capabilities(compute)
+fn en_encode(t: [i64], label: str, u: [i64]) -> [i64] {
+    return en_encode_mode(t, en_for_label(label), u, 0, len(u), 1)
+}
+
+// --- finding out the encoding ---------------------------------------------------------
+
+// [encoding, bytes to skip] of a byte order mark, or [0, 0].
+fn en_bom(b: [i64]) -> [i64] {
+    let n = len(b)
+    if n >= 3 and b[0] == 239 and b[1] == 187 and b[2] == 191 { return [EN_UTF8, 3] }
+    if n >= 2 and b[0] == 254 and b[1] == 255 { return [EN_UTF16BE, 2] }
+    if n >= 2 and b[0] == 255 and b[1] == 254 { return [EN_UTF16LE, 2] }
+    return [0, 0]
+}
+
+fn en_at(b: [i64], p: i64, end: i64) -> i64 { if p < end { return b[p] }  return -1 }
+fn en_low(c: i64) -> i64 { if c >= 65 and c <= 90 { return c + 32 }  return c }
+fn en_match(b: [i64], p: i64, end: i64, word: str) -> bool {
+    let n = len(word)
+    if p + n > end { return false }
+    let mut i = 0
+    while i < n { if en_low(b[p + i]) != byte_at(word, i) { return false }  i = i + 1 }
+    return true
+}
+
+// "Get an attribute" of the prescan. Fills name and value (small letters) and
+// returns where to go on; -1 ran out of bytes. name empty: there is none.
+fn en_attr(b: [i64], pos: i64, end: i64, name: [i64], value: [i64]) -> i64 {
+    while len(name) > 0 { pop(name) }
+    while len(value) > 0 { pop(value) }
+    let mut p = pos
+    while p < end and (en_ws(b[p]) or b[p] == 47) { p = p + 1 }
+    if p >= end { return -1 }
+    if b[p] == 62 { return p }
+    let mut spaces = false
+    while true {
+        let c = en_at(b, p, end)
+        if c < 0 { return -1 }
+        if c == 61 and len(name) > 0 { p = p + 1  break }
+        if en_ws(c) { spaces = true  break }
+        if c == 47 or c == 62 { return p }
+        push(name, en_low(c))
+        p = p + 1
+    }
+    if spaces {
+        while p < end and en_ws(b[p]) { p = p + 1 }
+        if p >= end { return -1 }
+        if b[p] != 61 { return p }
+        p = p + 1
+    }
+    while p < end and en_ws(b[p]) { p = p + 1 }
+    if p >= end { return -1 }
+    let q = b[p]
+    if q == 34 or q == 39 {
+        p = p + 1
+        while p < end {
+            if b[p] == q { return p + 1 }
+            push(value, en_low(b[p]))
+            p = p + 1
+        }
+        return -1
+    }
+    if q == 62 { return p }
+    while p < end {
+        let c = b[p]
+        if en_ws(c) or c == 62 { return p }
+        push(value, en_low(c))
+        p = p + 1
+    }
+    return -1
+}
+
+// The encoding named in a content="text/html; charset=..." value; 0: none.
+fn en_from_content(v: [i64]) -> i64 {
+    let n = len(v)
+    let mut p = 0
+    while p + 7 <= n {
+        if not en_match(v, p, n, "charset") { p = p + 1  continue }
+        p = p + 7
+        while p < n and en_ws(v[p]) { p = p + 1 }
+        if p >= n { return 0 }
+        if v[p] != 61 { continue }
+        p = p + 1
+        while p < n and en_ws(v[p]) { p = p + 1 }
+        if p >= n { return 0 }
+        let q = v[p]
+        if q == 34 or q == 39 {
+            let mut z = p + 1
+            while z < n and v[z] != q { z = z + 1 }
+            if z >= n { return 0 }
+            return en_label(v, p + 1, z)
+        }
+        let mut z = p
+        while z < n and not en_ws(v[z]) and v[z] != 59 { z = z + 1 }
+        return en_label(v, p, z)
+    }
+    return 0
+}
+
+// The prescan of the first 1024 bytes for <meta> (and <?xml): 0 nothing found.
+@capabilities(compute)
+fn en_prescan(b: [i64]) -> i64 {
+    let end = min(len(b), 1024)
+    if end >= 6 and b[0] == 60 and b[1] == 0 and b[2] == 63 and b[3] == 0 and b[4] == 120 and b[5] == 0 { return EN_UTF16LE }
+    if end >= 6 and b[0] == 0 and b[1] == 60 and b[2] == 0 and b[3] == 63 and b[4] == 0 and b[5] == 120 { return EN_UTF16BE }
+    let name: [i64] = []
+    let value: [i64] = []
+    let mut p = 0
+    while p < end {
+        if b[p] != 60 { p = p + 1  continue }
+        let c = en_at(b, p + 1, end)
+        if c == 33 and en_at(b, p + 2, end) == 45 and en_at(b, p + 3, end) == 45 {
+            let mut q = p + 2
+            while q + 2 < end and not (b[q] == 45 and b[q + 1] == 45 and b[q + 2] == 62) { q = q + 1 }
+            if q + 2 >= end { break }
+            p = q + 3
+        } elif en_match(b, p + 1, end, "meta") and (en_ws(en_at(b, p + 5, end)) or en_at(b, p + 5, end) == 47) {
+            p = p + 5
+            let mut pragma = false
+            let mut need = 0       // 1 the content value needs http-equiv, 2 it does not
+            let mut charset = -1   // -1 none yet, 0 not an encoding
+            let mut seen = 0
+            while true {
+                p = en_attr(b, p, end, name, value)
+                if p < 0 or len(name) == 0 { break }
+                let is_equiv = len(name) == 10 and en_match(name, 0, 10, "http-equiv")
+                let is_content = len(name) == 7 and en_match(name, 0, 7, "content")
+                let is_charset = len(name) == 7 and en_match(name, 0, 7, "charset")
+                let bit = if is_equiv { 1 } elif is_content { 2 } elif is_charset { 4 } else { 0 }
+                if (seen & bit) != 0 { continue }
+                seen = seen | bit
+                if is_equiv { if len(value) == 12 and en_match(value, 0, 12, "content-type") { pragma = true } }
+                elif is_content {
+                    let e = en_from_content(value)
+                    if e != 0 and charset < 0 { charset = e  need = 1 }
+                } elif is_charset {
+                    charset = en_label(value, 0, len(value))
+                    need = 2
+                }
+            }
+            if p < 0 { break }
+            if need != 0 and not (need == 1 and not pragma) and charset > 0 {
+                if charset == EN_UTF16BE or charset == EN_UTF16LE { return EN_UTF8 }
+                if charset == EN_USER { return EN_WIN1252 }
+                return charset
+            }
+            p = p + 1
+        } elif (c >= 0 and ((en_low(c) >= 97 and en_low(c) <= 122))) or (c == 47 and en_low(en_at(b, p + 2, end)) >= 97 and en_low(en_at(b, p + 2, end)) <= 122) {
+            while p < end and not (en_ws(b[p]) or b[p] == 62) { p = p + 1 }
+            if p >= end { break }
+            while true {
+                p = en_attr(b, p, end, name, value)
+                if p < 0 or len(name) == 0 { break }
+            }
+            if p < 0 { break }
+            p = p + 1
+        } elif c == 33 or c == 47 or c == 63 {
+            while p < end and b[p] != 62 { p = p + 1 }
+            p = p + 1
+        } else { p = p + 1 }
+    }
+    return en_xmldecl(b)
+}
+
+// [encoding, bytes to skip] for an XML document: byte order mark, the label of
+// the HTTP header (may be ""), the XML declaration, then UTF-8.
+@capabilities(compute)
+fn en_sniff_xml(b: [i64], charset: str) -> [i64] {
+    let m = en_bom(b)
+    if m[0] != 0 { return m }
+    let h = en_for_label(charset)
+    if h != 0 { return [h, 0] }
+    if len(b) >= 4 and b[0] == 60 and b[1] == 0 { return [EN_UTF16LE, 0] }
+    if len(b) >= 4 and b[0] == 0 and b[1] == 60 { return [EN_UTF16BE, 0] }
+    let p = en_xmldecl(b)
+    if p != 0 { return [p, 0] }
+    return [EN_UTF8, 0]
+}
+
+// <?xml ... encoding="..."?> at the very start.
+fn en_xmldecl(b: [i64]) -> i64 {
+    let end = min(len(b), 1024)
+    if end < 5 or not (b[0] == 60 and b[1] == 63 and b[2] == 120 and b[3] == 109 and b[4] == 108) { return 0 }
+    let mut z = 5
+    while z < end and b[z] != 62 { z = z + 1 }
+    if z >= end { return 0 }
+    let mut p = 5
+    while p + 8 <= z {
+        if b[p] == 101 and b[p + 1] == 110 and b[p + 2] == 99 and b[p + 3] == 111 and b[p + 4] == 100 and b[p + 5] == 105 and b[p + 6] == 110 and b[p + 7] == 103 { break }
+        p = p + 1
+    }
+    if p + 8 > z { return 0 }
+    p = p + 8
+    while p < end and b[p] <= 32 { p = p + 1 }
+    if p >= end or b[p] != 61 { return 0 }
+    p = p + 1
+    while p < end and b[p] <= 32 { p = p + 1 }
+    if p >= end or (b[p] != 34 and b[p] != 39) { return 0 }
+    let q = b[p]
+    p = p + 1
+    let mut e = p
+    while e < end and b[e] != q { if b[e] <= 32 { return 0 }  e = e + 1 }
+    if e >= end { return 0 }
+    let id = en_label(b, p, e)
+    if id == EN_UTF16BE or id == EN_UTF16LE { return EN_UTF8 }
+    return id
+}
+
+// [encoding, bytes to skip] for an HTML page: byte order mark, then the label
+// of the HTTP header (may be ""), then the prescan, then windows-1252.
+@capabilities(compute)
+fn en_sniff(b: [i64], charset: str) -> [i64] {
+    let m = en_bom(b)
+    if m[0] != 0 { return m }
+    let h = en_for_label(charset)
+    if h != 0 { return [h, 0] }
+    let p = en_prescan(b)
+    if p != 0 { return [p, 0] }
+    return [EN_WIN1252, 0]
+}
+
+// --- made by tools/encodings.py ---
+fn en_name(id: i64) -> str {
+    match id {
+        1 => { return "UTF-8" }
+        2 => { return "IBM866" }
+        3 => { return "ISO-8859-2" }
+        4 => { return "ISO-8859-3" }
+        5 => { return "ISO-8859-4" }
+        6 => { return "ISO-8859-5" }
+        7 => { return "ISO-8859-6" }
+        8 => { return "ISO-8859-7" }
+        9 => { return "ISO-8859-8" }
+        10 => { return "ISO-8859-8-I" }
+        11 => { return "ISO-8859-10" }
+        12 => { return "ISO-8859-13" }
+        13 => { return "ISO-8859-14" }
+        14 => { return "ISO-8859-15" }
+        15 => { return "ISO-8859-16" }
+        16 => { return "KOI8-R" }
+        17 => { return "KOI8-U" }
+        18 => { return "macintosh" }
+        19 => { return "windows-874" }
+        20 => { return "windows-1250" }
+        21 => { return "windows-1251" }
+        22 => { return "windows-1252" }
+        23 => { return "windows-1253" }
+        24 => { return "windows-1254" }
+        25 => { return "windows-1255" }
+        26 => { return "windows-1256" }
+        27 => { return "windows-1257" }
+        28 => { return "windows-1258" }
+        29 => { return "x-mac-cyrillic" }
+        30 => { return "GBK" }
+        31 => { return "gb18030" }
+        32 => { return "Big5" }
+        33 => { return "EUC-JP" }
+        34 => { return "ISO-2022-JP" }
+        35 => { return "Shift_JIS" }
+        36 => { return "EUC-KR" }
+        37 => { return "replacement" }
+        38 => { return "UTF-16BE" }
+        39 => { return "UTF-16LE" }
+        40 => { return "x-user-defined" }
+        _ => { return "" }
+    }
+}
+// Encoding of a label hashed by en_key; 0: unknown.
+fn en_bykey(k: i64) -> i64 {
+    match k {
+        14197 => { return 22 }
+        14198 => { return 3 }
+        14199 => { return 4 }
+        14200 => { return 5 }
+        14201 => { return 24 }
+        14202 => { return 11 }
+        14205 => { return 14 }
+        968144 => { return 2 }
+        1780528 => { return 30 }
+        1850873 => { return 16 }
+        1883355 => { return 18 }
+        222128369 => { return 32 }
+        242464419 => { return 16 }
+        260363401 => { return 35 }
+        265030741 => { return 1 }
+        28826735601 => { return 22 }
+        29408245863 => { return 22 }
+        29408246515 => { return 2 }
+        30591520836 => { return 8 }
+        32360006762 => { return 35 }
+        34681031226 => { return 39 }
+        34719025686 => { return 1 }
+        35442935143 => { return 30 }
+        3776003247600 => { return 7 }
+        3852464488101 => { return 20 }
+        3852464488102 => { return 21 }
+        3852464488103 => { return 22 }
+        3852464488104 => { return 23 }
+        3852464488105 => { return 24 }
+        3852464488106 => { return 25 }
+        3852464488107 => { return 26 }
+        3852464488108 => { return 27 }
+        3852464488109 => { return 28 }
+        3853459094733 => { return 32 }
+        3931208292760 => { return 33 }
+        3931208292893 => { return 36 }
+        4002661712541 => { return 30 }
+        4007489229572 => { return 8 }
+        4042233698347 => { return 9 }
+        4079953415024 => { return 22 }
+        4079953415676 => { return 2 }
+        4160931900468 => { return 16 }
+        4160931900471 => { return 17 }
+        4160931907018 => { return 16 }
+        4160952912340 => { return 36 }
+        4195413969565 => { return 22 }
+        4195413969566 => { return 3 }
+        4195413969567 => { return 4 }
+        4195413969568 => { return 5 }
+        4195413969569 => { return 24 }
+        4195413969570 => { return 11 }
+        4548192364003 => { return 39 }
+        4583562821640 => { return 9 }
+        4643051617966 => { return 35 }
+        504380839737665 => { return 30 }
+        504594619770243 => { return 32 }
+        504804051825422 => { return 36 }
+        504805805432687 => { return 16 }
+        509707607402644 => { return 19 }
+        524348401066423 => { return 31 }
+        524361934625466 => { return 30 }
+        545082078961425 => { return 17 }
+        545234623321965 => { return 36 }
+        550135514186781 => { return 10 }
+        590338740738253 => { return 19 }
+        595582728713273 => { return 39 }
+        624929637998821 => { return 8 }
+        692128543827698 => { return 35 }
+        1147150228772723 => { return 14 }
+        1586176274726474 => { return 35 }
+        1854634744957500 => { return 8 }
+        1970007237861104 => { return 39 }
+        1970007237878264 => { return 38 }
+        2093807586220808 => { return 22 }
+        2093807586220809 => { return 3 }
+        2093807586220810 => { return 4 }
+        2093807586220811 => { return 5 }
+        2093807586220812 => { return 6 }
+        2093807586220813 => { return 7 }
+        2093807586220814 => { return 8 }
+        2093807586220815 => { return 9 }
+        2093807586220816 => { return 24 }
+        2095715044087501 => { return 22 }
+        2095715044087502 => { return 3 }
+        2095715044087510 => { return 4 }
+        2095715044087632 => { return 5 }
+        2095715044087769 => { return 8 }
+        2095715044087770 => { return 7 }
+        2095715044087902 => { return 9 }
+        2095715044088029 => { return 6 }
+        2095715044088033 => { return 24 }
+        2095715044088034 => { return 36 }
+        2095715044088163 => { return 11 }
+        2149399756095091 => { return 11 }
+        2149399756095092 => { return 19 }
+        2149399756095094 => { return 12 }
+        2149399756095095 => { return 13 }
+        2149399756095096 => { return 14 }
+        2346503243434858 => { return 22 }
+        2346503243434859 => { return 3 }
+        2346503243434860 => { return 4 }
+        2346503243434861 => { return 5 }
+        2346503243434862 => { return 6 }
+        2346503243434863 => { return 7 }
+        2346503243434864 => { return 8 }
+        2346503243434865 => { return 9 }
+        2346503243434866 => { return 24 }
+        4042183138683454 => { return 37 }
+        4042183138684373 => { return 34 }
+        4042183138684506 => { return 37 }
+        4072816152696136 => { return 11 }
+        4072816152696137 => { return 19 }
+        4072816152696139 => { return 12 }
+        4072816152696140 => { return 13 }
+        4072816152696141 => { return 14 }
+        4072816152696142 => { return 15 }
+        4346413372352736 => { return 33 }
+        4967230793475708 => { return 36 }
+        5117060212894550 => { return 37 }
+        5150709126678027 => { return 30 }
+        5986697639829162 => { return 22 }
+        5993935120740486 => { return 38 }
+        5993935120741796 => { return 39 }
+        6714260344958464 => { return 18 }
+        6972443082471489 => { return 29 }
+        7002396507688404 => { return 18 }
+        7185889055901706 => { return 6 }
+        7270217752547483 => { return 1 }
+        7621199146150130 => { return 20 }
+        7621199146150131 => { return 21 }
+        7621199146150132 => { return 22 }
+        7621199146150133 => { return 23 }
+        7621199146150134 => { return 24 }
+        7621199146150135 => { return 25 }
+        7621199146150136 => { return 26 }
+        7621199146150137 => { return 27 }
+        7621199146150138 => { return 28 }
+        7621277889954789 => { return 33 }
+        7621989695044963 => { return 32 }
+        8007757440748198 => { return 18 }
+        8788727904654852 => { return 40 }
+        8834028574688466 => { return 29 }
+        9342572085018745 => { return 35 }
+        9342572197423295 => { return 35 }
+        9807957053935699 => { return 7 }
+        9808223284386446 => { return 9 }
+        10762316763502514 => { return 7 }
+        11121359228301793 => { return 7 }
+        11121359228301797 => { return 7 }
+        11121359228336115 => { return 9 }
+        11121359228336119 => { return 10 }
+        11220508796401242 => { return 39 }
+        12086206713039193 => { return 30 }
+        12086284004742328 => { return 2 }
+        12116956759165327 => { return 6 }
+        12280545153231402 => { return 1 }
+        12280583438221132 => { return 1 }
+        12786294127771593 => { return 37 }
+        13246871809649801 => { return 30 }
+        13329700517695529 => { return 7 }
+        13329700517695533 => { return 8 }
+        13375268603013832 => { return 8 }
+        13858447589332762 => { return 35 }
+        13858447589419299 => { return 19 }
+        13858447589436072 => { return 36 }
+        14016783249907506 => { return 20 }
+        14016783249907507 => { return 21 }
+        14016783249907508 => { return 22 }
+        14016783249907509 => { return 23 }
+        14016783249907510 => { return 24 }
+        14016783249907511 => { return 25 }
+        14016783249907512 => { return 26 }
+        14016783249907513 => { return 27 }
+        14016783249907514 => { return 28 }
+        14042476053521523 => { return 30 }
+        14042885860482881 => { return 22 }
+        14042885860482882 => { return 3 }
+        14042885860482883 => { return 4 }
+        14042885860482884 => { return 5 }
+        14042885860482885 => { return 6 }
+        14042885860482886 => { return 7 }
+        14042885860482887 => { return 8 }
+        14042885860482888 => { return 9 }
+        14042885860482889 => { return 24 }
+        14042885860483404 => { return 11 }
+        14042885860483405 => { return 19 }
+        14042885860483407 => { return 12 }
+        14042885860483408 => { return 13 }
+        14042885860483409 => { return 14 }
+        14213658358969176 => { return 32 }
+        14330788183419201 => { return 34 }
+        14330788183419334 => { return 37 }
+        14331022023214052 => { return 7 }
+        14331022023214056 => { return 7 }
+        14331022023214314 => { return 9 }
+        14331022023214318 => { return 10 }
+        14333040373633410 => { return 22 }
+        14333040373633411 => { return 3 }
+        14333040373633412 => { return 4 }
+        14333040373633413 => { return 5 }
+        14333040373633414 => { return 24 }
+        14333040373633415 => { return 11 }
+        14333040373633418 => { return 14 }
+        14608216952849990 => { return 37 }
+        15328341353626782 => { return 1 }
+        16002357865619411 => { return 36 }
+        16002357865619413 => { return 36 }
+        16058878724888500 => { return 22 }
+        16058878724888501 => { return 3 }
+        16058878724888502 => { return 4 }
+        16058878724888503 => { return 5 }
+        16058878724888504 => { return 6 }
+        16058878724888505 => { return 7 }
+        16058878724888506 => { return 8 }
+        16058878724888507 => { return 9 }
+        16058878724888508 => { return 24 }
+        16111643127572077 => { return 39 }
+        16899217739351318 => { return 22 }
+        17213346172264835 => { return 22 }
+        17213384751754486 => { return 3 }
+        17213423331244138 => { return 4 }
+        17213461910733789 => { return 5 }
+        17213500490223440 => { return 6 }
+        17213539069713090 => { return 7 }
+        17213577649202741 => { return 8 }
+        17213616228692393 => { return 9 }
+        17213654808182045 => { return 24 }
+        17382552493582938 => { return 36 }
+        _ => { return 0 }
+    }
+}

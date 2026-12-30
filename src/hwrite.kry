@@ -1,0 +1,445 @@
+// Writing a tree back as text: innerHTML and outerHTML as the HTML standard
+// says, and XMLSerializer. The result is a list of UTF-16 units (or a text
+// value of the script world). No recursion.
+use js
+use jsk
+use dom
+
+let HW_MOST = 100000000      // units written before giving up
+
+fn hw_lit(out: [i64], s: str) {
+    let n = len(s)
+    let mut i = 0
+    while i < n { push(out, byte_at(s, i))  i = i + 1 }
+}
+fn hw_raw(h: [i64], out: [i64], v: i64) {
+    if v == 0 { return }
+    let n = js_len(h, v)
+    let f = js_flat(h, v)
+    let mut i = 0
+    while i < n { push(out, js_get(h, f, i))  i = i + 1 }
+}
+// mode 0: HTML text, 1: HTML attribute, 2: XML text, 3: XML attribute
+fn hw_esc(h: [i64], out: [i64], v: i64, mode: i64) {
+    if v == 0 { return }
+    let n = js_len(h, v)
+    let f = js_flat(h, v)
+    let mut i = 0
+    while i < n {
+        let c = js_get(h, f, i)
+        i = i + 1
+        if c > 62 and c != 160 { push(out, c)  continue }
+        if c == 38 { hw_lit(out, "&amp;") }
+        elif c == 60 { hw_lit(out, "&lt;") }
+        elif c == 62 { hw_lit(out, "&gt;") }
+        elif c == 160 and mode < 2 { hw_lit(out, "&nbsp;") }
+        elif c == 34 and (mode == 1 or mode == 3) { hw_lit(out, "&quot;") }
+        elif mode == 3 and c == 9 { hw_lit(out, "&#9;") }
+        elif mode == 3 and c == 10 { hw_lit(out, "&#10;") }
+        elif mode == 3 and c == 13 { hw_lit(out, "&#13;") }
+        else { push(out, c) }
+    }
+}
+fn hw_is(h: [i64], v: i64, word: str) -> bool {
+    let n = len(word)
+    if v == 0 or js_len(h, v) != n { return false }
+    let f = js_flat(h, v)
+    let mut i = 0
+    while i < n { if js_get(h, f, i) != byte_at(word, i) { return false }  i = i + 1 }
+    return true
+}
+fn hw_starts(h: [i64], v: i64, word: str) -> bool {
+    let n = len(word)
+    if v == 0 or js_len(h, v) < n { return false }
+    let f = js_flat(h, v)
+    let mut i = 0
+    while i < n { if js_get(h, f, i) != byte_at(word, i) { return false }  i = i + 1 }
+    return true
+}
+
+fn hw_void(h: [i64], e: i64) -> bool {
+    if h[e + DN_SPACE] != 0 { return false }
+    let t = dm_tag(h, h[e + DN_NAME])
+    if t == 0 { return false }
+    return t == TAG_area or t == TAG_base or t == TAG_br or t == TAG_col or t == TAG_embed or t == TAG_hr or t == TAG_img or t == TAG_input or t == TAG_link or t == TAG_meta or t == TAG_source or t == TAG_track or t == TAG_wbr or t == TAG_basefont or t == TAG_bgsound or t == TAG_frame or t == TAG_keygen or t == TAG_param
+}
+// Is the text inside n written as it is?
+fn hw_literal(h: [i64], n: i64, scripting: bool) -> bool {
+    if n == 0 or dm_class(h, n) != C_ELEMENT or h[n + DN_SPACE] != 0 { return false }
+    let t = dm_tag(h, h[n + DN_NAME])
+    if t == 0 { return false }
+    return t == TAG_style or t == TAG_script or t == TAG_xmp or t == TAG_iframe or t == TAG_noembed or t == TAG_noframes or t == TAG_plaintext or (t == TAG_noscript and scripting)
+}
+// Where the children of n are kept.
+fn hw_inside(h: [i64], n: i64) -> i64 {
+    if dm_class(h, n) == C_ELEMENT and h[n + DN_SPACE] == 0 and h[n + DN_SHADOW] != 0 and dm_tag(h, h[n + DN_NAME]) == TAG_template { return h[n + DN_SHADOW] >> 3 }
+    return n
+}
+
+fn hw_tagname(h: [i64], e: i64, out: [i64]) {
+    if (h[e + DN_SPACE] >> 3) == DS_OTHER and h[e + DN_PREFIX] != 0 {
+        hw_raw(h, out, h[e + DN_PREFIX])
+        push(out, 58)
+    }
+    hw_raw(h, out, h[e + DN_NAME])
+}
+
+fn hw_other(h: [i64], out: [i64], n: i64, parent: i64, scripting: bool) {
+    let k = dm_class(h, n)
+    if k == C_TEXT or k == C_CDATA {
+        if hw_literal(h, parent, scripting) { hw_raw(h, out, h[n + DN_DATA]) }
+        else { hw_esc(h, out, h[n + DN_DATA], 0) }
+    } elif k == C_COMMENT {
+        hw_lit(out, "<!--")
+        hw_raw(h, out, h[n + DN_DATA])
+        hw_lit(out, "-->")
+    } elif k == C_PI {
+        hw_lit(out, "<?")
+        hw_raw(h, out, h[n + DN_TARGET])
+        push(out, 32)
+        hw_raw(h, out, h[n + DN_DATA])
+        hw_lit(out, "?>")
+    } elif k == C_DOCTYPE {
+        hw_lit(out, "<!DOCTYPE ")
+        hw_raw(h, out, h[n + DN_DATA])
+        push(out, 62)
+    }
+}
+
+// Writes node n and what is in it (self) or only what is in it.
+fn hw_html(h: [i64], node: i64, self_: bool, scripting: bool, out: [i64]) {
+    if node == 0 { return }
+    let top = hw_inside(h, node)
+    if not self_ and dm_class(h, node) == C_ELEMENT and hw_void(h, node) { return }
+    let mut n = if self_ { node } else { dm_first(h, top) }
+    // parents of n that were opened
+    let open: [i64] = []
+    while n != 0 and len(out) < HW_MOST {
+        let parent = if len(open) > 0 { open[len(open) - 1] } elif self_ { dm_parent(h, n) } else { node }
+        if dm_class(h, n) == C_ELEMENT {
+            push(out, 60)
+            hw_tagname(h, n, out)
+            let l = h[n + DN_ATTRS] >> 3
+            if l != 0 {
+                let count = jl_len(h, l)
+                let mut i = 0
+                while i < count {
+                    push(out, 32)
+                    hw_raw(h, out, h[l + 2 + i])
+                    push(out, 61)
+                    push(out, 34)
+                    hw_esc(h, out, h[l + 3 + i], 1)
+                    push(out, 34)
+                    i = i + 2
+                }
+            }
+            push(out, 62)
+            if not hw_void(h, n) {
+                let c = dm_first(h, hw_inside(h, n))
+                if c != 0 {
+                    push(open, n)
+                    n = c
+                    continue
+                }
+                hw_lit(out, "</")
+                hw_tagname(h, n, out)
+                push(out, 62)
+            }
+        } else { hw_other(h, out, n, parent, scripting) }
+        // the next one, closing what ends here
+        while true {
+            if self_ and len(open) == 0 { return }
+            let s = dm_next(h, n)
+            if s != 0 { n = s  break }
+            if len(open) == 0 { return }
+            n = pop(open)
+            hw_lit(out, "</")
+            hw_tagname(h, n, out)
+            push(out, 62)
+        }
+    }
+}
+// innerHTML of an element, document or fragment.
+@capabilities(compute)
+fn hw_inner(h: [i64], node: i64, scripting: bool) -> [i64] {
+    let out: [i64] = []
+    hw_html(h, node, false, scripting, out)
+    return out
+}
+// outerHTML.
+@capabilities(compute)
+fn hw_outer(h: [i64], node: i64, scripting: bool) -> [i64] {
+    let out: [i64] = []
+    hw_html(h, node, true, scripting, out)
+    return out
+}
+
+// --- XMLSerializer ------------------------------------------------------------------
+// Namespaces are numbers in a table of their texts: 0 none, then XML, XMLNS,
+// HTML, SVG, MathML, XLink, and others as they are met.
+
+let HW_XML = 1
+let HW_HTML = 3
+let HW_SVG = 4
+let HW_MATH = 5
+let HW_XLINK = 6
+
+fn hw_ns(h: [i64], uris: map<str, i64>, names: [str], v: i64) -> i64 {
+    if v == 0 or js_len(h, v) == 0 { return 0 }
+    let s = js_str(h, v)
+    if contains(uris, s) { return uris[s] }
+    let k = len(names)
+    push(names, s)
+    uris[s] = k
+    return k
+}
+fn hw_str_esc(out: [i64], s: str) {
+    let u: [i64] = []
+    js_units(s, u)
+    let mut i = 0
+    while i < len(u) {
+        let c = u[i]
+        if c == 38 { hw_lit(out, "&amp;") }
+        elif c == 60 { hw_lit(out, "&lt;") }
+        elif c == 62 { hw_lit(out, "&gt;") }
+        elif c == 34 { hw_lit(out, "&quot;") }
+        else { push(out, c) }
+        i = i + 1
+    }
+}
+// scope: pairs of prefix text and namespace number, newest last.
+fn hw_bound(scope: [i64], prefs: [str], prefix: str) -> i64 {
+    let mut i = len(prefs) - 1
+    while i >= 0 {
+        if prefs[i] == prefix { return scope[i] }
+        i = i - 1
+    }
+    return -1
+}
+// A prefix that means namespace ns here, the preferred one when it does; "" none.
+fn hw_prefix_of(scope: [i64], prefs: [str], ns: i64, preferred: str) -> str {
+    if preferred != "" and hw_bound(scope, prefs, preferred) == ns { return preferred }
+    let mut i = len(prefs) - 1
+    while i >= 0 {
+        if scope[i] == ns and prefs[i] != "" and hw_bound(scope, prefs, prefs[i]) == ns { return prefs[i] }
+        i = i - 1
+    }
+    return ""
+}
+
+// XMLSerializer.serializeToString of a node.
+@capabilities(compute)
+fn hw_xml(h: [i64], node: i64) -> [i64] {
+    let out: [i64] = []
+    if node == 0 { return out }
+    let uris: map<str, i64> = {}
+    let names: [str] = [""]
+    let fixed = ["http://www.w3.org/XML/1998/namespace", "http://www.w3.org/2000/xmlns/", "http://www.w3.org/1999/xhtml", "http://www.w3.org/2000/svg", "http://www.w3.org/1998/Math/MathML", "http://www.w3.org/1999/xlink"]
+    let mut k = 0
+    while k < len(fixed) { uris[fixed[k]] = len(names)  push(names, fixed[k])  k = k + 1 }
+    let scope: [i64] = [HW_XML]
+    let prefs: [str] = ["xml"]
+    let open: [i64] = []       // element, scope length before it, default namespace outside it
+    let closing: [str] = []    // the names to close them with
+    let mut inherited = 0
+    let mut made = 0
+    let mut n = node
+    while n != 0 and len(out) < HW_MOST {
+        let cls = dm_class(h, n)
+        let mut child = 0
+        if cls == C_ELEMENT {
+            let mark = len(prefs)
+            let outer = inherited
+            let space = h[n + DN_SPACE] >> 3
+            let ns = if space == DS_HTML { HW_HTML } elif space == DS_SVG { HW_SVG } elif space == DS_MATH { HW_MATH } else { hw_ns(h, uris, names, h[n + DN_MORE]) }
+            let prefix = if h[n + DN_PREFIX] != 0 { js_str(h, h[n + DN_PREFIX]) } else { "" }
+            let local = js_str(h, h[n + DN_NAME])
+            let l = h[n + DN_ATTRS] >> 3
+            let count = if l != 0 { jl_len(h, l) } else { 0 }
+            // what the element's own attributes declare
+            let mut own_default = -1
+            let own: map<str, i64> = {}
+            let mut i = 0
+            while i < count {
+                let a = h[l + 2 + i]
+                if hw_is(h, a, "xmlns") { own_default = hw_ns(h, uris, names, h[l + 3 + i]) }
+                elif hw_starts(h, a, "xmlns:") {
+                    let s = js_str(h, a)
+                    let p = substr(s, 6, len(s))
+                    let u = hw_ns(h, uris, names, h[l + 3 + i])
+                    if u != HW_XML and u != 0 and hw_bound(scope, prefs, p) != u {
+                        push(scope, u)
+                        push(prefs, p)
+                    }
+                    own[p] = u
+                }
+                i = i + 2
+            }
+            let mut skip_default = false
+            let mut qname = local
+            let mut declare = ""       // prefix to declare on this tag
+            let mut declare_default = false
+            if inherited == ns {
+                if own_default >= 0 { skip_default = true }
+                if ns == HW_XML { qname = "xml:" + local }
+            } elif prefix == "" and own_default == ns {
+                inherited = ns
+            } else {
+                let found = if ns == 0 { "" } else { hw_prefix_of(scope, prefs, ns, prefix) }
+                if found != "" {
+                    qname = found + ":" + local
+                    if own_default >= 0 and own_default != HW_XML { inherited = own_default }
+                } elif prefix != "" and ns != 0 {
+                    let mut p = prefix
+                    if contains(own, p) {
+                        made = made + 1
+                        p = "ns{made}"
+                    }
+                    push(scope, ns)
+                    push(prefs, p)
+                    qname = p + ":" + local
+                    declare = p
+                    if own_default >= 0 { inherited = own_default }
+                } elif own_default < 0 or own_default != ns {
+                    skip_default = own_default >= 0
+                    inherited = ns
+                    declare_default = true
+                } else {
+                    inherited = ns
+                }
+            }
+            push(out, 60)
+            let u: [i64] = []
+            js_units(qname, u)
+            i = 0
+            while i < len(u) { push(out, u[i])  i = i + 1 }
+            if declare != "" {
+                hw_lit(out, " xmlns:{declare}=\"")
+                hw_str_esc(out, names[ns])
+                push(out, 34)
+            }
+            if declare_default {
+                hw_lit(out, " xmlns=\"")
+                hw_str_esc(out, names[ns])
+                push(out, 34)
+            }
+            i = 0
+            while i < count {
+                let a = h[l + 2 + i]
+                let value = h[l + 3 + i]
+                let mut emit = true
+                if hw_is(h, a, "xmlns") {
+                    if skip_default { emit = false }
+                } elif hw_starts(h, a, "xmlns:") {
+                    // a declaration that repeats what holds already, or takes a made prefix
+                    let s = js_str(h, a)
+                    let p = substr(s, 6, len(s))
+                    let un = hw_ns(h, uris, names, value)
+                    if un == HW_XML { emit = false }
+                    if declare == p { emit = false }
+                } elif space != DS_HTML and hw_starts(h, a, "xlink:") and hw_bound(scope, prefs, "xlink") != HW_XLINK {
+                    hw_lit(out, " xmlns:xlink=\"{names[HW_XLINK]}\"")
+                    push(scope, HW_XLINK)
+                    push(prefs, "xlink")
+                }
+                if emit {
+                    push(out, 32)
+                    hw_raw(h, out, a)
+                    push(out, 61)
+                    push(out, 34)
+                    hw_esc(h, out, value, 3)
+                    push(out, 34)
+                }
+                i = i + 2
+            }
+            let inside = hw_inside(h, n)
+            child = dm_first(h, inside)
+            if ns == HW_HTML and child == 0 and hw_void(h, n) { hw_lit(out, " />") }
+            elif ns != HW_HTML and child == 0 { hw_lit(out, "/>") }
+            else {
+                push(out, 62)
+                if child != 0 {
+                    push(open, n)
+                    push(open, mark)
+                    push(open, outer)
+                    push(closing, qname)
+                } else { hw_lit(out, "</{qname}>") }
+            }
+            if child == 0 {
+                while len(prefs) > mark { pop(prefs)  pop(scope) }
+                inherited = outer
+            }
+        } elif cls == C_DOC or cls == C_FRAGMENT {
+            child = dm_first(h, n)
+            if child != 0 {
+                push(open, n)
+                push(open, len(prefs))
+                push(open, inherited)
+                push(closing, "")
+            }
+        } elif cls == C_TEXT { hw_esc(h, out, h[n + DN_DATA], 2) }
+        elif cls == C_CDATA {
+            hw_lit(out, "<![CDATA[")
+            hw_raw(h, out, h[n + DN_DATA])
+            hw_lit(out, "]]>")
+        } elif cls == C_COMMENT {
+            hw_lit(out, "<!--")
+            hw_raw(h, out, h[n + DN_DATA])
+            hw_lit(out, "-->")
+        } elif cls == C_PI {
+            hw_lit(out, "<?")
+            hw_raw(h, out, h[n + DN_TARGET])
+            push(out, 32)
+            hw_raw(h, out, h[n + DN_DATA])
+            hw_lit(out, "?>")
+        } elif cls == C_DOCTYPE {
+            hw_lit(out, "<!DOCTYPE ")
+            hw_raw(h, out, h[n + DN_DATA])
+            let p = h[n + DN_PUBLIC]
+            let s = h[n + DN_SYSTEM]
+            let has_p = p != 0 and js_len(h, p) > 0
+            let has_s = s != 0 and js_len(h, s) > 0
+            if has_p {
+                hw_lit(out, " PUBLIC \"")
+                hw_raw(h, out, p)
+                push(out, 34)
+            } elif has_s { hw_lit(out, " SYSTEM") }
+            if has_s {
+                hw_lit(out, " \"")
+                hw_raw(h, out, s)
+                push(out, 34)
+            }
+            push(out, 62)
+        }
+        if child != 0 { n = child  continue }
+        while true {
+            if len(open) == 0 { return out }
+            let s = dm_next(h, n)
+            if s != 0 { n = s  break }
+            inherited = pop(open)
+            let mark = pop(open)
+            n = pop(open)
+            let q = pop(closing)
+            if q != "" { hw_lit(out, "</{q}>") }
+            while len(prefs) > mark { pop(prefs)  pop(scope) }
+        }
+    }
+    return out
+}
+
+// The same results as text values of the script world.
+@capabilities(compute)
+fn hw_inner_text(h: [i64], node: i64, scripting: bool) -> i64 {
+    let u = hw_inner(h, node, scripting)
+    return js_from(h, u, 0, len(u))
+}
+@capabilities(compute)
+fn hw_outer_text(h: [i64], node: i64, scripting: bool) -> i64 {
+    let u = hw_outer(h, node, scripting)
+    return js_from(h, u, 0, len(u))
+}
+@capabilities(compute)
+fn hw_xml_text(h: [i64], node: i64) -> i64 {
+    let u = hw_xml(h, node)
+    return js_from(h, u, 0, len(u))
+}

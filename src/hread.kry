@@ -1,0 +1,5196 @@
+// HTML tokenizer and tree builder (WHATWG). No file, network or memory reach.
+//
+// The parser state is one [i64] list r: HR_HDR words of plain numbers, then the
+// input letters (16-bit, line ends already LF). r[HR_ROOT] is the value of one
+// list block in h that holds everything the parser remembers about the page:
+// that one value is the only root the cleaner needs.
+use js
+use jsk
+use dom
+use std::string
+
+let HR_HDR = 64
+let HR_DEPTH = 512     // deeper than this, the current node is closed first (as Chrome does)
+let HR_HARD = 700           // start tags are dropped beyond this (only nested tables/templates get here)
+let HR_MOSTFMT = 64    // entries of the active formatting list
+let HR_MOSTATTR = 512
+
+// --- words of r ---------------------------------------------------------------
+let HR_ROOT = 0
+let HR_POS = 1
+let HR_ST = 2
+let HR_RET = 3
+let HR_RAWRET = 4
+let HR_MODE = 5
+let HR_OMODE = 6
+let HR_SCRIPTING = 7
+let HR_FRAG = 8
+let HR_EOF = 9
+let HR_DONE = 10
+let HR_FRAMESET = 11   // 1: frameset still ok
+let HR_FOSTER = 12
+let HR_SKIPLF = 13
+let HR_AGAIN = 14
+let HR_N = 15          // open elements
+let HR_AFN = 16        // active formatting entries
+let HR_TMN = 17
+let HR_SELF = 18
+let HR_ENDTAG = 19
+let HR_TAG = 20        // dm_tag of the token's name
+let HR_QUIRKS = 21
+let HR_PENDING = 22    // a script element to hand to the host
+let HR_ABORT = 23
+let HR_NAMEN = 24
+let HR_ATN = 25
+let HR_AVN = 26
+let HR_CHN = 27        // letters waiting for the tree builder
+let HR_TXN = 28        // text waiting to be put in a node
+let HR_TMPN = 29
+let HR_DATAN = 30      // comment and processing instruction data
+let HR_PUBN = 31
+let HR_SYSN = 32
+let HR_DTN = 33        // doctype name
+let HR_TBN = 34        // table text
+let HR_IPN = 35        // insertion points
+let HR_HASATTR = 36
+let HR_DTFLAGS = 37    // 1 force quirks, 2 has name, 4 has public, 8 has system
+let HR_CODE = 38       // numeric character reference
+let HR_QUOTE = 39
+let HR_TGT = 40
+let HR_BEF = 41
+let HR_CTX = 42        // code of the fragment context
+let HR_KW = 43         // letters matched of a keyword
+let HR_SPY = 44        // tests: tokens are written down instead of built
+let HR_SPYN = 45
+let HR_CTXSEL = 46     // fragment context is a select element
+let HR_LASTLF = 47     // the last letter fed was CR
+let HR_PIN = 48
+let HR_SELC = 49         // a selectedcontent element was made
+
+// --- places in the root list --------------------------------------------------
+let HS_DOC = 0
+let HS_STACK = 1
+let HS_CODES = 2
+let HS_AFE = 3
+let HS_TM = 4
+let HS_NAME = 5
+let HS_ATTRS = 6
+let HS_DATA = 7
+let HS_TX = 8
+let HS_TMP = 9
+let HS_AN = 10
+let HS_AV = 11
+let HS_PUB = 12
+let HS_SYS = 13
+let HS_HEAD = 14
+let HS_FORM = 15
+let HS_CTX = 16
+let HS_SCRATCH = 17
+let HS_TB = 18
+let HS_IP = 19
+let HS_PI = 20
+let HS_DT = 21
+let HS_CH = 22
+let HS_TNAME = 23      // name of the current tag token
+let HS_LAST = 24       // name of the last start tag
+let HS_SPY = 25
+let HS_TOPEL = 26     // the html element fragments are read into
+let HS_COUNT = 27
+
+// A word of the document that dom.kry does not use: the buffers of the last
+// hr_fragment are kept there and used again (it makes thousands of calls cheap).
+let HR_DOCCACHE = 24
+
+// --- public ---------------------------------------------------------------------
+
+fn hr_new_root(h: [i64]) -> i64 {
+    let root = jl_new(h, HS_COUNT)
+    h[root + 1] = HS_COUNT * 8
+    return root
+}
+fn hr_blank_state(h: [i64], doc: i64, scripting: bool, root: i64) -> [i64] {
+    // not a list literal: a constant one is made once and handed out again
+    let r: [i64] = []
+    let mut i = 0
+    while i < HR_HDR { push(r, 0)  i = i + 1 }
+    h[root + 2 + HS_DOC] = doc * 8 + 1
+    r[HR_ROOT] = j_ref(root)
+    r[HR_POS] = HR_HDR
+    r[HR_SCRIPTING] = if scripting { 1 } else { 0 }
+    r[HR_FRAMESET] = 1
+    return r
+}
+
+// A parser that builds into doc (an empty document).
+@capabilities(compute)
+fn hr_new(h: [i64], doc: i64, scripting: bool) -> [i64] {
+    // never h in two arguments when one of them can grow it: the call would see the old h
+    let root = hr_new_root(h)
+    return hr_blank_state(h, doc, scripting, root)
+}
+
+// More input, u[from..to], UTF-16 letters.
+@capabilities(compute)
+fn hr_feed(h: [i64], r: [i64], u: [i64], from: i64, to: i64) {
+    let mut i = max(0, from)
+    let end = min(to, len(u))
+    let before = len(r)
+    if r[HR_POS] - HR_HDR > 65536 and r[HR_POS] - HR_HDR > len(r) - r[HR_POS] { hr_compact(r) }
+    let start = len(r)
+    let mut cr = r[HR_LASTLF]
+    while i < end {
+        let c = u[i] & 65535
+        if c == 13 { push(r, 10)  cr = 1 }
+        elif c == 10 and cr == 1 { cr = 0 }
+        else { push(r, c)  cr = 0 }
+        i = i + 1
+    }
+    r[HR_LASTLF] = cr
+    hr_marks_shift(h, r, len(r) - start)
+}
+
+// No more input will come.
+@capabilities(compute)
+fn hr_end(h: [i64], r: [i64]) { r[HR_EOF] = 1 }
+
+@capabilities(compute)
+fn hr_abort(h: [i64], r: [i64]) {
+    hr_flush(h, r)
+    r[HR_ABORT] = 1
+    r[HR_DONE] = 1
+    r[HR_N] = 0
+}
+
+// Works until the input is used up (0), the page is finished (-1), budget letters
+// were used (-2), or a script element was closed: then its place.
+@capabilities(compute)
+fn hr_run(h: [i64], r: [i64], budget: i64) -> i64 {
+    r[HR_IPN] = 0
+    if r[HR_DONE] != 0 { return -1 }
+    let have = len(r) - r[HR_POS]
+    let mut stop = len(r)
+    if budget < have { stop = r[HR_POS] + max(1, budget) }
+    let got = hr_guarded(h, r, stop)
+    if got > 0 { return got }
+    if r[HR_DONE] == 0 and r[HR_POS] < len(r) { return -2 }
+    if r[HR_DONE] == 0 and r[HR_EOF] == 0 { return 0 }
+    if r[HR_ABORT] == 0 {
+        hr_finish(h, r)
+        if r[HR_PENDING] != 0 { return hr_take(h, r) }
+    }
+    return -1
+}
+
+// document.write: puts text (a text value) in at the insertion point and reads
+// up to there. 0, or a script element that must run before hr_written goes on.
+@capabilities(compute)
+fn hr_insert(h: [i64], r: [i64], text: i64) -> i64 {
+    if r[HR_DONE] != 0 { return 0 }
+    let mark = len(r) - r[HR_POS]
+    let n = js_len(h, text)
+    if n == 0 { return 0 }
+    if n + len(r) > 50000000 { return 0 }
+    let f = js_flat(h, text)
+    let mut m = 0
+    let mut i = 0
+    while i < n {
+        let c = js_get(h, f, i)
+        if not (c == 13 and i + 1 < n and js_get(h, f, i + 1) == 10) { m = m + 1 }
+        i = i + 1
+    }
+    if m > r[HR_POS] - HR_HDR {
+        let extra = m + 4096
+        let old = len(r)
+        let mut k = 0
+        while k < extra { push(r, 0)  k = k + 1 }
+        k = old - 1
+        while k >= r[HR_POS] { r[k + extra] = r[k]  k = k - 1 }
+        r[HR_POS] = r[HR_POS] + extra
+    }
+    let mut at = r[HR_POS] - m
+    r[HR_POS] = at
+    i = 0
+    while i < n {
+        let c = js_get(h, f, i)
+        if c != 13 { r[at] = c  at = at + 1 }
+        elif not (i + 1 < n and js_get(h, f, i + 1) == 10) { r[at] = 10  at = at + 1 }
+        i = i + 1
+    }
+    return hr_upto(h, r, mark)
+}
+
+// The script that hr_insert (or hr_written) returned has run.
+@capabilities(compute)
+fn hr_written(h: [i64], r: [i64]) -> i64 {
+    if r[HR_DONE] != 0 { return 0 }
+    let n = r[HR_IPN]
+    if n == 0 { return 0 }
+    let b = hr_slot(h, r, HS_IP)
+    let mark = h[b + 2 + n - 1]
+    r[HR_IPN] = n - 1
+    return hr_upto(h, r, mark)
+}
+
+fn hr_upto(h: [i64], r: [i64], mark: i64) -> i64 {
+    let stop = len(r) - mark
+    if stop <= r[HR_POS] { return 0 }
+    let got = hr_guarded(h, r, stop)
+    if got > 0 {
+        // remember where the writing script stood
+        hr_put(h, r, HS_IP, HR_IPN, mark)
+        return got
+    }
+    return 0
+}
+
+fn hr_take(h: [i64], r: [i64]) -> i64 {
+    let s = r[HR_PENDING]
+    r[HR_PENDING] = 0
+    return s
+}
+
+fn hr_guarded(h: [i64], r: [i64], stop: i64) -> i64 {
+    try {
+        hr_tokens(h, r, stop)
+        hr_chars_out(h, r)
+        hr_flush(h, r)
+    } catch e {
+        r[HR_ABORT] = 1
+        r[HR_DONE] = 1
+        return 0
+    }
+    if r[HR_PENDING] != 0 { return hr_take(h, r) }
+    return 0
+}
+
+fn hr_marks_shift(h: [i64], r: [i64], n: i64) {
+    if r[HR_IPN] == 0 { return }
+    let b = hr_slot(h, r, HS_IP)
+    let mut i = 0
+    while i < r[HR_IPN] { h[b + 2 + i] = h[b + 2 + i] + n  i = i + 1 }
+}
+
+fn hr_compact(r: [i64]) {
+    let p = r[HR_POS]
+    let n = len(r) - p
+    let mut i = 0
+    while i < n { r[HR_HDR + i] = r[p + i]  i = i + 1 }
+    while len(r) > HR_HDR + n { pop(r) }
+    r[HR_POS] = HR_HDR
+}
+
+// --- the fragment algorithm -------------------------------------------------------
+
+// The fragment for innerHTML on element context with this text value.
+@capabilities(compute)
+fn hr_fragment(h: [i64], doc: i64, context: i64, text: i64, scripting: bool) -> i64 {
+    let frag = dm_fragment(h, doc)
+    try {
+        hr_fragment_into(h, doc, context, text, scripting, frag)
+    } catch e {
+        return frag
+    }
+    return frag
+}
+
+fn hr_fragment_into(h: [i64], doc: i64, context: i64, text: i64, scripting: bool, frag: i64) {
+    let mut kept = h[doc + HR_DOCCACHE] >> 3
+    if kept == 0 {
+        kept = hr_new_root(h)
+        h[doc + HR_DOCCACHE] = j_ref(kept)
+    }
+    let r = hr_blank_state(h, doc, scripting, kept)
+    let n = js_len(h, text)
+    let f = js_flat(h, text)
+    let mut i = 0
+    while i < n {
+        let c = js_get(h, f, i)
+        if c != 13 { push(r, c) }
+        elif not (i + 1 < n and js_get(h, f, i + 1) == 10) { push(r, 10) }
+        i = i + 1
+    }
+    r[HR_FRAG] = 1
+    r[HR_EOF] = 1
+    let odoc = if context != 0 { dm_doc(h, context) } else { doc }
+    if odoc != 0 { r[HR_QUIRKS] = h[odoc + DN_MODE] >> 3 }
+    let root = r[HR_ROOT] >> 3
+    let mut ctx = context
+    if ctx == 0 or dm_class(h, ctx) != C_ELEMENT {
+        ctx = dm_element(h, doc, h[K_body], DS_HTML)
+    }
+    h[root + 2 + HS_CTX] = ctx * 8 + 1
+    let code = hr_code(h, ctx)
+    r[HR_CTX] = code
+    let space = h[ctx + DN_SPACE] >> 3
+    if space == DS_HTML {
+        let t = code
+        if t == TAG_title or t == TAG_textarea { r[HR_ST] = 1 }
+        elif t == TAG_style or t == TAG_xmp or t == TAG_iframe or t == TAG_noembed or t == TAG_noframes { r[HR_ST] = 2 }
+        elif t == TAG_script { r[HR_ST] = 3 }
+        elif t == TAG_noscript { if scripting { r[HR_ST] = 2 } }
+        elif t == TAG_plaintext { r[HR_ST] = 4 }
+        if t == TAG_select { r[HR_CTXSEL] = 1 }
+    }
+    let mut top = h[kept + 2 + HS_TOPEL] >> 3
+    if top == 0 {
+        top = dm_element(h, doc, h[K_html], DS_HTML)
+        h[kept + 2 + HS_TOPEL] = top * 8 + 1
+        dm_setbit(h, top, DB_FRAG)
+    } else { h[top + DN_ATTRS] = 0 }
+    hr_push(h, r, top, TAG_html)
+    if code == TAG_template and space == DS_HTML { hr_tm_push(h, r, 15) }
+    hr_reset_mode(h, r)
+    let mut a = ctx
+    while a != 0 {
+        if dm_class(h, a) == C_ELEMENT and hr_code(h, a) == TAG_form { h[root + 2 + HS_FORM] = a * 8 + 1  break }
+        a = dm_parent(h, a)
+    }
+    hr_tokens(h, r, len(r))
+    hr_chars_out(h, r)
+    hr_finish(h, r)
+    hr_tidy(h, r)
+    let mut c = dm_first(h, top)
+    while c != 0 {
+        let nx = dm_next(h, c)
+        dm_remove(h, c)
+        dm_append(h, frag, c)
+        c = nx
+    }
+}
+
+// Forgets what the kept buffers point to, and drops the large ones.
+fn hr_tidy(h: [i64], r: [i64]) {
+    let root = r[HR_ROOT] >> 3
+    while r[HR_AFN] > 0 { hr_afe_remove(h, r, r[HR_AFN] - 1) }
+    h[root + 2 + HS_HEAD] = 0
+    h[root + 2 + HS_FORM] = 0
+    h[root + 2 + HS_CTX] = 0
+    h[root + 2 + HS_LAST] = 0
+    h[root + 2 + HS_PI] = 0
+    let mut i = HS_STACK
+    while i < HS_COUNT {
+        let v = h[root + 2 + i]
+        if i != HS_TOPEL and (v & 7) == 5 and (h[v >> 3] >> 8) > 4096 { h[root + 2 + i] = 0 }
+        i = i + 1
+    }
+    let a = h[root + 2 + HS_ATTRS] >> 3
+    if a != 0 {
+        let mut k = 0
+        while k < jl_len(h, a) { h[a + 2 + k] = 0  k = k + 1 }
+        h[a + 1] = 0
+    }
+}
+
+// --- small buffers ------------------------------------------------------------------
+
+fn hr_slot(h: [i64], r: [i64], slot: i64) -> i64 { return h[(r[HR_ROOT] >> 3) + 2 + slot] >> 3 }
+fn hr_setslot(h: [i64], r: [i64], slot: i64, v: i64) { h[(r[HR_ROOT] >> 3) + 2 + slot] = v }
+fn hr_getslot(h: [i64], r: [i64], slot: i64) -> i64 { return h[(r[HR_ROOT] >> 3) + 2 + slot] }
+fn hr_doc(h: [i64], r: [i64]) -> i64 { return h[(r[HR_ROOT] >> 3) + 2 + HS_DOC] >> 3 }
+
+// Block of slot with room for at least need letters.
+fn hr_room(h: [i64], r: [i64], slot: i64, used: i64, need: i64, sort: i64) -> i64 {
+    let root = r[HR_ROOT] >> 3
+    let b = h[root + 2 + slot] >> 3
+    if b != 0 and need <= (h[b] >> 8) - 2 { return b }
+    if need > 40000000 { throw "memory" }
+    let mut cap = if b == 0 { 16 } else { (h[b] >> 8) * 2 }
+    while cap < need { cap = cap * 2 }
+    let m = j_alloc(h, cap + 2, sort)
+    let mut i = 0
+    while i < used { h[m + 2 + i] = h[b + 2 + i]  i = i + 1 }
+    h[root + 2 + slot] = j_ref(m)
+    return m
+}
+fn hr_put(h: [i64], r: [i64], slot: i64, at: i64, c: i64) {
+    let n = r[at]
+    let mut b = h[(r[HR_ROOT] >> 3) + 2 + slot] >> 3
+    if b == 0 or n + 3 > (h[b] >> 8) { b = hr_room(h, r, slot, n, n + 1, T_RAW) }
+    h[b + 2 + n] = c
+    r[at] = n + 1
+}
+// r[from..to] to the end of a buffer.
+fn hr_puts(h: [i64], r: [i64], slot: i64, at: i64, from: i64, to: i64) {
+    let n = r[at]
+    let k = to - from
+    let b = hr_room(h, r, slot, n, n + k, T_RAW)
+    let mut i = 0
+    while i < k { h[b + 2 + n + i] = r[from + i]  i = i + 1 }
+    r[at] = n + k
+}
+// The same, in small letters.
+fn hr_lows(h: [i64], r: [i64], slot: i64, at: i64, from: i64, to: i64) {
+    let n = r[at]
+    let k = to - from
+    let b = hr_room(h, r, slot, n, n + k, T_RAW) + 2 + n
+    let mut i = 0
+    while i < k {
+        let c = r[from + i]
+        h[b + i] = if c >= 65 and c <= 90 { c + 32 } else { c }
+        i = i + 1
+    }
+    r[at] = n + k
+}
+// Code point, as one or two letters.
+fn hr_putcp(h: [i64], r: [i64], slot: i64, at: i64, c: i64) {
+    if c > 65535 {
+        hr_put(h, r, slot, at, 55296 + ((c - 65536) >> 10))
+        hr_put(h, r, slot, at, 56320 + ((c - 65536) & 1023))
+    } else { hr_put(h, r, slot, at, c) }
+}
+// A text value of the first n letters of a buffer.
+fn hr_text(h: [i64], r: [i64], slot: i64, n: i64) -> i64 {
+    if n == 0 { return h[H_BASE] }
+    let o = js_blank(h, n)
+    let p = hr_slot(h, r, slot) + 2
+    let mut i = 0
+    while i + 4 <= n {
+        h[o + 3 + (i >> 2)] = h[p + i] | (h[p + i + 1] << 16) | (h[p + i + 2] << 32) | (h[p + i + 3] << 48)
+        i = i + 4
+    }
+    while i < n { js_put(h, o, i, h[p + i])  i = i + 1 }
+    return o * 8 + 2
+}
+// The unique text of the first n letters of a buffer. Makes nothing when known.
+fn hr_atom(h: [i64], r: [i64], slot: i64, n: i64) -> i64 {
+    if n == 0 { return h[H_BASE] }
+    if n > 60 {
+        let long = hr_text(h, r, slot, n)
+        return js_atom(h, long)
+    }
+    let mut s = hr_slot(h, r, HS_SCRATCH)
+    if s == 0 {
+        s = js_blank(h, 64)
+        hr_setslot(h, r, HS_SCRATCH, j_ref(s))
+    }
+    let p = hr_slot(h, r, slot) + 2
+    let mut i = 0
+    while i < n {
+        let mut w = h[p + i]
+        if i + 1 < n { w = w | (h[p + i + 1] << 16) }
+        if i + 2 < n { w = w | (h[p + i + 2] << 32) }
+        if i + 3 < n { w = w | (h[p + i + 3] << 48) }
+        h[s + 3 + (i >> 2)] = w
+        i = i + 4
+    }
+    return js_atom_at(h, s, 0, n)
+}
+
+// --- the tokenizer ------------------------------------------------------------------
+
+fn hr_space(c: i64) -> bool { return c == 32 or c == 10 or c == 9 or c == 12 }
+fn hr_alpha(c: i64) -> bool { return (c >= 97 and c <= 122) or (c >= 65 and c <= 90) }
+fn hr_digit(c: i64) -> bool { return c >= 48 and c <= 57 }
+fn hr_alnum(c: i64) -> bool { return hr_alpha(c) or hr_digit(c) }
+fn hr_low(c: i64) -> i64 { if c >= 65 and c <= 90 { return c + 32 }  return c }
+
+fn hr_ch(h: [i64], r: [i64], c: i64) { hr_put(h, r, HS_CH, HR_CHN, c) }
+fn hr_ch2(h: [i64], r: [i64], a: i64, b: i64) { hr_ch(h, r, a)  hr_ch(h, r, b) }
+// Gives the waiting letters to the tree builder.
+fn hr_chars_out(h: [i64], r: [i64]) {
+    let n = r[HR_CHN]
+    if n == 0 { return }
+    r[HR_CHN] = 0
+    if r[HR_SPY] != 0 { hr_spy_chars(h, r, n)  return }
+    hr_chars(h, r, n)
+}
+
+fn hr_new_tag(r: [i64], end: i64) {
+    r[HR_ENDTAG] = end
+    r[HR_NAMEN] = 0
+    r[HR_SELF] = 0
+    r[HR_HASATTR] = 0
+    r[HR_ATN] = 0
+    r[HR_AVN] = 0
+}
+
+// The attribute being read is complete: keep it unless its name was there.
+fn hr_attr_done(h: [i64], r: [i64]) {
+    if r[HR_ATN] == 0 { return }
+    let name = hr_atom(h, r, HS_AN, r[HR_ATN])
+    r[HR_ATN] = 0
+    let n = r[HR_AVN]
+    r[HR_AVN] = 0
+    if r[HR_ENDTAG] != 0 { return }
+    let mut l = hr_slot(h, r, HS_ATTRS)
+    if l == 0 { l = jl_new(h, 16)  hr_setslot(h, r, HS_ATTRS, j_ref(l)) }
+    if r[HR_HASATTR] == 0 { h[l + 1] = 0 }
+    let k = h[l + 1] >> 3
+    let mut i = 0
+    while i < k { if h[l + 2 + i] == name { return }  i = i + 2 }
+    if k >= HR_MOSTATTR * 2 { return }
+    let v = hr_text(h, r, HS_AV, n)
+    l = jl_push(h, l, name)
+    l = jl_push(h, l, v)
+    hr_setslot(h, r, HS_ATTRS, j_ref(l))
+    r[HR_HASATTR] = 1
+}
+
+fn hr_emit_tag(h: [i64], r: [i64]) {
+    hr_attr_done(h, r)
+    r[HR_ST] = 0
+    let name = hr_atom(h, r, HS_NAME, r[HR_NAMEN])
+    hr_setslot(h, r, HS_TNAME, name)
+    r[HR_TAG] = dm_tag(h, name)
+    hr_chars_out(h, r)
+    if r[HR_ENDTAG] == 0 {
+        hr_setslot(h, r, HS_LAST, name)
+        hr_emit(h, r, 1)
+    } else {
+        r[HR_HASATTR] = 0
+        r[HR_SELF] = 0
+        hr_emit(h, r, 2)
+    }
+}
+
+fn hr_emit(h: [i64], r: [i64], kind: i64) {
+    hr_chars_out(h, r)
+    if r[HR_SPY] != 0 { hr_spy_token(h, r, kind)  return }
+    hr_token(h, r, kind)
+}
+fn hr_emit_comment(h: [i64], r: [i64]) { hr_emit(h, r, 3) }
+fn hr_emit_eof(h: [i64], r: [i64]) { hr_emit(h, r, 5)  r[HR_DONE] = 1 }
+
+fn hr_new_doctype(r: [i64]) { r[HR_DTFLAGS] = 0  r[HR_DTN] = 0  r[HR_PUBN] = 0  r[HR_SYSN] = 0 }
+
+// Is the end tag being read the one that closes the raw text element?
+fn hr_appropriate(h: [i64], r: [i64]) -> bool {
+    let last = hr_getslot(h, r, HS_LAST)
+    if last == 0 or r[HR_NAMEN] == 0 { return false }
+    if js_len(h, last) != r[HR_NAMEN] { return false }
+    return hr_atom(h, r, HS_NAME, r[HR_NAMEN]) == last
+}
+
+fn hr_in_attr(r: [i64]) -> bool { let s = r[HR_RET]  return s == 27 or s == 28 or s == 29 }
+
+// A letter that came out of a character reference.
+fn hr_refch(h: [i64], r: [i64], c: i64) {
+    if hr_in_attr(r) { hr_put(h, r, HS_AV, HR_AVN, c) } else { hr_ch(h, r, c) }
+}
+// The letters read so far were not a reference.
+fn hr_flush_tmp(h: [i64], r: [i64]) {
+    let n = r[HR_TMPN]
+    let mut i = 0
+    while i < n {
+        let b = hr_slot(h, r, HS_TMP)
+        hr_refch(h, r, h[b + 2 + i])
+        i = i + 1
+    }
+    r[HR_TMPN] = 0
+}
+
+// The name after '&' ends here (next is the letter that ended it, not read).
+// Returns true when that letter was ';' and it belongs to the reference.
+fn hr_named(h: [i64], r: [i64], next: i64) -> bool {
+    let n = r[HR_TMPN] - 1
+    let b = hr_slot(h, r, HS_TMP) + 3
+    let mut k = 0
+    let mut i = 0
+    while i < n { k = (k * 131 + h[b + i]) & 18014398509481983  i = i + 1 }
+    let mut v = 0
+    let mut used = 0
+    let mut semi = false
+    if next == 59 and n <= 32 {
+        v = hr_entity(k)
+        if v != 0 { used = n  semi = true }
+    }
+    if used == 0 {
+        let mut l = min(n, 6)
+        while l >= 2 and used == 0 {
+            let mut q = 0
+            i = 0
+            while i < l { q = (q * 131 + h[b + i]) & 18014398509481983  i = i + 1 }
+            v = hr_entity(q)
+            if v != 0 and (v >> 52) == 1 { used = l }
+            l = l - 1
+        }
+    }
+    if used == 0 {
+        hr_flush_tmp(h, r)
+        r[HR_ST] = 66
+        return false
+    }
+    if not semi and hr_in_attr(r) {
+        let after = if used < n { h[b + used] } else { next }
+        if after == 61 or hr_alnum(after) {
+            hr_flush_tmp(h, r)
+            r[HR_ST] = r[HR_RET]
+            return false
+        }
+    }
+    let a = v & 16777215
+    let c = (v >> 24) & 16777215
+    if a > 65535 {
+        hr_refch(h, r, 55296 + ((a - 65536) >> 10))
+        hr_refch(h, r, 56320 + ((a - 65536) & 1023))
+    } else { hr_refch(h, r, a) }
+    if c != 0 { hr_refch(h, r, c) }
+    // letters read beyond the reference are ordinary ones
+    i = used
+    while i < n {
+        let p = hr_slot(h, r, HS_TMP) + 3
+        hr_refch(h, r, h[p + i])
+        i = i + 1
+    }
+    r[HR_TMPN] = 0
+    r[HR_ST] = r[HR_RET]
+    return semi
+}
+
+fn hr_numeric_end(h: [i64], r: [i64]) {
+    let mut c = r[HR_CODE]
+    if c == 0 or c > 1114111 or (c >= 55296 and c < 57344) { c = 65533 }
+    elif c >= 128 and c < 160 {
+        let t = [8364, 129, 8218, 402, 8222, 8230, 8224, 8225, 710, 8240, 352, 8249, 338, 141, 381, 143, 144, 8216, 8217, 8220, 8221, 8226, 8211, 8212, 732, 8482, 353, 8250, 339, 157, 382, 376]
+        c = t[c - 128]
+    }
+    r[HR_TMPN] = 0
+    if c > 65535 {
+        hr_refch(h, r, 55296 + ((c - 65536) >> 10))
+        hr_refch(h, r, 56320 + ((c - 65536) & 1023))
+    } else { hr_refch(h, r, c) }
+    r[HR_ST] = r[HR_RET]
+}
+
+fn hr_tmp(h: [i64], r: [i64], c: i64) { hr_put(h, r, HS_TMP, HR_TMPN, c) }
+fn hr_tmp_is(h: [i64], r: [i64], word: str) -> bool {
+    if r[HR_TMPN] != len(word) { return false }
+    let b = hr_slot(h, r, HS_TMP) + 2
+    let mut i = 0
+    while i < r[HR_TMPN] { if hr_low(h[b + i]) != byte_at(word, i) { return false }  i = i + 1 }
+    return true
+}
+
+// Reads r[HR_POS..stop]. Stops early when a script waits for the host.
+fn hr_tokens(h: [i64], r: [i64], stop: i64) {
+    let eof = r[HR_EOF] != 0 and stop == len(r) and r[HR_IPN] == 0
+    while true {
+        if r[HR_PENDING] != 0 or r[HR_DONE] != 0 { return }
+        let at = r[HR_POS]
+        let mut c = -1
+        if at < stop {
+            c = r[at]
+            r[HR_POS] = at + 1
+        } elif not eof { return }
+        hr_step(h, r, c, stop)
+    }
+}
+
+// Lets the same letter be looked at again in the new state.
+fn hr_redo(r: [i64], c: i64, st: i64) {
+    r[HR_ST] = st
+    if c >= 0 { r[HR_POS] = r[HR_POS] - 1 }
+}
+
+fn hr_step(h: [i64], r: [i64], c: i64, stop: i64) {
+    let st = r[HR_ST]
+    if st < 23 { hr_step_text(h, r, c, st, stop) }
+    elif st < 32 { hr_step_attr(h, r, c, st, stop) }
+    elif st < 61 { hr_step_decl(h, r, c, st, stop) }
+    else { hr_step_rest(h, r, c, st, stop) }
+}
+
+fn hr_step_text(h: [i64], r: [i64], c: i64, st: i64, stop: i64) {
+    match st {
+        0 => {   // data
+            if c == 38 { r[HR_RET] = 0  r[HR_ST] = 64  return }
+            if c == 60 { r[HR_ST] = 5  return }
+            if c < 0 { hr_emit_eof(h, r)  return }
+            if c == 0 { hr_ch(h, r, 0)  return }
+            let from = r[HR_POS] - 1
+            let mut p = r[HR_POS]
+            let most = min(stop, p + 16384)
+            while p < most { let d = r[p]  if d == 60 or d == 38 or d == 0 { break }  p = p + 1 }
+            r[HR_POS] = p
+            hr_puts(h, r, HS_CH, HR_CHN, from, p)
+            if r[HR_CHN] >= 16384 { hr_chars_out(h, r) }
+        }
+        1 | 2 | 3 | 4 => {   // rcdata, rawtext, script data, plaintext
+            if c == 38 and st == 1 { r[HR_RET] = 1  r[HR_ST] = 64  return }
+            if c == 60 and st != 4 { r[HR_RAWRET] = st  r[HR_ST] = 8  return }
+            if c < 0 { hr_emit_eof(h, r)  return }
+            if c == 0 { hr_ch(h, r, 65533)  return }
+            let from = r[HR_POS] - 1
+            let mut p = r[HR_POS]
+            while p < stop { let d = r[p]  if d == 60 or d == 38 or d == 0 { break }  p = p + 1 }
+            r[HR_POS] = p
+            hr_puts(h, r, HS_CH, HR_CHN, from, p)
+        }
+        5 => {   // tag open
+            if c == 33 { r[HR_ST] = 33  r[HR_TMPN] = 0 }
+            elif c == 47 { r[HR_ST] = 6 }
+            elif hr_alpha(c) { hr_new_tag(r, 0)  hr_redo(r, c, 7) }
+            elif c == 63 { r[HR_TMPN] = 0  r[HR_ST] = 71 }
+            elif c < 0 { hr_ch(h, r, 60)  hr_emit_eof(h, r) }
+            else { hr_ch(h, r, 60)  hr_redo(r, c, 0) }
+        }
+        6 => {   // end tag open
+            if hr_alpha(c) { hr_new_tag(r, 1)  hr_redo(r, c, 7) }
+            elif c == 62 { r[HR_ST] = 0 }
+            elif c < 0 { hr_ch2(h, r, 60, 47)  hr_emit_eof(h, r) }
+            else { r[HR_DATAN] = 0  hr_redo(r, c, 32) }
+        }
+        7 => {   // tag name
+            if hr_space(c) { r[HR_ST] = 23 }
+            elif c == 47 { r[HR_ST] = 31 }
+            elif c == 62 { hr_emit_tag(h, r) }
+            elif c < 0 { hr_emit_eof(h, r) }
+            elif c == 0 { hr_put(h, r, HS_NAME, HR_NAMEN, 65533) }
+            else {
+                let from = r[HR_POS] - 1
+                let mut p = r[HR_POS]
+                while p < stop { let d = r[p]  if d == 47 or d == 62 or d == 0 or hr_space(d) { break }  p = p + 1 }
+                r[HR_POS] = p
+                hr_lows(h, r, HS_NAME, HR_NAMEN, from, p)
+            }
+        }
+        8 => {   // '<' inside text-like content
+            let ret = r[HR_RAWRET]
+            if c == 47 { r[HR_TMPN] = 0  r[HR_ST] = 9 }
+            elif ret == 3 and c == 33 { hr_ch2(h, r, 60, 33)  r[HR_ST] = 11 }
+            elif ret == 13 and hr_alpha(c) { r[HR_TMPN] = 0  hr_ch(h, r, 60)  hr_redo(r, c, 17) }
+            else { hr_ch(h, r, 60)  hr_redo(r, c, ret) }
+        }
+        9 => {   // end tag open inside text
+            if hr_alpha(c) { hr_new_tag(r, 1)  hr_redo(r, c, 10) }
+            else { hr_ch2(h, r, 60, 47)  hr_redo(r, c, r[HR_RAWRET]) }
+        }
+        10 => {  // end tag name inside text
+            if (hr_space(c) or c == 47 or c == 62) and hr_appropriate(h, r) {
+                if c == 62 { hr_emit_tag(h, r) } elif c == 47 { r[HR_ST] = 31 } else { r[HR_ST] = 23 }
+            } elif hr_alpha(c) {
+                hr_put(h, r, HS_NAME, HR_NAMEN, hr_low(c))
+                hr_tmp(h, r, c)
+            } else {
+                hr_ch2(h, r, 60, 47)
+                let mut i = 0
+                while i < r[HR_TMPN] {
+                    let b = hr_slot(h, r, HS_TMP)
+                    hr_ch(h, r, h[b + 2 + i])
+                    i = i + 1
+                }
+                hr_redo(r, c, r[HR_RAWRET])
+            }
+        }
+        11 => { if c == 45 { hr_ch(h, r, 45)  r[HR_ST] = 12 } else { hr_redo(r, c, 3) } }
+        12 => { if c == 45 { hr_ch(h, r, 45)  r[HR_ST] = 15 } else { hr_redo(r, c, 3) } }
+        13 | 14 | 15 => {   // script data escaped, dash, dash dash
+            if c == 45 {
+                hr_ch(h, r, 45)
+                r[HR_ST] = if st == 13 { 14 } else { 15 }
+            } elif c == 60 { r[HR_RAWRET] = 13  r[HR_ST] = 8 }
+            elif c == 62 and st == 15 { hr_ch(h, r, 62)  r[HR_ST] = 3 }
+            elif c < 0 { hr_emit_eof(h, r) }
+            else { hr_ch(h, r, if c == 0 { 65533 } else { c })  r[HR_ST] = 13 }
+        }
+        17 | 22 => {   // double escape start / end
+            if hr_space(c) or c == 47 or c == 62 {
+                let is = hr_tmp_is(h, r, "script")
+                if st == 17 { r[HR_ST] = if is { 18 } else { 13 } } else { r[HR_ST] = if is { 13 } else { 18 } }
+                hr_ch(h, r, c)
+            } elif hr_alpha(c) {
+                hr_tmp(h, r, c)
+                hr_ch(h, r, c)
+            } else { hr_redo(r, c, if st == 17 { 13 } else { 18 }) }
+        }
+        18 | 19 | 20 => {   // double escaped, dash, dash dash
+            if c == 45 {
+                hr_ch(h, r, 45)
+                r[HR_ST] = if st == 18 { 19 } else { 20 }
+            } elif c == 60 { hr_ch(h, r, 60)  r[HR_ST] = 21 }
+            elif c == 62 and st == 20 { hr_ch(h, r, 62)  r[HR_ST] = 3 }
+            elif c < 0 { hr_emit_eof(h, r) }
+            else { hr_ch(h, r, if c == 0 { 65533 } else { c })  r[HR_ST] = 18 }
+        }
+        21 => {
+            if c == 47 { r[HR_TMPN] = 0  hr_ch(h, r, 47)  r[HR_ST] = 22 }
+            else { hr_redo(r, c, 18) }
+        }
+        _ => { r[HR_ST] = 0 }
+    }
+}
+
+fn hr_step_attr(h: [i64], r: [i64], c: i64, st: i64, stop: i64) {
+    match st {
+        23 => {  // before attribute name
+            if hr_space(c) { return }
+            if c == 47 or c == 62 or c < 0 { hr_redo(r, c, 25)  return }
+            hr_attr_done(h, r)
+            if c == 61 { hr_put(h, r, HS_AN, HR_ATN, 61)  r[HR_ST] = 24 }
+            else { hr_redo(r, c, 24) }
+        }
+        24 => {  // attribute name
+            if hr_space(c) or c == 47 or c == 62 or c < 0 { hr_redo(r, c, 25) }
+            elif c == 61 { r[HR_ST] = 26 }
+            else {
+                if c == 0 { hr_put(h, r, HS_AN, HR_ATN, 65533)  return }
+                let from = r[HR_POS] - 1
+                let mut p = r[HR_POS]
+                while p < stop { let d = r[p]  if d == 47 or d == 62 or d == 61 or d == 0 or hr_space(d) { break }  p = p + 1 }
+                r[HR_POS] = p
+                hr_lows(h, r, HS_AN, HR_ATN, from, p)
+            }
+        }
+        25 => {  // after attribute name
+            if hr_space(c) { return }
+            if c == 47 { r[HR_ST] = 31 }
+            elif c == 61 { r[HR_ST] = 26 }
+            elif c == 62 { hr_emit_tag(h, r) }
+            elif c < 0 { hr_emit_eof(h, r) }
+            else { hr_attr_done(h, r)  hr_redo(r, c, 24) }
+        }
+        26 => {  // before attribute value
+            if hr_space(c) { return }
+            if c == 34 { r[HR_ST] = 27 }
+            elif c == 39 { r[HR_ST] = 28 }
+            elif c == 62 { hr_emit_tag(h, r) }
+            else { hr_redo(r, c, 29) }
+        }
+        27 | 28 => {   // quoted value
+            let q = if st == 27 { 34 } else { 39 }
+            if c == q { r[HR_ST] = 30 }
+            elif c == 38 { r[HR_RET] = st  r[HR_ST] = 64 }
+            elif c < 0 { hr_emit_eof(h, r) }
+            elif c == 0 { hr_put(h, r, HS_AV, HR_AVN, 65533) }
+            else {
+                let from = r[HR_POS] - 1
+                let mut p = r[HR_POS]
+                while p < stop { let d = r[p]  if d == q or d == 38 or d == 0 { break }  p = p + 1 }
+                r[HR_POS] = p
+                hr_puts(h, r, HS_AV, HR_AVN, from, p)
+            }
+        }
+        29 => {  // unquoted value
+            if hr_space(c) { r[HR_ST] = 23 }
+            elif c == 38 { r[HR_RET] = 29  r[HR_ST] = 64 }
+            elif c == 62 { hr_emit_tag(h, r) }
+            elif c < 0 { hr_emit_eof(h, r) }
+            else { hr_put(h, r, HS_AV, HR_AVN, if c == 0 { 65533 } else { c }) }
+        }
+        30 => {  // after quoted value
+            if hr_space(c) { r[HR_ST] = 23 }
+            elif c == 47 { r[HR_ST] = 31 }
+            elif c == 62 { hr_emit_tag(h, r) }
+            elif c < 0 { hr_emit_eof(h, r) }
+            else { hr_redo(r, c, 23) }
+        }
+        31 => {  // self closing
+            if c == 62 { r[HR_SELF] = 1  hr_emit_tag(h, r) }
+            elif c < 0 { hr_emit_eof(h, r) }
+            else { hr_redo(r, c, 23) }
+        }
+        _ => { r[HR_ST] = 0 }
+    }
+}
+
+fn hr_data(h: [i64], r: [i64], c: i64) { hr_put(h, r, HS_DATA, HR_DATAN, c) }
+fn hr_comment_end(h: [i64], r: [i64], c: i64) {
+    r[HR_ST] = 0
+    hr_emit_comment(h, r)
+    if c < 0 { hr_emit_eof(h, r) }
+}
+
+// Comments and doctypes.
+fn hr_step_decl(h: [i64], r: [i64], c: i64, st: i64, stop: i64) {
+    match st {
+        32 => {  // bogus comment
+            if c == 62 or c < 0 { hr_comment_end(h, r, c) }
+            else { hr_data(h, r, if c == 0 { 65533 } else { c }) }
+        }
+        33 => { hr_markup(h, r, c) }
+        34 => {  // comment start
+            if c == 45 { r[HR_ST] = 35 }
+            elif c == 62 { r[HR_ST] = 0  hr_emit_comment(h, r) }
+            else { hr_redo(r, c, 36) }
+        }
+        35 => {  // comment start dash
+            if c == 45 { r[HR_ST] = 42 }
+            elif c == 62 { r[HR_ST] = 0  hr_emit_comment(h, r) }
+            elif c < 0 { hr_comment_end(h, r, c) }
+            else { hr_data(h, r, 45)  hr_redo(r, c, 36) }
+        }
+        36 => {  // comment
+            if c == 45 { r[HR_ST] = 41 }
+            elif c < 0 { hr_comment_end(h, r, c) }
+            elif c == 0 { hr_data(h, r, 65533) }
+            else {
+                let from = r[HR_POS] - 1
+                let mut p = r[HR_POS]
+                while p < stop { let d = r[p]  if d == 45 or d == 0 { break }  p = p + 1 }
+                r[HR_POS] = p
+                hr_puts(h, r, HS_DATA, HR_DATAN, from, p)
+            }
+        }
+        41 => {  // comment end dash
+            if c == 45 { r[HR_ST] = 42 }
+            elif c < 0 { hr_comment_end(h, r, c) }
+            else { hr_data(h, r, 45)  hr_redo(r, c, 36) }
+        }
+        42 => {  // comment end
+            if c == 62 { r[HR_ST] = 0  hr_emit_comment(h, r) }
+            elif c == 33 { r[HR_ST] = 43 }
+            elif c == 45 { hr_data(h, r, 45) }
+            elif c < 0 { hr_comment_end(h, r, c) }
+            else { hr_data(h, r, 45)  hr_data(h, r, 45)  hr_redo(r, c, 36) }
+        }
+        43 => {  // comment end bang
+            if c == 45 { hr_data(h, r, 45)  hr_data(h, r, 45)  hr_data(h, r, 33)  r[HR_ST] = 41 }
+            elif c == 62 { r[HR_ST] = 0  hr_emit_comment(h, r) }
+            elif c < 0 { hr_comment_end(h, r, c) }
+            else { hr_data(h, r, 45)  hr_data(h, r, 45)  hr_data(h, r, 33)  hr_redo(r, c, 36) }
+        }
+        44 => {  // doctype
+            if hr_space(c) { r[HR_ST] = 45 }
+            elif c < 0 { hr_new_doctype(r)  r[HR_DTFLAGS] = 1  r[HR_ST] = 0  hr_emit(h, r, 4)  hr_emit_eof(h, r) }
+            else { hr_redo(r, c, 45) }
+        }
+        45 => {  // before doctype name
+            if hr_space(c) { return }
+            hr_new_doctype(r)
+            if c == 62 { r[HR_DTFLAGS] = 1  r[HR_ST] = 0  hr_emit(h, r, 4) }
+            elif c < 0 { r[HR_DTFLAGS] = 1  r[HR_ST] = 0  hr_emit(h, r, 4)  hr_emit_eof(h, r) }
+            else {
+                r[HR_DTFLAGS] = 2
+                hr_put(h, r, HS_DT, HR_DTN, if c == 0 { 65533 } else { hr_low(c) })
+                r[HR_ST] = 46
+            }
+        }
+        60 => {  // bogus doctype
+            if c == 62 { r[HR_ST] = 0  hr_emit(h, r, 4) }
+            elif c < 0 { r[HR_ST] = 0  hr_emit(h, r, 4)  hr_emit_eof(h, r) }
+        }
+        _ => { hr_doctype_step(h, r, c, st) }
+    }
+}
+
+fn hr_doctype_step(h: [i64], r: [i64], c: i64, st: i64) {
+    if c < 0 {
+        r[HR_DTFLAGS] = r[HR_DTFLAGS] | 1
+        r[HR_ST] = 0
+        hr_emit(h, r, 4)
+        hr_emit_eof(h, r)
+        return
+    }
+    let space = hr_space(c)
+    match st {
+        46 => {  // name
+            if space { r[HR_ST] = 47 }
+            elif c == 62 { r[HR_ST] = 0  hr_emit(h, r, 4) }
+            else { hr_put(h, r, HS_DT, HR_DTN, if c == 0 { 65533 } else { hr_low(c) }) }
+        }
+        47 => {  // after name
+            if space { return }
+            if c == 62 { r[HR_ST] = 0  hr_emit(h, r, 4) }
+            elif hr_low(c) == 112 { r[HR_KW] = 1  r[HR_QUOTE] = 0  r[HR_ST] = 48 }
+            elif hr_low(c) == 115 { r[HR_KW] = 1  r[HR_QUOTE] = 1  r[HR_ST] = 48 }
+            else { r[HR_DTFLAGS] = r[HR_DTFLAGS] | 1  hr_redo(r, c, 60) }
+        }
+        48 => {  // PUBLIC or SYSTEM
+            let word = if r[HR_QUOTE] == 0 { "public" } else { "system" }
+            if hr_low(c) == byte_at(word, r[HR_KW]) {
+                r[HR_KW] = r[HR_KW] + 1
+                if r[HR_KW] == 6 { r[HR_ST] = if r[HR_QUOTE] == 0 { 49 } else { 55 } }
+            } else { r[HR_DTFLAGS] = r[HR_DTFLAGS] | 1  hr_redo(r, c, 60) }
+        }
+        49 | 50 => {  // public keyword, before public id
+            if space { r[HR_ST] = 50 }
+            elif c == 34 or c == 39 { r[HR_DTFLAGS] = r[HR_DTFLAGS] | 4  r[HR_PUBN] = 0  r[HR_ST] = if c == 34 { 51 } else { 52 } }
+            elif c == 62 { r[HR_DTFLAGS] = r[HR_DTFLAGS] | 1  r[HR_ST] = 0  hr_emit(h, r, 4) }
+            else { r[HR_DTFLAGS] = r[HR_DTFLAGS] | 1  hr_redo(r, c, 60) }
+        }
+        51 | 52 => {
+            if c == (if st == 51 { 34 } else { 39 }) { r[HR_ST] = 53 }
+            elif c == 62 { r[HR_DTFLAGS] = r[HR_DTFLAGS] | 1  r[HR_ST] = 0  hr_emit(h, r, 4) }
+            else { hr_put(h, r, HS_PUB, HR_PUBN, if c == 0 { 65533 } else { c }) }
+        }
+        53 | 54 => {  // after public id, between
+            if space { r[HR_ST] = 54 }
+            elif c == 62 { r[HR_ST] = 0  hr_emit(h, r, 4) }
+            elif c == 34 or c == 39 { r[HR_DTFLAGS] = r[HR_DTFLAGS] | 8  r[HR_SYSN] = 0  r[HR_ST] = if c == 34 { 57 } else { 58 } }
+            else { r[HR_DTFLAGS] = r[HR_DTFLAGS] | 1  hr_redo(r, c, 60) }
+        }
+        55 | 56 => {  // system keyword, before system id
+            if space { r[HR_ST] = 56 }
+            elif c == 34 or c == 39 { r[HR_DTFLAGS] = r[HR_DTFLAGS] | 8  r[HR_SYSN] = 0  r[HR_ST] = if c == 34 { 57 } else { 58 } }
+            elif c == 62 { r[HR_DTFLAGS] = r[HR_DTFLAGS] | 1  r[HR_ST] = 0  hr_emit(h, r, 4) }
+            else { r[HR_DTFLAGS] = r[HR_DTFLAGS] | 1  hr_redo(r, c, 60) }
+        }
+        57 | 58 => {
+            if c == (if st == 57 { 34 } else { 39 }) { r[HR_ST] = 59 }
+            elif c == 62 { r[HR_DTFLAGS] = r[HR_DTFLAGS] | 1  r[HR_ST] = 0  hr_emit(h, r, 4) }
+            else { hr_put(h, r, HS_SYS, HR_SYSN, if c == 0 { 65533 } else { c }) }
+        }
+        59 => {  // after system id
+            if space { return }
+            if c == 62 { r[HR_ST] = 0  hr_emit(h, r, 4) }
+            else { hr_redo(r, c, 60) }
+        }
+        _ => { r[HR_ST] = 0 }
+    }
+}
+
+// After "<!": "--", "DOCTYPE" or "[CDATA[", letter by letter.
+fn hr_markup(h: [i64], r: [i64], c: i64) {
+    let n = r[HR_TMPN]
+    let first = if n > 0 { h[hr_slot(h, r, HS_TMP) + 2] } else { c }
+    if first == 45 and c == 45 {
+        if n == 0 { hr_tmp(h, r, c) } else { r[HR_DATAN] = 0  r[HR_ST] = 34 }
+        return
+    }
+    if hr_low(first) == 100 and n < 7 and hr_low(c) == byte_at("doctype", n) {
+        hr_tmp(h, r, c)
+        if n == 6 { r[HR_ST] = 44 }
+        return
+    }
+    if first == 91 and n < 7 and c == byte_at("[CDATA[", n) {
+        hr_tmp(h, r, c)
+        if n == 6 {
+            hr_chars_out(h, r)
+            if hr_foreign_here(h, r) { r[HR_ST] = 61 }
+            else {
+                r[HR_DATAN] = 0
+                let mut i = 0
+                while i < 7 { hr_data(h, r, byte_at("[CDATA[", i))  i = i + 1 }
+                r[HR_ST] = 32
+            }
+        }
+        return
+    }
+    r[HR_DATAN] = 0
+    let mut i = 0
+    while i < n {
+        let b = hr_slot(h, r, HS_TMP)
+        hr_data(h, r, h[b + 2 + i])
+        i = i + 1
+    }
+    hr_redo(r, c, 32)
+}
+
+fn hr_step_rest(h: [i64], r: [i64], c: i64, st: i64, stop: i64) {
+    match st {
+        61 => {  // CDATA section
+            if c == 93 { r[HR_ST] = 62 }
+            elif c < 0 { hr_emit_eof(h, r) }
+            else { hr_ch(h, r, c) }
+        }
+        62 => {
+            if c == 93 { r[HR_ST] = 63 }
+            else { hr_ch(h, r, 93)  hr_redo(r, c, 61) }
+        }
+        63 => {
+            if c == 93 { hr_ch(h, r, 93) }
+            elif c == 62 { r[HR_ST] = 0 }
+            else { hr_ch2(h, r, 93, 93)  hr_redo(r, c, 61) }
+        }
+        64 => {  // character reference
+            r[HR_TMPN] = 0
+            hr_tmp(h, r, 38)
+            if hr_alnum(c) { hr_redo(r, c, 65) }
+            elif c == 35 { hr_tmp(h, r, c)  r[HR_ST] = 67 }
+            else { hr_flush_tmp(h, r)  hr_redo(r, c, r[HR_RET]) }
+        }
+        65 => {  // named reference
+            if hr_alnum(c) and r[HR_TMPN] <= 33 { hr_tmp(h, r, c) }
+            else {
+                let semi = hr_named(h, r, c)
+                if not semi and c >= 0 { r[HR_POS] = r[HR_POS] - 1 }
+            }
+        }
+        66 => {  // ambiguous ampersand
+            if hr_alnum(c) { hr_refch(h, r, c) }
+            else { hr_redo(r, c, r[HR_RET]) }
+        }
+        67 => {
+            r[HR_CODE] = 0
+            if c == 120 or c == 88 { hr_tmp(h, r, c)  r[HR_ST] = 68 }
+            elif hr_digit(c) { hr_redo(r, c, 70) }
+            else { hr_flush_tmp(h, r)  hr_redo(r, c, r[HR_RET]) }
+        }
+        68 => {
+            if hr_hexval(c) >= 0 { hr_redo(r, c, 69) }
+            else { hr_flush_tmp(h, r)  hr_redo(r, c, r[HR_RET]) }
+        }
+        69 => {
+            let v = hr_hexval(c)
+            if v >= 0 { if r[HR_CODE] <= 1114111 { r[HR_CODE] = r[HR_CODE] * 16 + v } }
+            elif c == 59 { hr_numeric_end(h, r) }
+            else { hr_numeric_end(h, r)  if c >= 0 { r[HR_POS] = r[HR_POS] - 1 } }
+        }
+        70 => {
+            if hr_digit(c) { if r[HR_CODE] <= 1114111 { r[HR_CODE] = r[HR_CODE] * 10 + c - 48 } }
+            elif c == 59 { hr_numeric_end(h, r) }
+            else { hr_numeric_end(h, r)  if c >= 0 { r[HR_POS] = r[HR_POS] - 1 } }
+        }
+        71 => {  // processing instruction open
+            if hr_alpha(c) or c == 95 { r[HR_TMPN] = 0  hr_redo(r, c, 72) }
+            elif c < 0 { hr_emit_eof(h, r) }
+            else { hr_pi_comment(h, r)  hr_redo(r, c, 32) }
+        }
+        72 => {  // target
+            if hr_space(c) or c == 63 or c == 62 {
+                if hr_tmp_is(h, r, "xml") or hr_tmp_is(h, r, "xml-stylesheet") { hr_pi_comment(h, r)  hr_redo(r, c, 32) }
+                else {
+                    let target = hr_atom(h, r, HS_TMP, r[HR_TMPN])
+                    hr_setslot(h, r, HS_PI, target)
+                    r[HR_DATAN] = 0
+                    hr_redo(r, c, 73)
+                }
+            } elif hr_alnum(c) or c == 45 or c == 95 { hr_tmp(h, r, c) }
+            elif c < 0 { hr_emit_eof(h, r) }
+            else { hr_pi_comment(h, r)  hr_redo(r, c, 32) }
+        }
+        73 => {
+            if not hr_space(c) { hr_redo(r, c, 74) }
+        }
+        74 => {
+            if c == 63 { r[HR_ST] = 75 }
+            elif c == 62 { r[HR_ST] = 0  hr_emit(h, r, 6) }
+            elif c < 0 { hr_emit_eof(h, r) }
+            else { hr_data(h, r, c) }
+        }
+        75 => {
+            if c == 62 { r[HR_ST] = 0  hr_emit(h, r, 6) }
+            elif c < 0 { hr_emit_eof(h, r) }
+            else { hr_data(h, r, 63)  hr_redo(r, c, 74) }
+        }
+        _ => { r[HR_ST] = 0 }
+    }
+}
+fn hr_pi_comment(h: [i64], r: [i64]) {
+    r[HR_DATAN] = 0
+    hr_data(h, r, 63)
+    let mut i = 0
+    while i < r[HR_TMPN] {
+        let b = hr_slot(h, r, HS_TMP)
+        hr_data(h, r, h[b + 2 + i])
+        i = i + 1
+    }
+}
+fn hr_hexval(c: i64) -> i64 {
+    if c >= 48 and c <= 57 { return c - 48 }
+    if c >= 65 and c <= 70 { return c - 55 }
+    if c >= 97 and c <= 102 { return c - 87 }
+    return -1
+}
+
+// --- what kind of element ---------------------------------------------------------
+// Code on the stack: HTML elements their tag number (0 unknown); SVG 1, or 2 for
+// foreignObject, desc, title; MathML 3, 4 (mi mo mn ms mtext), 5 (annotation-xml),
+// 6 (annotation-xml holding HTML).
+
+fn hr_code(h: [i64], e: i64) -> i64 {
+    let space = h[e + DN_SPACE] >> 3
+    let name = h[e + DN_NAME]
+    if space == DS_HTML { return dm_tag(h, name) }
+    if space == DS_SVG {
+        if name == h[K_foreignObject] or name == h[K_desc] or name == h[K_title] { return 2 }
+        return 1
+    }
+    if space == DS_MATH {
+        if name == h[K_mi] or name == h[K_mo] or name == h[K_mn] or name == h[K_ms] or name == h[K_mtext] { return 4 }
+        if name == h[K_annotation_xml] {
+            let v = dm_attr(h, e, h[K_encoding])
+            if v != 0 and (hr_ieq_str(h, v, "text/html") or hr_ieq_str(h, v, "application/xhtml+xml")) { return 6 }
+            return 5
+        }
+        return 3
+    }
+    return 0
+}
+fn hr_ieq_str(h: [i64], v: i64, s: str) -> bool {
+    let n = js_len(h, v)
+    if n != len(s) { return false }
+    let f = js_flat(h, v)
+    let mut i = 0
+    while i < n { if hr_low(js_get(h, f, i)) != byte_at(s, i) { return false }  i = i + 1 }
+    return true
+}
+fn hr_ishtml(c: i64) -> bool { return c == 0 or c >= 1000 }
+
+fn hr_special(c: i64) -> bool {
+    if c < 1000 { return c == 2 or c >= 4 }
+    if c == TAG_address or c == TAG_applet or c == TAG_area or c == TAG_article or c == TAG_aside or c == TAG_base or c == TAG_basefont or c == TAG_bgsound or c == TAG_blockquote or c == TAG_body or c == TAG_br or c == TAG_button or c == TAG_caption or c == TAG_center or c == TAG_col or c == TAG_colgroup { return true }
+    if c == TAG_dd or c == TAG_details or c == TAG_dir or c == TAG_div or c == TAG_dl or c == TAG_dt or c == TAG_embed or c == TAG_fieldset or c == TAG_figcaption or c == TAG_figure or c == TAG_footer or c == TAG_form or c == TAG_frame or c == TAG_frameset { return true }
+    if c == TAG_h1 or c == TAG_h2 or c == TAG_h3 or c == TAG_h4 or c == TAG_h5 or c == TAG_h6 or c == TAG_head or c == TAG_header or c == TAG_hgroup or c == TAG_hr or c == TAG_html or c == TAG_iframe or c == TAG_img or c == TAG_input or c == TAG_keygen or c == TAG_li or c == TAG_link { return true }
+    if c == TAG_listing or c == TAG_main or c == TAG_marquee or c == TAG_menu or c == TAG_meta or c == TAG_nav or c == TAG_noembed or c == TAG_noframes or c == TAG_noscript or c == TAG_object or c == TAG_ol or c == TAG_p or c == TAG_param or c == TAG_plaintext or c == TAG_pre or c == TAG_script { return true }
+    return c == TAG_search or c == TAG_section or c == TAG_select or c == TAG_source or c == TAG_style or c == TAG_summary or c == TAG_table or c == TAG_tbody or c == TAG_td or c == TAG_template or c == TAG_textarea or c == TAG_tfoot or c == TAG_th or c == TAG_thead or c == TAG_title or c == TAG_tr or c == TAG_track or c == TAG_ul or c == TAG_wbr or c == TAG_xmp
+}
+// kind 0 plain scope, 1 list item, 2 button, 3 table
+fn hr_boundary(c: i64, kind: i64) -> bool {
+    if kind == 3 { return c == TAG_html or c == TAG_table or c == TAG_template }
+    if c < 1000 { return c == 2 or c >= 4 }
+    if c == TAG_applet or c == TAG_caption or c == TAG_html or c == TAG_table or c == TAG_td or c == TAG_th or c == TAG_marquee or c == TAG_object or c == TAG_select or c == TAG_template { return true }
+    if kind == 1 { return c == TAG_ol or c == TAG_ul }
+    if kind == 2 { return c == TAG_button }
+    return false
+}
+
+// --- the stack of open elements ----------------------------------------------------
+
+fn hr_push(h: [i64], r: [i64], e: i64, code: i64) {
+    let n = r[HR_N]
+    let a = hr_room(h, r, HS_STACK, n, n + 1, T_VALS)
+    let b = hr_room(h, r, HS_CODES, n, n + 1, T_RAW)
+    h[a + 2 + n] = e * 8 + 1
+    h[b + 2 + n] = code
+    r[HR_N] = n + 1
+}
+fn hr_at(h: [i64], r: [i64], i: i64) -> i64 { return h[hr_slot(h, r, HS_STACK) + 2 + i] >> 3 }
+fn hr_codeat(h: [i64], r: [i64], i: i64) -> i64 { return h[hr_slot(h, r, HS_CODES) + 2 + i] }
+fn hr_cur(h: [i64], r: [i64]) -> i64 { if r[HR_N] == 0 { return 0 }  return hr_at(h, r, r[HR_N] - 1) }
+fn hr_curcode(h: [i64], r: [i64]) -> i64 { if r[HR_N] == 0 { return -1 }  return hr_codeat(h, r, r[HR_N] - 1) }
+
+fn hr_pop(h: [i64], r: [i64]) {
+    let n = r[HR_N]
+    if n == 0 { return }
+    hr_flush(h, r)
+    let a = hr_slot(h, r, HS_STACK)
+    let e = h[a + 2 + n - 1] >> 3
+    dm_setbit(h, e, DB_PARSED)
+    h[a + 2 + n - 1] = 0
+    r[HR_N] = n - 1
+    if r[HR_SELC] != 0 and dm_tag(h, h[e + DN_NAME]) == TAG_option and h[e + DN_SPACE] == 0 { hr_option_done(h, r, e) }
+}
+
+// An option is complete: the select's selectedcontent shows a copy of the chosen one.
+fn hr_option_done(h: [i64], r: [i64], option: i64) {
+    let mut sel = dm_parent(h, option)
+    while sel != 0 and not (dm_class(h, sel) == C_ELEMENT and h[sel + DN_SPACE] == 0 and h[sel + DN_NAME] == h[K_select]) { sel = dm_parent(h, sel) }
+    if sel == 0 or dm_hasattr(h, sel, h[K_multiple]) { return }
+    let mut target = 0
+    let mut first = 0
+    let mut n = dm_first(h, sel)
+    while n != 0 and (target == 0 or first == 0) {
+        if dm_class(h, n) == C_ELEMENT and h[n + DN_SPACE] == 0 {
+            if target == 0 and h[n + DN_NAME] == h[K_selectedcontent] { target = n }
+            if first == 0 and h[n + DN_NAME] == h[K_option] { first = n }
+        }
+        n = dm_walk(h, n, sel)
+    }
+    if target == 0 or dm_inside(h, target, option) { return }
+    if first != option and not dm_hasattr(h, option, h[K_selected]) { return }
+    while dm_first(h, target) != 0 { dm_remove(h, dm_first(h, target)) }
+    hr_copy_children(h, r, option, target)
+}
+
+fn hr_copy_children(h: [i64], r: [i64], from: i64, to: i64) {
+    let mut n = dm_first(h, from)
+    let mut p = to
+    let mut count = 0
+    while n != 0 and count < 10000 {
+        count = count + 1
+        let k = dm_class(h, n)
+        let mut c = 0
+        if k == C_ELEMENT {
+            let l = h[n + DN_ATTRS] >> 3
+            c = hr_element(h, r, h[n + DN_NAME], h[n + DN_SPACE] >> 3, l)
+        } elif k == C_TEXT { c = dm_text(h, hr_doc(h, r), h[n + DN_DATA]) }
+        elif k == C_COMMENT { c = dm_comment(h, hr_doc(h, r), h[n + DN_DATA]) }
+        if c != 0 { dm_append(h, p, c) }
+        if c != 0 and dm_first(h, n) != 0 {
+            p = c
+            n = dm_first(h, n)
+            continue
+        }
+        while n != 0 and dm_next(h, n) == 0 {
+            n = dm_parent(h, n)
+            p = dm_parent(h, p)
+            if n == from { n = 0 }
+        }
+        if n != 0 { n = dm_next(h, n) }
+    }
+}
+// Pops until an HTML element with this tag has been popped.
+fn hr_pop_until(h: [i64], r: [i64], tag: i64) {
+    while r[HR_N] > 0 {
+        let c = hr_curcode(h, r)
+        hr_pop(h, r)
+        if c == tag { return }
+    }
+}
+fn hr_remove_at(h: [i64], r: [i64], i: i64) {
+    let n = r[HR_N]
+    hr_flush(h, r)
+    let a = hr_slot(h, r, HS_STACK)
+    let b = hr_slot(h, r, HS_CODES)
+    dm_setbit(h, h[a + 2 + i] >> 3, DB_PARSED)
+    let mut k = i
+    while k + 1 < n { h[a + 2 + k] = h[a + 3 + k]  h[b + 2 + k] = h[b + 3 + k]  k = k + 1 }
+    h[a + 2 + n - 1] = 0
+    r[HR_N] = n - 1
+}
+fn hr_insert_at(h: [i64], r: [i64], i: i64, e: i64, code: i64) {
+    let n = r[HR_N]
+    let a = hr_room(h, r, HS_STACK, n, n + 1, T_VALS)
+    let b = hr_room(h, r, HS_CODES, n, n + 1, T_RAW)
+    let mut k = n
+    while k > i { h[a + 2 + k] = h[a + 1 + k]  h[b + 2 + k] = h[b + 1 + k]  k = k - 1 }
+    h[a + 2 + i] = e * 8 + 1
+    h[b + 2 + i] = code
+    r[HR_N] = n + 1
+}
+fn hr_stack_find(h: [i64], r: [i64], e: i64) -> i64 {
+    let mut i = r[HR_N] - 1
+    while i >= 0 { if hr_at(h, r, i) == e { return i }  i = i - 1 }
+    return -1
+}
+// Position of the last HTML element with this tag, or -1.
+fn hr_last(h: [i64], r: [i64], tag: i64) -> i64 {
+    let mut i = r[HR_N] - 1
+    while i >= 0 { if hr_codeat(h, r, i) == tag { return i }  i = i - 1 }
+    return -1
+}
+fn hr_scope(h: [i64], r: [i64], tag: i64, kind: i64) -> bool {
+    let b = hr_slot(h, r, HS_CODES) + 2
+    let mut i = r[HR_N] - 1
+    while i >= 0 {
+        let c = h[b + i]
+        if c == tag { return true }
+        if hr_boundary(c, kind) { return false }
+        i = i - 1
+    }
+    return false
+}
+fn hr_inscope(h: [i64], r: [i64], tag: i64) -> bool { return hr_scope(h, r, tag, 0) }
+fn hr_table_scope(h: [i64], r: [i64], tag: i64) -> bool { return hr_scope(h, r, tag, 3) }
+fn hr_heading(c: i64) -> bool { return c == TAG_h1 or c == TAG_h2 or c == TAG_h3 or c == TAG_h4 or c == TAG_h5 or c == TAG_h6 }
+
+fn hr_implied(c: i64) -> bool { return c == TAG_dd or c == TAG_dt or c == TAG_li or c == TAG_optgroup or c == TAG_option or c == TAG_p or c == TAG_rb or c == TAG_rp or c == TAG_rt or c == TAG_rtc }
+fn hr_generate(h: [i64], r: [i64], except: i64) {
+    while r[HR_N] > 1 {
+        let c = hr_curcode(h, r)
+        if c == except or not hr_implied(c) { return }
+        hr_pop(h, r)
+    }
+}
+fn hr_generate_all(h: [i64], r: [i64]) {
+    while r[HR_N] > 1 {
+        let c = hr_curcode(h, r)
+        if not (hr_implied(c) or c == TAG_caption or c == TAG_colgroup or c == TAG_tbody or c == TAG_td or c == TAG_tfoot or c == TAG_th or c == TAG_thead or c == TAG_tr) { return }
+        hr_pop(h, r)
+    }
+}
+
+fn hr_reset_mode(h: [i64], r: [i64]) {
+    let mut i = r[HR_N] - 1
+    while i >= 0 {
+        let last = i == 0
+        let mut c = hr_codeat(h, r, i)
+        if last and r[HR_FRAG] != 0 { c = r[HR_CTX] }
+        if (c == TAG_td or c == TAG_th) and not last { r[HR_MODE] = 14  return }
+        if c == TAG_tr { r[HR_MODE] = 13  return }
+        if c == TAG_tbody or c == TAG_thead or c == TAG_tfoot { r[HR_MODE] = 12  return }
+        if c == TAG_caption { r[HR_MODE] = 10  return }
+        if c == TAG_colgroup { r[HR_MODE] = 11  return }
+        if c == TAG_table { r[HR_MODE] = 8  return }
+        if c == TAG_template { r[HR_MODE] = hr_tm_top(h, r)  return }
+        if c == TAG_head and not last { r[HR_MODE] = 3  return }
+        if c == TAG_body { r[HR_MODE] = 6  return }
+        if c == TAG_frameset { r[HR_MODE] = 17  return }
+        if c == TAG_html { r[HR_MODE] = if hr_getslot(h, r, HS_HEAD) == 0 { 2 } else { 5 }  return }
+        if last { r[HR_MODE] = 6  return }
+        i = i - 1
+    }
+}
+
+fn hr_tm_push(h: [i64], r: [i64], m: i64) { hr_put(h, r, HS_TM, HR_TMN, m) }
+fn hr_tm_pop(r: [i64]) { if r[HR_TMN] > 0 { r[HR_TMN] = r[HR_TMN] - 1 } }
+fn hr_tm_top(h: [i64], r: [i64]) -> i64 {
+    if r[HR_TMN] == 0 { return 6 }
+    return h[hr_slot(h, r, HS_TM) + 2 + r[HR_TMN] - 1]
+}
+
+// --- putting nodes into the tree ---------------------------------------------------
+
+// Where the next node goes: r[HR_TGT] the parent, r[HR_BEF] the node it goes before.
+// over: a stack element to use as target (0: the current node).
+fn hr_place(h: [i64], r: [i64], over: i64) {
+    let mut t = if over != 0 { over } else { hr_cur(h, r) }
+    let mut before = 0
+    if t == 0 { t = hr_doc(h, r) }
+    elif r[HR_FOSTER] != 0 {
+        let c = hr_code(h, t)
+        if c == TAG_table or c == TAG_tbody or c == TAG_tfoot or c == TAG_thead or c == TAG_tr {
+            let tm = hr_last(h, r, TAG_template)
+            let tb = hr_last(h, r, TAG_table)
+            if tm >= 0 and (tb < 0 or tm > tb) { t = hr_at(h, r, tm) }
+            elif tb < 0 { t = hr_at(h, r, 0) }
+            else {
+                let table = hr_at(h, r, tb)
+                if dm_parent(h, table) != 0 { t = dm_parent(h, table)  before = table }
+                else { t = hr_at(h, r, max(0, tb - 1)) }
+            }
+        }
+    }
+    if before == 0 and dm_class(h, t) == C_ELEMENT and h[t + DN_NAME] == h[K_template] and h[t + DN_SPACE] == 0 {
+        let inner = h[t + DN_SHADOW] >> 3
+        if inner != 0 { t = inner }
+    }
+    r[HR_TGT] = t
+    r[HR_BEF] = before
+}
+
+// Puts a node at r[HR_TGT], unless the tree does not allow it.
+fn hr_attach(h: [i64], r: [i64], e: i64) {
+    let t = r[HR_TGT]
+    let before = r[HR_BEF]
+    if dm_class(h, t) == C_DOC and dm_firstel(h, t) != 0 and dm_class(h, e) == C_ELEMENT { return }
+    if before != 0 and dm_parent(h, before) != t { return }
+    dm_insert(h, t, e, before)
+}
+
+fn hr_text_out(h: [i64], r: [i64], n: i64) {
+    let t = r[HR_TGT]
+    if dm_class(h, t) == C_DOC { return }
+    let before = r[HR_BEF]
+    let prev = if before != 0 { dm_prev(h, before) } else { dm_last(h, t) }
+    let v = hr_text(h, r, HS_TX, n)
+    if prev != 0 and dm_class(h, prev) == C_TEXT {
+        let both = js_join(h, h[prev + DN_DATA], v)
+        dm_setdata(h, prev, both)
+        return
+    }
+    let e = dm_text(h, hr_doc(h, r), v)
+    if r[HR_FRAG] != 0 { dm_setbit(h, e, DB_FRAG) }
+    dm_insert(h, t, e, before)
+}
+// Makes the waiting text a node.
+fn hr_flush(h: [i64], r: [i64]) {
+    let n = r[HR_TXN]
+    if n == 0 { return }
+    r[HR_TXN] = 0
+    hr_place(h, r, 0)
+    hr_text_out(h, r, n)
+}
+// Adds letters ch[a..z] to the waiting text.
+fn hr_text_add(h: [i64], r: [i64], a: i64, z: i64) {
+    let n = r[HR_TXN]
+    let k = z - a
+    if k <= 0 { return }
+    let b = hr_room(h, r, HS_TX, n, n + k, T_RAW)
+    let s = hr_slot(h, r, HS_CH) + 2 + a
+    let mut i = 0
+    while i < k { h[b + 2 + n + i] = h[s + i]  i = i + 1 }
+    r[HR_TXN] = n + k
+}
+
+// Gives element e the attributes in list block l (names and values).
+fn hr_set_attrs(h: [i64], e: i64, l: i64) {
+    let n = h[l + 1] >> 3
+    if n == 0 { return }
+    let c = jl_new(h, n)
+    let mut i = 0
+    while i < n { h[c + 2 + i] = h[l + 2 + i]  i = i + 1 }
+    h[c + 1] = n * 8
+    h[e + DN_ATTRS] = c * 8 + 5
+    i = 0
+    while i < n {
+        let name = h[c + 2 + i]
+        if name == h[K_id] or name == h[K_class] { dm_attrchanged(h, e, name, h[c + 3 + i]) }
+        i = i + 2
+    }
+}
+
+fn hr_element(h: [i64], r: [i64], name: i64, space: i64, attrs: i64) -> i64 {
+    let e = dm_element(h, hr_doc(h, r), name, space)
+    if attrs != 0 { hr_set_attrs(h, e, attrs) }
+    if r[HR_FRAG] != 0 {
+        dm_setbit(h, e, DB_FRAG)
+        if name == h[K_script] { dm_setbit(h, e, DB_STARTED) }
+    }
+    if space == DS_HTML and name == h[K_template] {
+        let f = dm_fragment(h, hr_doc(h, r))
+        h[e + DN_SHADOW] = f * 8 + 1
+    }
+    return e
+}
+fn hr_tok_attrs(h: [i64], r: [i64]) -> i64 {
+    if r[HR_HASATTR] == 0 { return 0 }
+    return hr_slot(h, r, HS_ATTRS)
+}
+
+fn hr_popable(c: i64) -> bool {
+    if c >= 1000 { return not (c == TAG_html or c == TAG_head or c == TAG_body or c == TAG_template or c == TAG_table or c == TAG_tbody or c == TAG_thead or c == TAG_tfoot or c == TAG_tr or c == TAG_td or c == TAG_th or c == TAG_caption or c == TAG_colgroup or c == TAG_select or c == TAG_frameset) }
+    return true
+}
+
+// Puts the new element e into the tree and on the stack.
+fn hr_add(h: [i64], r: [i64], e: i64) {
+    hr_flush(h, r)
+    hr_place(h, r, 0)
+    hr_attach(h, r, e)
+    let code = hr_code(h, e)
+    hr_push(h, r, e, code)
+}
+fn hr_cap(h: [i64], r: [i64]) {
+    while r[HR_N] >= HR_DEPTH and hr_popable(hr_curcode(h, r)) {
+        let k = hr_afe_find(h, r, hr_cur(h, r))
+        if k >= 0 { hr_afe_remove(h, r, k) }
+        hr_pop(h, r)
+    }
+}
+// Insert an element for the current start tag token.
+fn hr_insert_el(h: [i64], r: [i64], space: i64) -> i64 {
+    hr_cap(h, r)
+    let e = hr_element(h, r, hr_getslot(h, r, HS_TNAME), space, hr_tok_attrs(h, r))
+    hr_add(h, r, e)
+    return e
+}
+fn hr_insert_html(h: [i64], r: [i64]) -> i64 { return hr_insert_el(h, r, DS_HTML) }
+fn hr_insert_named(h: [i64], r: [i64], name: i64) -> i64 {
+    hr_cap(h, r)
+    let e = hr_element(h, r, name, DS_HTML, 0)
+    hr_add(h, r, e)
+    return e
+}
+// An element with no content.
+fn hr_void_el(h: [i64], r: [i64]) { hr_insert_html(h, r)  hr_pop(h, r) }
+
+fn hr_comment_at(h: [i64], r: [i64], kind: i64, t: i64) {
+    hr_flush(h, r)
+    let v = hr_text(h, r, HS_DATA, r[HR_DATAN])
+    let doc = hr_doc(h, r)
+    if t != 0 { r[HR_TGT] = t  r[HR_BEF] = 0 } else { hr_place(h, r, 0) }
+    let e = if kind == 6 { dm_chars(h, doc, C_PI, v) } else { dm_comment(h, doc, v) }
+    if kind == 6 { h[e + DN_TARGET] = hr_getslot(h, r, HS_PI) }
+    if r[HR_FRAG] != 0 {
+        dm_setbit(h, e, DB_FRAG)
+        // there is no document to hold it in a fragment
+        if r[HR_TGT] == doc and t != 0 { return }
+    }
+    hr_attach(h, r, e)
+}
+
+// --- active formatting elements: pairs [element or 0 for a marker, attributes] ------
+
+fn hr_afe(h: [i64], r: [i64], i: i64) -> i64 { return h[hr_slot(h, r, HS_AFE) + 2 + i * 2] >> 3 }
+fn hr_afe_attrs(h: [i64], r: [i64], i: i64) -> i64 { return h[hr_slot(h, r, HS_AFE) + 3 + i * 2] }
+fn hr_afe_put(h: [i64], r: [i64], i: i64, e: i64, attrs: i64) {
+    let n = r[HR_AFN]
+    let b = hr_room(h, r, HS_AFE, n * 2, n * 2 + 2, T_VALS)
+    let mut k = n * 2 + 1
+    while k >= i * 2 + 2 { h[b + 2 + k] = h[b + k]  k = k - 1 }
+    h[b + 2 + i * 2] = if e == 0 { 0 } else { e * 8 + 1 }
+    h[b + 3 + i * 2] = attrs
+    r[HR_AFN] = n + 1
+}
+fn hr_afe_remove(h: [i64], r: [i64], i: i64) {
+    let n = r[HR_AFN]
+    let b = hr_slot(h, r, HS_AFE)
+    let mut k = i * 2
+    while k < n * 2 - 2 { h[b + 2 + k] = h[b + 4 + k]  k = k + 1 }
+    h[b + 2 + n * 2 - 2] = 0
+    h[b + 2 + n * 2 - 1] = 0
+    r[HR_AFN] = n - 1
+}
+fn hr_afe_find(h: [i64], r: [i64], e: i64) -> i64 {
+    let mut i = r[HR_AFN] - 1
+    while i >= 0 { if hr_afe(h, r, i) == e { return i }  i = i - 1 }
+    return -1
+}
+// The last entry after the last marker with this local name.
+fn hr_afe_named(h: [i64], r: [i64], name: i64) -> i64 {
+    let mut i = r[HR_AFN] - 1
+    while i >= 0 {
+        let e = hr_afe(h, r, i)
+        if e == 0 { return -1 }
+        if h[e + DN_NAME] == name { return i }
+        i = i - 1
+    }
+    return -1
+}
+fn hr_marker(h: [i64], r: [i64]) { hr_afe_put(h, r, r[HR_AFN], 0, 0) }
+fn hr_clear_marker(h: [i64], r: [i64]) {
+    while r[HR_AFN] > 0 {
+        let e = hr_afe(h, r, r[HR_AFN] - 1)
+        hr_afe_remove(h, r, r[HR_AFN] - 1)
+        if e == 0 { return }
+    }
+}
+fn hr_same_attrs(h: [i64], a: i64, b: i64) -> bool {
+    if a == 0 or b == 0 { return a == b }
+    let p = a >> 3
+    let q = b >> 3
+    let n = h[p + 1] >> 3
+    if n != h[q + 1] >> 3 { return false }
+    let mut i = 0
+    while i < n {
+        let mut k = 0
+        while k < n and h[q + 2 + k] != h[p + 2 + i] { k = k + 2 }
+        if k >= n { return false }
+        if not js_same(h, h[q + 3 + k], h[p + 3 + i]) { return false }
+        i = i + 2
+    }
+    return true
+}
+// Pushes element e, just made from the current token.
+fn hr_afe_push(h: [i64], r: [i64], e: i64) {
+    let mut attrs = 0
+    let l = hr_tok_attrs(h, r)
+    if l != 0 {
+        let n = h[l + 1] >> 3
+        let c = jl_new(h, n)
+        let mut i = 0
+        while i < n { h[c + 2 + i] = h[l + 2 + i]  i = i + 1 }
+        h[c + 1] = n * 8
+        attrs = c * 8 + 5
+    }
+    let mut i = r[HR_AFN] - 1
+    let mut same = 0
+    let mut first = -1
+    while i >= 0 {
+        let o = hr_afe(h, r, i)
+        if o == 0 { break }
+        if h[o + DN_NAME] == h[e + DN_NAME] and h[o + DN_SPACE] == h[e + DN_SPACE] and hr_same_attrs(h, attrs, hr_afe_attrs(h, r, i)) { same = same + 1  first = i }
+        i = i - 1
+    }
+    if same >= 3 { hr_afe_remove(h, r, first) }
+    if r[HR_AFN] >= HR_MOSTFMT {
+        let mut k = 0
+        while k < r[HR_AFN] and hr_afe(h, r, k) == 0 { k = k + 1 }
+        hr_afe_remove(h, r, if k < r[HR_AFN] { k } else { 0 })
+    }
+    hr_afe_put(h, r, r[HR_AFN], e, attrs)
+}
+// A fresh element like entry i.
+fn hr_afe_clone(h: [i64], r: [i64], i: i64) -> i64 {
+    let old = hr_afe(h, r, i)
+    let attrs = hr_afe_attrs(h, r, i)
+    return hr_element(h, r, h[old + DN_NAME], h[old + DN_SPACE] >> 3, attrs >> 3)
+}
+fn hr_reconstruct(h: [i64], r: [i64]) {
+    let n = r[HR_AFN]
+    if n == 0 { return }
+    let mut i = n - 1
+    let e = hr_afe(h, r, i)
+    if e == 0 or hr_stack_find(h, r, e) >= 0 { return }
+    while i > 0 {
+        let p = hr_afe(h, r, i - 1)
+        if p == 0 or hr_stack_find(h, r, p) >= 0 { break }
+        i = i - 1
+    }
+    while i < n {
+        let c = hr_afe_clone(h, r, i)
+        hr_add(h, r, c)
+        h[hr_slot(h, r, HS_AFE) + 2 + i * 2] = c * 8 + 1
+        i = i + 1
+    }
+}
+
+// The adoption agency algorithm. false: treat the token as any other end tag.
+fn hr_adopt(h: [i64], r: [i64]) -> bool {
+    let name = hr_getslot(h, r, HS_TNAME)
+    let cur = hr_cur(h, r)
+    if cur != 0 and h[cur + DN_NAME] == name and h[cur + DN_SPACE] == 0 and hr_afe_find(h, r, cur) < 0 {
+        hr_pop(h, r)
+        return true
+    }
+    let mut outer = 0
+    while outer < 8 {
+        outer = outer + 1
+        let fi = hr_afe_named(h, r, name)
+        if fi < 0 { return false }
+        let fe = hr_afe(h, r, fi)
+        let si = hr_stack_find(h, r, fe)
+        if si < 0 { hr_afe_remove(h, r, fi)  return true }
+        let mut k = r[HR_N] - 1
+        while k > si { if hr_boundary(hr_codeat(h, r, k), 0) { return true }  k = k - 1 }
+        let mut fbi = si + 1
+        while fbi < r[HR_N] and not hr_special(hr_codeat(h, r, fbi)) { fbi = fbi + 1 }
+        if fbi >= r[HR_N] {
+            while r[HR_N] > si { hr_pop(h, r) }
+            hr_afe_remove(h, r, fi)
+            return true
+        }
+        hr_flush(h, r)
+        let fb = hr_at(h, r, fbi)
+        let common = hr_at(h, r, max(0, si - 1))
+        let mut mark = fi
+        let mut ni = fbi
+        let mut last = fb
+        let mut inner = 0
+        while true {
+            inner = inner + 1
+            ni = ni - 1
+            if ni < 0 { break }
+            let node = hr_at(h, r, ni)
+            if node == fe { break }
+            let mut ai = hr_afe_find(h, r, node)
+            if inner > 3 and ai >= 0 {
+                hr_afe_remove(h, r, ai)
+                if ai < mark { mark = mark - 1 }
+                ai = -1
+            }
+            if ai < 0 {
+                hr_remove_at(h, r, ni)
+                fbi = fbi - 1
+                continue
+            }
+            let fresh = hr_afe_clone(h, r, ai)
+            h[hr_slot(h, r, HS_AFE) + 2 + ai * 2] = fresh * 8 + 1
+            h[hr_slot(h, r, HS_STACK) + 2 + ni] = fresh * 8 + 1
+            if last == fb { mark = ai + 1 }
+            dm_remove(h, last)
+            if not dm_inside(h, fresh, last) { dm_append(h, fresh, last) }
+            last = fresh
+        }
+        dm_remove(h, last)
+        hr_place(h, r, common)
+        // a script may have moved things: never make a ring
+        if not dm_inside(h, r[HR_TGT], last) { hr_attach(h, r, last) }
+        let at = hr_afe_find(h, r, fe)
+        if at < 0 { return true }
+        let attrs = hr_afe_attrs(h, r, at)
+        let ne = hr_afe_clone(h, r, at)
+        let mut c = dm_first(h, fb)
+        while c != 0 {
+            let nx = dm_next(h, c)
+            dm_remove(h, c)
+            dm_append(h, ne, c)
+            c = nx
+        }
+        dm_append(h, fb, ne)
+        hr_afe_remove(h, r, at)
+        if at < mark { mark = mark - 1 }
+        hr_afe_put(h, r, min(max(0, mark), r[HR_AFN]), ne, attrs)
+        let ri = hr_stack_find(h, r, fe)
+        if ri >= 0 { hr_remove_at(h, r, ri) }
+        let fbn = hr_stack_find(h, r, fb)
+        let ncode = hr_code(h, ne)
+        hr_insert_at(h, r, fbn + 1, ne, ncode)
+    }
+    return true
+}
+
+// --- tree construction: characters ------------------------------------------------
+
+// Is the adjusted current node foreign (for "<![CDATA[")?
+fn hr_adjusted(h: [i64], r: [i64]) -> i64 {
+    if r[HR_FRAG] != 0 and r[HR_N] == 1 { return r[HR_CTX] }
+    return hr_curcode(h, r)
+}
+fn hr_foreign_here(h: [i64], r: [i64]) -> bool {
+    if r[HR_N] == 0 { return false }
+    return not hr_ishtml(hr_adjusted(h, r))
+}
+
+// The letters ch[0..n] as character tokens.
+fn hr_chars(h: [i64], r: [i64], n: i64) {
+    let b = hr_slot(h, r, HS_CH) + 2
+    let mut i = 0
+    if r[HR_SKIPLF] != 0 {
+        r[HR_SKIPLF] = 0
+        if h[b] == 10 { i = 1 }
+    }
+    if i >= n or r[HR_N] >= HR_HARD + 100 { return }
+    let code = hr_adjusted(h, r)
+    // foreign content
+    if r[HR_N] > 0 and not (hr_ishtml(code) or code == 4 or code == 2 or code == 6) {
+        let mut k = i
+        while k < n {
+            let c = h[b + k]
+            if c == 0 { h[b + k] = 65533 }
+            elif not hr_space(c) { r[HR_FRAMESET] = 0 }
+            k = k + 1
+        }
+        hr_text_add(h, r, i, n)
+        return
+    }
+    let mut guard = 0
+    while i < n and guard < 100000000 {
+        guard = guard + 1
+        let m = r[HR_MODE]
+        if m == 6 or m == 14 or m == 10 or m == 15 { hr_body_chars(h, r, i, n)  return }
+        if m == 7 { hr_text_add(h, r, i, n)  return }
+        if m == 9 { hr_table_add(h, r, i, n)  return }
+        let p = hr_slot(h, r, HS_CH) + 2
+        let ws = hr_space(h[p + i])
+        let mut j = i + 1
+        if ws { while j < n and hr_space(h[p + j]) { j = j + 1 } }
+        if m == 0 {
+            if ws { i = j  continue }
+            hr_quirk(h, r, 1)
+            r[HR_MODE] = 1
+        } elif m == 1 {
+            if ws { i = j  continue }
+            hr_make_root(h, r)
+        } elif m == 2 {
+            if ws { i = j  continue }
+            hr_make_head(h, r)
+        } elif m == 3 {
+            if ws { hr_text_add(h, r, i, j)  i = j  continue }
+            hr_pop(h, r)
+            r[HR_MODE] = 5
+        } elif m == 4 {
+            if ws { hr_text_add(h, r, i, j)  i = j  continue }
+            hr_pop(h, r)
+            r[HR_MODE] = 3
+        } elif m == 5 {
+            if ws { hr_text_add(h, r, i, j)  i = j  continue }
+            hr_insert_named(h, r, h[K_body])
+            hr_set_body(h, r)
+            r[HR_MODE] = 6
+        } elif m == 8 or m == 12 or m == 13 {
+            let c = hr_curcode(h, r)
+            if c == TAG_table or c == TAG_tbody or c == TAG_template or c == TAG_tfoot or c == TAG_thead or c == TAG_tr {
+                r[HR_TBN] = 0
+                r[HR_OMODE] = m
+                r[HR_MODE] = 9
+            } else {
+                r[HR_FOSTER] = 1
+                hr_body_chars(h, r, i, n)
+                hr_flush(h, r)
+                r[HR_FOSTER] = 0
+                return
+            }
+        } elif m == 11 {
+            if ws { hr_text_add(h, r, i, j)  i = j  continue }
+            if hr_curcode(h, r) != TAG_colgroup { i = i + 1  continue }
+            hr_pop(h, r)
+            r[HR_MODE] = 8
+        } elif m == 16 or m == 19 {
+            // white space is read by the body rules; anything else goes back there
+            if ws { hr_body_chars(h, r, i, j)  i = j  continue }
+            r[HR_MODE] = 6
+        } else {
+            // frameset modes: only white space counts
+            if ws {
+                if m == 20 { hr_body_chars(h, r, i, j) } else { hr_text_add(h, r, i, j) }
+            }
+            i = j
+        }
+    }
+}
+
+fn hr_body_chars(h: [i64], r: [i64], a: i64, z: i64) {
+    let p = hr_slot(h, r, HS_CH) + 2
+    let mut i = a
+    let mut done = false
+    while i < z {
+        while i < z and h[p + i] == 0 { i = i + 1 }
+        let from = i
+        let mut solid = false
+        while i < z {
+            let c = h[p + i]
+            if c == 0 { break }
+            if c != 32 and c != 10 and c != 9 and c != 12 { solid = true }
+            i = i + 1
+        }
+        if i > from {
+            if not done { hr_reconstruct(h, r)  done = true }
+            if solid { r[HR_FRAMESET] = 0 }
+            hr_text_add(h, r, from, i)
+        }
+    }
+}
+fn hr_table_add(h: [i64], r: [i64], a: i64, z: i64) {
+    let mut i = a
+    while i < z {
+        let c = h[hr_slot(h, r, HS_CH) + 2 + i]
+        if c != 0 { hr_put(h, r, HS_TB, HR_TBN, c) }
+        i = i + 1
+    }
+}
+// The "in table text" mode ends.
+fn hr_table_done(h: [i64], r: [i64]) {
+    r[HR_MODE] = r[HR_OMODE]
+    let n = r[HR_TBN]
+    r[HR_TBN] = 0
+    if n == 0 { return }
+    let t = hr_slot(h, r, HS_TB) + 2
+    let mut solid = false
+    let mut i = 0
+    while i < n { if not hr_space(h[t + i]) { solid = true }  i = i + 1 }
+    r[HR_CHN] = 0
+    let c = hr_room(h, r, HS_CH, 0, n, T_RAW) + 2
+    let s = hr_slot(h, r, HS_TB) + 2
+    i = 0
+    while i < n { h[c + i] = h[s + i]  i = i + 1 }
+    if solid {
+        r[HR_FOSTER] = 1
+        hr_body_chars(h, r, 0, n)
+        hr_flush(h, r)
+        r[HR_FOSTER] = 0
+    } else {
+        hr_text_add(h, r, 0, n)
+        hr_flush(h, r)
+    }
+}
+
+// --- tree construction: the dispatcher ----------------------------------------------
+
+fn hr_quirk(h: [i64], r: [i64], mode: i64) {
+    if r[HR_FRAG] != 0 { return }
+    r[HR_QUIRKS] = mode
+    h[hr_doc(h, r) + DN_MODE] = mode * 8
+}
+fn hr_make_root(h: [i64], r: [i64]) {
+    let e = hr_element(h, r, h[K_html], DS_HTML, 0)
+    hr_add_root(h, r, e)
+}
+fn hr_add_root(h: [i64], r: [i64], e: i64) {
+    hr_flush(h, r)
+    r[HR_TGT] = hr_doc(h, r)
+    r[HR_BEF] = 0
+    hr_attach(h, r, e)
+    hr_push(h, r, e, TAG_html)
+    r[HR_MODE] = 2
+}
+fn hr_make_head(h: [i64], r: [i64]) {
+    let e = hr_insert_named(h, r, h[K_head])
+    hr_set_head(h, r, e)
+}
+fn hr_set_head(h: [i64], r: [i64], e: i64) {
+    hr_setslot(h, r, HS_HEAD, e * 8 + 1)
+    if r[HR_FRAG] == 0 { h[hr_doc(h, r) + DN_HEAD] = e * 8 + 1 }
+    r[HR_MODE] = 3
+}
+fn hr_set_body(h: [i64], r: [i64]) {
+    if r[HR_FRAG] == 0 and r[HR_N] > 1 { h[hr_doc(h, r) + DN_BODY] = hr_cur(h, r) * 8 + 1 }
+}
+
+// Stop parsing: close everything.
+fn hr_finish(h: [i64], r: [i64]) {
+    if r[HR_DONE] == 0 { hr_tokens(h, r, len(r)) }
+    hr_flush(h, r)
+    while r[HR_N] > 0 { hr_pop(h, r) }
+    r[HR_DONE] = 1
+}
+
+// MathML text integration points and HTML integration points read HTML again.
+fn hr_uses_html(h: [i64], r: [i64], kind: i64) -> bool {
+    if r[HR_N] == 0 or kind == 5 { return true }
+    let c = hr_adjusted(h, r)
+    if hr_ishtml(c) { return true }
+    if kind == 1 {
+        let t = r[HR_TAG]
+        if c == 4 and t != TAG_mglyph and t != TAG_malignmark { return true }
+        if (c == 5 or c == 6) and t == TAG_svg { return true }
+        if c == 2 or c == 6 { return true }
+    }
+    return false
+}
+
+fn hr_token(h: [i64], r: [i64], kind: i64) {
+    hr_flush(h, r)
+    r[HR_SKIPLF] = 0
+    if r[HR_MODE] == 9 { hr_table_done(h, r) }
+    if r[HR_N] >= HR_HARD and kind == 1 { return }
+    let mut guard = 0
+    while guard < 4000 {
+        guard = guard + 1
+        r[HR_AGAIN] = 0
+        if hr_uses_html(h, r, kind) { hr_mode(h, r, r[HR_MODE], kind) }
+        else { hr_foreign(h, r, kind) }
+        if r[HR_AGAIN] == 0 { break }
+    }
+}
+
+fn hr_again(r: [i64], mode: i64) { r[HR_MODE] = mode  r[HR_AGAIN] = 1 }
+
+fn hr_mode(h: [i64], r: [i64], m: i64, kind: i64) {
+    if m <= 5 { hr_early(h, r, m, kind) }
+    elif m == 6 { hr_body(h, r, kind) }
+    elif m == 7 { hr_in_text(h, r, kind) }
+    elif m == 8 { hr_table(h, r, kind) }
+    elif m <= 14 { hr_table_parts(h, r, m, kind) }
+    elif m == 15 { hr_template_mode(h, r, kind) }
+    else { hr_late(h, r, m, kind) }
+}
+
+// A doctype identifier in small letters (only the start matters).
+fn hr_low_str(h: [i64], r: [i64], slot: i64, n: i64) -> str {
+    let parts: [str] = []
+    let b = hr_slot(h, r, slot) + 2
+    let mut i = 0
+    while i < n and i < 200 {
+        let c = hr_low(h[b + i])
+        push(parts, char_from(if c >= 55296 and c < 57344 { 63 } else { c }))
+        i = i + 1
+    }
+    return join(parts, "")
+}
+
+fn hr_quirk_prefix() -> str {
+    return "+//silmaril//dtd html pro v0r11 19970101//|-//as//dtd html 3.0 aswedit + extensions//|-//advasoft ltd//dtd html 3.0 aswedit + extensions//|-//ietf//dtd html 2.0 level 1//|-//ietf//dtd html 2.0 level 2//|-//ietf//dtd html 2.0 strict level 1//|-//ietf//dtd html 2.0 strict level 2//|-//ietf//dtd html 2.0 strict//|-//ietf//dtd html 2.0//|-//ietf//dtd html 2.1e//|-//ietf//dtd html 3.0//|-//ietf//dtd html 3.2 final//|-//ietf//dtd html 3.2//|-//ietf//dtd html 3//|-//ietf//dtd html level 0//|-//ietf//dtd html level 1//|-//ietf//dtd html level 2//|-//ietf//dtd html level 3//|-//ietf//dtd html strict level 0//|-//ietf//dtd html strict level 1//|-//ietf//dtd html strict level 2//|-//ietf//dtd html strict level 3//|-//ietf//dtd html strict//|-//ietf//dtd html//|-//metrius//dtd metrius presentational//|-//microsoft//dtd internet explorer 2.0 html strict//|-//microsoft//dtd internet explorer 2.0 html//|-//microsoft//dtd internet explorer 2.0 tables//|-//microsoft//dtd internet explorer 3.0 html strict//|-//microsoft//dtd internet explorer 3.0 html//|-//microsoft//dtd internet explorer 3.0 tables//|-//netscape comm. corp.//dtd html//|-//netscape comm. corp.//dtd strict html//|-//o'reilly and associates//dtd html 2.0//|-//o'reilly and associates//dtd html extended 1.0//|-//o'reilly and associates//dtd html extended relaxed 1.0//|-//sq//dtd html 2.0 hotmetal + extensions//|-//softquad software//dtd hotmetal pro 6.0::19990601::extensions to html 4.0//|-//softquad//dtd hotmetal pro 4.0::19971010::extensions to html 4.0//|-//spyglass//dtd html 2.0 extended//|-//sun microsystems corp.//dtd hotjava html//|-//sun microsystems corp.//dtd hotjava strict html//|-//w3c//dtd html 3 1995-03-24//|-//w3c//dtd html 3.2 draft//|-//w3c//dtd html 3.2 final//|-//w3c//dtd html 3.2//|-//w3c//dtd html 3.2s draft//|-//w3c//dtd html 4.0 frameset//|-//w3c//dtd html 4.0 transitional//|-//w3c//dtd html experimental 19960712//|-//w3c//dtd html experimental 970421//|-//w3c//dtd w3 html//|-//w3o//dtd w3 html 3.0//|-//webtechs//dtd mozilla html 2.0//|-//webtechs//dtd mozilla html//"
+}
+
+fn hr_doctype_token(h: [i64], r: [i64]) {
+    let doc = hr_doc(h, r)
+    let fl = r[HR_DTFLAGS]
+    let name = if (fl & 2) != 0 { hr_text(h, r, HS_DT, r[HR_DTN]) } else { h[H_BASE] }
+    let public = if (fl & 4) != 0 { hr_text(h, r, HS_PUB, r[HR_PUBN]) } else { h[H_BASE] }
+    let system = if (fl & 8) != 0 { hr_text(h, r, HS_SYS, r[HR_SYSN]) } else { h[H_BASE] }
+    let aname = js_atom(h, name)
+    let d = dm_doctype(h, doc, aname, public, system)
+    let mut has = false
+    let mut c = dm_first(h, doc)
+    while c != 0 {
+        let k = dm_class(h, c)
+        if k == C_DOCTYPE or k == C_ELEMENT { has = true }
+        c = dm_next(h, c)
+    }
+    if not has { dm_append(h, doc, d) }
+    let isname = (fl & 2) != 0 and hr_ieq_str(h, name, "html")
+    let pubid = if (fl & 4) != 0 { hr_low_str(h, r, HS_PUB, r[HR_PUBN]) } else { "" }
+    let sys = if (fl & 8) != 0 { hr_low_str(h, r, HS_SYS, r[HR_SYSN]) } else { "" }
+    let mut quirks = (fl & 1) != 0 or not isname
+    let mut limited = false
+    if (fl & 4) != 0 {
+        if pubid == "-//w3o//dtd w3 html strict 3.0//en//" or pubid == "-/w3c/dtd html 4.0 transitional/en" or pubid == "html" { quirks = true }
+        let list = split(hr_quirk_prefix(), "|")
+        let mut i = 0
+        while i < len(list) { if starts_with(pubid, list[i]) { quirks = true }  i = i + 1 }
+        let old = starts_with(pubid, "-//w3c//dtd html 4.01 frameset//") or starts_with(pubid, "-//w3c//dtd html 4.01 transitional//")
+        if old and (fl & 8) == 0 { quirks = true }
+        if old and (fl & 8) != 0 { limited = true }
+        if starts_with(pubid, "-//w3c//dtd xhtml 1.0 frameset//") or starts_with(pubid, "-//w3c//dtd xhtml 1.0 transitional//") { limited = true }
+    }
+    if sys == "http://www.ibm.com/data/dtd/v11/ibmxhtml1-transitional.dtd" { quirks = true }
+    if quirks { hr_quirk(h, r, 1) } elif limited { hr_quirk(h, r, 2) }
+}
+
+// initial, before html, before head, in head, in head noscript, after head
+fn hr_early(h: [i64], r: [i64], m: i64, kind: i64) {
+    let t = r[HR_TAG]
+    if m == 0 {
+        if kind == 3 or kind == 6 { hr_comment_at(h, r, kind, hr_doc(h, r)) }
+        elif kind == 4 { hr_doctype_token(h, r)  r[HR_MODE] = 1 }
+        else { hr_quirk(h, r, 1)  hr_again(r, 1) }
+        return
+    }
+    if m == 1 {
+        if kind == 4 { return }
+        if kind == 3 or kind == 6 { hr_comment_at(h, r, kind, hr_doc(h, r))  return }
+        if kind == 1 and t == TAG_html {
+            let e = hr_element(h, r, hr_getslot(h, r, HS_TNAME), DS_HTML, hr_tok_attrs(h, r))
+            hr_add_root(h, r, e)
+            return
+        }
+        if kind == 2 and not (t == TAG_head or t == TAG_body or t == TAG_html or t == TAG_br) { return }
+        hr_make_root(h, r)
+        r[HR_AGAIN] = 1
+        return
+    }
+    if kind == 3 or kind == 6 { hr_comment_at(h, r, kind, 0)  return }
+    if kind == 4 { return }
+    if kind == 1 and t == TAG_html { hr_body(h, r, kind)  return }
+    if m == 2 {
+        if kind == 1 and t == TAG_head {
+            let e = hr_insert_html(h, r)
+            hr_set_head(h, r, e)
+            return
+        }
+        if kind == 2 and not (t == TAG_head or t == TAG_body or t == TAG_html or t == TAG_br) { return }
+        hr_make_head(h, r)
+        r[HR_AGAIN] = 1
+    } elif m == 3 {
+        hr_head(h, r, kind)
+    } elif m == 4 {
+        if kind == 2 and t == TAG_noscript { hr_pop(h, r)  r[HR_MODE] = 3  return }
+        if kind == 1 and (t == TAG_basefont or t == TAG_bgsound or t == TAG_link or t == TAG_meta or t == TAG_noframes or t == TAG_style) { hr_head(h, r, kind)  return }
+        if kind == 1 and (t == TAG_head or t == TAG_noscript) { return }
+        if kind == 2 and t != TAG_br { return }
+        hr_pop(h, r)
+        hr_again(r, 3)
+    } else {
+        if kind == 1 {
+            if t == TAG_body {
+                hr_insert_html(h, r)
+                hr_set_body(h, r)
+                r[HR_FRAMESET] = 0
+                r[HR_MODE] = 6
+                return
+            }
+            if t == TAG_frameset { hr_insert_html(h, r)  r[HR_MODE] = 17  return }
+            if t == TAG_base or t == TAG_basefont or t == TAG_bgsound or t == TAG_link or t == TAG_meta or t == TAG_noframes or t == TAG_script or t == TAG_style or t == TAG_template or t == TAG_title {
+                let head = hr_getslot(h, r, HS_HEAD) >> 3
+                if head == 0 { return }
+                hr_push(h, r, head, TAG_head)
+                hr_head(h, r, kind)
+                let i = hr_stack_find(h, r, head)
+                if i >= 0 { hr_remove_at(h, r, i) }
+                return
+            }
+            if t == TAG_head { return }
+        }
+        if kind == 2 {
+            if t == TAG_template { hr_head(h, r, kind)  return }
+            if not (t == TAG_body or t == TAG_html or t == TAG_br) { return }
+        }
+        hr_insert_named(h, r, h[K_body])
+        hr_set_body(h, r)
+        r[HR_FRAMESET] = 1
+        hr_again(r, 6)
+    }
+}
+
+fn hr_text_element(h: [i64], r: [i64], st: i64) {
+    hr_insert_html(h, r)
+    r[HR_ST] = st
+    r[HR_OMODE] = r[HR_MODE]
+    r[HR_MODE] = 7
+}
+
+// The "in head" rules.
+fn hr_head(h: [i64], r: [i64], kind: i64) {
+    let t = r[HR_TAG]
+    if kind == 3 or kind == 6 { hr_comment_at(h, r, kind, 0)  return }
+    if kind == 4 { return }
+    if kind == 1 {
+        if t == TAG_html { hr_body(h, r, kind)  return }
+        if t == TAG_base or t == TAG_basefont or t == TAG_bgsound or t == TAG_link or t == TAG_meta { hr_void_el(h, r)  return }
+        if t == TAG_title { hr_text_element(h, r, 1)  return }
+        if (t == TAG_noscript and r[HR_SCRIPTING] != 0) or t == TAG_noframes or t == TAG_style { hr_text_element(h, r, 2)  return }
+        if t == TAG_noscript { hr_insert_html(h, r)  r[HR_MODE] = 4  return }
+        if t == TAG_script { hr_text_element(h, r, 3)  return }
+        if t == TAG_template {
+            hr_marker(h, r)
+            r[HR_FRAMESET] = 0
+            r[HR_MODE] = 15
+            hr_tm_push(h, r, 15)
+            hr_insert_html(h, r)
+            return
+        }
+        if t == TAG_head { return }
+    }
+    if kind == 2 {
+        if t == TAG_head { hr_pop(h, r)  r[HR_MODE] = 5  return }
+        if t == TAG_template {
+            if hr_last(h, r, TAG_template) < 0 { return }
+            hr_generate_all(h, r)
+            hr_pop_until(h, r, TAG_template)
+            hr_clear_marker(h, r)
+            hr_tm_pop(r)
+            hr_reset_mode(h, r)
+            return
+        }
+        if not (t == TAG_body or t == TAG_html or t == TAG_br) { return }
+    }
+    hr_pop(h, r)
+    hr_again(r, 5)
+}
+
+// Adds the token's attributes that element e does not have yet.
+fn hr_merge_attrs(h: [i64], r: [i64], e: i64) {
+    let l = hr_tok_attrs(h, r)
+    if l == 0 { return }
+    let n = h[l + 1] >> 3
+    let mut i = 0
+    while i < n {
+        let have = h[e + DN_ATTRS] >> 3
+        if have != 0 and (h[have + 1] >> 3) >= HR_MOSTATTR * 4 { return }
+        if not dm_hasattr(h, e, h[l + 2 + i]) { dm_setattr(h, e, h[l + 2 + i], h[l + 3 + i]) }
+        i = i + 2
+    }
+}
+
+// Is the parser reading what belongs inside a template?
+fn hr_in_template(h: [i64], r: [i64]) -> bool {
+    return (r[HR_FRAG] != 0 and r[HR_CTX] == TAG_template) or hr_last(h, r, TAG_template) >= 0
+}
+
+fn hr_close_p(h: [i64], r: [i64]) {
+    hr_generate(h, r, TAG_p)
+    hr_pop_until(h, r, TAG_p)
+}
+fn hr_maybe_p(h: [i64], r: [i64]) { if hr_scope(h, r, TAG_p, 2) { hr_close_p(h, r) } }
+
+// "Any other end tag" of the body rules.
+fn hr_other_end(h: [i64], r: [i64]) {
+    let name = hr_getslot(h, r, HS_TNAME)
+    let t = r[HR_TAG]
+    let mut i = r[HR_N] - 1
+    while i >= 0 {
+        let c = hr_codeat(h, r, i)
+        let e = hr_at(h, r, i)
+        if hr_ishtml(c) and h[e + DN_NAME] == name {
+            hr_generate(h, r, t)
+            while r[HR_N] > i { hr_pop(h, r) }
+            return
+        }
+        if hr_special(c) { return }
+        i = i - 1
+    }
+}
+
+fn hr_is_block(t: i64) -> bool {
+    if t == TAG_address or t == TAG_article or t == TAG_aside or t == TAG_blockquote or t == TAG_center or t == TAG_details or t == TAG_dialog or t == TAG_dir or t == TAG_div or t == TAG_dl or t == TAG_fieldset or t == TAG_figcaption or t == TAG_figure or t == TAG_footer { return true }
+    return t == TAG_header or t == TAG_hgroup or t == TAG_main or t == TAG_menu or t == TAG_nav or t == TAG_ol or t == TAG_search or t == TAG_section or t == TAG_summary or t == TAG_ul
+}
+fn hr_is_fmt(t: i64) -> bool { return t == TAG_a or t == TAG_b or t == TAG_big or t == TAG_code or t == TAG_em or t == TAG_font or t == TAG_i or t == TAG_nobr or t == TAG_s or t == TAG_small or t == TAG_strike or t == TAG_strong or t == TAG_tt or t == TAG_u }
+
+// The "in body" rules.
+fn hr_body(h: [i64], r: [i64], kind: i64) {
+    let t = r[HR_TAG]
+    if kind == 1 { hr_body_start(h, r, t)  return }
+    if kind == 2 { hr_body_end(h, r, t)  return }
+    if kind == 3 or kind == 6 { hr_comment_at(h, r, kind, 0)  return }
+    if kind == 5 {
+        if r[HR_TMN] > 0 { hr_template_mode(h, r, kind) }
+    }
+}
+
+fn hr_body_start(h: [i64], r: [i64], t: i64) {
+    if hr_is_block(t) or t == TAG_p {
+        hr_maybe_p(h, r)
+        hr_insert_html(h, r)
+    } elif hr_is_fmt(t) {
+        if t == TAG_a {
+            let k = hr_afe_named(h, r, h[K_a])
+            if k >= 0 {
+                let old = hr_afe(h, r, k)
+                if not hr_adopt(h, r) { hr_other_end(h, r) }
+                let j = hr_afe_find(h, r, old)
+                if j >= 0 { hr_afe_remove(h, r, j) }
+                let s = hr_stack_find(h, r, old)
+                if s >= 0 { hr_remove_at(h, r, s) }
+            }
+        }
+        hr_reconstruct(h, r)
+        if t == TAG_nobr and hr_inscope(h, r, TAG_nobr) {
+            if not hr_adopt(h, r) { hr_other_end(h, r) }
+            hr_reconstruct(h, r)
+        }
+        let e = hr_insert_html(h, r)
+        hr_afe_push(h, r, e)
+    } elif t == TAG_selectedcontent {
+        r[HR_SELC] = 1
+        hr_reconstruct(h, r)
+        hr_insert_html(h, r)
+    } elif t == TAG_span or t == 0 {
+        hr_reconstruct(h, r)
+        hr_insert_html(h, r)
+    } elif hr_heading(t) {
+        hr_maybe_p(h, r)
+        if hr_heading(hr_curcode(h, r)) { hr_pop(h, r) }
+        hr_insert_html(h, r)
+    } elif t == TAG_li or t == TAG_dd or t == TAG_dt {
+        r[HR_FRAMESET] = 0
+        let mut i = r[HR_N] - 1
+        while i >= 0 {
+            let c = hr_codeat(h, r, i)
+            if (t == TAG_li and c == TAG_li) or (t != TAG_li and (c == TAG_dd or c == TAG_dt)) {
+                hr_generate(h, r, c)
+                hr_pop_until(h, r, c)
+                break
+            }
+            if hr_special(c) and c != TAG_address and c != TAG_div and c != TAG_p { break }
+            i = i - 1
+        }
+        hr_maybe_p(h, r)
+        hr_insert_html(h, r)
+    } elif t == TAG_base or t == TAG_basefont or t == TAG_bgsound or t == TAG_link or t == TAG_meta or t == TAG_noframes or t == TAG_script or t == TAG_style or t == TAG_template or t == TAG_title {
+        hr_head(h, r, 1)
+    } elif t == TAG_html {
+        if hr_last(h, r, TAG_template) >= 0 or r[HR_N] == 0 { return }
+        hr_merge_attrs(h, r, hr_at(h, r, 0))
+    } elif t == TAG_body {
+        if r[HR_N] < 2 or hr_codeat(h, r, 1) != TAG_body or hr_last(h, r, TAG_template) >= 0 { return }
+        r[HR_FRAMESET] = 0
+        hr_merge_attrs(h, r, hr_at(h, r, 1))
+    } elif t == TAG_frameset {
+        if r[HR_N] < 2 or hr_codeat(h, r, 1) != TAG_body or r[HR_FRAMESET] == 0 { return }
+        dm_remove(h, hr_at(h, r, 1))
+        while r[HR_N] > 1 { hr_pop(h, r) }
+        hr_insert_html(h, r)
+        r[HR_MODE] = 17
+    } elif t == TAG_pre or t == TAG_listing {
+        hr_maybe_p(h, r)
+        hr_insert_html(h, r)
+        r[HR_SKIPLF] = 1
+        r[HR_FRAMESET] = 0
+    } elif t == TAG_form {
+        let intm = hr_in_template(h, r)
+        if hr_getslot(h, r, HS_FORM) != 0 and not intm { return }
+        hr_maybe_p(h, r)
+        let e = hr_insert_html(h, r)
+        if not intm { hr_setslot(h, r, HS_FORM, e * 8 + 1) }
+    } elif t == TAG_plaintext {
+        hr_maybe_p(h, r)
+        hr_insert_html(h, r)
+        r[HR_ST] = 4
+    } elif t == TAG_button {
+        if hr_inscope(h, r, TAG_button) {
+            hr_generate(h, r, -1)
+            hr_pop_until(h, r, TAG_button)
+        }
+        hr_reconstruct(h, r)
+        hr_insert_html(h, r)
+        r[HR_FRAMESET] = 0
+    } elif t == TAG_applet or t == TAG_marquee or t == TAG_object {
+        hr_reconstruct(h, r)
+        hr_insert_html(h, r)
+        hr_marker(h, r)
+        r[HR_FRAMESET] = 0
+    } elif t == TAG_table {
+        if r[HR_QUIRKS] != 1 { hr_maybe_p(h, r) }
+        hr_insert_html(h, r)
+        r[HR_FRAMESET] = 0
+        r[HR_MODE] = 8
+    } elif t == TAG_area or t == TAG_br or t == TAG_embed or t == TAG_img or t == TAG_keygen or t == TAG_wbr {
+        hr_reconstruct(h, r)
+        hr_void_el(h, r)
+        r[HR_FRAMESET] = 0
+    } elif t == TAG_input {
+        if r[HR_CTXSEL] != 0 { return }
+        if hr_inscope(h, r, TAG_select) { hr_pop_until(h, r, TAG_select) }
+        hr_reconstruct(h, r)
+        let e = hr_insert_html(h, r)
+        hr_pop(h, r)
+        let v = dm_attr(h, e, h[K_type])
+        if v == 0 or not hr_ieq_str(h, v, "hidden") { r[HR_FRAMESET] = 0 }
+    } elif t == TAG_param or t == TAG_source or t == TAG_track {
+        hr_void_el(h, r)
+    } elif t == TAG_hr {
+        hr_maybe_p(h, r)
+        if hr_inscope(h, r, TAG_select) { hr_generate(h, r, -1) }
+        hr_void_el(h, r)
+        r[HR_FRAMESET] = 0
+    } elif t == TAG_image {
+        hr_setslot(h, r, HS_TNAME, h[K_img])
+        r[HR_TAG] = TAG_img
+        r[HR_AGAIN] = 1
+    } elif t == TAG_textarea {
+        hr_insert_html(h, r)
+        r[HR_SKIPLF] = 1
+        r[HR_ST] = 1
+        r[HR_OMODE] = r[HR_MODE]
+        r[HR_FRAMESET] = 0
+        r[HR_MODE] = 7
+    } elif t == TAG_xmp {
+        hr_maybe_p(h, r)
+        hr_reconstruct(h, r)
+        r[HR_FRAMESET] = 0
+        hr_text_element(h, r, 2)
+    } elif t == TAG_iframe {
+        r[HR_FRAMESET] = 0
+        hr_text_element(h, r, 2)
+    } elif t == TAG_noembed or (t == TAG_noscript and r[HR_SCRIPTING] != 0) {
+        hr_text_element(h, r, 2)
+    } elif t == TAG_select {
+        if r[HR_CTXSEL] != 0 { return }
+        if hr_inscope(h, r, TAG_select) { hr_pop_until(h, r, TAG_select)  return }
+        hr_reconstruct(h, r)
+        hr_insert_html(h, r)
+        r[HR_FRAMESET] = 0
+    } elif t == TAG_option {
+        if hr_inscope(h, r, TAG_select) { hr_generate(h, r, TAG_optgroup) }
+        elif hr_curcode(h, r) == TAG_option { hr_pop(h, r) }
+        hr_reconstruct(h, r)
+        hr_insert_html(h, r)
+    } elif t == TAG_optgroup {
+        if hr_inscope(h, r, TAG_select) { hr_generate(h, r, -1) }
+        elif hr_curcode(h, r) == TAG_option { hr_pop(h, r) }
+        hr_reconstruct(h, r)
+        hr_insert_html(h, r)
+    } elif t == TAG_rb or t == TAG_rtc {
+        if hr_inscope(h, r, TAG_ruby) { hr_generate(h, r, -1) }
+        hr_insert_html(h, r)
+    } elif t == TAG_rp or t == TAG_rt {
+        if hr_inscope(h, r, TAG_ruby) { hr_generate(h, r, TAG_rtc) }
+        hr_insert_html(h, r)
+    } elif t == TAG_math or t == TAG_svg {
+        hr_reconstruct(h, r)
+        let space = if t == TAG_math { DS_MATH } else { DS_SVG }
+        hr_adjust_attrs(h, r, space)
+        hr_insert_el(h, r, space)
+        if r[HR_SELF] != 0 { hr_pop(h, r) }
+    } elif t == TAG_caption or t == TAG_col or t == TAG_colgroup or t == TAG_frame or t == TAG_head or t == TAG_tbody or t == TAG_td or t == TAG_tfoot or t == TAG_th or t == TAG_thead or t == TAG_tr {
+        return
+    } else {
+        hr_reconstruct(h, r)
+        hr_insert_html(h, r)
+    }
+}
+
+// End tags in the body rules.
+fn hr_body_end(h: [i64], r: [i64], t: i64) {
+    if t == TAG_template { hr_head(h, r, 2) }
+    elif t == TAG_body or t == TAG_html {
+        if not hr_inscope(h, r, TAG_body) { return }
+        r[HR_MODE] = 16
+        if t == TAG_html { r[HR_AGAIN] = 1 }
+    } elif hr_is_block(t) or t == TAG_button or t == TAG_listing or t == TAG_pre or t == TAG_select {
+        if not hr_inscope(h, r, t) { return }
+        hr_generate(h, r, -1)
+        hr_pop_until(h, r, t)
+    } elif hr_is_fmt(t) {
+        if not hr_adopt(h, r) { hr_other_end(h, r) }
+    } elif t == TAG_form {
+        if not hr_in_template(h, r) {
+            let node = hr_getslot(h, r, HS_FORM) >> 3
+            hr_setslot(h, r, HS_FORM, 0)
+            if node == 0 { return }
+            let mut i = r[HR_N] - 1
+            while i >= 0 {
+                if hr_at(h, r, i) == node { break }
+                if hr_boundary(hr_codeat(h, r, i), 0) { return }
+                i = i - 1
+            }
+            if i < 0 { return }
+            hr_generate(h, r, -1)
+            let k = hr_stack_find(h, r, node)
+            if k >= 0 { hr_remove_at(h, r, k) }
+        } else {
+            if not hr_inscope(h, r, TAG_form) { return }
+            hr_generate(h, r, -1)
+            hr_pop_until(h, r, TAG_form)
+        }
+    } elif t == TAG_p {
+        if not hr_scope(h, r, TAG_p, 2) { hr_insert_named(h, r, h[K_p]) }
+        hr_close_p(h, r)
+    } elif t == TAG_li {
+        if not hr_scope(h, r, TAG_li, 1) { return }
+        hr_generate(h, r, TAG_li)
+        hr_pop_until(h, r, TAG_li)
+    } elif t == TAG_dd or t == TAG_dt {
+        if not hr_inscope(h, r, t) { return }
+        hr_generate(h, r, t)
+        hr_pop_until(h, r, t)
+    } elif hr_heading(t) {
+        if not (hr_inscope(h, r, TAG_h1) or hr_inscope(h, r, TAG_h2) or hr_inscope(h, r, TAG_h3) or hr_inscope(h, r, TAG_h4) or hr_inscope(h, r, TAG_h5) or hr_inscope(h, r, TAG_h6)) { return }
+        hr_generate(h, r, -1)
+        while r[HR_N] > 1 {
+            let c = hr_curcode(h, r)
+            hr_pop(h, r)
+            if hr_heading(c) { break }
+        }
+    } elif t == TAG_applet or t == TAG_marquee or t == TAG_object {
+        if not hr_inscope(h, r, t) { return }
+        hr_generate(h, r, -1)
+        hr_pop_until(h, r, t)
+        hr_clear_marker(h, r)
+    } elif t == TAG_br {
+        r[HR_HASATTR] = 0
+        hr_setslot(h, r, HS_TNAME, h[K_br])
+        hr_body_start(h, r, TAG_br)
+    } else {
+        hr_other_end(h, r)
+    }
+}
+
+// The "text" mode: only an end tag or the end can come.
+fn hr_in_text(h: [i64], r: [i64], kind: i64) {
+    if kind == 5 {
+        if hr_curcode(h, r) == TAG_script { dm_setbit(h, hr_cur(h, r), DB_STARTED) }
+        hr_pop(h, r)
+        hr_again(r, r[HR_OMODE])
+        return
+    }
+    if kind != 2 { return }
+    if r[HR_TAG] == TAG_script {
+        let s = hr_cur(h, r)
+        hr_pop(h, r)
+        r[HR_MODE] = r[HR_OMODE]
+        if r[HR_FRAG] == 0 { r[HR_PENDING] = s }
+        return
+    }
+    hr_pop(h, r)
+    r[HR_MODE] = r[HR_OMODE]
+}
+
+fn hr_clear_to(h: [i64], r: [i64], a: i64, b: i64, c: i64) {
+    while r[HR_N] > 1 {
+        let k = hr_curcode(h, r)
+        if k == a or k == b or k == c or k == TAG_template or k == TAG_html { return }
+        hr_pop(h, r)
+    }
+}
+fn hr_clear_table(h: [i64], r: [i64]) { hr_clear_to(h, r, TAG_table, TAG_table, TAG_table) }
+fn hr_clear_body(h: [i64], r: [i64]) { hr_clear_to(h, r, TAG_tbody, TAG_tfoot, TAG_thead) }
+fn hr_clear_row(h: [i64], r: [i64]) { hr_clear_to(h, r, TAG_tr, TAG_tr, TAG_tr) }
+
+fn hr_table(h: [i64], r: [i64], kind: i64) {
+    let t = r[HR_TAG]
+    if kind == 3 or kind == 6 { hr_comment_at(h, r, kind, 0)  return }
+    if kind == 4 { return }
+    if kind == 5 { hr_body(h, r, kind)  return }
+    if kind == 1 {
+        if t == TAG_caption {
+            hr_clear_table(h, r)
+            hr_marker(h, r)
+            hr_insert_html(h, r)
+            r[HR_MODE] = 10
+            return
+        }
+        if t == TAG_colgroup { hr_clear_table(h, r)  hr_insert_html(h, r)  r[HR_MODE] = 11  return }
+        if t == TAG_col { hr_clear_table(h, r)  hr_insert_named(h, r, h[K_colgroup])  hr_again(r, 11)  return }
+        if t == TAG_tbody or t == TAG_tfoot or t == TAG_thead { hr_clear_table(h, r)  hr_insert_html(h, r)  r[HR_MODE] = 12  return }
+        if t == TAG_td or t == TAG_th or t == TAG_tr { hr_clear_table(h, r)  hr_insert_named(h, r, h[K_tbody])  hr_again(r, 12)  return }
+        if t == TAG_table {
+            if not hr_table_scope(h, r, TAG_table) { return }
+            hr_pop_until(h, r, TAG_table)
+            hr_reset_mode(h, r)
+            r[HR_AGAIN] = 1
+            return
+        }
+        if t == TAG_style or t == TAG_script or t == TAG_template { hr_head(h, r, kind)  return }
+        if t == TAG_input {
+            let l = hr_tok_attrs(h, r)
+            if l != 0 {
+                let n = h[l + 1] >> 3
+                let mut i = 0
+                while i < n {
+                    if h[l + 2 + i] == h[K_type] and hr_ieq_str(h, h[l + 3 + i], "hidden") { hr_void_el(h, r)  return }
+                    i = i + 2
+                }
+            }
+        }
+        if t == TAG_form {
+            let intm = hr_in_template(h, r)
+            if hr_getslot(h, r, HS_FORM) != 0 and not intm { return }
+            let e = hr_insert_html(h, r)
+            if not intm { hr_setslot(h, r, HS_FORM, e * 8 + 1) }
+            hr_pop(h, r)
+            return
+        }
+    } else {
+        if t == TAG_table {
+            if not hr_table_scope(h, r, TAG_table) { return }
+            hr_pop_until(h, r, TAG_table)
+            hr_reset_mode(h, r)
+            return
+        }
+        if t == TAG_body or t == TAG_caption or t == TAG_col or t == TAG_colgroup or t == TAG_html or t == TAG_tbody or t == TAG_td or t == TAG_tfoot or t == TAG_th or t == TAG_thead or t == TAG_tr { return }
+        if t == TAG_template { hr_head(h, r, kind)  return }
+    }
+    r[HR_FOSTER] = 1
+    hr_body(h, r, kind)
+    hr_flush(h, r)
+    r[HR_FOSTER] = 0
+}
+
+fn hr_close_cell(h: [i64], r: [i64]) {
+    hr_generate(h, r, -1)
+    while r[HR_N] > 1 {
+        let c = hr_curcode(h, r)
+        hr_pop(h, r)
+        if c == TAG_td or c == TAG_th { break }
+    }
+    hr_clear_marker(h, r)
+    r[HR_MODE] = 13
+}
+
+fn hr_cell_or_section(t: i64) -> bool { return t == TAG_caption or t == TAG_col or t == TAG_colgroup or t == TAG_tbody or t == TAG_td or t == TAG_tfoot or t == TAG_th or t == TAG_thead or t == TAG_tr }
+
+// caption 10, column group 11, table body 12, row 13, cell 14
+fn hr_table_parts(h: [i64], r: [i64], m: i64, kind: i64) {
+    let t = r[HR_TAG]
+    if m == 10 {
+        if (kind == 2 and (t == TAG_caption or t == TAG_table)) or (kind == 1 and hr_cell_or_section(t)) {
+            if not hr_table_scope(h, r, TAG_caption) { return }
+            hr_generate(h, r, -1)
+            hr_pop_until(h, r, TAG_caption)
+            hr_clear_marker(h, r)
+            r[HR_MODE] = 8
+            if not (kind == 2 and t == TAG_caption) { r[HR_AGAIN] = 1 }
+            return
+        }
+        if kind == 2 and (t == TAG_body or t == TAG_col or t == TAG_colgroup or t == TAG_html or t == TAG_tbody or t == TAG_td or t == TAG_tfoot or t == TAG_th or t == TAG_thead or t == TAG_tr) { return }
+        hr_body(h, r, kind)
+    } elif m == 11 {
+        if kind == 3 or kind == 6 { hr_comment_at(h, r, kind, 0)  return }
+        if kind == 4 { return }
+        if kind == 1 {
+            if t == TAG_html { hr_body(h, r, kind)  return }
+            if t == TAG_col { hr_void_el(h, r)  return }
+            if t == TAG_template { hr_head(h, r, kind)  return }
+        }
+        if kind == 2 {
+            if t == TAG_colgroup {
+                if hr_curcode(h, r) != TAG_colgroup { return }
+                hr_pop(h, r)
+                r[HR_MODE] = 8
+                return
+            }
+            if t == TAG_col { return }
+            if t == TAG_template { hr_head(h, r, kind)  return }
+        }
+        if kind == 5 { hr_body(h, r, kind)  return }
+        if hr_curcode(h, r) != TAG_colgroup { return }
+        hr_pop(h, r)
+        hr_again(r, 8)
+    } elif m == 12 {
+        if kind == 1 {
+            if t == TAG_tr { hr_clear_body(h, r)  hr_insert_html(h, r)  r[HR_MODE] = 13  return }
+            if t == TAG_th or t == TAG_td { hr_clear_body(h, r)  hr_insert_named(h, r, h[K_tr])  hr_again(r, 13)  return }
+        }
+        if kind == 2 and (t == TAG_tbody or t == TAG_tfoot or t == TAG_thead) {
+            if not hr_table_scope(h, r, t) { return }
+            hr_clear_body(h, r)
+            hr_pop(h, r)
+            r[HR_MODE] = 8
+            return
+        }
+        if (kind == 1 and (t == TAG_caption or t == TAG_col or t == TAG_colgroup or t == TAG_tbody or t == TAG_tfoot or t == TAG_thead)) or (kind == 2 and t == TAG_table) {
+            if not (hr_table_scope(h, r, TAG_tbody) or hr_table_scope(h, r, TAG_thead) or hr_table_scope(h, r, TAG_tfoot)) { return }
+            hr_clear_body(h, r)
+            hr_pop(h, r)
+            hr_again(r, 8)
+            return
+        }
+        if kind == 2 and (t == TAG_body or t == TAG_caption or t == TAG_col or t == TAG_colgroup or t == TAG_html or t == TAG_td or t == TAG_th or t == TAG_tr) { return }
+        hr_table(h, r, kind)
+    } elif m == 13 {
+        if kind == 1 and (t == TAG_th or t == TAG_td) {
+            hr_clear_row(h, r)
+            hr_insert_html(h, r)
+            r[HR_MODE] = 14
+            hr_marker(h, r)
+            return
+        }
+        let ends = kind == 2 and t == TAG_tr
+        let more = (kind == 1 and (t == TAG_caption or t == TAG_col or t == TAG_colgroup or t == TAG_tbody or t == TAG_tfoot or t == TAG_thead or t == TAG_tr)) or (kind == 2 and t == TAG_table)
+        let section = kind == 2 and (t == TAG_tbody or t == TAG_tfoot or t == TAG_thead)
+        if ends or more or section {
+            if section and not hr_table_scope(h, r, t) { return }
+            if not hr_table_scope(h, r, TAG_tr) { return }
+            hr_clear_row(h, r)
+            hr_pop(h, r)
+            r[HR_MODE] = 12
+            if not ends { r[HR_AGAIN] = 1 }
+            return
+        }
+        if kind == 2 and (t == TAG_body or t == TAG_caption or t == TAG_col or t == TAG_colgroup or t == TAG_html or t == TAG_td or t == TAG_th) { return }
+        hr_table(h, r, kind)
+    } else {
+        if kind == 2 and (t == TAG_td or t == TAG_th) {
+            if not hr_table_scope(h, r, t) { return }
+            hr_generate(h, r, -1)
+            hr_pop_until(h, r, t)
+            hr_clear_marker(h, r)
+            r[HR_MODE] = 13
+            return
+        }
+        if kind == 1 and hr_cell_or_section(t) {
+            if not (hr_table_scope(h, r, TAG_td) or hr_table_scope(h, r, TAG_th)) { return }
+            hr_close_cell(h, r)
+            r[HR_AGAIN] = 1
+            return
+        }
+        if kind == 2 and (t == TAG_body or t == TAG_caption or t == TAG_col or t == TAG_colgroup or t == TAG_html) { return }
+        if kind == 2 and (t == TAG_table or t == TAG_tbody or t == TAG_tfoot or t == TAG_thead or t == TAG_tr) {
+            if not hr_table_scope(h, r, t) { return }
+            hr_close_cell(h, r)
+            r[HR_AGAIN] = 1
+            return
+        }
+        hr_body(h, r, kind)
+    }
+}
+
+fn hr_retemplate(h: [i64], r: [i64], m: i64) {
+    hr_tm_pop(r)
+    hr_tm_push(h, r, m)
+    hr_again(r, m)
+}
+fn hr_template_mode(h: [i64], r: [i64], kind: i64) {
+    let t = r[HR_TAG]
+    if kind == 3 or kind == 4 or kind == 6 { hr_body(h, r, kind)  return }
+    if kind == 5 {
+        if hr_last(h, r, TAG_template) < 0 { return }
+        hr_pop_until(h, r, TAG_template)
+        hr_clear_marker(h, r)
+        hr_tm_pop(r)
+        hr_reset_mode(h, r)
+        r[HR_AGAIN] = 1
+        return
+    }
+    if kind == 2 {
+        if t == TAG_template { hr_head(h, r, kind) }
+        return
+    }
+    if t == TAG_base or t == TAG_basefont or t == TAG_bgsound or t == TAG_link or t == TAG_meta or t == TAG_noframes or t == TAG_script or t == TAG_style or t == TAG_template or t == TAG_title { hr_head(h, r, kind)  return }
+    if t == TAG_caption or t == TAG_colgroup or t == TAG_tbody or t == TAG_tfoot or t == TAG_thead { hr_retemplate(h, r, 8) }
+    elif t == TAG_col { hr_retemplate(h, r, 11) }
+    elif t == TAG_tr { hr_retemplate(h, r, 12) }
+    elif t == TAG_td or t == TAG_th { hr_retemplate(h, r, 13) }
+    else { hr_retemplate(h, r, 6) }
+}
+
+// after body 16, in frameset 17, after frameset 18, after after body 19, ... frameset 20
+fn hr_late(h: [i64], r: [i64], m: i64, kind: i64) {
+    let t = r[HR_TAG]
+    if kind == 3 or kind == 6 {
+        if m == 16 { hr_comment_at(h, r, kind, if r[HR_N] > 0 { hr_at(h, r, 0) } else { hr_doc(h, r) }) }
+        elif m >= 19 { hr_comment_at(h, r, kind, hr_doc(h, r)) }
+        else { hr_comment_at(h, r, kind, 0) }
+        return
+    }
+    if kind == 4 { return }
+    if kind == 5 { return }
+    if kind == 1 and t == TAG_html { hr_body(h, r, kind)  return }
+    if m == 16 {
+        if kind == 2 and t == TAG_html {
+            if r[HR_FRAG] == 0 { r[HR_MODE] = 19 }
+            return
+        }
+        hr_again(r, 6)
+    } elif m == 17 {
+        if kind == 1 {
+            if t == TAG_frameset { hr_insert_html(h, r) }
+            elif t == TAG_frame { hr_void_el(h, r) }
+            elif t == TAG_noframes { hr_head(h, r, kind) }
+        } elif t == TAG_frameset {
+            if r[HR_N] <= 1 { return }
+            hr_pop(h, r)
+            if r[HR_FRAG] == 0 and hr_curcode(h, r) != TAG_frameset { r[HR_MODE] = 18 }
+        }
+    } elif m == 18 {
+        if kind == 2 and t == TAG_html { r[HR_MODE] = 20 }
+        elif kind == 1 and t == TAG_noframes { hr_head(h, r, kind) }
+    } elif m == 19 {
+        hr_again(r, 6)
+    } else {
+        if kind == 1 and t == TAG_noframes { hr_head(h, r, kind) }
+    }
+}
+
+// --- foreign content ------------------------------------------------------------
+
+fn hr_breakout(t: i64) -> bool {
+    if t == TAG_b or t == TAG_big or t == TAG_blockquote or t == TAG_body or t == TAG_br or t == TAG_center or t == TAG_code or t == TAG_dd or t == TAG_div or t == TAG_dl or t == TAG_dt or t == TAG_em or t == TAG_embed { return true }
+    if t == TAG_h1 or t == TAG_h2 or t == TAG_h3 or t == TAG_h4 or t == TAG_h5 or t == TAG_h6 or t == TAG_head or t == TAG_hr or t == TAG_i or t == TAG_img or t == TAG_li or t == TAG_listing or t == TAG_menu or t == TAG_meta or t == TAG_nobr or t == TAG_ol or t == TAG_p or t == TAG_pre { return true }
+    return t == TAG_ruby or t == TAG_s or t == TAG_small or t == TAG_span or t == TAG_strong or t == TAG_strike or t == TAG_sub or t == TAG_sup or t == TAG_table or t == TAG_tt or t == TAG_u or t == TAG_ul or t == TAG_var
+}
+
+// Do the names match when both are put in small letters?
+fn hr_ieq(h: [i64], a: i64, b: i64) -> bool {
+    let n = js_len(h, a)
+    if n != js_len(h, b) { return false }
+    let p = js_flat(h, a)
+    let q = js_flat(h, b)
+    let mut i = 0
+    while i < n { if hr_low(js_get(h, p, i)) != hr_low(js_get(h, q, i)) { return false }  i = i + 1 }
+    return true
+}
+
+fn hr_foreign(h: [i64], r: [i64], kind: i64) {
+    let t = r[HR_TAG]
+    if kind == 3 or kind == 6 { hr_comment_at(h, r, kind, 0)  return }
+    if kind == 4 { return }
+    let mut breaks = false
+    if kind == 1 {
+        if hr_breakout(t) { breaks = true }
+        if t == TAG_font and r[HR_HASATTR] != 0 {
+            let l = hr_slot(h, r, HS_ATTRS)
+            let n = h[l + 1] >> 3
+            let mut i = 0
+            while i < n {
+                let a = h[l + 2 + i]
+                if a == h[K_color] or a == h[K_face] or a == h[K_size] { breaks = true }
+                i = i + 2
+            }
+        }
+    } elif t == TAG_br or t == TAG_p { breaks = true }
+    if breaks {
+        while r[HR_N] > 1 {
+            let c = hr_curcode(h, r)
+            if hr_ishtml(c) or c == 4 or c == 2 or c == 6 { break }
+            hr_pop(h, r)
+        }
+        hr_mode(h, r, r[HR_MODE], kind)
+        return
+    }
+    if kind == 1 {
+        let c = hr_adjusted(h, r)
+        let space = if c <= 2 { DS_SVG } else { DS_MATH }
+        if space == DS_SVG { hr_setslot(h, r, HS_TNAME, hr_svg_name(h, hr_getslot(h, r, HS_TNAME))) }
+        hr_adjust_attrs(h, r, space)
+        hr_insert_el(h, r, space)
+        if r[HR_SELF] != 0 {
+            if t == TAG_script and space == DS_SVG { hr_svg_script(h, r) } else { hr_pop(h, r) }
+        }
+        return
+    }
+    let name = hr_getslot(h, r, HS_TNAME)
+    if t == TAG_script and hr_curcode(h, r) == 1 {
+        let cur = hr_cur(h, r)
+        if h[cur + DN_NAME] == name { hr_svg_script(h, r)  return }
+    }
+    let mut i = r[HR_N] - 1
+    if i >= 0 and hr_codeat(h, r, i) == TAG_template {
+        if t == TAG_template { hr_head(h, r, kind) }
+        return
+    }
+    while i > 0 {
+        let e = hr_at(h, r, i)
+        if hr_ieq(h, h[e + DN_NAME], name) {
+            while r[HR_N] > i { hr_pop(h, r) }
+            return
+        }
+        i = i - 1
+        let c = hr_codeat(h, r, i)
+        if hr_ishtml(c) {
+            if c == TAG_template {
+                if t == TAG_template { hr_head(h, r, kind) }
+                return
+            }
+            hr_mode(h, r, r[HR_MODE], kind)
+            return
+        }
+    }
+}
+fn hr_svg_script(h: [i64], r: [i64]) {
+    let s = hr_cur(h, r)
+    hr_pop(h, r)
+    if r[HR_FRAG] == 0 and r[HR_SCRIPTING] != 0 { r[HR_PENDING] = s }
+}
+
+fn hr_svg_name(h: [i64], n: i64) -> i64 {
+    if js_len(h, n) < 6 { return n }
+    if n == h[K_altglyph] { return h[K_altGlyph] }
+    if n == h[K_altglyphdef] { return h[K_altGlyphDef] }
+    if n == h[K_altglyphitem] { return h[K_altGlyphItem] }
+    if n == h[K_animatecolor] { return h[K_animateColor] }
+    if n == h[K_animatemotion] { return h[K_animateMotion] }
+    if n == h[K_animatetransform] { return h[K_animateTransform] }
+    if n == h[K_clippath] { return h[K_clipPath] }
+    if n == h[K_feblend] { return h[K_feBlend] }
+    if n == h[K_fecolormatrix] { return h[K_feColorMatrix] }
+    if n == h[K_fecomponenttransfer] { return h[K_feComponentTransfer] }
+    if n == h[K_fecomposite] { return h[K_feComposite] }
+    if n == h[K_feconvolvematrix] { return h[K_feConvolveMatrix] }
+    if n == h[K_fediffuselighting] { return h[K_feDiffuseLighting] }
+    if n == h[K_fedisplacementmap] { return h[K_feDisplacementMap] }
+    if n == h[K_fedistantlight] { return h[K_feDistantLight] }
+    if n == h[K_fedropshadow] { return h[K_feDropShadow] }
+    if n == h[K_feflood] { return h[K_feFlood] }
+    if n == h[K_fefunca] { return h[K_feFuncA] }
+    if n == h[K_fefuncb] { return h[K_feFuncB] }
+    if n == h[K_fefuncg] { return h[K_feFuncG] }
+    if n == h[K_fefuncr] { return h[K_feFuncR] }
+    if n == h[K_fegaussianblur] { return h[K_feGaussianBlur] }
+    if n == h[K_feimage] { return h[K_feImage] }
+    if n == h[K_femerge] { return h[K_feMerge] }
+    if n == h[K_femergenode] { return h[K_feMergeNode] }
+    if n == h[K_femorphology] { return h[K_feMorphology] }
+    if n == h[K_feoffset] { return h[K_feOffset] }
+    if n == h[K_fepointlight] { return h[K_fePointLight] }
+    if n == h[K_fespecularlighting] { return h[K_feSpecularLighting] }
+    if n == h[K_fespotlight] { return h[K_feSpotLight] }
+    if n == h[K_fetile] { return h[K_feTile] }
+    if n == h[K_feturbulence] { return h[K_feTurbulence] }
+    if n == h[K_foreignobject] { return h[K_foreignObject] }
+    if n == h[K_glyphref] { return h[K_glyphRef] }
+    if n == h[K_lineargradient] { return h[K_linearGradient] }
+    if n == h[K_radialgradient] { return h[K_radialGradient] }
+    if n == h[K_textpath] { return h[K_textPath] }
+    return n
+}
+fn hr_svg_attr(h: [i64], n: i64) -> i64 {
+    if js_len(h, n) < 4 { return n }
+    if n == h[K_attributename] { return h[K_attributeName] }
+    if n == h[K_attributetype] { return h[K_attributeType] }
+    if n == h[K_basefrequency] { return h[K_baseFrequency] }
+    if n == h[K_baseprofile] { return h[K_baseProfile] }
+    if n == h[K_calcmode] { return h[K_calcMode] }
+    if n == h[K_clippathunits] { return h[K_clipPathUnits] }
+    if n == h[K_diffuseconstant] { return h[K_diffuseConstant] }
+    if n == h[K_edgemode] { return h[K_edgeMode] }
+    if n == h[K_filterunits] { return h[K_filterUnits] }
+    if n == h[K_glyphref] { return h[K_glyphRef] }
+    if n == h[K_gradienttransform] { return h[K_gradientTransform] }
+    if n == h[K_gradientunits] { return h[K_gradientUnits] }
+    if n == h[K_kernelmatrix] { return h[K_kernelMatrix] }
+    if n == h[K_kernelunitlength] { return h[K_kernelUnitLength] }
+    if n == h[K_keypoints] { return h[K_keyPoints] }
+    if n == h[K_keysplines] { return h[K_keySplines] }
+    if n == h[K_keytimes] { return h[K_keyTimes] }
+    if n == h[K_lengthadjust] { return h[K_lengthAdjust] }
+    if n == h[K_limitingconeangle] { return h[K_limitingConeAngle] }
+    if n == h[K_markerheight] { return h[K_markerHeight] }
+    if n == h[K_markerunits] { return h[K_markerUnits] }
+    if n == h[K_markerwidth] { return h[K_markerWidth] }
+    if n == h[K_maskcontentunits] { return h[K_maskContentUnits] }
+    if n == h[K_maskunits] { return h[K_maskUnits] }
+    if n == h[K_numoctaves] { return h[K_numOctaves] }
+    if n == h[K_pathlength] { return h[K_pathLength] }
+    if n == h[K_patterncontentunits] { return h[K_patternContentUnits] }
+    if n == h[K_patterntransform] { return h[K_patternTransform] }
+    if n == h[K_patternunits] { return h[K_patternUnits] }
+    if n == h[K_pointsatx] { return h[K_pointsAtX] }
+    if n == h[K_pointsaty] { return h[K_pointsAtY] }
+    if n == h[K_pointsatz] { return h[K_pointsAtZ] }
+    if n == h[K_preservealpha] { return h[K_preserveAlpha] }
+    if n == h[K_preserveaspectratio] { return h[K_preserveAspectRatio] }
+    if n == h[K_primitiveunits] { return h[K_primitiveUnits] }
+    if n == h[K_refx] { return h[K_refX] }
+    if n == h[K_refy] { return h[K_refY] }
+    if n == h[K_repeatcount] { return h[K_repeatCount] }
+    if n == h[K_repeatdur] { return h[K_repeatDur] }
+    if n == h[K_requiredextensions] { return h[K_requiredExtensions] }
+    if n == h[K_requiredfeatures] { return h[K_requiredFeatures] }
+    if n == h[K_specularconstant] { return h[K_specularConstant] }
+    if n == h[K_specularexponent] { return h[K_specularExponent] }
+    if n == h[K_spreadmethod] { return h[K_spreadMethod] }
+    if n == h[K_startoffset] { return h[K_startOffset] }
+    if n == h[K_stddeviation] { return h[K_stdDeviation] }
+    if n == h[K_stitchtiles] { return h[K_stitchTiles] }
+    if n == h[K_surfacescale] { return h[K_surfaceScale] }
+    if n == h[K_systemlanguage] { return h[K_systemLanguage] }
+    if n == h[K_tablevalues] { return h[K_tableValues] }
+    if n == h[K_targetx] { return h[K_targetX] }
+    if n == h[K_targety] { return h[K_targetY] }
+    if n == h[K_textlength] { return h[K_textLength] }
+    if n == h[K_viewbox] { return h[K_viewBox] }
+    if n == h[K_viewtarget] { return h[K_viewTarget] }
+    if n == h[K_xchannelselector] { return h[K_xChannelSelector] }
+    if n == h[K_ychannelselector] { return h[K_yChannelSelector] }
+    if n == h[K_zoomandpan] { return h[K_zoomAndPan] }
+    return n
+}
+// Foreign attributes keep their full name ("xlink:href"), so only the case
+// fixes are needed.
+fn hr_adjust_attrs(h: [i64], r: [i64], space: i64) {
+    let l = hr_tok_attrs(h, r)
+    if l == 0 { return }
+    let n = h[l + 1] >> 3
+    let mut i = 0
+    while i < n {
+        if space == DS_SVG { h[l + 2 + i] = hr_svg_attr(h, h[l + 2 + i]) }
+        elif h[l + 2 + i] == h[K_definitionurl] { h[l + 2 + i] = h[K_definitionURL] }
+        i = i + 2
+    }
+}
+
+// --- for tokenizer tests: tokens written down ------------------------------------
+// Records: kind, then for every text its length and letters.
+
+fn hr_spy_put(h: [i64], r: [i64], v: i64) { hr_put(h, r, HS_SPY, HR_SPYN, v) }
+fn hr_spy_buf(h: [i64], r: [i64], slot: i64, n: i64) {
+    hr_spy_put(h, r, n)
+    let mut i = 0
+    while i < n { hr_spy_put(h, r, h[hr_slot(h, r, slot) + 2 + i])  i = i + 1 }
+}
+fn hr_spy_text(h: [i64], r: [i64], v: i64) {
+    let n = js_len(h, v)
+    let f = js_flat(h, v)
+    hr_spy_put(h, r, n)
+    let mut i = 0
+    while i < n { hr_spy_put(h, r, js_get(h, f, i))  i = i + 1 }
+}
+fn hr_spy_chars(h: [i64], r: [i64], n: i64) {
+    hr_spy_put(h, r, 0)
+    hr_spy_buf(h, r, HS_CH, n)
+}
+fn hr_spy_token(h: [i64], r: [i64], kind: i64) {
+    hr_spy_put(h, r, kind)
+    if kind == 1 or kind == 2 {
+        hr_spy_text(h, r, hr_getslot(h, r, HS_TNAME))
+        hr_spy_put(h, r, r[HR_SELF])
+        let l = hr_tok_attrs(h, r)
+        let n = if l == 0 { 0 } else { h[l + 1] >> 3 }
+        hr_spy_put(h, r, n)
+        let mut i = 0
+        while i < n { hr_spy_text(h, r, h[hr_slot(h, r, HS_ATTRS) + 2 + i])  i = i + 1 }
+    } elif kind == 3 {
+        hr_spy_buf(h, r, HS_DATA, r[HR_DATAN])
+    } elif kind == 4 {
+        hr_spy_put(h, r, r[HR_DTFLAGS])
+        hr_spy_buf(h, r, HS_DT, r[HR_DTN])
+        hr_spy_buf(h, r, HS_PUB, r[HR_PUBN])
+        hr_spy_buf(h, r, HS_SYS, r[HR_SYSN])
+    } elif kind == 6 {
+        hr_spy_text(h, r, hr_getslot(h, r, HS_PI))
+        hr_spy_buf(h, r, HS_DATA, r[HR_DATAN])
+    }
+}
+
+// --- named character references (made by tools/entities.py) ------------------------
+fn hr_ent0(k: i64) -> i64 {
+    match k {
+        8976 => 8517,
+        9385 => 4503599627370558,
+        9404 => 8921,
+        9417 => 8811,
+        9672 => 8465,
+        10040 => 4503599627370556,
+        10064 => 8920,
+        10072 => 8810,
+        10204 => 924,
+        10335 => 925,
+        10463 => 10836,
+        10585 => 928,
+        10594 => 10939,
+        10843 => 8476,
+        10972 => 10940,
+        11633 => 926,
+        12806 => 8766,
+        12809 => 8289,
+        12819 => 8776,
+        13200 => 8518,
+        13332 => 8519,
+        13334 => 10906,
+        13339 => 10905,
+        13562 => 8807,
+        13594 => 8805,
+        13596 => 8811,
+        13601 => 8823,
+        13609 => 4503599627370558,
+        13854 => 8291,
+        13860 => 8520,
+        13865 => 8712,
+        13871 => 8290,
+        14217 => 8806,
+        14249 => 8804,
+        14251 => 8822,
+        14256 => 8810,
+        14264 => 4503599627370556,
+        14391 => 8723,
+        14396 => 956,
+        14511 => 8800,
+        14515 => 8715,
+        14527 => 957,
+        14624 => 9416,
+        14655 => 8744,
+        14777 => 960,
+        14781 => 177,
+        14786 => 8826,
+        15054 => 8478,
+        15164 => 8827,
+        15701 => 8472,
+        15703 => 8768,
+        15825 => 958,
+        1125632 => 4503599627370534,
+        1128555 => 1040,
+        1128941 => 120068,
+        1129975 => 10835,
+        1145716 => 1041,
+        1146102 => 120069,
+        1162606 => 8914,
+        1163263 => 8493,
+        1163516 => 935,
+        1165226 => 8915,
+        1180038 => 1044,
+        1180287 => 8711,
+        1180424 => 120071,
+        1181605 => 168,
+        1194398 => 330,
+        1195185 => 4503599627370704,
+        1197199 => 1069,
+        1197585 => 120072,
+        1199402 => 919,
+        1214360 => 1060,
+        1214746 => 120073,
+        1231521 => 1043,
+        1231907 => 120074,
+        1248415 => 94,
+        1249068 => 8460,
+        1265843 => 1048,
+        1266229 => 8465,
+        1267279 => 8748,
+        1283004 => 1049,
+        1283390 => 120077,
+        1300165 => 1050,
+        1300551 => 120078,
+        1317326 => 1051,
+        1317712 => 120079,
+        1319405 => 8624,
+        1334216 => 10501,
+        1334487 => 1052,
+        1334873 => 120080,
+        1351648 => 1053,
+        1352034 => 120081,
+        1353215 => 10988,
+        1368809 => 1054,
+        1369195 => 120082,
+        1385970 => 1055,
+        1386356 => 120083,
+        1386609 => 934,
+        1388050 => 936,
+        1403517 => 120084,
+        1416312 => 4503599627370670,
+        1420292 => 1056,
+        1420678 => 8476,
+        1420937 => 929,
+        1422371 => 8625,
+        1437453 => 1057,
+        1437839 => 120086,
+        1439788 => 8912,
+        1439799 => 8721,
+        1439802 => 8913,
+        1454329 => 9,
+        1454348 => 932,
+        1454614 => 1058,
+        1455000 => 120087,
+        1471775 => 1059,
+        1472161 => 120088,
+        1488936 => 1042,
+        1489178 => 8897,
+        1489322 => 120089,
+        1506483 => 120090,
+        1523644 => 120091,
+        1540419 => 1067,
+        1540805 => 120092,
+        1557580 => 1047,
+        1557966 => 8488,
+        1677655 => 13740548670,
+        1677686 => 8767,
+        1677707 => 1072,
+        1678093 => 120094,
+        1679008 => 4503599627370534,
+        1679127 => 8743,
+        1679130 => 8736,
+        1679358 => 10864,
+        1679390 => 8778,
+        1679798 => 42,
+        1694868 => 1073,
+        1695254 => 120095,
+        1696289 => 141280935997,
+        1696435 => 8869,
+        1711758 => 8745,
+        1712415 => 120096,
+        1712668 => 967,
+        1712808 => 9675,
+        1714378 => 8746,
+        1729190 => 1076,
+        1729434 => 4503599627370672,
+        1729576 => 120097,
+        1729956 => 168,
+        1729973 => 247,
+        1730757 => 729,
+        1746351 => 1101,
+        1746737 => 120098,
+        1746869 => 10902,
+        1747517 => 8467,
+        1747524 => 10901,
+        1747774 => 331,
+        1748554 => 951,
+        1748561 => 4503599627370736,
+        1763512 => 1092,
+        1763898 => 120099,
+        1776730 => 10892,
+        1780402 => 10886,
+        1780673 => 1075,
+        1780922 => 8923,
+        1780927 => 8805,
+        1780929 => 10878,
+        1781059 => 120100,
+        1781179 => 8921,
+        1781800 => 10898,
+        1781828 => 10917,
+        1781837 => 10916,
+        1782062 => 8809,
+        1782094 => 10888,
+        1798220 => 120101,
+        1814995 => 1080,
+        1815369 => 8660,
+        1815381 => 120102,
+        1816431 => 8747,
+        1832156 => 1081,
+        1832542 => 120103,
+        1849317 => 1082,
+        1849703 => 120104,
+        1862530 => 10891,
+        1866207 => 10885,
+        1866211 => 10923,
+        1866478 => 1083,
+        1866722 => 8922,
+        1866732 => 8804,
+        1866734 => 10877,
+        1866864 => 120105,
+        1866950 => 10897,
+        1867867 => 8808,
+        1867899 => 10887,
+        1868051 => 9674,
+        1868431 => 8206,
+        1868557 => 8624,
+        1883368 => 8614,
+        1883639 => 1084,
+        1884025 => 120106,
+        1884284 => 8487,
+        _ => 0,
+    }
+}
+fn hr_ent1(k: i64) -> i64 {
+    match k {
+        1884404 => 8739,
+        1897114 => 13824434905,
+        1897127 => 140962177643,
+        1897774 => 13824434904,
+        1897782 => 140962177642,
+        1900529 => 8777,
+        1900800 => 1085,
+        1901186 => 120107,
+        1901272 => 13824434791,
+        1901304 => 8817,
+        1901319 => 8815,
+        1901580 => 8956,
+        1901583 => 8715,
+        1901927 => 13824434790,
+        1901959 => 8816,
+        1901974 => 8814,
+        1902367 => 4503599627370668,
+        1902496 => 8832,
+        1902874 => 8833,
+        1903146 => 35,
+        1917961 => 1086,
+        1918347 => 120108,
+        1918480 => 10689,
+        1918604 => 937,
+        1919135 => 10688,
+        1919905 => 10845,
+        1919923 => 10843,
+        1934853 => 8741,
+        1935122 => 1087,
+        1935508 => 120109,
+        1935761 => 966,
+        1935905 => 982,
+        1937035 => 10931,
+        1937067 => 10927,
+        1937202 => 968,
+        1952669 => 120110,
+        1969444 => 1088,
+        1969688 => 4503599627370670,
+        1969830 => 120111,
+        1970089 => 961,
+        1970611 => 8207,
+        1971523 => 8625,
+        1986553 => 10932,
+        1986585 => 10928,
+        1986605 => 1089,
+        1986991 => 120112,
+        1987260 => 4503599627370669,
+        1987379 => 8764,
+        1987910 => 10922,
+        1988164 => 47,
+        1988435 => 9633,
+        1988940 => 8834,
+        1988951 => 8721,
+        1988954 => 8835,
+        2003500 => 964,
+        2003766 => 1090,
+        2004152 => 120113,
+        2005329 => 8868,
+        2020927 => 1091,
+        2021313 => 120114,
+        2022224 => 4503599627370664,
+        2038088 => 1074,
+        2038330 => 8744,
+        2038474 => 120115,
+        2055635 => 120116,
+        2072796 => 120117,
+        2089571 => 1099,
+        2089822 => 4503599627370661,
+        2089957 => 120118,
+        2106732 => 1079,
+        2107118 => 120119,
+        2109337 => 8205,
+        148045560 => 120120,
+        148112513 => 119964,
+        148148139 => 4503599627370692,
+        150053675 => 10983,
+        150122560 => 914,
+        150293651 => 120121,
+        150360604 => 8492,
+        151870779 => 1063,
+        151988385 => 4503599627370665,
+        152352854 => 266,
+        152541742 => 8450,
+        152608695 => 119966,
+        154153192 => 1026,
+        154307641 => 1029,
+        154427768 => 1039,
+        154549853 => 8609,
+        154789833 => 120123,
+        154856786 => 119967,
+        156849036 => 278,
+        157037924 => 120124,
+        157104877 => 8496,
+        157105658 => 10867,
+        157140503 => 4503599627370699,
+        159286015 => 120125,
+        159352968 => 8497,
+        160897465 => 1027,
+        161345218 => 288,
+        161534106 => 120126,
+        161601059 => 119970,
+        163782197 => 8461,
+        163849150 => 8459,
+        165307842 => 1045,
+        165479452 => 1025,
+        165841400 => 304,
+        166030288 => 120128,
+        166030807 => 921,
+        166097241 => 8464,
+        166132867 => 4503599627370703,
+        168278379 => 120129,
+        168345332 => 119973,
+        169855507 => 1061,
+        169889829 => 1036,
+        170526470 => 120130,
+        170593423 => 119974,
+        172137920 => 1033,
+        172534046 => 10218,
+        172534581 => 8606,
+        172774561 => 120131,
+        172841514 => 8466,
+        175022652 => 120132,
+        175089605 => 8499,
+        176634102 => 1034,
+        177270743 => 8469,
+        177337696 => 119977,
+        179518834 => 120134,
+        179585787 => 119978,
+        179621413 => 4503599627370710,
+        181766925 => 8473,
+        181833878 => 119979,
+        183564489 => 4503599627370530,
+        184015016 => 8474,
+        184081969 => 119980,
+        186022592 => 10219,
+        186023127 => 8608,
+        186263107 => 8477,
+        186330060 => 8475,
+        187840235 => 1064,
+        188511198 => 120138,
+        188545796 => 8730,
+        188578151 => 119982,
+        188595050 => 8902,
+        190277097 => 1062,
+        190759289 => 120139,
+        190826242 => 119983,
+        192767400 => 8607,
+        193007380 => 120140,
+        193024937 => 978,
+        193074333 => 119984,
+        193109959 => 4503599627370716,
+        195030425 => 10987,
+        195084137 => 8214,
+        195255471 => 120141,
+        195322424 => 119985,
+        197503562 => 120142,
+        197570515 => 119986,
+        199751653 => 120143,
+        199818606 => 119987,
+        201208654 => 1071,
+        201345942 => 1031,
+        201551874 => 1070,
+        201999744 => 120144,
+        202066697 => 119988,
+        202102323 => 376,
+        203576872 => 1046,
+        204058947 => 379,
+        204076744 => 918,
+        204247835 => 8484,
+        204314788 => 119989,
+        219965737 => 10844,
+        219965755 => 10842,
+        219966131 => 10660,
+        219984472 => 120146,
+        220000714 => 8779,
+        220001515 => 39,
+        220051425 => 119990,
+        220087051 => 4503599627370724,
+        221666133 => 10989,
+        222009737 => 9141,
+        222061472 => 946,
+        222061479 => 8502,
+        222215285 => 8976,
+        222232563 => 120147,
+        222233581 => 9552,
+        222233595 => 9553,
+        222233613 => 9472,
+        222233627 => 9474,
+        222299516 => 119991,
+        222300297 => 8765,
+        222301082 => 92,
+        222335011 => 8226,
+        222335146 => 8782,
+        224240413 => 1090921701929,
+        224291766 => 267,
+        224308796 => 4503599627370658,
+        224358843 => 1095,
+        224377917 => 10691,
+        224377947 => 710,
+        224377949 => 8791,
+        _ => 0,
+    }
+}
+fn hr_ent2(k: i64) -> i64 {
+    match k {
+        224480271 => 8705,
+        224480393 => 8773,
+        224480654 => 120148,
+        224480673 => 4503599627370665,
+        224547607 => 119992,
+        224549949 => 10959,
+        224549963 => 10960,
+        224583633 => 1090921701930,
+        225939613 => 8659,
+        226057513 => 10597,
+        226488765 => 8595,
+        226488886 => 8208,
+        226623821 => 8900,
+        226641256 => 1106,
+        226728745 => 120149,
+        226795698 => 119993,
+        226795705 => 1109,
+        226797264 => 10742,
+        226814815 => 9663,
+        226915832 => 1119,
+        228238796 => 8785,
+        228769999 => 8790,
+        228787948 => 279,
+        228942917 => 8195,
+        228960078 => 8194,
+        228976836 => 120150,
+        228992044 => 8917,
+        228994393 => 949,
+        229043789 => 8495,
+        229044570 => 8770,
+        229079415 => 4503599627370731,
+        229080073 => 8364,
+        229129588 => 33,
+        231171493 => 9837,
+        231207635 => 402,
+        231224927 => 120151,
+        231225194 => 8916,
+        231291880 => 119995,
+        233284130 => 289,
+        233301550 => 8807,
+        233301807 => 1090921702107,
+        233385529 => 1107,
+        233453902 => 10890,
+        233454427 => 10888,
+        233473018 => 120152,
+        233539971 => 8458,
+        233540752 => 8819,
+        233557117 => 10919,
+        233592850 => 1090921701993,
+        234931977 => 8660,
+        235480331 => 189,
+        235481129 => 8596,
+        235496063 => 8463,
+        235721109 => 120153,
+        235788062 => 119997,
+        237795906 => 1077,
+        237934747 => 8887,
+        237967516 => 1105,
+        237969200 => 120154,
+        237969719 => 953,
+        238036153 => 119998,
+        238036935 => 8712,
+        238071779 => 4503599627370735,
+        240217291 => 120155,
+        240284244 => 119999,
+        242343571 => 1093,
+        242377893 => 1116,
+        242465382 => 120156,
+        242532335 => 120000,
+        243924341 => 8656,
+        244042241 => 10594,
+        244472958 => 10216,
+        244473493 => 8592,
+        244473742 => 10925,
+        244508192 => 123,
+        244522994 => 10550,
+        244525097 => 8626,
+        244542005 => 8806,
+        244542257 => 1090921702106,
+        244625984 => 1113,
+        244694357 => 10889,
+        244694882 => 10887,
+        244713473 => 120157,
+        244714783 => 10731,
+        244728681 => 40,
+        244780426 => 120001,
+        244781207 => 8818,
+        244782244 => 91,
+        244797572 => 10918,
+        244799543 => 9667,
+        244833305 => 1090921701992,
+        246719619 => 4503599627370671,
+        246720785 => 9794,
+        246720800 => 10016,
+        246908388 => 10971,
+        246908521 => 8230,
+        246961564 => 120158,
+        247028517 => 120002,
+        248523755 => 13824434795,
+        248609560 => 13824434794,
+        248969140 => 140962177568,
+        248969368 => 13824436848,
+        248986965 => 4503599627370656,
+        249001768 => 10819,
+        249004388 => 10818,
+        249070937 => 8817,
+        249070939 => 13824436862,
+        249072903 => 8815,
+        249107080 => 8954,
+        249122166 => 1114,
+        249156612 => 8229,
+        249156742 => 8816,
+        249156744 => 13824436861,
+        249174414 => 8740,
+        249209655 => 120159,
+        249224863 => 8742,
+        249227077 => 13824436911,
+        249276595 => 13824436912,
+        249276608 => 120003,
+        249277389 => 8769,
+        249278950 => 8836,
+        249278964 => 8837,
+        249294287 => 8825,
+        249294937 => 8824,
+        249327827 => 140962177613,
+        249328602 => 140962177637,
+        249328617 => 140962168894,
+        249329257 => 140962177636,
+        249329272 => 140962168892,
+        251217899 => 8859,
+        251250909 => 8858,
+        251268074 => 10808,
+        251268858 => 8857,
+        251320335 => 731,
+        251354532 => 8750,
+        251422505 => 10678,
+        251457746 => 120160,
+        251472954 => 10679,
+        251507657 => 4503599627370666,
+        251507664 => 4503599627370682,
+        251509110 => 10838,
+        251524699 => 8500,
+        251526265 => 8856,
+        251560325 => 4503599627370742,
+        253465840 => 4503599627370678,
+        253465859 => 8706,
+        253534499 => 8869,
+        253584809 => 981,
+        253655022 => 43,
+        253705837 => 120161,
+        253755365 => 10935,
+        253755876 => 8826,
+        253757025 => 10933,
+        253757187 => 8719,
+        253757199 => 8733,
+        253772790 => 120005,
+        255850714 => 10764,
+        255953928 => 120162,
+        256020881 => 120006,
+        256056777 => 4503599627370530,
+        257412887 => 8658,
+        257530787 => 10596,
+        257960061 => 13706994237,
+        257961504 => 10217,
+        257962039 => 8594,
+        257996738 => 125,
+        258011540 => 10551,
+        258013643 => 8627,
+        258028450 => 8476,
+        258028720 => 9645,
+        258081777 => 1009,
+        258098792 => 730,
+        258202019 => 120163,
+        258217227 => 41,
+        258268972 => 120007,
+        258270790 => 93,
+        258288089 => 9657,
+        260242223 => 10936,
+        260243883 => 10934,
+        260261222 => 8901,
+        260276811 => 4503599627370663,
+        260278110 => 59,
+        260279562 => 10038,
+        260328299 => 1096,
+        260346750 => 8771,
+        260346752 => 10910,
+        260346757 => 10909,
+        260414869 => 8739,
+        260416311 => 10924,
+        260449582 => 10692,
+        260450110 => 120164,
+        260465318 => 8741,
+        260485087 => 9642,
+        260517063 => 120008,
+        260533962 => 9734,
+        260551209 => 10949,
+        260551241 => 8838,
+        260551370 => 8827,
+        260552815 => 9834,
+        260553023 => 4503599627370681,
+        _ => 0,
+    }
+}
+fn hr_ent3(k: i64) -> i64 {
+    match k {
+        260553024 => 4503599627370674,
+        260553025 => 4503599627370675,
+        260553043 => 10950,
+        260553075 => 8839,
+        262475375 => 9140,
+        262509313 => 8411,
+        262594987 => 8749,
+        262696755 => 10536,
+        262698201 => 120165,
+        262698589 => 10537,
+        262748766 => 8796,
+        262765154 => 120009,
+        262765161 => 1094,
+        264157160 => 8657,
+        264275060 => 10595,
+        264706312 => 8593,
+        264946292 => 120166,
+        264963849 => 965,
+        265013245 => 120010,
+        265032362 => 9653,
+        265048871 => 4503599627370748,
+        266405251 => 8661,
+        266420185 => 10984,
+        266954403 => 8597,
+        267023049 => 124,
+        267194383 => 120167,
+        267261336 => 120011,
+        269442474 => 120168,
+        269509427 => 120012,
+        271482678 => 8898,
+        271485298 => 8899,
+        271654288 => 10236,
+        271672500 => 8955,
+        271690565 => 120169,
+        271757518 => 120013,
+        271809250 => 8897,
+        273696718 => 1103,
+        273834006 => 1111,
+        273938656 => 120170,
+        274005609 => 120014,
+        274039938 => 1102,
+        274041235 => 4503599627370751,
+        275997859 => 380,
+        276015656 => 950,
+        276064936 => 1078,
+        276186747 => 120171,
+        276253700 => 120015,
+        276323777 => 8204,
+        19299480390 => 4503599627370694,
+        19366872812 => 4503599627370690,
+        19387224446 => 913,
+        19389214484 => 256,
+        19393815200 => 260,
+        19400593657 => 4503599627370693,
+        19695025980 => 728,
+        19955872654 => 264,
+        19982900847 => 8759,
+        19989697132 => 10799,
+        20246046712 => 10980,
+        20254920500 => 916,
+        20544872496 => 4503599627370698,
+        20567214168 => 274,
+        20571814884 => 280,
+        20576549484 => 10869,
+        21129444143 => 915,
+        21133872338 => 284,
+        21423771416 => 711,
+        21428372259 => 292,
+        21666720213 => 306,
+        21722872180 => 4503599627370702,
+        21745213852 => 298,
+        21749814568 => 302,
+        21763370197 => 1030,
+        22017372101 => 308,
+        22057870118 => 1028,
+        22307495703 => 922,
+        23422479284 => 338,
+        23489871706 => 4503599627370708,
+        23512213378 => 332,
+        23512282529 => 937,
+        23818092339 => 8243,
+        24299047193 => 10512,
+        24667871390 => 348,
+        24681324957 => 931,
+        24901222455 => 4503599627370718,
+        24923461268 => 8482,
+        24925833599 => 1035,
+        24973543382 => 920,
+        24975909508 => 8764,
+        25254775647 => 1038,
+        25256871232 => 4503599627370715,
+        25279212904 => 362,
+        25281599851 => 8899,
+        25283813620 => 370,
+        25285734333 => 8869,
+        25290592077 => 366,
+        25481543180 => 8875,
+        25553482092 => 8873,
+        25845871074 => 372,
+        25850280012 => 8896,
+        26434870916 => 374,
+        28790870284 => 4503599627370722,
+        28791076480 => 4503599627370676,
+        28795416774 => 4503599627370726,
+        28811034202 => 8501,
+        28811221918 => 945,
+        28813211956 => 257,
+        28813213124 => 10815,
+        28815564179 => 8736,
+        28815564980 => 8735,
+        28815565111 => 197,
+        28817812672 => 261,
+        28824591129 => 4503599627370725,
+        28827113674 => 8776,
+        28835831597 => 10769,
+        29085472651 => 8780,
+        29087755989 => 8222,
+        29089986651 => 1014,
+        29105465220 => 9251,
+        29105628782 => 9618,
+        29105628784 => 9617,
+        29105629046 => 9619,
+        29105704033 => 9608,
+        29112598663 => 9559,
+        29112598669 => 9556,
+        29112598695 => 9558,
+        29112598701 => 9555,
+        29112599179 => 9574,
+        29112599196 => 9577,
+        29112599211 => 9572,
+        29112599228 => 9575,
+        29112600890 => 9565,
+        29112600896 => 9562,
+        29112600922 => 9564,
+        29112600928 => 9561,
+        29112601017 => 9580,
+        29112601021 => 9571,
+        29112601027 => 9568,
+        29112601049 => 9579,
+        29112601053 => 9570,
+        29112601059 => 9567,
+        29112602855 => 9557,
+        29112602861 => 9554,
+        29112602887 => 9488,
+        29112602893 => 9484,
+        29112603371 => 9573,
+        29112603388 => 9576,
+        29112603403 => 9516,
+        29112603420 => 9524,
+        29112605082 => 9563,
+        29112605088 => 9560,
+        29112605114 => 9496,
+        29112605120 => 9492,
+        29112605209 => 9578,
+        29112605213 => 9569,
+        29112605219 => 9566,
+        29112605241 => 9532,
+        29112605245 => 9508,
+        29112605251 => 9500,
+        29119023452 => 728,
+        29121270368 => 8271,
+        29121339008 => 8909,
+        29121441840 => 10693,
+        29125904195 => 10926,
+        29125904227 => 8783,
+        29375526707 => 8257,
+        29375528011 => 711,
+        29379732592 => 10829,
+        29379870126 => 265,
+        29380075812 => 10828,
+        29384279333 => 4503599627370680,
+        29391039980 => 10003,
+        29400306797 => 9827,
+        29406898319 => 58,
+        29406915205 => 44,
+        29413454218 => 8629,
+        29413694604 => 10007,
+        29416043420 => 10961,
+        29416045254 => 10962,
+        29418001492 => 8943,
+        29420266873 => 8926,
+        29420267251 => 8927,
+        29420455513 => 10821,
+        29420557156 => 8910,
+        29420574316 => 8911,
+        29424831439 => 8753,
+        29670044184 => 8867,
+        29672171212 => 733,
+        29676480865 => 8650,
+        29678917972 => 948,
+        29685473223 => 8643,
+        29685473229 => 8642,
+        29687720666 => 9830,
+        29688029035 => 8946,
+        29701534221 => 8784,
+        29712501413 => 8945,
+        29712740867 => 9662,
+        29714698412 => 8693,
+        29714816312 => 10607,
+        29898543814 => 10871,
+        _ => 0,
+    }
+}
+fn hr_ent4(k: i64) -> i64 {
+    match k {
+        29968869968 => 4503599627370730,
+        29974978908 => 8786,
+        29991211640 => 275,
+        29991471289 => 8709,
+        29995812356 => 281,
+        29998147043 => 10865,
+        29998265601 => 1013,
+        30000513683 => 8770,
+        30000548014 => 8801,
+        30001956000 => 8787,
+        30002454060 => 10609,
+        30004753243 => 8784,
+        30016080027 => 8707,
+        30270164470 => 64256,
+        30276908743 => 64257,
+        30279156834 => 1778384998,
+        30283653016 => 64258,
+        30283790971 => 9649,
+        30290500532 => 10969,
+        30296954106 => 8260,
+        30297194886 => 8994,
+        30553441615 => 947,
+        30557869810 => 285,
+        30562535637 => 10921,
+        30571425306 => 8503,
+        30582530050 => 8809,
+        30582769252 => 8935,
+        30591454413 => 96,
+        30593838613 => 10894,
+        30593838620 => 10896,
+        30595983227 => 10874,
+        30596001176 => 8919,
+        30848028018 => 8621,
+        30852369731 => 293,
+        30879209550 => 8703,
+        31146869652 => 4503599627370734,
+        31151621293 => 4503599627370657,
+        31160357691 => 8749,
+        31160461424 => 8489,
+        31162656597 => 307,
+        31169211324 => 299,
+        31169211835 => 8465,
+        31169213541 => 305,
+        31169468987 => 437,
+        31171546002 => 8734,
+        31173812040 => 303,
+        31176248892 => 10812,
+        31182838554 => 8953,
+        31182838600 => 8948,
+        31182838603 => 8712,
+        31187367669 => 1110,
+        31441369573 => 309,
+        31463713462 => 567,
+        31481867590 => 1108,
+        31731493175 => 954,
+        31953797048 => 8666,
+        31956045139 => 10510,
+        32025957598 => 10641,
+        32026010926 => 4503599627370667,
+        32026027681 => 8676,
+        32026060317 => 1090921704109,
+        32027984051 => 10508,
+        32028001205 => 10098,
+        32028274858 => 10635,
+        32030299601 => 8968,
+        32032755199 => 8220,
+        32035035242 => 10920,
+        32041472583 => 8637,
+        32041472600 => 8636,
+        32041488965 => 9604,
+        32050464961 => 8647,
+        32050791011 => 9722,
+        32055029655 => 8808,
+        32055268857 => 8934,
+        32057208699 => 10220,
+        32057209234 => 8701,
+        32057226388 => 10214,
+        32057464422 => 10629,
+        32063953507 => 8646,
+        32064071407 => 8651,
+        32064279557 => 8895,
+        32066338218 => 10893,
+        32066338220 => 10895,
+        32066476564 => 8216,
+        32068482832 => 10873,
+        32068500781 => 8918,
+        32068740234 => 8884,
+        32068740235 => 9666,
+        32254543182 => 8762,
+        32326980275 => 8212,
+        32338254928 => 4503599627370677,
+        32338444096 => 8722,
+        32365401404 => 8888,
+        32614752160 => 8711,
+        32614992024 => 13824434763,
+        32614992825 => 329,
+        32615062254 => 9838,
+        32617326456 => 13824434766,
+        32619471703 => 8775,
+        32621480196 => 8211,
+        32623179014 => 8663,
+        32623728166 => 8599,
+        32623779258 => 13824434768,
+        32624035880 => 13824434754,
+        32628292860 => 13824434791,
+        32628532062 => 8821,
+        32629923287 => 8654,
+        32630472439 => 8622,
+        32630727627 => 10994,
+        32638915651 => 8653,
+        32639464803 => 8602,
+        32639533315 => 13824434790,
+        32639533579 => 8814,
+        32639772517 => 8820,
+        32639790853 => 8938,
+        32646533952 => 8713,
+        32646534602 => 8716,
+        32648457169 => 13824434690,
+        32648747186 => 8832,
+        32652404197 => 8655,
+        32652953349 => 8603,
+        32653279399 => 8939,
+        32655338060 => 8772,
+        32655406179 => 8740,
+        32655456628 => 8742,
+        32655542519 => 13824436933,
+        32655542551 => 8840,
+        32655542680 => 8833,
+        32655544353 => 13824436934,
+        32655544385 => 8841,
+        32659903683 => 8199,
+        32662253427 => 140962177596,
+        32663644652 => 8662,
+        32664193804 => 8598,
+        32913869178 => 4503599627370740,
+        32915980117 => 8861,
+        32918415668 => 339,
+        32920509321 => 10687,
+        32924987294 => 10677,
+        32933964724 => 8634,
+        32933997867 => 10686,
+        32934101475 => 8254,
+        32936210850 => 333,
+        32936280001 => 969,
+        32943025730 => 10681,
+        32943146253 => 8853,
+        32947453270 => 8635,
+        32947503050 => 8500,
+        32956460568 => 9021,
+        33204027506 => 11005,
+        33219711998 => 9742,
+        33228807980 => 8862,
+        33228807983 => 10866,
+        33235551600 => 4503599627370659,
+        33241987893 => 8828,
+        33242089811 => 8242,
+        33242174055 => 10937,
+        33242260905 => 8830,
+        33543266162 => 63,
+        33720796574 => 8667,
+        33723044665 => 10511,
+        33792785775 => 8730,
+        33792957124 => 10642,
+        33792957125 => 10661,
+        33793010452 => 4503599627370683,
+        33793027207 => 8677,
+        33793027208 => 10547,
+        33793027228 => 8605,
+        33793060363 => 8758,
+        33794983577 => 10509,
+        33795000731 => 10099,
+        33795274384 => 10636,
+        33797299127 => 8969,
+        33799754725 => 8221,
+        33801727065 => 8477,
+        33808472109 => 8641,
+        33808472126 => 8640,
+        33817464487 => 8644,
+        33817582387 => 8652,
+        33822165408 => 10990,
+        33824208225 => 10221,
+        33824208760 => 8702,
+        33824225914 => 10215,
+        33824463948 => 10630,
+        33830953033 => 8649,
+        33833476090 => 8217,
+        33835739760 => 8885,
+        33835739761 => 9656,
+        34089758464 => 8218,
+        34091766291 => 8829,
+        34091868862 => 349,
+        34091952453 => 10938,
+        34092039303 => 8831,
+        34094220180 => 8865,
+        34094220183 => 10854,
+        34095678619 => 8664,
+        34096227771 => 8600,
+        34096553171 => 8726,
+        34102972042 => 9839,
+        34105322429 => 963,
+        _ => 0,
+    }
+}
+fn hr_ent5(k: i64) -> i64 {
+    match k {
+        34105424363 => 8771,
+        34105424581 => 10912,
+        34105425236 => 10911,
+        34105425530 => 8774,
+        34111964408 => 8592,
+        34114348988 => 8995,
+        34114536856 => 1090921704108,
+        34123236956 => 8851,
+        34123239576 => 8852,
+        34123514138 => 8847,
+        34123514152 => 8848,
+        34125452954 => 8594,
+        34129949124 => 9733,
+        34130240350 => 175,
+        34132213819 => 10955,
+        34132213851 => 8842,
+        34132454073 => 10956,
+        34132454105 => 8843,
+        34136144257 => 8665,
+        34136693409 => 8601,
+        34143625263 => 4503599627370719,
+        34397540854 => 952,
+        34397641346 => 8776,
+        34397712215 => 4503599627370750,
+        34399906980 => 732,
+        34399924286 => 4503599627370711,
+        34419951028 => 8482,
+        34420090278 => 10701,
+        34422319135 => 1115,
+        34431331406 => 8812,
+        34678773119 => 1118,
+        34680868704 => 4503599627370747,
+        34682979522 => 8645,
+        34683097422 => 10606,
+        34691971880 => 8639,
+        34691971886 => 8638,
+        34691988254 => 9600,
+        34701290300 => 9720,
+        34703210376 => 363,
+        34707811092 => 371,
+        34710145779 => 8846,
+        34710264323 => 978,
+        34714589549 => 367,
+        34714778846 => 9721,
+        34719000070 => 8944,
+        34719239524 => 9652,
+        34721197069 => 8648,
+        34901044353 => 10985,
+        34905540652 => 8872,
+        34971026636 => 982,
+        34977479564 => 8866,
+        34979794474 => 8794,
+        34995790221 => 8882,
+        35000269628 => 140962177666,
+        35000269642 => 140962177667,
+        35004747877 => 8733,
+        35009278767 => 8883,
+        35269868546 => 373,
+        35274277484 => 8743,
+        35564368467 => 9711,
+        35566805335 => 9661,
+        35574922497 => 10234,
+        35575471649 => 10231,
+        35583914861 => 10232,
+        35584464013 => 10229,
+        35591259378 => 10752,
+        35597403407 => 10233,
+        35597952559 => 10230,
+        35605022882 => 9651,
+        35858868388 => 375,
+        2536457903795 => 4503599627370689,
+        2536785850767 => 258,
+        2538258281728 => 4503599627370688,
+        2541794664203 => 8788,
+        2542066734295 => 4503599627370691,
+        2575071147167 => 8966,
+        2580949785018 => 8782,
+        2613616883097 => 262,
+        2614201334628 => 268,
+        2614210085950 => 4503599627370695,
+        2617760011058 => 10868,
+        2617764404289 => 8751,
+        2619535246172 => 8781,
+        2652205122906 => 8225,
+        2652780824279 => 270,
+        2656356747660 => 8412,
+        2657535536741 => 272,
+        2690775862399 => 4503599627370697,
+        2691360313930 => 282,
+        2692576240332 => 4503599627370696,
+        2697562814820 => 8707,
+        2733511178896 => 8704,
+        2767957182833 => 988,
+        2768262788673 => 286,
+        2768528044554 => 290,
+        2797051273237 => 1066,
+        2811853495345 => 294,
+        2845093821003 => 4503599627370701,
+        2846894198936 => 4503599627370700,
+        2850702651503 => 296,
+        2888978751724 => 1032,
+        2922846003158 => 310,
+        2960832289956 => 313,
+        2960854442707 => 923,
+        2961416741487 => 317,
+        2961425492809 => 315,
+        2964379485177 => 319,
+        2966171453949 => 321,
+        3037991269258 => 323,
+        3038575720789 => 327,
+        3038584472111 => 325,
+        3043600099758 => 4503599627370705,
+        3076570758909 => 4503599627370707,
+        3077451853641 => 336,
+        3078371136842 => 4503599627370706,
+        3081891646958 => 4503599627370712,
+        3082179589409 => 4503599627370709,
+        3082179606715 => 10807,
+        3192309227862 => 340,
+        3192342897751 => 10518,
+        3192893679393 => 344,
+        3192902430715 => 342,
+        3223453506124 => 1065,
+        3225521955776 => 1068,
+        3230888717513 => 346,
+        3231473169044 => 352,
+        3231481920366 => 350,
+        3235640838405 => 9633,
+        3236776431570 => 8912,
+        3236807904844 => 8913,
+        3270052658695 => 356,
+        3270061410017 => 354,
+        3274807371157 => 358,
+        3308047696815 => 4503599627370714,
+        3308375643787 => 364,
+        3308928791547 => 368,
+        3309848074748 => 4503599627370713,
+        3313656527315 => 360,
+        3347506154160 => 10982,
+        3347838578980 => 8214,
+        3352813589550 => 8874,
+        3462365655419 => 4503599627370717,
+        3500945145070 => 377,
+        3501529596601 => 381,
+        3771001572627 => 4503599627370721,
+        3771329519599 => 259,
+        3772801950560 => 4503599627370720,
+        3774831975684 => 10837,
+        3774838926544 => 8737,
+        3774839029121 => 8738,
+        3775414264934 => 10863,
+        3775448244506 => 8776,
+        3776610403127 => 4503599627370723,
+        3809614798839 => 8893,
+        3809614815999 => 8965,
+        3810758718887 => 8757,
+        3810792662561 => 8492,
+        3811945742634 => 8898,
+        3811945745254 => 8899,
+        3811946069206 => 8897,
+        3812521513186 => 10509,
+        3813742260911 => 8869,
+        3813749004390 => 8904,
+        3813750944388 => 10697,
+        3814032075609 => 8245,
+        3814629946129 => 4503599627370662,
+        3815491137118 => 8226,
+        3815493453850 => 8783,
+        3848160551929 => 263,
+        3848189433105 => 10820,
+        3848189465736 => 10827,
+        3848189468356 => 10823,
+        3848189484735 => 10816,
+        3848745003460 => 269,
+        3848753754782 => 4503599627370727,
+        3850549961811 => 8791,
+        3850550133932 => 10991,
+        3852303679890 => 8788,
+        3852305891971 => 64,
+        3852305944103 => 8728,
+        3852308073121 => 8750,
+        3852312723867 => 8720,
+        3852312844532 => 8471,
+        3854070439699 => 8630,
+        3854079464156 => 10822,
+        3854079466776 => 10826,
+        3854079483155 => 8845,
+        3854083928245 => 8631,
+        3854084218275 => 4503599627370660,
+        3855248473974 => 9005,
+        3886748791738 => 8224,
+        3886759999826 => 8504,
+        3887324493111 => 271,
+        3888225993852 => 10623,
+        3889138546649 => 4503599627370743,
+        3889138650944 => 8903,
+        3889979437492 => 8990,
+        3889979488584 => 8973,
+        3890883116368 => 36,
+        3891746437018 => 8991,
+        _ => 0,
+    }
+}
+fn hr_ent6(k: i64) -> i64 {
+    match k {
+        3891746488110 => 8972,
+        3892079205573 => 273,
+        3925319531231 => 4503599627370729,
+        3925355481574 => 10862,
+        3925903982762 => 283,
+        3925935353070 => 8789,
+        3927119909164 => 4503599627370728,
+        3927122207836 => 10904,
+        3928594707441 => 10903,
+        3928882738977 => 8709,
+        3928889405107 => 8196,
+        3928889405108 => 8197,
+        3929732482257 => 10723,
+        3930031323771 => 8790,
+        3930071651351 => 61,
+        3930071720913 => 8799,
+        3965099157208 => 9792,
+        3965384853145 => 64259,
+        3965391597418 => 64260,
+        3968055396880 => 8704,
+        3968900705631 => 4503599627370685,
+        3968900705632 => 8531,
+        3968900705633 => 4503599627370684,
+        3968900705634 => 8533,
+        3968900705635 => 8537,
+        3968900705637 => 8539,
+        3968900705763 => 8532,
+        3968900705765 => 8534,
+        3968900705895 => 4503599627370686,
+        3968900705896 => 8535,
+        3968900705899 => 8540,
+        3968900706027 => 8536,
+        3968900706159 => 8538,
+        3968900706161 => 8541,
+        3968900706423 => 8542,
+        4002478510533 => 501,
+        4002500851665 => 989,
+        4002806457505 => 287,
+        4003692187296 => 10880,
+        4003692323273 => 10900,
+        4008093604418 => 10645,
+        4008107386928 => 10616,
+        4008107438020 => 8919,
+        4008107694642 => 8819,
+        4041071437127 => 8202,
+        4041080274129 => 8459,
+        4041091427605 => 1098,
+        4042231452217 => 9829,
+        4042256076808 => 8230,
+        4042269411689 => 8889,
+        4045203461270 => 8763,
+        4045214391908 => 8213,
+        4046378888233 => 8463,
+        4046397164177 => 295,
+        4048123749156 => 8259,
+        4048154998422 => 8208,
+        4079637489835 => 4503599627370733,
+        4081437867768 => 4503599627370732,
+        4082006771046 => 10764,
+        4082017959357 => 10716,
+        4083465645326 => 8453,
+        4083492673523 => 305,
+        4083503894975 => 8890,
+        4084389679517 => 4503599627370687,
+        4084951856718 => 8947,
+        4085246320335 => 297,
+        4123522420556 => 1112,
+        4156825606043 => 1008,
+        4157389671990 => 311,
+        4158596913496 => 312,
+        4185989834209 => 10523,
+        4195375958788 => 314,
+        4195384897189 => 8466,
+        4195398111539 => 955,
+        4195400446487 => 10216,
+        4195409626850 => 10525,
+        4195409627104 => 8617,
+        4195409627633 => 8619,
+        4195409628153 => 10553,
+        4195409628677 => 8610,
+        4195413831681 => 10521,
+        4195703834627 => 123,
+        4195703834633 => 91,
+        4195960410319 => 318,
+        4195969161641 => 316,
+        4196290931183 => 8222,
+        4196589635551 => 10879,
+        4196589685723 => 10899,
+        4196861911060 => 10620,
+        4196868587604 => 8970,
+        4197432910708 => 10602,
+        4198626354891 => 10603,
+        4198923154009 => 320,
+        4198936934816 => 9136,
+        4199528028561 => 10797,
+        4199543576166 => 8727,
+        4199543590967 => 95,
+        4199788908905 => 10643,
+        4200393354417 => 10605,
+        4200672392681 => 8249,
+        4200708429998 => 8218,
+        4200715122781 => 322,
+        4200982644294 => 8907,
+        4200984806594 => 8905,
+        4200991346637 => 10614,
+        4201004541219 => 10646,
+        4233984639310 => 8614,
+        4233988996242 => 9646,
+        4234571287164 => 10793,
+        4236313352562 => 42,
+        4236313385572 => 10992,
+        4236313403521 => 4503599627370679,
+        4236336176674 => 8863,
+        4236336176676 => 8760,
+        4237813018291 => 8723,
+        4238080419814 => 8871,
+        4239294578118 => 8766,
+        4269225404790 => 8879,
+        4269297343702 => 8878,
+        4272534938090 => 324,
+        4272869765837 => 13824434767,
+        4273119389621 => 328,
+        4273128140943 => 326,
+        4273708388543 => 10532,
+        4273744409624 => 8802,
+        4273748630178 => 10536,
+        4273759941637 => 8708,
+        4275812601844 => 8940,
+        4276695947781 => 13824434937,
+        4276947889116 => 141280946941,
+        4276985849503 => 8928,
+        4277536888818 => 13824436531,
+        4277536888838 => 13824434589,
+        4277579601370 => 8941,
+        4277835627901 => 8929,
+        4277849285973 => 8772,
+        4278143768590 => 4503599627370737,
+        4278447142592 => 8470,
+        4278649402262 => 8877,
+        4278658394505 => 10500,
+        4278721341174 => 8876,
+        4278738776629 => 10498,
+        4278752265175 => 10499,
+        4279009387121 => 10531,
+        4279038388301 => 10535,
+        4311114427741 => 4503599627370739,
+        4311995522473 => 337,
+        4312033792945 => 10684,
+        4312914805674 => 4503599627370738,
+        4314661795357 => 8854,
+        4316134174036 => 8886,
+        4316435315790 => 4503599627370744,
+        4316723258241 => 4503599627370741,
+        4316723275547 => 8855,
+        4349727603002 => 10995,
+        4350905328772 => 37,
+        4350905431853 => 46,
+        4350905499719 => 8240,
+        4351777757987 => 8499,
+        4352928797993 => 8463,
+        4352928799052 => 8463,
+        4352973845753 => 8724,
+        4352973845759 => 10789,
+        4352973846931 => 4503599627370673,
+        4354704601380 => 10927,
+        4354713765356 => 8473,
+        4354725109295 => 8936,
+        4354727307346 => 8733,
+        4354740828246 => 8880,
+        4355608335795 => 8200,
+        4392724420374 => 8279,
+        4417466772115 => 10524,
+        4426852896694 => 341,
+        4426877384393 => 10217,
+        4426886564098 => 10613,
+        4426886564756 => 10526,
+        4426886565010 => 8618,
+        4426886565539 => 8620,
+        4426886566059 => 10565,
+        4426886566583 => 8611,
+        4426890769587 => 10522,
+        4427180772533 => 125,
+        4427180772539 => 93,
+        4427437348225 => 345,
+        4427446099547 => 343,
+        4427767869089 => 8221,
+        4428338848966 => 10621,
+        4428345525510 => 8971,
+        4428909848614 => 10604,
+        4430413872722 => 9137,
+        4431004966467 => 10798,
+        4431265846156 => 10644,
+        4432149330587 => 8250,
+        4432185367904 => 8217,
+        4432459582200 => 8908,
+        4432461744500 => 8906,
+        4465432386345 => 347,
+        4466016837876 => 353,
+        4466025589198 => 351,
+        4466046079433 => 8937,
+        _ => 0,
+    }
+}
+fn hr_ent7(k: i64) -> i64 {
+    match k {
+        4466605836798 => 10533,
+        4466646387331 => 10537,
+        4466938504751 => 8994,
+        4467493660492 => 1097,
+        4467797238301 => 962,
+        4467797238317 => 962,
+        4467810574246 => 10858,
+        4468961853332 => 10803,
+        4469562110144 => 1100,
+        4469575289523 => 9023,
+        4469845095290 => 9824,
+        4470144041351 => 1090921702035,
+        4470144384571 => 1090921702036,
+        4470180352179 => 8849,
+        4470180354013 => 8850,
+        4470184507237 => 9633,
+        4470184507238 => 9642,
+        4470737863036 => 8726,
+        4470755658853 => 8995,
+        4470771258989 => 8902,
+        4471319844297 => 10941,
+        4471320100402 => 8834,
+        4471320100919 => 10951,
+        4471320102480 => 10965,
+        4471320102494 => 10963,
+        4471322073914 => 10928,
+        4471351317571 => 10942,
+        4471351573676 => 8835,
+        4471351574193 => 10952,
+        4471351575754 => 10964,
+        4471351575768 => 10966,
+        4471906835376 => 10534,
+        4471936145454 => 10538,
+        4504045355157 => 8982,
+        4504596327527 => 357,
+        4504605078849 => 355,
+        4505210055049 => 8981,
+        4506077818128 => 8756,
+        4506077851992 => 977,
+        4506086743742 => 8201,
+        4506091324416 => 8764,
+        4506390081564 => 8864,
+        4506390081566 => 10800,
+        4508163773374 => 9014,
+        4508163789747 => 10993,
+        4508462889327 => 8244,
+        4509031570822 => 9708,
+        4509351039989 => 359,
+        4542591365647 => 4503599627370746,
+        4542919312619 => 365,
+        4543472460379 => 369,
+        4544077317919 => 10622,
+        4544391743580 => 4503599627370745,
+        4545830761559 => 8988,
+        4545830812651 => 8975,
+        4547597761085 => 8989,
+        4547597812177 => 8974,
+        4548200196147 => 361,
+        4581195343798 => 10652,
+        4581204489290 => 981,
+        4581204523618 => 1009,
+        4582353022629 => 8891,
+        4582368931922 => 8942,
+        4582382247812 => 124,
+        4586511992637 => 1090921704139,
+        4586511992669 => 1090921702026,
+        4586512232891 => 1090921704140,
+        4586512232923 => 1090921702027,
+        4620930264189 => 10847,
+        4620930350517 => 8793,
+        4620941558352 => 8472,
+        4624760996571 => 8768,
+        4662481904373 => 10753,
+        4662490844192 => 10754,
+        4663661997696 => 10758,
+        4664248903899 => 10756,
+        4664813035604 => 8896,
+        4696909324251 => 4503599627370749,
+        4735488813902 => 378,
+        4736073265433 => 382,
+        4736671292346 => 8488,
+        4875021475068 => 10889,
+        25167542957795 => 8991,
+        37494040467365 => 8601,
+        40904737380873 => 10570,
+        126467952794062 => 8841,
+        246083102175305 => 10230,
+        278372798101008 => 8885,
+        312975905719332 => 8598,
+        326630971589549 => 8461,
+        337484171557306 => 8757,
+        342390270196470 => 8493,
+        342464488739948 => 8752,
+        342538397030866 => 184,
+        342651613795655 => 10585,
+        347745753678100 => 8900,
+        347983711397834 => 8868,
+        352916583119424 => 8712,
+        353075015204810 => 917,
+        373174052504703 => 8658,
+        388024228645461 => 8867,
+        398136971870600 => 10,
+        398507243628414 => 8288,
+        398521883199372 => 8814,
+        403495449793877 => 927,
+        403841520096859 => 8254,
+        408744029683947 => 8719,
+        433922920853050 => 8593,
+        433932344850522 => 8657,
+        433937625513306 => 933,
+        451604070366223 => 8847,
+        452990653736681 => 8518,
+        456540369719620 => 9657,
+        494426135664343 => 8501,
+        494503910637336 => 8894,
+        494503928295497 => 9084,
+        494702097772858 => 8781,
+        499055096660980 => 8765,
+        499209392174298 => 8757,
+        499212370878515 => 10672,
+        499214447854556 => 8812,
+        499364892422703 => 9711,
+        499364919313614 => 10752,
+        499364928578718 => 9733,
+        499557232549162 => 141280944737,
+        499601405136341 => 8862,
+        504191481024906 => 10832,
+        504266284022796 => 10674,
+        504422080931441 => 10690,
+        504651782065703 => 8788,
+        504652352910520 => 10861,
+        504880871601309 => 10552,
+        504880871601315 => 10549,
+        504883227600681 => 10557,
+        504884994600204 => 10556,
+        506112129310822 => 8928,
+        509203835941286 => 10511,
+        509278063219838 => 8225,
+        509282215649846 => 10871,
+        509320197167077 => 10673,
+        509470974295092 => 8900,
+        509472714283070 => 989,
+        509708053425219 => 8724,
+        510011089260748 => 10662,
+        514800235821802 => 949,
+        514834116801263 => 8789,
+        514839404477230 => 10872,
+        519376496257413 => 10514,
+        524483676535887 => 10882,
+        525061817926621 => 10876,
+        525062092193722 => 8823,
+        529383008487547 => 10568,
+        534939039759138 => 10812,
+        535128692971842 => 8949,
+        549598661047118 => 10527,
+        549598661339242 => 10611,
+        549637225092640 => 10639,
+        549637225092657 => 10637,
+        549714368145107 => 10599,
+        549753242257292 => 10881,
+        549753275789236 => 8918,
+        549753275841372 => 8822,
+        549753276045858 => 8818,
+        550139342857895 => 10804,
+        550141100882466 => 9674,
+        550331383648026 => 10875,
+        550370257686721 => 10598,
+        554650811741227 => 10016,
+        554960039144673 => 10794,
+        559705894115416 => 8777,
+        559707083353709 => 9838,
+        559855799071386 => 8599,
+        559862552354562 => 8708,
+        560247169165827 => 8713,
+        560247169165828 => 8951,
+        560247169165829 => 8950,
+        560247180320477 => 8716,
+        560247180320478 => 8958,
+        560247180320479 => 8957,
+        560284282813312 => 10772,
+        560285150472290 => 13824436911,
+        560400626223089 => 8930,
+        560400626224923 => 8931,
+        560401765971312 => 140962177666,
+        560401767944824 => 13824436912,
+        560401797444586 => 140962177667,
+        560513997195730 => 10718,
+        560514894389962 => 140962177716,
+        560516661389488 => 140962177717,
+        560550229885104 => 8598,
+        565180357592103 => 10683,
+        565220670410869 => 959,
+        565412099855693 => 8500,
+        565416533039792 => 10839,
+        569968636131551 => 8241,
+        570233672537187 => 8462,
+        570239573775810 => 10786,
+        570239574050381 => 10790,
+        570239574069378 => 10791,
+        570466303020095 => 8830,
+        _ => 0,
+    }
+}
+fn hr_ent8(k: i64) -> i64 {
+    match k {
+        575634814680244 => 10774,
+        575635990619426 => 8799,
+        579922139912804 => 10528,
+        579922140204928 => 10612,
+        579960703958326 => 10638,
+        579960703958343 => 10640,
+        580036080011267 => 10601,
+        580071438005366 => 8475,
+        580462821723581 => 10805,
+        580691969552881 => 10600,
+        585125364792791 => 8600,
+        585283212152081 => 10788,
+        585283216459098 => 10610,
+        585742901661688 => 10947,
+        585742919937760 => 10945,
+        585742926528762 => 10943,
+        585742930835779 => 10617,
+        585743191922049 => 8831,
+        585747022670674 => 10968,
+        585747024660582 => 10948,
+        585747031662262 => 10185,
+        585747031663038 => 10967,
+        585747040346127 => 10619,
+        585747042936654 => 10946,
+        585747049527656 => 10944,
+        585819795606509 => 8601,
+        590569463304203 => 10970,
+        590683162703537 => 10809,
+        590683171643356 => 10811,
+        592753117079069 => 8828,
+        595657565467514 => 8593,
+        595662846130298 => 965,
+        595927612713525 => 10663,
+        601099604914110 => 10650,
+        601816357286413 => 8613,
+        608118785406988 => 8612,
+        620658841469539 => 8669,
+        643594237146838 => 8592,
+        647573991746852 => 10937,
+        673983389057171 => 8882,
+        700687184169739 => 8655,
+        702740571947407 => 8888,
+        780604925229304 => 8866,
+        893261664060500 => 8203,
+        906223214819871 => 9652,
+        914247536988997 => 10578,
+        922459869016670 => 8593,
+        925747929995420 => 8220,
+        980674546222972 => 9642,
+        1059102079646357 => 8773,
+        1182956749766655 => 8829,
+        1237777624434438 => 10938,
+        1264033881408058 => 8469,
+        1273946724071794 => 13824436845,
+        1325206327860233 => 8639,
+        1334785122488453 => 13824434933,
+        1372886393492938 => 1090921704140,
+        1387298474449449 => 8849,
+        1503158680973533 => 8827,
+        1503160115306682 => 8715,
+        1503660832804407 => 8835,
+        1665185168661238 => 8221,
+        1686825623923449 => 8287,
+        1822554180786833 => 8716,
+        2008785571797532 => 8597,
+        2021694093746953 => 10806,
+        2071077332995858 => 8916,
+        2154060026416619 => 10704,
+        2368180899108870 => 8677,
+        2451889892612602 => 10590,
+        2478829372513218 => 8838,
+        2502620348787442 => 8658,
+        2557252313442170 => 8636,
+        2588076062931259 => 8741,
+        2589049650635465 => 8822,
+        2618915275450340 => 9140,
+        2623661620654356 => 8652,
+        2643790122102961 => 10787,
+        2658487477977739 => 10773,
+        2668905922636752 => 8637,
+        2673491646396047 => 10933,
+        2673491646635249 => 8936,
+        2673878295685169 => 9006,
+        2673878320364377 => 8978,
+        2673878336307471 => 8979,
+        2726788794180357 => 10569,
+        2753130849289861 => 10589,
+        2791945729878835 => 95,
+        2841067647463210 => 729,
+        2890389900657421 => 13824434767,
+        2891252273913258 => 8852,
+        2913787890932458 => 177,
+        2945430261467161 => 8594,
+        2946854905563752 => 10703,
+        3157935543769180 => 8661,
+        3274513443154168 => 8519,
+        3339143969202211 => 8642,
+        3342740021566517 => 8713,
+        3353079298072127 => 8815,
+        3390888253837439 => 10886,
+        3391042857081026 => 8923,
+        3433021690879258 => 8654,
+        3583528403253624 => 8519,
+        3613143701171379 => 10928,
+        3613148100531403 => 8831,
+        3659660827094758 => 13824434791,
+        3694933602691000 => 8771,
+        3694938002051024 => 8776,
+        3786628496577372 => 8848,
+        3877040001013011 => 10587,
+        3911703316498752 => 10675,
+        3931764356290373 => 8476,
+        3987936967866392 => 10770,
+        4002281373084435 => 8907,
+        4008228012612576 => 10702,
+        4067622240039124 => 8908,
+        4105245832569663 => 9651,
+        4251148396999548 => 8596,
+        4265431328699874 => 10740,
+        4332702138392494 => 8606,
+        4413634184898622 => 8610,
+        4456819801045659 => 8615,
+        4490628821311646 => 8466,
+        4498816478974748 => 8638,
+        4529793899523768 => 8634,
+        4560419183152501 => 8884,
+        4584298718891550 => 10771,
+        4594560267481322 => 8726,
+        4601483743851164 => 8596,
+        4609530606675768 => 8739,
+        4634413745874215 => 10724,
+        4649969651368139 => 1090921701993,
+        4655170986069484 => 8847,
+        4655171017542758 => 8848,
+        4674730205084130 => 8838,
+        4674764092552021 => 10934,
+        4674764092791223 => 8937,
+        4675270317939244 => 8839,
+        4739964510856742 => 8768,
+        4743883183639007 => 10215,
+        4831885470668920 => 8756,
+        4843961025204869 => 8926,
+        4843961032000363 => 8927,
+        4851941526527553 => 8201,
+        4857323088572444 => 8775,
+        4928486745521981 => 10955,
+        4961361412689067 => 9723,
+        5001288274655293 => 8737,
+        5006221460256589 => 8898,
+        5010370238063056 => 9642,
+        5045716499593709 => 137606733919,
+        5121835270059264 => 10588,
+        5271207980071253 => 977,
+        5271357314010014 => 8764,
+        5276566151804689 => 10801,
+        5321895862991708 => 9653,
+        5321899385871625 => 10810,
+        5322167124431550 => 9186,
+        5323429214341038 => 160,
+        5329296720318608 => 8648,
+        5464586183931927 => 8652,
+        5482574638768489 => 8846,
+        5509531265875028 => 10936,
+        5520161420737652 => 8615,
+        5520161438548549 => 8612,
+        5541881534753398 => 8650,
+        5658478812899700 => 183,
+        5670582285776848 => 10878,
+        5763360247842667 => 8884,
+        5794879295197547 => 8636,
+        5872608685528299 => 10901,
+        5887983034684469 => 8786,
+        5914630149206397 => 10592,
+        5953407661199408 => 8988,
+        5955422768831728 => 1090921701992,
+        5981026018643096 => 8756,
+        5983731140065094 => 8989,
+        6013118207703471 => 8646,
+        6105271650434180 => 8203,
+        6109543440425933 => 8676,
+        6130861889758722 => 8851,
+        6172429331076333 => 8733,
+        6191591183300420 => 8291,
+        6191596176309501 => 8290,
+        6224302632617331 => 9136,
+        6277463122736815 => 8828,
+        6296081253714714 => 8726,
+        6312600387081337 => 8939,
+        6316561942717405 => 9656,
+        6441950035988390 => 10583,
+        6443812506333378 => 8637,
+        6449233798967534 => 8939,
+        6560454714676408 => 1008,
+        6560457088505662 => 962,
+        6560457380724087 => 977,
+        6561771845732423 => 8840,
+        6668316234933961 => 10233,
+        6671992123854670 => 8824,
+        6741695139122914 => 9663,
+        6741695156933811 => 9667,
+        _ => 0,
+    }
+}
+fn hr_ent9(k: i64) -> i64 {
+    match k {
+        6748475001531436 => 8520,
+        6807619361423028 => 183,
+        7013739784063658 => 8649,
+        7035177234341354 => 10593,
+        7102376146023990 => 8203,
+        7105631154321635 => 8776,
+        7122910892930923 => 8603,
+        7185095703786491 => 8639,
+        7199984385618497 => 8938,
+        7241245555541593 => 8644,
+        7272650524179235 => 10607,
+        7313341658998162 => 8929,
+        7317444759148171 => 8661,
+        7330986901177514 => 13824436688,
+        7355264914439401 => 13824436862,
+        7445220931814172 => 8245,
+        7445221795148724 => 8909,
+        7450626498060399 => 10072,
+        7451348321933144 => 1013,
+        7527479846818885 => 8726,
+        7584849505503459 => 13824434832,
+        7606773157534696 => 10586,
+        7749208725666836 => 8787,
+        7797482170479422 => 8882,
+        7804701775343331 => 10731,
+        7924712412487905 => 8621,
+        7943536308967740 => 13824436911,
+        8047298869069519 => 9829,
+        8067579180162408 => 10216,
+        8091057989850567 => 8741,
+        8105630266645045 => 8474,
+        8190594811112981 => 1090921702026,
+        8258969755452535 => 8499,
+        8261349595132915 => 1090921702027,
+        8278550898559769 => 8969,
+        8320025938744216 => 10574,
+        8326291134030265 => 8857,
+        8333085177457278 => 10233,
+        8599530547453709 => 180,
+        8599532347831642 => 96,
+        8599536156284209 => 732,
+        8621321026116767 => 8728,
+        8747667913210837 => 10003,
+        8760886922934817 => 8839,
+        8839801744987902 => 8651,
+        8877337692194876 => 8653,
+        8972000946974644 => 168,
+        8982559093657007 => 8595,
+        8982559387934734 => 785,
+        8982568517654479 => 8659,
+        9025929568690500 => 10214,
+        9233776340512159 => 981,
+        9266514349350395 => 1014,
+        9301033008978108 => 8496,
+        9339444107405100 => 10513,
+        9400515868231498 => 9181,
+        9424239383453972 => 10980,
+        9454240561224411 => 10877,
+        9470138075661561 => 8657,
+        9556941426655371 => 8784,
+        9583049220163140 => 8754,
+        9655895475691429 => 8742,
+        9680269391695301 => 9137,
+        9719688922038424 => 10231,
+        9880228015971530 => 8853,
+        9922157690671059 => 8858,
+        9922157692781998 => 8861,
+        9958244456064604 => 10515,
+        10026478240169052 => 8602,
+        10108823548351302 => 10229,
+        10116744942095714 => 8865,
+        10118408196363568 => 1090921704139,
+        10131709065628655 => 8595,
+        10152981382439721 => 13824434794,
+        10169026352047943 => 8823,
+        10279167744369890 => 8289,
+        10293177410192648 => 8770,
+        10331027855962645 => 8651,
+        10427210503363229 => 8216,
+        10439287412691004 => 9141,
+        10505266402387997 => 8645,
+        10601825724426255 => 8772,
+        10601830123786279 => 8777,
+        10644857289418630 => 8968,
+        10665578023943456 => 13824436861,
+        10691333350693417 => 8751,
+        10713592900729441 => 9830,
+        10716959054978937 => 8739,
+        10717504421418351 => 8492,
+        10736701302973112 => 10840,
+        10736815289988436 => 10664,
+        10736815289988437 => 10665,
+        10736815289988438 => 10666,
+        10736815289988439 => 10667,
+        10736815289988440 => 10668,
+        10736815289988441 => 10669,
+        10736815289988442 => 10670,
+        10736815289988443 => 10671,
+        10736816765045164 => 10653,
+        10747271795534858 => 8778,
+        10782146768175275 => 8755,
+        10917678162170798 => 8723,
+        10983358466297885 => 10234,
+        11021503590237818 => 8705,
+        11023716876609820 => 8660,
+        11026649030166056 => 8643,
+        11263023748936269 => 8594,
+        11263025207895840 => 8971,
+        11263033172933741 => 8658,
+        11264503622538413 => 13824434766,
+        11333022098276172 => 8780,
+        11333604328926481 => 8965,
+        11338654741760200 => 9142,
+        11373608928563337 => 10753,
+        11373610108656660 => 10758,
+        11373610695562863 => 10756,
+        11373611259694568 => 8896,
+        11404587654050933 => 8863,
+        11404589715531123 => 8864,
+        11424455794558974 => 10184,
+        11472652241787907 => 8411,
+        11524867598861753 => 8817,
+        11524871998221777 => 8821,
+        11528461141596006 => 8659,
+        11546300895311212 => 8849,
+        11546841008166326 => 8850,
+        11570732219868562 => 8592,
+        11570733678828133 => 8970,
+        11570741643866034 => 8656,
+        11576659979787651 => 8813,
+        11576738007356299 => 8708,
+        11577277220973049 => 140962177666,
+        11633756335540096 => 8497,
+        11635050987059679 => 10577,
+        11636400086415819 => 8818,
+        11839170269152447 => 8693,
+        11863402306565815 => 8617,
+        11881051538042893 => 10892,
+        11957328890365299 => 1013,
+        11973595111858368 => 8850,
+        11995583636559516 => 10825,
+        12002775821374386 => 8709,
+        12036092381736506 => 174,
+        12036092381736507 => 9416,
+        12036093269802439 => 10768,
+        12051369581150283 => 9827,
+        12096661899442516 => 10824,
+        12096742019484237 => 8910,
+        12106272011976897 => 8754,
+        12120251806661605 => 10608,
+        12275771902585879 => 8911,
+        12278607334351775 => 8801,
+        12289138613582323 => 8720,
+        12295033776030859 => 9183,
+        12297841068779889 => 10217,
+        12313424668745201 => 8810,
+        12397947658326904 => 10914,
+        12521420314156999 => 8941,
+        12531352371296613 => 8931,
+        12538095068689664 => 8806,
+        12621214691598469 => 8796,
+        12663849577820773 => 8883,
+        12688485819133137 => 8660,
+        12719882191840210 => 8592,
+        12728556241706916 => 8785,
+        12728558579893951 => 8760,
+        12743025281596368 => 10512,
+        12743035578657621 => 8733,
+        12762093035390863 => 10754,
+        12783725503104687 => 10239,
+        12785545658789684 => 8922,
+        12791124794562421 => 9643,
+        12795298779054323 => 9182,
+        12851180334036606 => 8941,
+        12862210024480224 => 8747,
+        12866387972248048 => 8832,
+        12899511287104542 => 13824434831,
+        12902862444765997 => 8641,
+        12906219974082434 => 9724,
+        12993123240512608 => 13824436912,
+        12993127639872632 => 13824434815,
+        13031974217293286 => 8930,
+        13032350350720452 => 8613,
+        13084692652424155 => 8829,
+        13121890605795490 => 8938,
+        13134475656534089 => 10591,
+        13252461570150498 => 13824436861,
+        13267179273984391 => 8217,
+        13293646137648233 => 8742,
+        13359949988505577 => 10606,
+        13375035407049838 => 9191,
+        13380361155100209 => 8709,
+        13400807052646036 => 10725,
+        13411836330448614 => 10229,
+        13423039381944426 => 8450,
+        13557684463294389 => 8517,
+        13560194283511704 => 8647,
+        13572782967641084 => 8618,
+        13588887088815285 => 8872,
+        13618297043866118 => 8600,
+        _ => 0,
+    }
+}
+fn hr_ent10(k: i64) -> i64 {
+    match k {
+        13625535150466393 => 8644,
+        13677624372909827 => 8599,
+        13773762781548887 => 10582,
+        13825560615210294 => 9661,
+        14057006223678370 => 10765,
+        14069456792312047 => 8667,
+        14075003738226146 => 10581,
+        14079396676712506 => 10576,
+        14083751419098481 => 8742,
+        14106992275762926 => 8459,
+        14116634267807561 => 8656,
+        14125047318867581 => 13824436687,
+        14143573548192010 => 8750,
+        14197363452133335 => 10956,
+        14251968825267148 => 8825,
+        14461864618036534 => 8666,
+        14560986302420262 => 10232,
+        14598560336148010 => 9824,
+        14664093349204411 => 10878,
+        14664166097755353 => 10884,
+        14674851720750970 => 8622,
+        14708960421452997 => 10890,
+        14799901528198142 => 8740,
+        14802878154474186 => 10913,
+        14802882611199739 => 8922,
+        14867660418421052 => 8833,
+        14868162570251926 => 140962177667,
+        14881154753571909 => 8614,
+        14926719215955873 => 8642,
+        14947019357222092 => 8883,
+        14989467872928336 => 8816,
+        14989472272288360 => 8820,
+        15003466077397637 => 8641,
+        15025151172403931 => 8460,
+        15095534216483787 => 8202,
+        15131040365348702 => 10935,
+        15198912889949296 => 10579,
+        15221102101444513 => 13824436933,
+        15237073666523968 => 8755,
+        15287575028685780 => 8854,
+        15287577090165970 => 8855,
+        15291856885464447 => 13824436934,
+        15315100681392742 => 8740,
+        15356552461514186 => 10533,
+        15356557762512764 => 10534,
+        15365557761488007 => 8811,
+        15380300279801104 => 8840,
+        15380840392656218 => 8841,
+        15395684457164142 => 8759,
+        15446452226996391 => 10902,
+        15598242296025154 => 8638,
+        15599401410017336 => 10234,
+        15629692176795902 => 8203,
+        15631679520224316 => 8802,
+        15720986907016194 => 8631,
+        15796659658106525 => 8630,
+        15806909955313020 => 8597,
+        15865312875677160 => 10575,
+        15949736756868952 => 10231,
+        16025618242329576 => 8741,
+        16028029092464086 => 8464,
+        16028029101319701 => 8465,
+        16033276496740762 => 10717,
+        16033815415603333 => 8484,
+        16033815440295778 => 8890,
+        16033817463836009 => 10775,
+        16038731681342730 => 8715,
+        16069819620417267 => 8595,
+        16079012336343612 => 8619,
+        16111645677671288 => 13824436897,
+        16177567645663481 => 8800,
+        16177572045023505 => 8769,
+        16187063571594089 => 8940,
+        16196168667252991 => 13824434795,
+        16205094925996338 => 8940,
+        16290638149757739 => 8640,
+        16302451769505502 => 8859,
+        16374164709970166 => 13824436898,
+        16377893812317609 => 8611,
+        16440331643231108 => 8885,
+        16443708158995549 => 10580,
+        16468484722481383 => 8646,
+        16497132461815847 => 8807,
+        16498888004371405 => 10232,
+        16577955279108495 => 10927,
+        16577959678468519 => 8830,
+        16680390737110623 => 8620,
+        16767674780513138 => 9180,
+        16812950994745754 => 124,
+        16822068540932330 => 10236,
+        16830994915282078 => 8782,
+        16853211119801618 => 8903,
+        16942250310197715 => 8635,
+        17033996373865756 => 9472,
+        17091358891605418 => 8805,
+        17091363290965442 => 8819,
+        17133002964283040 => 8643,
+        17200069531927903 => 13824434754,
+        17235743298573991 => 8923,
+        17236503038142682 => 10584,
+        17315258028620685 => 13824436862,
+        17369318012902190 => 8966,
+        17430874769635607 => 8706,
+        17455597698764612 => 8605,
+        17516284744282513 => 8826,
+        17551716224266864 => 8783,
+        17581663836845775 => 10885,
+        17581818451364269 => 10891,
+        17685256881694925 => 8594,
+        17759138922616534 => 8640,
+        17763974477361376 => 8203,
+        17787587523333269 => 9662,
+        17787587541144166 => 9666,
+        17842978958445153 => 8608,
+        17862522437449100 => 733,
+        17910146264805673 => 10230,
+        17914506053115671 => 10949,
+        17914506053268548 => 8842,
+        17953726094575870 => 10676,
+        17969391729908737 => 10571,
+        17974406458708466 => 10877,
+        17974479207259414 => 10883,
+        17985260837135605 => 10950,
+        17985260837288482 => 8843,
+        18009242573574093 => 8990,
+        _ => 0,
+    }
+}
+// Value of a name without '&' and ';': first code point, second << 24,
+// bit 52 when it is also known without ';'. 0: no such name.
+fn hr_entity(k: i64) -> i64 {
+    if k < 1884404 { return hr_ent0(k) }
+    if k < 224480271 { return hr_ent1(k) }
+    if k < 260553024 { return hr_ent2(k) }
+    if k < 29968869968 { return hr_ent3(k) }
+    if k < 34105424363 { return hr_ent4(k) }
+    if k < 3891746488110 { return hr_ent5(k) }
+    if k < 4466605836798 { return hr_ent6(k) }
+    if k < 575634814680244 { return hr_ent7(k) }
+    if k < 6748475001531436 { return hr_ent8(k) }
+    if k < 13625535150466393 { return hr_ent9(k) }
+    return hr_ent10(k)
+}
