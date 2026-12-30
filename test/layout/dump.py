@@ -20,7 +20,7 @@ flex-grow flex-shrink flex-basis order align-items align-self align-content just
 justify-items justify-self row-gap column-gap grid-template-columns grid-template-rows
 grid-template-areas grid-auto-columns grid-auto-rows grid-auto-flow grid-row-start grid-row-end
 grid-column-start grid-column-end content counter-reset counter-increment counter-set
-column-count column-width column-span -webkit-line-clamp""".split()
+column-count column-width column-span -webkit-line-clamp box-decoration-break""".split()
 
 JS = r"""(() => {
 const P = %s, CSS = %s;

@@ -139,7 +139,8 @@ fn la_atom_base(h: [i64], y: [i64], b: [i64], box: i64) -> i64 {
     let dropdown = b[box + BX_AUX] != 0 and n != 0 and js_len(h, h[n + DN_NAME]) == 6 and la_tagname(h, n) == "select"
     if (b[box + BX_FLAGS] & BF_CLIP) != 0 and (b[box + BX_FLAGS] & BF_BUTTON) == 0 and k == BK_BLOCK and not dropdown { return mh }
     if base == LA_NONE { return mh }
-    return b[box + BX_MT] + base
+    // Edge puts a drop-down a pixel below where its words alone would
+    return b[box + BX_MT] + base + (if dropdown { 64 } else { 0 })
 }
 
 fn la_record_text(y: [i64], b: [i64], x: [La], fs: Fonts, f: [Ifc], tbox: i64, box: i64) -> i64 {
@@ -207,6 +208,13 @@ fn la_glyphs(y: [i64], b: [i64], x: [La], fs: Fonts, f: [Ifc], p: i64, s: i64, a
 
 // Builds one line of pieces [a, z). Returns its height. `stack` holds the inline
 // boxes that are open where the line starts, and is left as they are at its end.
+// The edge an inline box repeats on every line it is cut over, when
+// box-decoration-break asks for that; nothing otherwise.
+fn la_cloneedge(y: [i64], b: [i64], ib: i64, left: bool) -> i64 {
+    if y[b[ib + BX_STYLE] + SP_box_decoration_break] != V_clone { return 0 }
+    return if left { b[ib + BX_ML] + b[ib + BX_BL] + b[ib + BX_PL] } else { b[ib + BX_MR] + b[ib + BX_BR] + b[ib + BX_PR] }
+}
+
 fn la_line(h: [i64], y: [i64], b: [i64], x: [La], fs: Fonts, f: [Ifc], box: i64, a: i64, z: i64, stack: [i64], lx: i64, ty: i64, avail: i64, indent: i64, last: bool, chain: [i64], hyphen: bool, clip_ellipsis: bool) -> i64 {
     let s = b[box + BX_STYLE]
     let quirks = x[0].v[LV_MODE] != 0
@@ -218,8 +226,15 @@ fn la_line(h: [i64], y: [i64], b: [i64], x: [La], fs: Fonts, f: [Ifc], box: i64,
     la_state(st, box, -1, out[0], out[1], 0, 0)
     let mut cur = 0
     let mut i = 0
+    let mut lead = 0          // repeated edges of boxes carried over
+    let carried: [i64] = []   // their states, and where each edge starts
     while i < len(stack) {
         cur = la_open_state(h, y, b, x, fs, st, stack[i], cur)
+        if y[b[stack[i] + BX_STYLE] + SP_box_decoration_break] == V_clone {
+            push(carried, cur)
+            push(carried, lead + b[stack[i] + BX_ML])
+            lead = lead + la_cloneedge(y, b, stack[i], true)
+        }
         i = i + 1
     }
     // collapsible spaces at the ends of the line disappear
@@ -309,6 +324,20 @@ fn la_line(h: [i64], y: [i64], b: [i64], x: [La], fs: Fonts, f: [Ifc], box: i64,
             used = used + hw
         }
     }
+    // boxes that go on to the next line close their edges here too
+    let mut tail = 0
+    let inner: [i64] = []     // their states, and how far past the text each ends
+    let mut o = cur
+    while o > 0 {
+        let ib = st[o * ST_N]
+        if y[b[ib + BX_STYLE] + SP_box_decoration_break] == V_clone {
+            push(inner, o)
+            push(inner, tail + b[ib + BX_BR] + b[ib + BX_PR])
+            tail = tail + la_cloneedge(y, b, ib, false)
+        }
+        o = st[o * ST_N + ST_UP]
+    }
+    used = used + (lead + tail) * 1024
     // alignment
     let mut align = y[s + SP_text_align]
     if last or forced {
@@ -358,7 +387,8 @@ fn la_line(h: [i64], y: [i64], b: [i64], x: [La], fs: Fonts, f: [Ifc], box: i64,
     let xs: [i64] = []
     i = 0
     while i < n { push(xs, 0)  i = i + 1 }
-    let mut at = (lx + shift + (if rtl { 0 } else { indent })) * 1024
+    let mut at = (lx + shift + (if rtl { 0 } else { indent }) + lead) * 1024
+    let begin = at - lead * 1024
     i = 0
     while i < n {
         let k = order[i]
@@ -385,7 +415,7 @@ fn la_line(h: [i64], y: [i64], b: [i64], x: [La], fs: Fonts, f: [Ifc], box: i64,
             if (kind == IT_OPEN or kind == IT_CLOSE) and c > 0 {
                 let ib = st[c * ST_N]
                 let srtl = y[b[ib + BX_STYLE] + SP_direction] == V_rtl
-                let has = (b[ib + BX_FLAGS] & (if kind == IT_OPEN { BF_OPEN } else { BF_CLOSE })) != 0
+                let has = (b[ib + BX_FLAGS] & (if kind == IT_OPEN { BF_OPEN } else { BF_CLOSE })) != 0 or y[b[ib + BX_STYLE] + SP_box_decoration_break] == V_clone
                 let mut il = l
                 let mut ir = r
                 if has { if (kind == IT_OPEN) != srtl { il = l + b[ib + BX_ML] * 1024 } else { ir = r - b[ib + BX_MR] * 1024 } }
@@ -400,6 +430,26 @@ fn la_line(h: [i64], y: [i64], b: [i64], x: [La], fs: Fonts, f: [Ifc], box: i64,
             }
         }
         i = i + 1
+    }
+    let mut c2 = 0
+    while c2 < len(carried) {
+        let mut c = carried[c2]
+        let l = begin + carried[c2 + 1] * 1024
+        while c > 0 {
+            st[c * ST_N + ST_MINX] = min(st[c * ST_N + ST_MINX], l)
+            c = st[c * ST_N + ST_UP]
+        }
+        c2 = c2 + 2
+    }
+    c2 = 0
+    while c2 < len(inner) {
+        let mut c = inner[c2]
+        let r = at + inner[c2 + 1] * 1024
+        while c > 0 {
+            st[c * ST_N + ST_MAXX] = max(st[c * ST_N + ST_MAXX], r)
+            c = st[c * ST_N + ST_UP]
+        }
+        c2 = c2 + 2
     }
     // up and down: every box and atom widens its group
     let ns = len(st) / ST_N
@@ -444,6 +494,12 @@ fn la_line(h: [i64], y: [i64], b: [i64], x: [La], fs: Fonts, f: [Ifc], box: i64,
             }
         }
         i = i + 1
+    }
+    // a marker in its own type makes the first line that much higher
+    if chain[0] == 0 and b[box + BX_MARKLEN] > 0 and b[box + BX_COLSPAN] > 1 {
+        let ms = b[box + BX_COLSPAN]
+        la_halves(y, x, fs, ms, la_font(h, y, x, fs, ms), out)
+        la_group(groups, 0, 0 - out[0], 0)        // only its ascent counts
     }
     let mut top = 0
     let mut bottom = 0
@@ -497,8 +553,9 @@ fn la_line(h: [i64], y: [i64], b: [i64], x: [La], fs: Fonts, f: [Ifc], box: i64,
             b[r + BX_H] = asc + desc + b[ib + BX_BT] + b[ib + BX_BB] + b[ib + BX_PT] + b[ib + BX_PB]
             b[r + BX_BASE] = gb + st[c + ST_SHIFT] - b[r + BX_Y]
             let mut flags = 0
-            if st[c + ST_OPEN] == 1 and (b[ib + BX_FLAGS] & BF_OPEN) != 0 { flags = flags | BF_OPEN }
-            if st[c + ST_CLOSE] == 1 and (b[ib + BX_FLAGS] & BF_CLOSE) != 0 { flags = flags | BF_CLOSE }
+            let again = y[bs + SP_box_decoration_break] == V_clone
+            if st[c + ST_OPEN] == 1 and (b[ib + BX_FLAGS] & BF_OPEN) != 0 or again { flags = flags | BF_OPEN }
+            if st[c + ST_CLOSE] == 1 and (b[ib + BX_FLAGS] & BF_CLOSE) != 0 or again { flags = flags | BF_CLOSE }
             b[r + BX_FLAGS] = flags
             if prev == 0 { b[line + BX_FIRST] = r } else { b[prev + BX_NEXT] = r }
             prev = r
@@ -803,6 +860,12 @@ fn la_inlines(h: [i64], y: [i64], b: [i64], x: [La], fs: Fonts, box: i64, left: 
     i = 0
     let mut guard = 0
     let mut clamped = -1
+    let mut clones = false
+    let mut it = 0
+    while it < len(f[0].items) {
+        if f[0].items[it] == IT_OPEN and y[b[f[0].items[it + 1] + BX_STYLE] + SP_box_decoration_break] == V_clone { clones = true }
+        it = it + IT_N
+    }
     while i < np and guard < 3000000 {
         guard = guard + 1
         let floating = len(x[0].floats) > x[0].v[LV_FBASE]
@@ -815,6 +878,15 @@ fn la_inlines(h: [i64], y: [i64], b: [i64], x: [La], fs: Fonts, box: i64, left: 
         }
         let ind = if first { indent } else { 0 }
         let mut used = ind * 1024
+        let open: [i64] = []      // boxes open here, if any repeats its edges
+        if clones {
+            let mut m = 0
+            while m < len(stack) {
+                push(open, stack[m])
+                used = used + la_cloneedge(y, b, stack[m], true) * 1024
+                m = m + 1
+            }
+        }
         let mut j = i
         let mut have = false
         let mut down = false
@@ -858,8 +930,25 @@ fn la_inlines(h: [i64], y: [i64], b: [i64], x: [La], fs: Fonts, box: i64, left: 
                 let ib = f[0].items[f[0].pieces[at + 1] * IT_N + 1]
                 hw = la_hyphen(y, x, fs, f[0].pieces[at + 6], b[ib + BX_STYLE])
             }
+            let mut close = 0
+            if clones {
+                q = j
+                while q < k {
+                    let kind = f[0].pieces[q * PC_N]
+                    if kind == IT_OPEN { push(open, f[0].items[f[0].pieces[q * PC_N + 1] * IT_N + 1]) }
+                    elif kind == IT_CLOSE and len(open) > 0 { pop(open) }
+                    q = q + 1
+                }
+                // Edge keeps room for the innermost of these only
+                let mut m = 0
+                while m < len(open) {
+                    let e = la_cloneedge(y, b, open[m], false)
+                    if e != 0 { close = e }
+                    m = m + 1
+                }
+            }
             let room = min(avail, breakw)
-            let need = (used + uw - trail + hw + 1023) / 1024
+            let need = (used + uw - trail + hw + close * 1024 + 1023) / 1024
             if need > room + 1 and have { break }
             if need > room + 1 and content {
                 if len(x[0].floats) > x[0].v[LV_FBASE] and avail < cw and band[2] != 9223372036854775807 {

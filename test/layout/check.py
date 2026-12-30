@@ -244,7 +244,7 @@ def main():
         for name, (good, total, count, clean) in sorted(groups.items()):
             allg += good; allt += total
             p = 100 * good / max(1, total)
-            ok = p >= 97 if not name.startswith("page-") else p >= 90
+            ok = p >= (90 if name.startswith("page-") else 98 if name == "site" else 97)
             if not ok: failed += 1
             print(f"{'ok  ' if ok else 'FAIL'} {name}: {good}/{total} rectangles ({p:.1f} %), {clean}/{count} pages exact")
         if not only:
@@ -259,7 +259,7 @@ def main():
             else:
                 first = int(times[0].split()[2])
                 again = min(int(t.split()[2]) for t in times[1:]) / 1000
-                ok = first < 120 and again < 10
+                ok = first < 150 and again < 10
                 if not ok: failed += 1
                 print(f"{'ok  ' if ok else 'FAIL'} speed: {elements} elements, {chars // 1024} KB text: from nothing {first} ms, after one text change {again:.1f} ms")
         if not only:

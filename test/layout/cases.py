@@ -408,5 +408,8 @@ def big(n_blocks):
                      f'<div class=row><span>{words(2, i)}</span><span>{words(2, i + 5)}</span><button>ok</button></div><ul>' + "".join(f"<li><i>{words(3, i + k)}</i> <span>{words(4, i + k + 1)}</span></li>" for k in range(4)) + "</ul></div>")
     return ("<!DOCTYPE html><style>body{font:14px Arial}.c{border:1px solid;margin:8px;padding:8px}.row{display:flex;gap:8px}</style><body>" + "".join(cards))
 
+import sites
+sites.pages(add, words)
+
 # check.py repeats this page's cards to make the speed page.
 CASES["speed-001"] = big(3)

@@ -905,63 +905,199 @@ fn la_blockchildren(h: [i64], y: [i64], b: [i64], x: [La], fs: Fonts, box: i64, 
 
 // --- columns ---------------------------------------------------------------------
 
-// Balanced columns: whole child boxes, or the lines of a block of text, are
-// moved over. Returns the height.
-fn la_columns(y: [i64], b: [i64], x: [La], box: i64, left: i64, top: i64, cw: i64, gap: i64, n: i64, content: i64, ch: i64) -> i64 {
-    let items: [i64] = []
-    let tops: [i64] = []
-    let ends: [i64] = []
+// What can be moved to another column: whole lines and whole boxes. A plain
+// block is opened up, so its lines or children can be in two columns.
+struct LaUnits {
+    item: [i64],
+    top: [i64],             // from the column box, as if in one tall column
+    end: [i64],
+    nob: [i64],             // 1 when no column may start here
+    split: [i64]            // opened boxes, inner ones first: box, first unit, after last, x, y
+}
+
+fn la_colunits(b: [i64], u: [LaUnits], box: i64, ox: i64, oy: i64, depth: i64) {
     if b[box + BX_LINES] != 0 {
+        let at = len(u[0].item)
         let mut l = b[box + BX_LINES]
-        while l != 0 { push(items, l)  push(tops, b[l + BX_Y])  push(ends, b[l + BX_Y] + b[l + BX_H])  l = b[l + BX_NEXT] }
-    } else {
-        let mut c = b[box + BX_FIRST]
-        while c != 0 {
-            if (b[c + BX_FLAGS] & (BF_OOF | BF_FLOAT)) == 0 { push(items, c)  push(tops, b[c + BX_Y] - b[c + BX_DY])  push(ends, b[c + BX_Y] - b[c + BX_DY] + b[c + BX_H]) }
-            c = b[c + BX_NEXT]
+        while l != 0 {
+            push(u[0].item, l)
+            push(u[0].top, oy + b[l + BX_Y])
+            push(u[0].end, oy + b[l + BX_Y] + b[l + BX_H])
+            push(u[0].nob, 0)
+            l = b[l + BX_NEXT]
         }
+        // two lines stay together at the head and at the foot of a paragraph
+        let n = len(u[0].item) - at
+        if depth > 0 {
+            let mut j = 1
+            while j < n {
+                if j < 2 or j > n - 2 { u[0].nob[at + j] = 1 }
+                j = j + 1
+            }
+        }
+        return
     }
-    let m = len(items)
-    if m == 0 or n <= 1 { return content }
-    let mut lo = content / n
-    let mut hi = max(content, 64)
+    let mut c = b[box + BX_FIRST]
+    while c != 0 {
+        if (b[c + BX_FLAGS] & (BF_OOF | BF_FLOAT)) == 0 {
+            let cy = oy + b[c + BX_Y] - b[c + BX_DY]
+            let first = len(u[0].item)
+            let open = b[c + BX_KIND] == BK_BLOCK and (b[c + BX_FLAGS] & (BF_BFC | BF_HIDDEN | BF_BUTTON)) == 0 and (b[c + BX_LINES] != 0 or b[c + BX_FIRST] != 0 and (b[c + BX_FLAGS] & BF_INLINES) == 0)
+            if open and depth < 40 { la_colunits(b, u, c, ox + b[c + BX_X], cy, depth + 1) }
+            let after = len(u[0].item)
+            if after > first {
+                u[0].top[first] = min(u[0].top[first], cy)
+                u[0].end[after - 1] = max(u[0].end[after - 1], cy + b[c + BX_H])
+                push(u[0].split, c)
+                push(u[0].split, first)
+                push(u[0].split, after)
+                push(u[0].split, ox + b[c + BX_X])
+                push(u[0].split, cy)
+            } else {
+                push(u[0].item, c)
+                push(u[0].top, cy)
+                push(u[0].end, cy + b[c + BX_H])
+                push(u[0].nob, 0)
+            }
+        }
+        c = b[c + BX_NEXT]
+    }
+}
+
+// Fills cols with the column of each unit when no column is taller than tall.
+// Returns how many columns that takes.
+fn la_colfill(u: [LaUnits], top: i64, tall: i64, cols: [i64]) -> i64 {
+    let m = len(u[0].item)
+    let mut col = 0
+    let mut start = top
+    let mut at = 0          // first unit of this column
+    let mut can = -1        // last place a new column may start
+    let mut over = false
     let mut i = 0
-    while i < m { lo = max(lo, ends[i] - tops[i])  i = i + 1 }
+    while i < m {
+        if i > at and u[0].nob[i] == 0 and u[0].top[i] > start { can = i }
+        if u[0].end[i] - start > tall {
+            if can > at {
+                col = col + 1
+                at = can
+                start = u[0].top[can]
+                i = can
+                can = -1
+                continue
+            }
+            over = true
+        }
+        cols[i] = col
+        i = i + 1
+    }
+    return if over { 100000 } else { col + 1 }
+}
+
+// Moves what a box holds, not the box.
+fn la_colshift(b: [i64], item: i64, dx: i64, dy: i64) {
+    b[item + BX_X] = b[item + BX_X] + dx
+    b[item + BX_Y] = b[item + BX_Y] + dy
+    if b[item + BX_KIND] == BK_LINE {
+        let mut p = b[item + BX_FIRST]
+        while p != 0 { b[p + BX_X] = b[p + BX_X] + dx  b[p + BX_Y] = b[p + BX_Y] + dy  p = b[p + BX_NEXT] }
+    }
+}
+
+// Balanced columns. Returns the height.
+fn la_columns(y: [i64], b: [i64], x: [La], box: i64, left: i64, top: i64, cw: i64, gap: i64, n: i64, content: i64, ch: i64) -> i64 {
+    let e1: [i64] = []
+    let e2: [i64] = []
+    let e3: [i64] = []
+    let e4: [i64] = []
+    let e5: [i64] = []
+    let u: [LaUnits] = [LaUnits { item: e1, top: e2, end: e3, nob: e4, split: e5 }]
+    la_colunits(b, u, box, 0, 0, 0)
+    let m = len(u[0].item)
+    if m == 0 or n <= 1 { return content }
+    let cols: [i64] = []
+    let mut i = 0
+    while i < m { push(cols, 0)  i = i + 1 }
+    // the last margin is part of the last column
+    let last = u[0].end[m - 1]
+    u[0].end[m - 1] = max(last, top + content)
+    let mut lo = (content + n - 1) / n
+    let mut hi = max(content, 64)
+    i = 0
+    while i < m { lo = max(lo, u[0].end[i] - u[0].top[i])  i = i + 1 }
     if ch >= 0 { hi = min(hi, ch)  lo = min(lo, ch) }
     let mut guard = 0
     while lo < hi and guard < 40 {
         let mid = (lo + hi) / 2
-        let mut cols = 1
-        let mut start = tops[0]
-        i = 0
-        while i < m {
-            if ends[i] - start > mid and tops[i] > start { cols = cols + 1  start = tops[i] }
-            i = i + 1
-        }
-        if cols <= n { hi = mid } else { lo = mid + 1 }
+        if la_colfill(u, top, mid, cols) <= n { hi = mid } else { lo = mid + 1 }
         guard = guard + 1
     }
     let tall = hi
-    let mut col = 0
-    let mut start = tops[0]
-    let first = tops[0]
-    let mut used = 0
-    i = 0
+    la_colfill(u, top, tall, cols)
+    u[0].end[m - 1] = last
+    // how far each column moves up
+    let ups: [i64] = [0]
+    i = 1
     while i < m {
-        if ends[i] - start > tall and tops[i] > start and col + 1 < n { col = col + 1  start = tops[i] }
-        let dx = col * (cw + gap)
-        let dy = first - start
-        let it = items[i]
-        b[it + BX_X] = b[it + BX_X] + dx
-        b[it + BX_Y] = b[it + BX_Y] + dy
-        if b[it + BX_KIND] == BK_LINE {
-            let mut p = b[it + BX_FIRST]
-            while p != 0 { b[p + BX_X] = b[p + BX_X] + dx  b[p + BX_Y] = b[p + BX_Y] + dy  p = b[p + BX_NEXT] }
-        }
-        used = max(used, ends[i] + dy - top)
+        if cols[i] != cols[i - 1] { push(ups, top - u[0].top[i]) }
         i = i + 1
     }
-    return used
+    i = 0
+    while i < m {
+        let k = cols[i]
+        if k > 0 { la_colshift(b, u[0].item[i], k * (cw + gap), ups[k]) }
+        i = i + 1
+    }
+    let mut s = 0
+    while s < len(u[0].split) {
+        let c = u[0].split[s]
+        let k0 = cols[u[0].split[s + 1]]
+        let k1 = cols[u[0].split[s + 2] - 1]
+        let ax = u[0].split[s + 3]
+        let ay = u[0].split[s + 4]
+        let w = b[c + BX_W]
+        let nx = ax + k0 * (cw + gap)
+        let mut ny = ay + ups[k0]
+        let mut bottom = ay + b[c + BX_H] + ups[k1]
+        if k1 > k0 {
+            ny = min(ny, top)
+            bottom = max(bottom, top + tall)
+        }
+        let dx = nx - ax
+        let dy = ny - ay
+        if k1 > k0 {
+            x[0].fragat[c] = len(x[0].fpool)
+            push(x[0].fpool, k1 - k0 + 1)
+            let mut k = k0
+            while k <= k1 {
+                let from = if k == k0 { ay + ups[k0] } else { top }
+                let to = if k == k1 { ay + b[c + BX_H] + ups[k1] } else { top + tall }
+                push(x[0].fpool, (k - k0) * (cw + gap))
+                push(x[0].fpool, from - ny)
+                push(x[0].fpool, w)
+                push(x[0].fpool, max(0, to - from))
+                k = k + 1
+            }
+            b[c + BX_W] = (k1 - k0) * (cw + gap) + w
+            b[c + BX_H] = bottom - ny
+        }
+        if dx != 0 or dy != 0 {
+            b[c + BX_X] = b[c + BX_X] + dx
+            b[c + BX_Y] = b[c + BX_Y] + dy
+            let mut l = b[c + BX_LINES]
+            let mut p = if l != 0 { l } else { b[c + BX_FIRST] }
+            while p != 0 { la_colshift(b, p, 0 - dx, 0 - dy)  p = b[p + BX_NEXT] }
+        }
+        s = s + 5
+    }
+    // what was opened or moved must be laid out again next time
+    if len(u[0].split) > 0 {
+        s = 0
+        while s < len(u[0].split) { la_set(b, u[0].split[s], BF_NOREUSE)  s = s + 5 }
+        let mut p = box
+        let mut up = 0
+        while p != 0 and up < 6000 { la_set(b, p, BF_NOREUSE)  p = b[p + BX_PARENT]  up = up + 1 }
+    }
+    return tall
 }
 
 // --- positioned boxes ---------------------------------------------------------------
@@ -1178,6 +1314,10 @@ fn la_layout(h: [i64], y: [i64], b: [i64], x: [La], fs: Fonts, doc: i64) {
     let mut i = 0
     while i < len(old) { map_delete(x[0].facemap, old[i])  i = i + 1 }
     while len(x[0].cnames) > 0 { pop(x[0].cnames)  pop(x[0].cvals) }
+    let cut = keys(x[0].fragat)
+    i = 0
+    while i < len(cut) { map_delete(x[0].fragat, cut[i])  i = i + 1 }
+    while len(x[0].fpool) > 0 { pop(x[0].fpool) }
     x[0].v[LV_CMARK] = 0
     b[LA_ROOT] = 0
     if root == 0 { return }
