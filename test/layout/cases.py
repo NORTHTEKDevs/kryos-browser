@@ -672,3 +672,22 @@ for body in [
     '<p><input type=checkbox class="n k" style="min-width:20px;overflow:hidden"> x <input type=checkbox class="n k" style="display:inline-flex;align-items:center;height:30px"> y</p><p>x</p>',
 ]:
     add("tick", body, css='body{margin:8px;font-size:14px}input{margin:4px}.n{appearance:none}.d{display:block}.r::before{content:"";display:inline-block;width:9px;height:9px}.k::before{content:"";display:block;width:10px;height:10px}')
+
+# drop-downs that pages draw themselves: one line high whatever its height, words too high begin at the top
+for body in [
+    '<p><select class=n><option>HH</select> x</p><p>x</p>',
+    '<p><select class=n style="line-height:60px"><option>HH</select> x</p><p>x</p>',
+    '<p><select class=n style="line-height:60px;height:48px"><option>HH</select> x</p><p>x</p>',
+    '<p><select class=n style="line-height:30px;height:48px"><option>HH</select> x</p><p>x</p>',
+    '<p><select class=n style="line-height:10px"><option>HH</select> x</p><p>x</p>',
+    '<p><select class=n style="line-height:1.5;padding:8px 12px"><option>HH</select> x</p><p>x</p>',
+    '<p><select class=n style="line-height:60px;height:20px"><option>HH</select> x</p><p>x</p>',
+    '<p><select style="line-height:60px"><option>HH</select> x</p><p>x</p>',
+    '<p><select class=n style="padding:20px 0 0 5px;height:48px"><option>HH</select> x</p><p>x</p>',
+    '<p><select class=n style="height:10px"><option>HH</select> x</p><p>x</p>',
+    '<p><select style="height:10px"><option>HH</select> x</p><p>x</p>',
+    '<div style="display:flex"><select class=n style="line-height:40px"><option>HH</select><select class=n><option>HH</select><select><option>HH</select></div><p>x</p>',
+]:
+    add("ownlist", body, css='body{margin:8px;font-size:14px}select{font-size:16px}.n{appearance:none}')
+for face in ("Arial", "Times New Roman", "Segoe UI"):
+    add("ownlist", "".join(f'<div><select class=n style="font-size:{z}px"><option>HH</select></div>' for z in (11, 13, 14, 16, 18, 21, 24, 32)), css='body{margin:8px;font-size:14px}.n{appearance:none;font-family:' + face + '}')

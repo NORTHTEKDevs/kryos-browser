@@ -30,7 +30,7 @@ def one(s):
     name, url, text, act = s; steps, _, want = act.partition("=>"); want = want.strip()
     has = lambda t: "(document.title + ' ' + t + ' ' + location.href).toLowerCase().includes(" + repr(t.lower()) + ")"
     L = ["window 1280 800", "go " + url, "idle 25000", "time idle", "wait 1500", "seek 20000 " + LOOK % (repr(text.lower()), 0 if name in SMALL else 40), SEEN % has(text).replace("+ t +", "+ t +"), "wait 200", f"shot {out.as_posix()}/{name}.bmp"]
-    if steps.strip(): L += [x.strip() for x in steps.split(";")] + ["wait 1500", "idle 15000", "eval (() => { const t = document.body.innerText; return 'ACT ' + " + has(want) + " })()", "wait 200", f"shot {out.as_posix()}/{name}-2.bmp"]
+    if steps.strip(): L += [x.strip() for x in steps.split(";")] + ["wait 1500", f"idle {45000 if proof else 15000}", "eval (() => { const t = document.body.innerText; return 'ACT ' + " + has(want) + " })()", "wait 200", f"shot {out.as_posix()}/{name}-2.bmp"]
     f = work / (name + ".txt"); f.write_text("\n".join(L), encoding="utf-8"); t = time.time()
     try: r = subprocess.run([str(prog), "--home", str(root / "out/browser"), "--folder", "none", "--test", str(f), *(["--log", "1000000"] if proof else [])], capture_output=True, timeout=120, creationflags=0x08000000); o = r.stdout.decode("utf-8", "replace"); end = r.returncode
     except subprocess.TimeoutExpired as e: o = (e.stdout or b"").decode("utf-8", "replace"); end = "never"

@@ -142,3 +142,17 @@ style that used `cqw` or the like. Such a style also says that it must not be sh
 - Style records are shared: equal ones are the same record. Make a changed one with `ci_make`.
 
 All files with one line each: [MODULES.md](MODULES.md).
+
+## Frames without scrollbars
+`scrolling=no` (also `off`, `noscroll`) means the page inside never gets bars and nobody but a script moves it, whatever its
+`overflow` says. `fa_bare` answers for the running window: in the same process it asks the element each time, a page elsewhere
+got it with its name (char 2 before it, `fa_ask` to `pg_part`) and keeps it for as long as it stands. Layout has it as `LV_BARE`.
+
+## Text on a canvas
+`gt_layout` (bctext.kry) shapes at 1000 px and scales. Outlines come from `gt_kept`: read from the font once, with the box of
+their points, so `measureText` needs no outlines at all.
+
+## What the self-checks say (`--log 1000000`, `sites.py --proof`)
+- `proof WRONG`: the picture put together from parts differs from one painted at once.
+- `styles WRONG`: something that stays points at a record that is thrown away; somebody forgot to name a kid in `cs_make`.
+  Lengths and lists of words are left out, there a number may look like a place.
