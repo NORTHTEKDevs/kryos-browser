@@ -14,4 +14,4 @@ def make(name):
     if not exe.exists(): print(r.stdout[-4000:], r.stderr[-2000:]); sys.exit(1)
     return exe
 if __name__ == "__main__":
-    for n in sys.argv[1:] or ["enc", "probe", "demux"]: print(make(n))
+    for n in sys.argv[1:] or ["enc", "probe", "demux", "play"]: print(make(n))
