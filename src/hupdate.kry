@@ -1,0 +1,235 @@
+// Automatic updates (spec/1.1.md, U1 to U7): looks for the signed note about a new version, fetches the program it
+// names, checks it, keeps it beside the person's data, and at the next start lets it take the place of this one.
+// What only computes (the note, versions, sums) is in hupd.kry. Prefix hyu_.
+use raw
+use stash
+use url
+use hash
+use hupd
+use net
+use hnet
+use host
+use hstore
+use hui
+use setup
+use wnd
+use hbits
+
+let HYU_AT = ""                 // where the note is. Empty: nobody looks; there is no such place yet
+let HYU_KEY = ""                // the key that signs versions, 65 bytes as hex. Empty: none yet
+// the key of the checks (test/update/key.txt, no secret): counts only in a windowless test run (U7)
+let HYU_TESTKEY = "04f75a87075b9894c181d2963cbbe0d846e2d95393742d4810761a70894136235534b58dca88cc5b8d38b8e6c7b5b2a5caad4fd7b31cce46c5d27cfd91f804a40b"
+let HYU_DAY = 86400000
+// 0 what is going on: 0 nothing, 1 the note is on its way, 2 the program is, 3 it is being checked, 4 it waits for the
+// next start, 5 it did not work. 1 when to look next (ms of raw_ms). 2 the request that is out. 3 bytes checked so far.
+// 4 the program in memory while it is checked, 5 its size. 6: 1 the person asked. 7: 1 looked at least once.
+let HYN: [i64] = [0, 0, 0, 0, 0, 0, 0, 0]
+// 0 the version found, 1 where its program is, 2 what to tell the person, 3 the note's address in a test run
+let HYT: [str] = ["", "", "", ""]
+let HYA: [i64] = []             // the sum so far
+let HYW: [i64] = []             // the sum the note names
+let HYB: [i64] = []             // the note as it came, to be kept beside the program
+
+fn hyu_test() -> bool { return if len(HX) > HX_SEEN { HX[HX_SEEN] == 0 } else { false } }
+fn hyu_unhex(s: str) -> [i64] { let d = b_text(s)  return hy_hex(d, 0, len(d)) }
+// Whose signature counts. test: the program was started by the checks.
+fn hyu_keys(test: bool) -> [[i64]] {
+    let l: [[i64]] = []
+    if HYU_KEY != "" { push(l, hyu_unhex(HYU_KEY)) }
+    if test { push(l, hyu_unhex(HYU_TESTKEY)) }
+    return l
+}
+fn hyu_where() -> str { return if hyu_test() and HYT[3] != "" { HYT[3] } else { HYU_AT } }
+fn hyu_dir() -> str { return if len(HS) < 2 { "" } elif HS[1] == "" { "" } else { HS[1] + "/update" } }
+fn hyu_installed() -> bool { return if len(HS) < 3 { false } else { to_lower(HS[2]) == to_lower(se_program()) } }
+// https, or in a test run this computer.
+fn hyu_safe(u: str) -> bool {
+    if starts_with(u, "https://") { return true }
+    let v = url_parse(u, "")
+    return hyu_test() and v.ok and v.scheme == "http" and hn_loopback(v.host)
+}
+fn hyu_set(to: i64, words: str) {
+    HYN[0] = to
+    HYT[2] = words
+    hu_ours("settings")
+}
+@capabilities(all)
+fn hyu_fail(why: str) {
+    if HYN[4] != 0 { st_free(HYN[4], HYN[5])  HYN[4] = 0 }
+    let d = hyu_dir()
+    if d != "" { st_remove(d + "/next.part") }
+    HYN[1] = raw_ms() + HYU_DAY / 4
+    hyu_set(5, why)
+}
+// What Settings says.
+fn hyu_says() -> str {
+    let s = HYN[0]
+    if s == 1 { return "Looking for a new version ..." }
+    if s == 2 { return "Fetching version " + HYT[0] + " ..." }
+    if s == 3 { return "Checking version " + HYT[0] + " ..." }
+    if s == 4 { return "Version " + HYT[0] + " is here. It takes over the next time the browser starts." }
+    if s == 5 { return HYT[2] }
+    if hyu_where() == "" { return "This version cannot look for new ones yet: there is no place to fetch them from." }
+    if not hyu_installed() and not hyu_test() { return "Only the installed browser updates itself." }
+    return if HYN[7] == 1 { "This is the newest version." } else { "" }
+}
+@capabilities(all)
+fn hyu_ask(at: str) {
+    let v = url_parse(at, "")
+    if not v.ok or not hyu_safe(at) or len(NETS) == 0 { hyu_fail("The place for new versions is not a safe address.")  return }
+    let i = hn_new(6)
+    NW[i].net = hn_net(0)
+    NW[i].kind = NET_FETCH
+    NW[i].url = at
+    NW[i].first = at
+    NW[i].from = ""
+    NW[i].top = at
+    NW[i].origin = url_origin(v)
+    NW[i].mode = NM_NOCORS
+    // nothing about the person goes along, and nothing old is taken for an answer (U3)
+    NW[i].cred = 0
+    NW[i].cache = 3
+    HYN[2] = NW[i].no
+    hn_send(i)
+}
+// byhand: the person asked in Settings.
+@capabilities(all)
+fn hyu_look(byhand: bool) {
+    if HYN[0] >= 1 and HYN[0] <= 4 { return }
+    let at = hyu_where()
+    if at == "" or hyu_dir() == "" { if byhand { hu_ours("settings") }  return }
+    HYN[6] = if byhand { 1 } else { 0 }
+    hyu_set(1, "")
+    hyu_ask(at)
+}
+// From hn_came: an answer for a request of ours.
+@capabilities(all)
+fn hyu_came(i: i64, r: Reply) {
+    let no = NW[i].no
+    hn_free(i)
+    if no != HYN[2] { return }
+    HYN[2] = 0
+    if HYN[0] == 1 {
+        HYN[7] = 1
+        HYN[1] = raw_ms() + HYU_DAY
+        hs_put_setting("updlooked", "{time_now()}")
+        if r.status != 200 or r.size <= 0 or r.size > HY_NOTE or not hyu_safe(r.url) { hyu_fail("The place for new versions did not answer.")  return }
+        let d = st_bytes(r.body, r.size)
+        let u = hy_read(d, hyu_keys(hyu_test()), hyu_test())
+        if not u.ok { hyu_fail(u.why)  return }
+        // only what is later than this one: nobody brings an old version back (U2)
+        if not hy_newer(u.version, SE_VERSION) { hyu_set(0, "")  return }
+        while len(HYB) > 0 { pop(HYB) }
+        for c in d { push(HYB, c) }
+        while len(HYW) > 0 { pop(HYW) }
+        for c in u.sha { push(HYW, c) }
+        HYT[0] = u.version
+        HYT[1] = u.url
+        HYN[5] = u.size
+        hyu_set(2, "")
+        hyu_ask(u.url)
+        return
+    }
+    if HYN[0] != 2 { return }
+    if r.status != 200 or r.size != HYN[5] { hyu_fail("Version " + HYT[0] + " did not arrive whole.")  return }
+    let dir = hyu_dir()
+    st_mkdir(dir)
+    st_remove(dir + "/next.exe")
+    st_remove(dir + "/next.txt")
+    if not st_put_file(dir + "/next.part", 1, r.body, r.size) { hyu_fail("Version " + HYT[0] + " could not be written to the disk.")  return }
+    // checked as it lies on the disk, a piece at each turn so that nothing stands still
+    let f = st_get_file(dir + "/next.part", HY_MOST)
+    if f[1] != HYN[5] { if f[1] >= 0 { st_free(f[0], f[1]) }  hyu_fail("Version " + HYT[0] + " could not be written to the disk.")  return }
+    HYN[4] = f[0]
+    HYN[3] = 0
+    while len(HYA) > 0 { pop(HYA) }
+    for c in hy_sha_new() { push(HYA, c) }
+    hyu_set(3, "")
+}
+@capabilities(all)
+fn hyu_more() {
+    let n = HYN[5]
+    let at = HYN[3]
+    let step = min(1048576, (n - at) / 64 * 64)
+    if step > 0 {
+        let d = st_bytes(HYN[4] + at, step)
+        hy_sha_feed(HYA, d, 0, step / 64)
+        HYN[3] = at + step
+        return
+    }
+    let rest = st_bytes(HYN[4] + at, n - at)
+    let sum = hy_sha_end(HYA, rest, n)
+    st_free(HYN[4], n)
+    HYN[4] = 0
+    let dir = hyu_dir()
+    if not b_same(sum, HYW) { hyu_fail("Version " + HYT[0] + " is not the file that was signed.")  return }
+    let p = st_of_bytes(HYB)
+    let wrote = st_put_file(dir + "/next.txt", 1, p, len(HYB))
+    st_free(p, len(HYB))
+    if not wrote or not st_rename(dir + "/next.part", dir + "/next.exe") { hyu_fail("Version " + HYT[0] + " could not be written to the disk.")  return }
+    hyu_set(4, "")
+    let mut k = 0
+    while k < len(HW) { if HW[k].slot >= 0 { HW[k].stale = true }  k = k + 1 }
+}
+// Every turn of the host.
+@capabilities(all)
+fn hyu_tick(now: i64) {
+    if HYN[0] == 3 { hyu_more()  return }
+    if HYN[0] != 0 and HYN[0] != 5 { return }
+    if HYN[1] == 0 {
+        // the first time a minute after the start, and not when it was done within the last day
+        let last = hs_int(hs_get("updlooked"))
+        let ago = time_now() - last
+        HYN[1] = now + (if last > 0 and ago >= 0 and ago < 72000 { HYU_DAY - ago * 1000 } else { 60000 })
+        return
+    }
+    if now < HYN[1] or HYU_AT == "" or hyu_test() or not hyu_installed() or hs_get("updates") == "off" { return }
+    HYN[1] = now + HYU_DAY
+    hyu_look(false)
+}
+fn hyu_rest(now: i64) -> i64 { return if HYN[0] == 3 { 0 } else { 1000 } }
+
+// At the start, before anything is on the screen: a new version that waits takes over. True: it was started and
+// this program has to end. `test`: started by the checks. `again`: this program was itself started by an update,
+// so whatever still lies there did not work and is cleared away (U5).
+@capabilities(all)
+fn hyu_apply(program: str, folder: str, test: bool, again: bool, words: str) -> bool {
+    if folder == "" { return false }
+    let exe = folder + "/update/next.exe"
+    let note = folder + "/update/next.txt"
+    if file_exists(exe) != 1 and file_exists(note) != 1 { return false }
+    // only the installed program is replaced; a copy elsewhere keeps what it fetched and says so (U6)
+    if to_lower(program) != to_lower(se_program()) { return false }
+    let mut go = not again
+    let mut u = hy_none("")
+    if go {
+        let f = st_get_file(note, HY_NOTE)
+        if f[1] > 0 { u = hy_read(st_bytes(f[0], f[1]), hyu_keys(test), test) }
+        if f[1] >= 0 { st_free(f[0], f[1]) }
+        go = u.ok and hy_newer(u.version, SE_VERSION)
+    }
+    if go {
+        // the file lay on the disk since it was checked: once more, all of it (U4)
+        let g = st_get_file(exe, HY_MOST)
+        go = g[1] == u.size
+        if go {
+            let st = hy_sha_new()
+            let mut at = 0
+            while u.size - at >= 64 {
+                let step = min(1048576, (u.size - at) / 64 * 64)
+                hy_sha_feed(st, st_bytes(g[0] + at, step), 0, step / 64)
+                at = at + step
+            }
+            go = b_same(hy_sha_end(st, st_bytes(g[0] + at, u.size - at), u.size), u.sha)
+        }
+        if g[1] >= 0 { st_free(g[0], g[1]) }
+    }
+    if go {
+        // what the person wanted to open goes along, unless it could be read as more than one word
+        let more = if words != "" and not contains(words, "\"") and not starts_with(words, "--") { " \"" + words + "\"" } else { "" }
+        let root = if se_root() != "" { " --setup-test \"" + se_root() + "\"" } else { "" }
+        go = se_start("\"" + replace(exe, "/", "\\") + "\" --update" + root + more)
+    }
+    if not go { st_remove(exe)  st_remove(note)  return false }
+    return true
+}

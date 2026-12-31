@@ -201,6 +201,19 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if p == "/deny": return self.give("<!doctype html><title>Denied</title>secret", more=[("X-Frame-Options", "DENY")])
         if p == "/csp": return self.give("<!doctype html><title>Csp</title><p id=p>quiet</p><script>p.textContent='inline ran'</script><script src=/title.js></script>", more=[("Content-Security-Policy", q["p"])])
         if p == "/with": return self.give((here / q["f"]).read_bytes().replace(b"$P", str(self.server.server_address[1]).encode()), type_=q.get("ct") or types.get(pathlib.Path(q["f"]).suffix), more=[tuple(x.split(": ", 1)) for x in q["h"].split("|")])   # a file with more header lines
+        if p in ("/upd/note", "/upd/file"):
+            # a new version of the browser and the signed note about it (src/hupdate.kry); the note can be made wrong in every way
+            import sys
+            sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / "tools")); sys.dont_write_bytecode = True
+            import sign
+            exe = b"MZ" + hashlib.sha256(b"kryos").digest() * 9000
+            if p == "/upd/file": return self.give(exe[:1000] if q.get("short") else exe, type_="application/octet-stream")
+            d = sign.secret(pathlib.Path(__file__).resolve().parents[1] / "update/key.txt") if q.get("key") != "other" else 12345
+            port = self.server.server_address[1]
+            url = q.get("url") or f"http://localhost:{port}/upd/file" + ("?short=1" if q.get("short") else "")
+            note = sign.note(d, q.get("v", "9.9.9"), int(q.get("size", len(exe))), q.get("sha") or hashlib.sha256(exe).hexdigest(), url, "Faster pages")
+            if q.get("cut"): note = note.replace(b"version ", b"version 1", 1)
+            return self.give(note, type_="text/plain")
         if p == "/page": return self.give("<!doctype html><title>" + q.get("t", "Page") + "</title>" + q.get("b", ""))
         if p.startswith("/mem/"): b, t, more = self.server.mem[up.unquote(p[5:])]; return self.give(b, type_=t, more=more)
         if p == "/endless":    # an answer that never ends

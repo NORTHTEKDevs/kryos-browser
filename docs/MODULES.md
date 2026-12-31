@@ -239,6 +239,8 @@ Made by `python tools/modules.py` from the first comment of each file in `src/`.
 - `hlogin`: Saved logins in use: the list under a field, "Save this password?", the page kryos:passwords.
 - `hmedia`: Sound and film, the browser's side
 - `hpass`: Saved logins: on disk only as Windows seals it for this account, in memory of the browser itself, never in a page before the person picks one.
+- `hupd`: Updates, the part that only computes
+- `hupdate`: Automatic updates (spec/1.1.md, U1 to U7)
 - `idbwords`: indexedDB: the numbers page and browser talk in (bidb.kry is the side of the page, hidb.kry that of the browser).
 - `jintldat1`: en-GB, de, fr, es, it, pt, pt-PT, nl.
 - `jintldat2`: sv, da, nb, fi, pl, cs, sk, hu.
