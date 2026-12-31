@@ -448,7 +448,7 @@ fn ib_serial(h: [i64]) -> i64 {
 }
 fn ib_know(h: [i64], key: i64, obj: i64, where_: i64) {
     let have = ib_look(h, key)
-    if have >= 0 { h[ib_reg(h) + 3 + have] = obj  return }
+    if have >= 0 { let r = ib_reg(h)  h[r + 3 + have] = obj  return }
     let mut l = ib_reg(h)
     l = jl_push(h, l, key * 8)
     l = jl_push(h, l, obj)
@@ -465,7 +465,9 @@ fn ib_look(h: [i64], key: i64) -> i64 {
 }
 fn ib_obj(h: [i64], key: i64) -> i64 {
     let i = ib_look(h, key)
-    return if i < 0 { 0 } else { h[ib_reg(h) + 3 + i] }
+    if i < 0 { return 0 }
+    let l = ib_reg(h)
+    return h[l + 3 + i]
 }
 fn ib_forget(h: [i64], key: i64) {
     let i = ib_look(h, key)
@@ -770,6 +772,16 @@ fn ib_note(h: [i64], t: i64, block: i64, place: i64) {
     ib_push(h, t, IBT_UNDO, ib_at(h, block, place))
 }
 fn ib_change(h: [i64], t: i64, block: i64, place: i64, v: i64) { ib_note(h, t, block, place)  ib_set(h, block, place, v) }
+// Was the record made by this transaction?
+fn ib_madehere(h: [i64], t: i64, block: i64) -> bool {
+    let n = ib_count(h, t, IBT_UNDO)
+    let mut i = 0
+    while i < n {
+        if ib_item(h, t, IBT_UNDO, i) == j_ref(block) and ib_item(h, t, IBT_UNDO, i + 1) == IBS_GONE * 8 and ib_item(h, t, IBT_UNDO, i + 2) == TRUE { return true }
+        i = i + 3
+    }
+    return false
+}
 fn ib_revert(h: [i64], t: i64) {
     let mut i = ib_count(h, t, IBT_UNDO) - 3
     while i >= 0 {
@@ -843,11 +855,11 @@ fn ib_done(h: [i64], w: World, t: i64, r: i64, result: i64, error: i64) {
     h[r + IBR_ERROR] = error
     ib_activate(h, t)
     if error == NULL {
-        if ib_fire(h, w, r, h[K_success], false, false) { ib_abort(h, w, t, ib_exc(h, "AbortError", "An event handler of the request threw."), true) }
+        if ib_fire(h, w, r, h[K_success], false, false) and ib_state(h, t) != 2 { ib_abort(h, w, t, ib_exc(h, "AbortError", "An event handler of the request threw."), true) }
     } else {
         let e = be_new(h, w, IF_Event, h[K_error], true, true)
         let threw = ib_sendit(h, w, r, e)
-        if ib_state(h, t) == 3 { return }
+        if ib_state(h, t) >= 2 { return }
         if threw { ib_abort(h, w, t, ib_exc(h, "AbortError", "An event handler of the request threw."), true) }
         elif (h[e + EV_BITS] & 32) == 0 { ib_abort(h, w, t, error, true) }
     }
@@ -1013,8 +1025,8 @@ fn ib_putmsg(h: [i64], w: World, t: i64, r: i64, op: i64, u: [i64]) {
     }
     // a generator that has run out: the request fails in its place
     if bad {
-        h[(h[r + IBR_OP] >> 3) + 2] = j_int(-1)
-        h[(h[r + IBR_OP] >> 3) + 3] = 0
+        ib_set(h, h[r + IBR_OP] >> 3, 2, j_int(-1))
+        ib_set(h, h[r + IBR_OP] >> 3, 3, 0)
         u[0] = HD_REQUEST
         push(u, HDR_COUNT)
         push(u, id)
@@ -1052,6 +1064,10 @@ fn ib_putmsg(h: [i64], w: World, t: i64, r: i64, op: i64, u: [i64]) {
 fn ib_usable(h: [i64], at: i64, t: i64, gone: bool) {
     if gone { ib_fail(h, at, "InvalidStateError", "The object store or index has been deleted.") }
     if ib_state(h, t) != 0 { ib_fail(h, at, "TransactionInactiveError", "The transaction is not active.") }
+}
+fn ib_moves(h: [i64], at: i64, t: i64, gone: bool) {
+    ib_usable(h, at, t, false)
+    ib_usable(h, at, t, gone)
 }
 // Puts `value` under `key` (HOLE: none given) into the store of record s.
 fn ib_store(h: [i64], w: World, at: i64, t: i64, s: i64, source: i64, value: i64, key: i64, noover: bool) -> i64 {
@@ -1281,6 +1297,7 @@ fn b_ib_open_cursor(h: [i64], w: World, at: i64, n: i64) -> i64 {
     j_hold(h, raw_)
     let req = ib_ask(h, w, x[3], h[at - 5], ib_list(h, [IBQ_CURSOR * 8, c * 8 + 1, raw_]))
     h[c + IBC_REQ] = req
+    h[c + IBC_STAMP] = h[x[3] + IBT_STAMP]
     return req
 }
 // The query of a cursor for records in [from, to) after skipping `skip`. It reads ahead.
@@ -1368,6 +1385,7 @@ fn ib_iterate(h: [i64], w: World, c: i64, t: i64, from: [i64], to: [i64], skip: 
     h[c + IBC_GOT] = FALSE
     h[c + IBC_CACHE] = 0
     h[c + IBC_LEFT] = 0
+    h[c + IBC_STAMP] = h[t + IBT_STAMP]
     let r = h[c + IBC_REQ] >> 3
     h[r + IBR_DONE] = FALSE
     let raw_ = ib_rawof(h, ib_cursorwords(h, c, from, to, skip))
@@ -1411,7 +1429,7 @@ fn b_ib_advance(h: [i64], w: World, at: i64, n: i64) -> i64 {
     let count = y as i64
     if count == 0 { return bx_type(h, at, "A count argument with value 0 (zero) was supplied, must be greater than 0.") }
     let x = ib_cursorthis(h, at)
-    ib_usable(h, at, x[1], x[2] == 1)
+    ib_moves(h, at, x[1], x[2] == 1)
     ib_gotvalue(h, at, x[0])
     ib_advance(h, w, x[0], x[1], count)
     return UNDEF
@@ -1420,11 +1438,11 @@ fn b_ib_advance(h: [i64], w: World, at: i64, n: i64) -> i64 {
 fn b_ib_continue(h: [i64], w: World, at: i64, n: i64) -> i64 {
     let x = ib_cursorthis(h, at)
     let c = x[0]
-    ib_usable(h, at, x[1], x[2] == 1)
+    ib_moves(h, at, x[1], x[2] == 1)
     ib_gotvalue(h, at, c)
     if n == 0 or h[at] == UNDEF { ib_advance(h, w, c, x[1], 1)  return UNDEF }
     let k = ib_needkey(h, w, at, h[at])
-    ib_usable(h, at, x[1], x[2] == 1)
+    ib_moves(h, at, x[1], x[2] == 1)
     ib_gotvalue(h, at, c)
     let pos = ib_bytes(h, h[c + IBC_POS])
     let iklen = h[c + IBC_IKLEN] >> 3
@@ -1444,14 +1462,14 @@ fn b_ib_continue(h: [i64], w: World, at: i64, n: i64) -> i64 {
 fn b_ib_continue2(h: [i64], w: World, at: i64, n: i64) -> i64 {
     let x = ib_cursorthis(h, at)
     let c = x[0]
-    ib_usable(h, at, x[1], x[2] == 1)
+    ib_moves(h, at, x[1], x[2] == 1)
     if x[3] == 0 { return ib_fail(h, at, "InvalidAccessError", "The cursor's source is not an index.") }
     let dir = h[c + IBC_DIR] >> 3
     if dir == 1 or dir == 3 { return ib_fail(h, at, "InvalidAccessError", "The cursor's direction is not next or prev.") }
     ib_gotvalue(h, at, c)
     let k = ib_needkey(h, w, at, h[at])
     let p = ib_needkey(h, w, at, h[at + 1])
-    ib_usable(h, at, x[1], x[2] == 1)
+    ib_moves(h, at, x[1], x[2] == 1)
     ib_gotvalue(h, at, c)
     let pos = ib_bytes(h, h[c + IBC_POS])
     let iklen = h[c + IBC_IKLEN] >> 3
@@ -1531,7 +1549,7 @@ fn b_ib_srename(h: [i64], w: World, at: i64, n: i64) -> i64 {
     if js_same(h, ib_at(h, x[1], IBS_NAME), name) { return UNDEF }
     let d = h[t + IBT_DB] >> 3
     if ib_named(h, h[d + IBD_SCHEMA] >> 3, name) != 0 { return ib_fail(h, at, "ConstraintError", "An object store with the specified name already exists.") }
-    ib_change(h, t, x[1], IBS_NAME, name)
+    if ib_madehere(h, t, x[1]) { ib_set(h, x[1], IBS_NAME, name) } else { ib_change(h, t, x[1], IBS_NAME, name) }
     ib_sendmeta(h, w, t)
     return UNDEF
 }
@@ -1579,7 +1597,7 @@ fn ib_idchar(h: [i64], c: i64, first: bool) -> bool {
     if c >= 48 and c <= 57 { return not first }
     if c < 128 { return false }
     if c == 8204 or c == 8205 { return not first }
-    return uni_binary(h, uni_lookup(uni_names_b(), if first { "ID_Start" } else { "ID_Continue" }), c)
+    return uni_binary(h, uni_lookup(uni_names_b(), if first { "ID_Start" } else { "ID_Continue" }) - 700, c)
 }
 fn ib_goodpath(h: [i64], v: i64) -> bool {
     let n = js_len(h, v)
@@ -1659,11 +1677,10 @@ fn b_ib_createindex(h: [i64], w: World, at: i64, n: i64) -> i64 {
     j_hold(h, if j_isstr(path) { path } else { path })
     if multi and not j_isstr(path) { return ib_fail(h, at, "InvalidAccessError", "The keyPath argument was an array and the multiEntry option is true.") }
     let id = ib_nextid(h, h[t + IBT_DB] >> 3)
-    let r = ib_list(h, [name, path, j_bool(unique), j_bool(multi), id * 8, FALSE])
+    let r = ib_list(h, [name, path, j_bool(unique), j_bool(multi), id * 8, TRUE])
     j_hold(h, j_ref(r))
     // undone, the index counts as deleted
-    ib_change(h, t, r, IBI_GONE, TRUE)
-    ib_set(h, r, IBI_GONE, FALSE)
+    ib_change(h, t, r, IBI_GONE, FALSE)
     let grown = jl_push(h, l, j_ref(r))
     ib_set(h, s, IBS_IDX, j_ref(grown))
     ib_sendmeta(h, w, t)
@@ -1709,7 +1726,7 @@ fn b_ib_irename(h: [i64], w: World, at: i64, n: i64) -> i64 {
     if ib_state(h, t) != 0 { return ib_fail(h, at, "TransactionInactiveError", "The transaction is not active.") }
     if js_same(h, ib_at(h, r, IBI_NAME), name) { return UNDEF }
     if ib_named(h, ib_at(h, s, IBS_IDX) >> 3, name) != 0 { return ib_fail(h, at, "ConstraintError", "An index with the specified name already exists.") }
-    ib_change(h, t, r, IBI_NAME, name)
+    if ib_madehere(h, t, r) { ib_set(h, r, IBI_NAME, name) } else { ib_change(h, t, r, IBI_NAME, name) }
     ib_sendmeta(h, w, t)
     return UNDEF
 }
@@ -1737,7 +1754,7 @@ fn b_ib_tmode(h: [i64], w: World, at: i64, n: i64) -> i64 {
 //web get IDBTransaction.objectStoreNames
 fn b_ib_tnames(h: [i64], w: World, at: i64, n: i64) -> i64 {
     let t = h[at - 5] >> 3
-    if ib_mode(h, t) == 2 and ib_state(h, t) != 3 { return ib_names(h, h[(h[t + IBT_DB] >> 3) + IBD_SCHEMA] >> 3) }
+    if ib_mode(h, t) == 2 { return ib_names(h, h[(h[t + IBT_DB] >> 3) + IBD_SCHEMA] >> 3) }
     return ib_names(h, h[t + IBT_SCOPE] >> 3)
 }
 //web IDBTransaction.objectStore
@@ -1803,10 +1820,9 @@ fn b_ib_createstore(h: [i64], w: World, at: i64, n: i64) -> i64 {
     if auto_ and path != NULL and (not j_isstr(path) or js_len(h, path) == 0) { return ib_fail(h, at, "InvalidAccessError", "The autoIncrement option was set but the keyPath option was empty or an array.") }
     let id = ib_nextid(h, d)
     let idx = jl_new(h, 2)
-    let s = ib_list(h, [name, path, j_bool(auto_), id * 8, j_ref(idx), FALSE])
+    let s = ib_list(h, [name, path, j_bool(auto_), id * 8, j_ref(idx), TRUE])
     j_hold(h, j_ref(s))
-    ib_change(h, t, s, IBS_GONE, TRUE)
-    ib_set(h, s, IBS_GONE, FALSE)
+    ib_change(h, t, s, IBS_GONE, FALSE)
     let grown = jl_push(h, l, j_ref(s))
     h[d + IBD_SCHEMA] = j_ref(grown)
     ib_sendmeta(h, w, t)
@@ -1967,7 +1983,8 @@ fn ib_came(h: [i64], w: World, u: [i64]) {
         if what == HDA_VCHANGE and len(u) > 4 { ib_send(h, w, [HD_VCDONE, u[1], u[4]]) }
         return
     }
-    let where_ = h[ib_reg(h) + 4 + i]
+    let reg = ib_reg(h)
+    let where_ = h[reg + 4 + i]
     let raw_ = ib_rawof(h, u)
     bl_taskin(h, where_, TK_INTERNAL, BT_IDB * 8, 0, raw_)
 }
@@ -2202,7 +2219,6 @@ fn ib_resulted(h: [i64], w: World, u: [i64]) {
             h[c + IBC_CACHE] = raw_
             h[c + IBC_AT] = 5 * 8
             h[c + IBC_LEFT] = u[4] * 8
-            h[c + IBC_STAMP] = h[t + IBT_STAMP]
             result = ib_cursorstep(h, w, c)
         } elif what == IBQ_GET or what == IBQ_GETKEY {
             if u[4] > 0 {
