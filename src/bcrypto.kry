@@ -32,7 +32,8 @@ let CY_DATA = 10
 let CY_ALG = 11
 let CY_HASH = 12
 let CY_USES = 13
-let CY_WORDS = 14
+let CY_EXTRA = 14    // the length in bits (AES, HMAC) or the curve (EC)
+let CY_WORDS = 15
 // the most one call takes
 let CY_MOST = 33554432
 
@@ -260,7 +261,80 @@ fn kw_key(h: [i64], kind: i64, id: i64, hashbits: i64, extra: i64, extractable: 
     h[o + CY_ALG] = id * 8
     h[o + CY_HASH] = hashbits * 8
     h[o + CY_USES] = uses * 8
+    h[o + CY_EXTRA] = extra * 8
     return o * 8 + 1
+}
+// --- a key as plain numbers (structuredClone, postMessage) ------------------------
+// kind, extractable, algorithm, hash, extra, usages, how many parts, then each: bytes, eight in a number.
+fn kw_clonewrite(h: [i64], o: i64, u: [i64]) {
+    let parts = kw_parts(h, o)
+    push(u, kw_kind(h, o))
+    push(u, if h[o + 7] == TRUE { 1 } else { 0 })
+    push(u, h[o + CY_ALG] >> 3)
+    push(u, h[o + CY_HASH] >> 3)
+    push(u, h[o + CY_EXTRA] >> 3)
+    push(u, h[o + CY_USES] >> 3)
+    push(u, len(parts))
+    for p in parts {
+        push(u, len(p))
+        let mut i = 0
+        while i < len(p) {
+            let mut x = 0
+            let mut k = 0
+            while k < 8 and i + k < len(p) { x = x | (p[i + k] << (k * 8))  k = k + 1 }
+            push(u, x)
+            i = i + 8
+        }
+    }
+}
+fn kw_next(u: [i64], at: [i64]) -> i64 {
+    if at[0] >= len(u) { throw "damaged" }
+    at[0] = at[0] + 1
+    return u[at[0] - 1]
+}
+// The numbers may come from another process: only a key this engine could have made is made.
+fn kw_cloneread(h: [i64], u: [i64], at: [i64]) -> i64 {
+    let kind = kw_next(u, at)
+    let extractable = kw_next(u, at) == 1
+    let id = kw_next(u, at)
+    let hashbits = kw_next(u, at)
+    let extra = kw_next(u, at)
+    let uses = kw_next(u, at)
+    let n = kw_next(u, at)
+    if kind < 0 or kind > 2 or id < 1 or id > 12 or uses < 0 or uses > 255 or n < 1 or n > 8 { throw "damaged" }
+    if hashbits != 0 and hashbits != 1 and hashbits != 256 and hashbits != 384 and hashbits != 512 { throw "damaged" }
+    if extra < 0 or extra > 100000000 { throw "damaged" }
+    let parts: [[i64]] = []
+    let mut j = 0
+    while j < n {
+        let size = kw_next(u, at)
+        if size < 0 or size > 1048576 or (size + 7) / 8 > len(u) - at[0] { throw "damaged" }
+        let p: [i64] = []
+        let mut i = 0
+        while i < size { push(p, (u[at[0] + i / 8] >> ((i % 8) * 8)) & 255)  i = i + 1 }
+        at[0] = at[0] + (size + 7) / 8
+        push(parts, p)
+        j = j + 1
+    }
+    let ec = id == 4 or id == 5
+    if ec {
+        if extra != 256 and extra != 384 { throw "damaged" }
+        if kind == 1 { if n != 1 or not wc_point_ok(extra, parts[0]) { throw "damaged" } }
+        elif kind == 2 { if n != 2 or not wc_scalar_ok(extra, parts[0]) or not wc_point_ok(extra, parts[1]) { throw "damaged" } }
+        else { throw "damaged" }
+    } elif id <= 3 {
+        if (kind == 1 and n != 2) or (kind == 2 and n != 8) or kind == 0 or hashbits == 0 { throw "damaged" }
+        let size = len(parts[0])
+        if size < 64 or size > 1024 or (parts[0][size - 1] & 1) == 0 or len(parts[1]) == 0 or len(parts[1]) > 8 { throw "damaged" }
+        if kind == 2 and (len(parts[2]) == 0 or len(parts[2]) > size) { throw "damaged" }
+        if kind == 2 { let mut k = 3  while k < 8 { if len(parts[k]) > size { throw "damaged" }  k = k + 1 } }
+    } else {
+        let size = len(parts[0])
+        if kind != 0 or n != 1 { throw "damaged" }
+        if id <= 9 and size != 16 and size != 24 and size != 32 { throw "damaged" }
+        if id == 10 and (hashbits == 0 or size == 0) { throw "damaged" }
+    }
+    return kw_key(h, kind, id, hashbits, extra, extractable, uses, parts)
 }
 //web field CryptoKey type=6 extractable=7 algorithm=8 usages=9
 
@@ -604,7 +678,7 @@ fn kw_import(h: [i64], at: i64, fmt: str, b: [i64], m: map<str, str>, id: i64, h
         if kind == 2 and (len(parts[2]) == 0 or len(parts[2]) > size) { kw_data(h, at) }
     }
     if kind == 2 and uses == 0 { kw_syntax(h, at) }
-    return kw_key(h, kind, id, if ec { 0 } else { hashbits }, curve, extractable or kind == 1, uses, parts)
+    return kw_key(h, kind, id, if ec { 0 } else { hashbits }, curve, extractable, uses, parts)
 }
 // The parts of an import algorithm: [hash, curve, length or -1]
 fn kw_importwants(h: [i64], w: World, at: i64, alg: i64, id: i64) -> [i64] {
