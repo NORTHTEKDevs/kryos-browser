@@ -12,11 +12,13 @@ It is free. It has no accounts, sends nothing about you to anybody, and its sett
   the right to compute.
 - **No memory errors.** Kryos checks every access to a list. The kind of fault behind most attacks on browsers stops the page instead of giving it away.
 - **Trackers are off** from the first start: known trackers are not loaded, sites cannot set cookies through other sites, pages open encrypted where they can.
-- **Small.** One file of about 14 MB is the browser, its installer and its portable version.
+- **Small.** One file of about 20 MB is the browser, its installer and its portable version.
 
 ## What it cannot do yet
 
-Video and sound, WebGL, video calls, extensions, sync, printing, protected films (DRM), other systems than Windows. Nobody outside has reviewed its
+WebGL, video calls, extensions, sync, printing, protected films (DRM), other systems than Windows. Video and
+sound play (MP4 and WebM, decoded by Windows) but are new and not yet part of what 1.0 promises. On heavy sites it takes two to three times
+as long as Edge until everything is loaded, because scripts are interpreted. Nobody outside has reviewed its
 encryption yet, and its installer is not signed, so Windows will warn the first time. `spec/1.0.md` has the whole list of what 1.0 promises.
 
 ## Building
