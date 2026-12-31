@@ -3,6 +3,8 @@ use raw
 use sock
 use stash
 use net
+use h2
+use h2_hpack
 
 @capabilities(all)
 fn show(r: Reply, ms: i64) {
@@ -20,7 +22,7 @@ fn show(r: Reply, ms: i64) {
     let mut h: [str] = []
     i = 0
     while i + 1 < len(r.headers) { push(h, r.headers[i] + "=" + r.headers[i + 1])  i = i + 2 }
-    println("R\t{r.id}\t{r.status}\t{r.url}\t{r.error}\t" + flags + "\t{r.size}\t{sum}\t" + join(hex, "") + "\t" + join(h, char_from(1)) + "\t" + r.file + "\t{ms}\t" + r.version)
+    println("R\t{r.id}\t{r.status}\t{r.url}\t{r.error}\t" + flags + "\t{r.size}\t{sum}\t" + join(hex, "") + "\t" + join(h, char_from(1)) + "\t" + r.file + "\t{ms}\t" + r.version + "\t" + r.proto)
     net_free(r)
 }
 
@@ -68,6 +70,73 @@ fn wsrun(ws: [i64], ms: i64, most: i64, ack: bool) {
         sleep(1)
     }
     println("WT\t{got}")
+}
+
+let HEXD = "0123456789abcdef"
+
+@capabilities(all)
+fn tohex(b: [i64]) -> str {
+    let w: [str] = []
+    for x in b { push(w, substr(HEXD, x >> 4, (x >> 4) + 1) + substr(HEXD, x & 15, (x & 15) + 1)) }
+    return join(w, "")
+}
+@capabilities(all)
+fn unhex(s: str) -> [i64] {
+    let out: [i64] = []
+    let mut i = 0
+    while i + 1 < len(s) { push(out, index_of(HEXD, substr(s, i, i + 1)) * 16 + index_of(HEXD, substr(s, i + 1, i + 2)))  i = i + 2 }
+    return out
+}
+@capabilities(all)
+fn codes(s: str) -> [i64] {
+    let p = str_to_ptr(s)
+    let out: [i64] = []
+    let mut i = 0
+    while i < len(s) { push(out, ptr_byte_at(p, i) & 255)  i = i + 1 }
+    return out
+}
+
+// Each line of the file is what a server sent, damaged or not: a connection with three requests takes
+// it in pieces. One line out per stream: whether the connection ended, with what code, the events, and
+// what we sent back after the requests.
+@capabilities(all)
+fn feed(file: str) {
+    let lines = split(raw_text(raw_load(file)), "\n")
+    let mut n = 0
+    for l in lines {
+        if len(l) == 0 { continue }
+        let c = h2_new()
+        let block: [i64] = []
+        let top = [":method", "GET", ":authority", "h2.test", ":scheme", "https", ":path", "/x"]
+        let mut i = 0
+        while i < len(top) { h2_line(block, top[i], codes(top[i]), top[i + 1], codes(top[i + 1]))  i = i + 2 }
+        h2_open(c, block, true, false)
+        h2_open(c, block, true, false)
+        h2_open(c, block, false, false)
+        while len(c[0].out) > 0 { pop(c[0].out) }
+        let all = unhex(l)
+        let mut at = 0
+        let mut step = 1 + n % 97
+        while at < len(all) {
+            let part: [i64] = []
+            let mut k = 0
+            while k < step and at < len(all) { push(part, all[at])  at = at + 1  k = k + 1 }
+            h2_feed(c, part)
+            step = 1 + (step * 31 + 7) % 4096
+        }
+        let w: [str] = []
+        let mut bytes = 0
+        for e in c[0].events {
+            bytes = bytes + len(e.data)
+            push(w, "{e.kind}:{e.stream}:{e.status}:{e.code}:" + (if e.end { "1" } else { "0" }))
+            if e.kind == 1 {
+                let mut j = 0
+                while j < len(e.names) { push(w, "h=" + e.names[j] + "=" + e.values[j])  j = j + 1 }
+            }
+        }
+        println("F\t{n}\t" + (if c[0].dead { "1" } else { "0" }) + "\t{c[0].error}\t{bytes}\t" + join(w, "|") + "\t" + tohex(c[0].out))
+        n = n + 1
+    }
 }
 
 @capabilities(all)
@@ -125,5 +194,44 @@ fn main() {
         elif c == "clear" { net_clear(n, true, true) }
         elif c == "time" { println("T\t{raw_ms()}") }
         elif c == "end" { net_end(n) }
+        elif c == "root" { net_test_root(n, raw_load(f[1])) }
+        elif c == "feed" { feed(f[1]) }
+        elif c == "hpack" {
+            // table size we allow, then header blocks for one table
+            let t = h2_tab_new()
+            t[0].max = parse_int(f[1])
+            t[0].limit = parse_int(f[1])
+            let mut k = 2
+            while k < len(f) {
+                let names: [str] = []
+                let values: [str] = []
+                let code = h2_unpack(t, unhex(f[k]), names, values, 100000)
+                let w: [str] = []
+                let mut j = 0
+                while j < len(names) { push(w, names[j] + ": " + values[j])  j = j + 1 }
+                println("K\t{code}\t{t[0].size}\t{len(t[0].names)}\t" + join(w, "|"))
+                k = k + 1
+            }
+        }
+        elif c == "henc" {
+            let out: [i64] = []
+            let mut k = 1
+            while k + 1 < len(f) { h2_line(out, f[k], codes(f[k]), f[k + 1], codes(f[k + 1]))  k = k + 2 }
+            println("E\t" + tohex(out))
+        }
+        elif c == "huff" {
+            let out: [i64] = []
+            h2_huff(codes(f[1]), out)
+            let back: [i64] = []
+            let ok = h2_unhuff(out, 0, len(out), back)
+            println("H\t" + tohex(out) + "\t" + (if ok and tohex(back) == tohex(codes(f[1])) { "1" } else { "0" }))
+        }
+        elif c == "hint" {
+            // bits, value
+            let out: [i64] = []
+            h2_putint(out, 0, parse_int(f[1]), parse_int(f[2]))
+            let at = [0]
+            println("I\t" + tohex(out) + "\t{h2_int(out, at, parse_int(f[1]))}")
+        }
     }
 }

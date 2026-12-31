@@ -138,7 +138,8 @@ fn la_atom_base(h: [i64], y: [i64], b: [i64], box: i64) -> i64 {
     // a drop-down list sits on its text's baseline although it cuts it off
     let n = b[box + BX_NODE]
     let dropdown = b[box + BX_AUX] != 0 and n != 0 and js_len(h, h[n + DN_NAME]) == 6 and la_tagname(h, n) == "select"
-    if (b[box + BX_FLAGS] & BF_CLIP) != 0 and (b[box + BX_FLAGS] & BF_BUTTON) == 0 and k == BK_BLOCK and not dropdown { return mh }
+    // (`overflow: clip` cuts off without being a place that scrolls)
+    if (b[box + BX_FLAGS] & BF_SCROLL) != 0 and (b[box + BX_FLAGS] & BF_BUTTON) == 0 and k == BK_BLOCK and not dropdown { return mh }
     if base == LA_NONE { return mh }
     return b[box + BX_MT] + base
 }
@@ -277,6 +278,9 @@ fn la_line_in(h: [i64], y: [i64], b: [i64], x: [La], fs: [Font], f: [Ifc], box: 
             elif (fl & PF_KEPT) != 0 and p >= to_solid and y[b[ib + BX_STYLE] + SP_white_space_collapse] != V_break_spaces { hang = hang + w  solid = true }
             elif (fl & PF_SPACE) == 0 { if not (c == 8203 or c == 8288) { solid = true  st[cur * ST_N + ST_HAS] = 1 } }
             if (fl & PF_KEPT) != 0 { st[cur * ST_N + ST_HAS] = 1 }
+        } elif kind == IT_WBR {
+            solid = true
+            st[cur * ST_N + ST_HAS] = 1
         } elif kind == IT_ATOM {
             solid = true
             // quirks: a picture alone does not call for the line's own height
@@ -302,7 +306,7 @@ fn la_line_in(h: [i64], y: [i64], b: [i64], x: [La], fs: [Font], f: [Ifc], box: 
             if pieces[ids[i] * PC_N] == IT_OOF {
                 let ib = items[pieces[ids[i] * PC_N + 1] * IT_N + 1]
                 b[ib + BX_REL] = box
-                la_wait(x, ib, box, lx, ty, 0, 0)
+                la_wait(y, b, x, ib, box, lx, ty, 0, 0)
             }
             i = i + 1
         }
@@ -336,6 +340,12 @@ fn la_line_in(h: [i64], y: [i64], b: [i64], x: [La], fs: [Font], f: [Ifc], box: 
         let al = y[s + SP_text_align_last]
         if al != V_auto and al != 0 { align = al }
         elif align == V_justify { align = V_start }
+    }
+    // spaces that are kept hang over the edge where the text was broken; where the line
+    // ends by itself only as much of them as does not fit
+    if hang > 0 and (last or forced) {
+        let full = avail - indent - (used + 1023) / 1024
+        hang = if full >= 0 { 0 } else { min(hang, (0 - full) * 1024) }
     }
     let free = avail - indent - (used - hang + 1023) / 1024
     let mut spaces = 0
@@ -678,8 +688,8 @@ fn la_line_in(h: [i64], y: [i64], b: [i64], x: [La], fs: [Font], f: [Ifc], box: 
         } elif kind == IT_OOF {
             b[ib + BX_REL] = box
             // a block after words on a line would have started the next one
-            if xs[k] > xs[0] and la_blocktag(h, b[ib + BX_NODE]) { la_wait(x, ib, box, lx, ty + lh, if rtl { 2 } else { 0 }, 0) }
-            else { la_wait(x, ib, box, xs[k] / 1024, ty, if rtl { 2 } else { 0 }, 0) }
+            if xs[k] > xs[0] and la_blocktag(h, b[ib + BX_NODE]) { la_wait(y, b, x, ib, box, lx, ty + lh, if rtl { 2 } else { 0 }, 0) }
+            else { la_wait(y, b, x, ib, box, xs[k] / 1024, ty, if rtl { 2 } else { 0 }, 0) }
         } elif kind == IT_WBR {
             b[ib + BX_REL] = box
             b[ib + BX_X] = xs[k] / 1024
@@ -971,7 +981,7 @@ fn la_remeasure(h: [i64], y: [i64], b: [i64], x: [La], fs: [Font], f: [Ifc], pie
             let a = pieces[at + 2]
             let c = f[0].cp[a]
             let primary = la_font(h, y, x, fs, s)
-            let font = if c <= 32 or c == 8203 or c == 160 { primary } else { la_fallback(h, y, x, fs, s, primary, c) }
+            let font = if c <= 32 or c == 8203 or c == 160 { primary } else { la_fontof(h, y, x, fs, s, primary, c, la_after(f[0].cp, a)) }
             pieces[at + 6] = font
             pieces[at + 4] = la_measure(y, x, fs, f[0].cp, f[0].it, s, font, pieces[at + 7], a, pieces[at + 3])
         }
@@ -1048,6 +1058,7 @@ fn la_inlines_in(h: [i64], y: [i64], b: [i64], x: [La], fs: [Font], box: i64, le
         }
         let mut j = i
         let mut have = false
+        let mut blank = 0      // spaces at the end so far: a float does not need room beside them
         let mut down = false
         let mut hyphen = false
         while j < np {
@@ -1144,6 +1155,7 @@ fn la_inlines_in(h: [i64], y: [i64], b: [i64], x: [La], fs: [Font], box: i64, le
             // floats met on the way go beside the line if they fit
             q = j
             let mut before_float = used
+            let mut spaces = blank
             let mut placed = false
             while q < k {
                 if pieces[q * PC_N] == IT_FLOAT {
@@ -1151,7 +1163,7 @@ fn la_inlines_in(h: [i64], y: [i64], b: [i64], x: [La], fs: [Font], box: i64, le
                     la_edges(y, b, ib, cw)
                     la_box(h, y, b, x, fs, ib, cw, ch, -1, -1, 1, 0, 0)
                     let fwid = b[ib + BX_W] + b[ib + BX_ML] + b[ib + BX_MR]
-                    if len(later) == 0 and ((before_float + 1023) / 1024 + fwid <= avail + 1 or not have and before_float == 0) {
+                    if len(later) == 0 and ((before_float - spaces + 1023) / 1024 + fwid <= avail + 1 or not have and before_float == 0) {
                         pieces[q * PC_N] = IT_PLACED
                         placed = true
                         la_float(h, y, b, x, fs, ib, box, left, cw, ch, ty, bx, by)
@@ -1159,7 +1171,11 @@ fn la_inlines_in(h: [i64], y: [i64], b: [i64], x: [La], fs: [Font], box: i64, le
                         lx = band[0] - bx
                         avail = max(0, band[1] - band[0])
                     } else { push(later, ib) }
-                } else { before_float = before_float + pieces[q * PC_N + 4] }
+                } else {
+                    let w = pieces[q * PC_N + 4]
+                    before_float = before_float + w
+                    if (pieces[q * PC_N + 5] & PF_SPACE) != 0 { spaces = spaces + w } elif pieces[q * PC_N] != IT_OOF and (w != 0 or pieces[q * PC_N] == IT_TEXT) { spaces = 0 }
+                }
                 q = q + 1
             }
             // the words may no longer fit beside what was just put there
@@ -1168,6 +1184,7 @@ fn la_inlines_in(h: [i64], y: [i64], b: [i64], x: [La], fs: [Font], box: i64, le
                 continue
             }
             used = used + uw
+            blank = spaces
             if content { have = true }
             hyphen = hw != 0
             let forced = pieces[(k - 1) * PC_N] == IT_BR

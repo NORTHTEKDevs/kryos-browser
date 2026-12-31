@@ -1,0 +1,1029 @@
+// Kryos programs in pages (docs/KRYOS-PAGES.md), part 1: the text of a program becomes tokens and a tree.
+// Nothing here can reach anything. Errors are thrown as "line N: ..." and caught by kp_compile. Prefix kp_.
+use std::bits::{f64_to_bits}
+
+let KP_SOURCE = 200000      // most bytes of one program
+let KP_TOKENS = 60000
+let KP_NODES = 100000
+let KP_DEPTH = 100          // expressions, blocks and types inside each other
+
+// tokens
+let KP_T_END = 0
+let KP_T_INT = 1
+let KP_T_FLT = 2
+let KP_T_STR = 3
+let KP_T_ID = 4
+let KP_T_P = 5
+let KP_T_ISTR = 6       // "...{ starts
+let KP_T_ISTREND = 7
+let KP_T_OPEN = 8       // {expr
+let KP_T_CLOSE = 9
+
+// rights
+let KP_NET = 1
+let KP_READ = 2
+let KP_WRITE = 4
+
+// types that need no parts have their kind as number
+let KP_TY_UNIT = 0
+let KP_TY_I64 = 1
+let KP_TY_I32 = 2
+let KP_TY_U8 = 3
+let KP_TY_F64 = 4
+let KP_TY_BOOL = 5
+let KP_TY_STR = 6
+let KP_TY_NODE = 7
+let KP_TY_EVENT = 8
+let KP_TY_CANVAS = 9
+let KP_TY_ANY = 10       // not known yet
+let KP_TY_NEVER = 11     // does not come back: throw, return, break
+let KP_TY_LIST = 12      // a: element
+let KP_TY_MAP = 13       // a: key, b: value
+let KP_TY_FN = 14        // a: place in xs of the parameter types, b: result
+let KP_TY_NAMED = 15     // a: name (a struct)
+
+// nodes: kind, line, a, b, c, d
+let KP_N_INT = 1
+let KP_N_FLT = 2
+let KP_N_BOOL = 3
+let KP_N_STR = 4
+let KP_N_ISTR = 5
+let KP_N_VAR = 6
+let KP_N_BIN = 7
+let KP_N_UN = 8
+let KP_N_AS = 9
+let KP_N_CALL = 10
+let KP_N_WEB = 11
+let KP_N_INDEX = 12
+let KP_N_FIELD = 13
+let KP_N_LIST = 14
+let KP_N_MAP = 15
+let KP_N_STRUCT = 16
+let KP_N_LAMBDA = 17
+let KP_N_IF = 18
+let KP_N_MATCH = 19
+let KP_N_BLOCK = 20
+let KP_N_ARM = 21
+let KP_N_PINT = 22
+let KP_N_PSTR = 23
+let KP_N_PBOOL = 24
+let KP_N_PWILD = 25
+let KP_N_PBIND = 26
+let KP_N_LET = 27        // a: name, b: type or -1, c: value, d: mut
+let KP_N_ASSIGN = 28     // a: target, b: value, c: operator or 0
+let KP_N_EXPR = 29
+let KP_N_RETURN = 30
+let KP_N_BREAK = 31
+let KP_N_CONTINUE = 32
+let KP_N_WHILE = 33
+let KP_N_FOR = 34        // a: declaration of the name (KP_N_PARAM), b: list or start, c: end or -1, d: block
+let KP_N_THROW = 35
+let KP_N_TRY = 36        // a: block, b: declaration of the name, c: catch block
+let KP_N_FN = 37         // a: name, b: xs of KP_N_PARAM, c: result type, d: body
+let KP_N_SDECL = 38      // a: name, b: xs of KP_N_PARAM (the fields)
+let KP_N_PARAM = 39      // a: name, b: type or -1
+
+// binary operators
+let KP_O_OR = 1
+let KP_O_AND = 2
+let KP_O_EQ = 3
+let KP_O_NE = 4
+let KP_O_LT = 5
+let KP_O_LE = 6
+let KP_O_GT = 7
+let KP_O_GE = 8
+let KP_O_BOR = 9
+let KP_O_BXOR = 10
+let KP_O_BAND = 11
+let KP_O_SHL = 12
+let KP_O_SHR = 13
+let KP_O_ADD = 14
+let KP_O_SUB = 15
+let KP_O_MUL = 16
+let KP_O_DIV = 17
+let KP_O_MOD = 18
+let KP_O_POW = 19
+let KP_O_NEG = 20
+let KP_O_NOT = 21
+let KP_O_INV = 22
+
+// Everything that is read from one program.
+struct KpSrc {
+    tk: [i64],          // kind
+    tv: [i64],          // number
+    ts: [str],          // text
+    tl: [i64],          // line
+    nodes: [i64],       // 6 words each
+    xs: [i64],          // lists: count, items
+    strs: [str],        // texts the program needs when it runs, and names
+    names: map<str, i64>,
+    ty: [i64],          // 3 words each: kind, a, b
+    tys: map<str, i64>,
+    st: [i64],          // [0] next token, [1] depth
+    decls: [i64],       // the top nodes in order
+    caps: map<i64, i64>,   // function node -> rights it declares
+    structs: map<i64, i64>     // name -> KP_N_SDECL node
+}
+
+fn kp_new_src() -> KpSrc {
+    let s = KpSrc { tk: [], tv: [], ts: [], tl: [], nodes: [], xs: [], strs: [], names: {}, ty: [], tys: {}, st: [0, 0], decls: [], caps: {}, structs: {} }
+    let mut i = 0
+    while i < 12 { push(s.ty, i)  push(s.ty, 0)  push(s.ty, 0)  i = i + 1 }
+    push(s.xs, 0)       // place 0: the empty list
+    let mut j = 0
+    while j < 6 { push(s.nodes, 0)  j = j + 1 }     // node 0 means none
+    return s
+}
+fn kp_fail(line: i64, what: str) { throw "line {line}: {what}" }
+
+// --- names, lists, types -----------------------------------------------------
+
+fn kp_name(s: KpSrc, t: str) -> i64 {
+    if contains(s.names, t) { return s.names[t] }
+    let n = len(s.strs)
+    push(s.strs, t)
+    s.names[t] = n
+    return n
+}
+fn kp_list(s: KpSrc, items: [i64]) -> i64 {
+    if len(items) == 0 { return 0 }
+    let at = len(s.xs)
+    push(s.xs, len(items))
+    for x in items { push(s.xs, x) }
+    return at
+}
+fn kp_count(s: KpSrc, l: i64) -> i64 { return s.xs[l] }
+fn kp_item(s: KpSrc, l: i64, i: i64) -> i64 { return s.xs[l + 1 + i] }
+
+fn kp_node(s: KpSrc, kind: i64, line: i64, a: i64, b: i64, c: i64, d: i64) -> i64 {
+    let id = len(s.nodes) / 6
+    if id >= KP_NODES { kp_fail(line, "the program is too large") }
+    push(s.nodes, kind)
+    push(s.nodes, line)
+    push(s.nodes, a)
+    push(s.nodes, b)
+    push(s.nodes, c)
+    push(s.nodes, d)
+    return id
+}
+fn kp_kind(s: KpSrc, n: i64) -> i64 { return s.nodes[n * 6] }
+fn kp_line(s: KpSrc, n: i64) -> i64 { return s.nodes[n * 6 + 1] }
+fn kp_a(s: KpSrc, n: i64) -> i64 { return s.nodes[n * 6 + 2] }
+fn kp_b(s: KpSrc, n: i64) -> i64 { return s.nodes[n * 6 + 3] }
+fn kp_c(s: KpSrc, n: i64) -> i64 { return s.nodes[n * 6 + 4] }
+fn kp_d(s: KpSrc, n: i64) -> i64 { return s.nodes[n * 6 + 5] }
+
+fn kp_type(s: KpSrc, kind: i64, a: i64, b: i64, key: str) -> i64 {
+    if contains(s.tys, key) { return s.tys[key] }
+    let n = len(s.ty) / 3
+    if n >= 4000 { kp_fail(0, "too many types") }
+    push(s.ty, kind)
+    push(s.ty, a)
+    push(s.ty, b)
+    s.tys[key] = n
+    return n
+}
+fn kp_tk(s: KpSrc, t: i64) -> i64 { return s.ty[t * 3] }
+fn kp_ta(s: KpSrc, t: i64) -> i64 { return s.ty[t * 3 + 1] }
+fn kp_tb(s: KpSrc, t: i64) -> i64 { return s.ty[t * 3 + 2] }
+fn kp_tlist(s: KpSrc, e: i64) -> i64 { return kp_type(s, KP_TY_LIST, e, 0, "L{e}") }
+fn kp_tmap(s: KpSrc, k: i64, v: i64) -> i64 { return kp_type(s, KP_TY_MAP, k, v, "M{k},{v}") }
+fn kp_tnamed(s: KpSrc, name: i64) -> i64 { return kp_type(s, KP_TY_NAMED, name, 0, "S{name}") }
+fn kp_tfn(s: KpSrc, args: [i64], ret: i64) -> i64 {
+    let parts: [str] = ["F", to_string(ret)]
+    for a in args { push(parts, to_string(a)) }
+    let key = join(parts, ",")
+    if contains(s.tys, key) { return s.tys[key] }
+    let h0 = kp_list(s, args)  return kp_type(s, KP_TY_FN, h0, ret, key)
+}
+// How a type is written, for messages.
+fn kp_tshow(s: KpSrc, t: i64) -> str {
+    return kp_tshow2(s, t, 0)
+}
+fn kp_tshow2(s: KpSrc, t: i64, depth: i64) -> str {
+    if depth > 4 { return "..." }
+    let k = kp_tk(s, t)
+    if k == KP_TY_LIST { return "[" + kp_tshow2(s, kp_ta(s, t), depth + 1) + "]" }
+    if k == KP_TY_MAP { return "map<" + kp_tshow2(s, kp_ta(s, t), depth + 1) + ", " + kp_tshow2(s, kp_tb(s, t), depth + 1) + ">" }
+    if k == KP_TY_NAMED { return s.strs[kp_ta(s, t)] }
+    if k == KP_TY_FN {
+        let l = kp_ta(s, t)
+        let parts: [str] = []
+        let mut i = 0
+        while i < kp_count(s, l) and i < 6 { push(parts, kp_tshow2(s, kp_item(s, l, i), depth + 1))  i = i + 1 }
+        let r = kp_tb(s, t)
+        return "fn(" + join(parts, ", ") + ")" + (if r == KP_TY_UNIT { "" } else { " -> " + kp_tshow2(s, r, depth + 1) })
+    }
+    return match k { 0 => "nothing", 1 => "i64", 2 => "i32", 3 => "u8", 4 => "f64", 5 => "bool", 6 => "str", 7 => "Node", 8 => "Event", 9 => "Canvas", _ => "unknown" }
+}
+
+// --- the letters -------------------------------------------------------------
+
+struct KpLex { u: [i64], at: [i64], line: [i64], depth: [i64] }
+fn kp_peek(l: KpLex, k: i64) -> i64 {
+    let i = l.at[0] + k
+    return if i < len(l.u) { l.u[i] } else { -1 }
+}
+fn kp_step(l: KpLex) -> i64 {
+    let i = l.at[0]
+    if i >= len(l.u) { return -1 }
+    l.at[0] = i + 1
+    if l.u[i] == 10 { l.line[0] = l.line[0] + 1 }
+    return l.u[i]
+}
+fn kp_tok(s: KpSrc, kind: i64, v: i64, t: str, line: i64) {
+    if len(s.tk) >= KP_TOKENS { kp_fail(line, "the program is too long") }
+    push(s.tk, kind)
+    push(s.tv, v)
+    push(s.ts, t)
+    push(s.tl, line)
+}
+fn kp_isstart(c: i64) -> bool { return (c >= 97 and c <= 122) or (c >= 65 and c <= 90) or c == 95 }
+fn kp_isdigit(c: i64) -> bool { return c >= 48 and c <= 57 }
+fn kp_isname(c: i64) -> bool { return kp_isstart(c) or kp_isdigit(c) }
+fn kp_space(l: KpLex) {
+    while true {
+        let c = kp_peek(l, 0)
+        if c == 32 or c == 9 or c == 10 or c == 13 { kp_step(l) }
+        elif c == 47 and kp_peek(l, 1) == 47 { while kp_peek(l, 0) != 10 and kp_peek(l, 0) != -1 { kp_step(l) } }
+        elif c == 47 and kp_peek(l, 1) == 42 {
+            let from = l.line[0]
+            kp_step(l)
+            kp_step(l)
+            let mut deep = 1
+            while deep > 0 {
+                let d = kp_step(l)
+                if d == -1 { kp_fail(from, "this comment is never closed") }
+                if d == 42 and kp_peek(l, 0) == 47 { kp_step(l)  deep = deep - 1 }
+                elif d == 47 and kp_peek(l, 0) == 42 { kp_step(l)  deep = deep + 1 }
+            }
+        } else { return }
+    }
+}
+// The whole text into tokens.
+fn kp_lex(s: KpSrc, src: str) {
+    if len(src) > KP_SOURCE { kp_fail(1, "the program is longer than {KP_SOURCE} bytes") }
+    let u: [i64] = []
+    let mut i = 0
+    while true {
+        let c = byte_at(src, i)
+        if c < 0 { break }
+        push(u, c)
+        i = i + 1
+    }
+    let l = KpLex { u: u, at: [0], line: [1], depth: [0] }
+    while true {
+        kp_space(l)
+        if kp_peek(l, 0) == -1 { break }
+        kp_one(s, l)
+    }
+    kp_tok(s, KP_T_END, 0, "", l.line[0])
+}
+fn kp_text(l: KpLex, from: i64, to: i64) -> str {
+    let b = buf_new(64)
+    let mut i = from
+    while i < to { kp_utf(b, l.u[i])  i = i + 1 }
+    let r = buf_str(b)
+    buf_free(b)
+    return r
+}
+fn kp_utf(b: i64, c0: i64) {
+    let c = if c0 < 0 or c0 > 1114111 or (c0 >= 55296 and c0 < 57344) { 65533 } else { c0 }
+    if c < 128 { buf_write_byte(b, c) }
+    elif c < 2048 { buf_write_byte(b, 192 | c >> 6)  buf_write_byte(b, 128 | c & 63) }
+    elif c < 65536 { buf_write_byte(b, 224 | c >> 12)  buf_write_byte(b, 128 | c >> 6 & 63)  buf_write_byte(b, 128 | c & 63) }
+    else { buf_write_byte(b, 240 | c >> 18)  buf_write_byte(b, 128 | c >> 12 & 63)  buf_write_byte(b, 128 | c >> 6 & 63)  buf_write_byte(b, 128 | c & 63) }
+}
+fn kp_one(s: KpSrc, l: KpLex) {
+    let line = l.line[0]
+    let c = kp_peek(l, 0)
+    let from = l.at[0]
+    if kp_isstart(c) {
+        while kp_isname(kp_peek(l, 0)) { kp_step(l) }
+        if l.at[0] - from > 200 { kp_fail(line, "a name longer than 200 letters") }
+        kp_tok(s, KP_T_ID, 0, kp_text(l, from, l.at[0]), line)
+    } elif kp_isdigit(c) { kp_number(s, l) }
+    elif c == 34 { kp_step(l)  kp_string(s, l) }
+    elif c == 39 {
+        kp_step(l)
+        let mut v = kp_step(l)
+        if v == 39 or v < 0 { kp_fail(line, "an empty letter ''") }
+        if v == 92 { v = kp_escape(kp_step(l)) }
+        if kp_step(l) != 39 { kp_fail(line, "a letter in ' ' must be a single one") }
+        kp_tok(s, KP_T_INT, v, "", line)
+    } else {
+        kp_step(l)
+        let n = kp_peek(l, 0)
+        let mut t = ""
+        let three = kp_peek(l, 1)
+        if (c == 60 and n == 60 and three == 61) or (c == 62 and n == 62 and three == 61) { kp_step(l)  kp_step(l)  t = chr(c) + chr(n) + "=" }
+        elif (c == 45 and n == 62) or (c == 61 and n == 62) or (c == 58 and n == 58) or (c == 46 and n == 46) or (c == 42 and n == 42) or (c == 60 and n == 60) or (c == 62 and n == 62) or (c == 38 and n == 38) or (c == 124 and n == 124) or (n == 61 and (c == 61 or c == 33 or c == 60 or c == 62 or c == 43 or c == 45 or c == 42 or c == 47 or c == 37 or c == 38 or c == 124 or c == 94)) {
+            kp_step(l)
+            t = chr(c) + chr(n)
+        } else {
+            if c > 126 or c < 33 { kp_fail(line, "a letter that does not belong here") }
+            t = chr(c)
+        }
+        if t == ";" { kp_fail(line, "Kryos has no semicolons") }
+        kp_tok(s, KP_T_P, 0, t, line)
+    }
+}
+fn kp_escape(c: i64) -> i64 { return match c { 110 => 10, 116 => 9, 114 => 13, 48 => 0, _ => c } }
+fn kp_digit(c: i64) -> i64 {
+    if c >= 48 and c <= 57 { return c - 48 }
+    if c >= 97 and c <= 102 { return c - 97 + 10 }
+    if c >= 65 and c <= 70 { return c - 65 + 10 }
+    return 99
+}
+fn kp_number(s: KpSrc, l: KpLex) {
+    let line = l.line[0]
+    let c = kp_peek(l, 0)
+    let n = kp_peek(l, 1)
+    let mut base = 10
+    if c == 48 and (n == 120 or n == 88) { base = 16 } elif c == 48 and (n == 98 or n == 66) { base = 2 } elif c == 48 and (n == 111 or n == 79) { base = 8 }
+    if base != 10 { kp_step(l)  kp_step(l) }
+    let from = l.at[0]
+    let mut v = 0
+    let mut over = false
+    let mut count = 0
+    while kp_digit(kp_peek(l, 0)) < base or kp_peek(l, 0) == 95 {
+        let d = kp_step(l)
+        if d == 95 { continue }
+        let x = kp_digit(d)
+        count = count + 1
+        // 9223372036854775808 is let through: with a minus in front it is the smallest number
+        if v > 922337203685477580 or (v == 922337203685477580 and x > 8) { over = true }
+        if not over { v = if v == 922337203685477580 and x == 8 and base == 10 { -9223372036854775807 - 1 } else { wrapping_add(wrapping_mul(v, base), x) } }
+    }
+    if count == 0 { kp_fail(line, "a number without digits") }
+    let dot = kp_peek(l, 0) == 46 and kp_isdigit(kp_peek(l, 1))
+    let e = kp_peek(l, 0) == 101 or kp_peek(l, 0) == 69
+    if base == 10 and (dot or e) {
+        if dot { kp_step(l)  while kp_isdigit(kp_peek(l, 0)) or kp_peek(l, 0) == 95 { kp_step(l) } }
+        if kp_peek(l, 0) == 101 or kp_peek(l, 0) == 69 {
+            kp_step(l)
+            if kp_peek(l, 0) == 43 or kp_peek(l, 0) == 45 { kp_step(l) }
+            if not kp_isdigit(kp_peek(l, 0)) { kp_fail(line, "an exponent without digits") }
+            while kp_isdigit(kp_peek(l, 0)) { kp_step(l) }
+        }
+        if l.at[0] - from > 100 { kp_fail(line, "a number that is too long") }
+        let t = replace(kp_text(l, from, l.at[0]), "_", "")
+        kp_tok(s, KP_T_FLT, f64_to_bits(parse_float(t)), "", line)
+        return
+    }
+    if over { kp_fail(line, "a number that is too large for i64") }
+    if kp_isname(kp_peek(l, 0)) { kp_fail(line, "a letter in the middle of a number") }
+    kp_tok(s, KP_T_INT, v, "", line)
+}
+// After the opening quote. With {expr} inside: KP_T_ISTR, parts and KP_T_OPEN .. KP_T_CLOSE, KP_T_ISTREND.
+fn kp_string(s: KpSrc, l: KpLex) {
+    let line = l.line[0]
+    let mut b = buf_new(64)
+    let mut inter = false
+    while true {
+        let c = kp_peek(l, 0)
+        if c == -1 { kp_fail(line, "this text is never closed") }
+        if c == 34 { kp_step(l)  break }
+        if c == 123 {
+            let n = kp_peek(l, 1)
+            if n == 123 { kp_step(l)  kp_step(l)  buf_write_byte(b, 123)  continue }
+            if n == 34 or n == 125 { kp_step(l)  buf_write_byte(b, 123)  continue }
+            if not inter { kp_tok(s, KP_T_ISTR, 0, "", line)  inter = true }
+            kp_part(s, b, l.line[0])
+            buf_free(b)
+            b = buf_new(64)
+            kp_step(l)
+            kp_tok(s, KP_T_OPEN, 0, "", l.line[0])
+            l.depth[0] = l.depth[0] + 1
+            if l.depth[0] > 8 { kp_fail(line, "texts with {{..}} inside each other too deeply") }
+            let mut deep = 0
+            while true {
+                kp_space(l)
+                let d = kp_peek(l, 0)
+                if d == -1 { kp_fail(line, "the {{ in this text is never closed (write \\{{ for the letter itself)") }
+                if d == 125 and deep == 0 { break }
+                if d == 123 { deep = deep + 1 } elif d == 125 { deep = deep - 1 }
+                kp_one(s, l)
+            }
+            l.depth[0] = l.depth[0] - 1
+            kp_step(l)
+            kp_tok(s, KP_T_CLOSE, 0, "", l.line[0])
+            continue
+        }
+        if c == 125 and kp_peek(l, 1) == 125 { kp_step(l)  kp_step(l)  buf_write_byte(b, 125)  continue }
+        if c == 92 {
+            kp_step(l)
+            let e = kp_step(l)
+            if e == 110 or e == 116 or e == 114 or e == 48 or e == 92 or e == 34 or e == 123 or e == 125 { buf_write_byte(b, kp_escape(e)) }
+            else { buf_write_byte(b, 92)  kp_utf(b, e) }
+            continue
+        }
+        kp_utf(b, kp_step(l))
+    }
+    kp_part(s, b, l.line[0])
+    buf_free(b)
+    if inter { kp_tok(s, KP_T_ISTREND, 0, "", line) }
+}
+fn kp_part(s: KpSrc, b: i64, line: i64) { kp_tok(s, KP_T_STR, 0, buf_str(b), line) }
+
+// --- the tree ----------------------------------------------------------------
+
+fn kp_at(s: KpSrc, k: i64) -> i64 {
+    let i = s.st[0] + k
+    return if i < len(s.tk) { i } else { len(s.tk) - 1 }
+}
+fn kp_kindat(s: KpSrc, k: i64) -> i64 { let i = kp_at(s, k)  return s.tk[i] }
+fn kp_textat(s: KpSrc, k: i64) -> str { let i = kp_at(s, k)  return if s.tk[i] == KP_T_P or s.tk[i] == KP_T_ID { s.ts[i] } else { "" } }
+fn kp_isp(s: KpSrc, k: i64, t: str) -> bool { let i = kp_at(s, k)  return s.tk[i] == KP_T_P and s.ts[i] == t }
+fn kp_isid(s: KpSrc, k: i64, t: str) -> bool { let i = kp_at(s, k)  return s.tk[i] == KP_T_ID and s.ts[i] == t }
+fn kp_nowline(s: KpSrc) -> i64 { let i = kp_at(s, 0)  return s.tl[i] }
+fn kp_next(s: KpSrc) { if s.st[0] < len(s.tk) - 1 { s.st[0] = s.st[0] + 1 } }
+fn kp_eat(s: KpSrc, t: str) -> bool {
+    if kp_isp(s, 0, t) { kp_next(s)  return true }
+    return false
+}
+fn kp_eatid(s: KpSrc, t: str) -> bool {
+    if kp_isid(s, 0, t) { kp_next(s)  return true }
+    return false
+}
+fn kp_shown(s: KpSrc) -> str {
+    let k = kp_kindat(s, 0)
+    return if k == KP_T_END { "the end of the program" } elif k == KP_T_INT or k == KP_T_FLT { "a number" } elif k == KP_T_STR or k == KP_T_ISTR { "a text" } else { "'" + kp_textat(s, 0) + "'" }
+}
+fn kp_want(s: KpSrc, t: str) {
+    if not kp_eat(s, t) { kp_fail(kp_nowline(s), "'{t}' expected, found " + kp_shown(s)) }
+}
+let KP_WORDS = " fn let mut if elif else while for in loop break continue return match struct enum trait impl actor pub use as async await spawn chan send recv unsafe extern self Self true false throw try catch and or not "
+fn kp_reserved(t: str) -> bool { return contains(KP_WORDS, " " + t + " ") }
+fn kp_wantname(s: KpSrc) -> i64 {
+    let i = kp_at(s, 0)
+    if s.tk[i] != KP_T_ID or kp_reserved(s.ts[i]) { kp_fail(s.tl[i], "a name expected, found " + kp_shown(s)) }
+    let n = kp_name(s, s.ts[i])
+    kp_next(s)
+    return n
+}
+fn kp_deeper(s: KpSrc) {
+    s.st[1] = s.st[1] + 1
+    if s.st[1] > KP_DEPTH { kp_fail(kp_nowline(s), "too many things inside each other") }
+}
+fn kp_back(s: KpSrc) { s.st[1] = s.st[1] - 1 }
+
+// The whole program: fills s.decls.
+fn kp_read(s: KpSrc, src: str) {
+    kp_lex(s, src)
+    // names of structs first: only after them a { begins a value
+    let mut i = 0
+    while i + 1 < len(s.tk) {
+        if s.tk[i] == KP_T_ID and s.ts[i] == "struct" and s.tk[i + 1] == KP_T_ID { s.structs[kp_name(s, s.ts[i + 1])] = -1 }
+        i = i + 1
+    }
+    while kp_kindat(s, 0) != KP_T_END { kp_top(s) }
+}
+fn kp_top(s: KpSrc) {
+    let line = kp_nowline(s)
+    if kp_eatid(s, "use") {
+        let first = kp_textat(s, 0)
+        if first != "web" { kp_fail(line, "a program in a page can only use web") }
+        kp_next(s)
+        if kp_eat(s, "::") {
+            if kp_eat(s, "*") {}
+            elif kp_eat(s, "{") { while not kp_eat(s, "}") { kp_wantname(s)  kp_eat(s, ",") } }
+            else { kp_wantname(s) }
+        }
+        return
+    }
+    let mut caps = 0
+    let mut marked = false
+    while kp_eat(s, "@") {
+        let what = kp_textat(s, 0)
+        if what != "capabilities" { kp_fail(line, "only @capabilities(...) can stand here") }
+        kp_next(s)
+        kp_want(s, "(")
+        while not kp_eat(s, ")") { caps = caps | kp_capability(s)  kp_eat(s, ",") }
+        marked = true
+    }
+    kp_eatid(s, "pub")
+    if kp_eatid(s, "fn") {
+        let f = kp_function(s, line)
+        s.caps[f] = caps
+        push(s.decls, f)
+        return
+    }
+    if marked { kp_fail(line, "@capabilities(...) belongs in front of a fn") }
+    if kp_eatid(s, "struct") {
+        let name = kp_wantname(s)
+        if kp_isp(s, 0, "<") { kp_fail(line, "generics are not part of programs in pages") }
+        kp_want(s, "{")
+        let fields: [i64] = []
+        while not kp_eat(s, "}") {
+            let fl = kp_nowline(s)
+            let fname = kp_wantname(s)
+            kp_want(s, ":")
+            let t = kp_typeread(s)
+            push(fields, kp_node(s, KP_N_PARAM, fl, fname, t, 0, 0))
+            kp_eat(s, ",")
+            if len(fields) > 64 { kp_fail(fl, "more than 64 fields") }
+        }
+        let h0 = kp_list(s, fields)  let d = kp_node(s, KP_N_SDECL, line, name, h0, 0, 0)
+        if s.structs[name] != -1 { kp_fail(line, "there are two structs with the name " + s.strs[name]) }
+        s.structs[name] = d
+        push(s.decls, d)
+        return
+    }
+    if kp_eatid(s, "let") {
+        let top = kp_letrest(s, line)
+        push(s.decls, top)
+        return
+    }
+    let what = kp_textat(s, 0)
+    if what == "actor" or what == "impl" or what == "trait" or what == "enum" or what == "extern" or what == "spawn" or what == "unsafe" or what == "async" or what == "type" or what == "comptime" {
+        kp_fail(line, "'{what}' is not part of programs in pages")
+    }
+    kp_fail(line, "fn, struct or let expected, found " + kp_shown(s))
+}
+fn kp_capability(s: KpSrc) -> i64 {
+    let line = kp_nowline(s)
+    let first = kp_wantname(s)
+    let mut name = s.strs[first]
+    if kp_eat(s, ":") {
+        let second = kp_wantname(s)
+        name = name + ":" + s.strs[second]
+    }
+    if name == "net" or name == "net:http" { return KP_NET }
+    if name == "fs" or name == "io" { return KP_READ | KP_WRITE }
+    if name == "fs:read" { return KP_READ }
+    if name == "fs:write" { return KP_WRITE }
+    if name == "all" { return KP_NET | KP_READ | KP_WRITE }
+    // rights that open nothing in a page
+    if name == "compute" or name == "crypto" or name == "time" or name == "term" or name == "net:tcp" or name == "ffi" or name == "process" or name == "env" or name == "db" { return 0 }
+    kp_fail(line, "there is no capability " + name)
+    return 0
+}
+fn kp_params(s: KpSrc, close: str, typed: bool) -> [i64] {
+    let ps: [i64] = []
+    while not kp_eat(s, close) {
+        let line = kp_nowline(s)
+        let name = kp_wantname(s)
+        let mut t = -1
+        if kp_eat(s, ":") { t = kp_typeread(s) } elif typed { kp_fail(line, "the parameter needs a type: {s.strs[name]}: i64") }
+        push(ps, kp_node(s, KP_N_PARAM, line, name, t, 0, 0))
+        if len(ps) > 16 { kp_fail(line, "more than 16 parameters") }
+        if not kp_eat(s, ",") { kp_want(s, close)  break }
+    }
+    return ps
+}
+fn kp_function(s: KpSrc, line: i64) -> i64 {
+    let name = kp_wantname(s)
+    if kp_isp(s, 0, "<") { kp_fail(line, "generics are not part of programs in pages") }
+    kp_want(s, "(")
+    let ps = kp_params(s, ")", true)
+    let mut ret = KP_TY_UNIT
+    if kp_eat(s, "->") { ret = kp_typeread(s) }
+    let body = kp_block(s)
+    let h0 = kp_list(s, ps)  return kp_node(s, KP_N_FN, line, name, h0, ret, body)
+}
+fn kp_typeread(s: KpSrc) -> i64 {
+    kp_deeper(s)
+    let t = kp_typeread2(s)
+    kp_back(s)
+    return t
+}
+fn kp_typeread2(s: KpSrc) -> i64 {
+    let line = kp_nowline(s)
+    if kp_eat(s, "[") {
+        let e = kp_typeread(s)
+        kp_want(s, "]")
+        return kp_tlist(s, e)
+    }
+    if kp_eatid(s, "fn") {
+        kp_want(s, "(")
+        let args: [i64] = []
+        while not kp_eat(s, ")") {
+            push(args, kp_typeread(s))
+            if len(args) > 16 { kp_fail(line, "more than 16 parameters") }
+            if not kp_eat(s, ",") { kp_want(s, ")")  break }
+        }
+        let mut ret = KP_TY_UNIT
+        if kp_eat(s, "->") { ret = kp_typeread(s) }
+        return kp_tfn(s, args, ret)
+    }
+    if kp_eat(s, "(") {
+        if kp_eat(s, ")") { return KP_TY_UNIT }
+        kp_fail(line, "tuples are not part of programs in pages")
+    }
+    let t = kp_textat(s, 0)
+    if kp_kindat(s, 0) != KP_T_ID { kp_fail(line, "a type expected, found " + kp_shown(s)) }
+    kp_next(s)
+    if t == "i64" { return KP_TY_I64 }
+    if t == "i32" { return KP_TY_I32 }
+    if t == "u8" { return KP_TY_U8 }
+    if t == "f64" { return KP_TY_F64 }
+    if t == "bool" { return KP_TY_BOOL }
+    if t == "str" { return KP_TY_STR }
+    // a struct of the program comes before the names web:: brings
+    if contains(s.names, t) { if contains(s.structs, s.names[t]) { return kp_tnamed(s, s.names[t]) } }
+    if t == "Node" { return KP_TY_NODE }
+    if t == "Event" { return KP_TY_EVENT }
+    if t == "Canvas" { return KP_TY_CANVAS }
+    if t == "map" {
+        kp_want(s, "<")
+        let k = kp_typeread(s)
+        kp_want(s, ",")
+        let v = kp_typeread(s)
+        kp_closeangle(s)
+        return kp_tmap(s, k, v)
+    }
+    kp_fail(line, "there is no type " + t + " in a page")
+    return 0
+}
+// The > that closes a map type; >> closes two.
+fn kp_closeangle(s: KpSrc) {
+    let i = kp_at(s, 0)
+    if kp_isp(s, 0, ">>") { s.ts[i] = ">"  return }
+    kp_want(s, ">")
+}
+
+fn kp_block(s: KpSrc) -> i64 {
+    let line = kp_nowline(s)
+    kp_want(s, "{")
+    kp_deeper(s)
+    let l: [i64] = []
+    while not kp_eat(s, "}") {
+        if kp_kindat(s, 0) == KP_T_END { kp_fail(line, "this {{ is never closed") }
+        push(l, kp_statement(s))
+    }
+    kp_back(s)
+    let h0 = kp_list(s, l)  return kp_node(s, KP_N_BLOCK, line, h0, 0, 0, 0)
+}
+fn kp_letrest(s: KpSrc, line: i64) -> i64 {
+    let mut m = 0
+    if kp_eatid(s, "mut") { m = 1 }
+    if kp_isp(s, 0, "(") { kp_fail(line, "tuples are not part of programs in pages") }
+    let name = kp_wantname(s)
+    let mut t = -1
+    if kp_eat(s, ":") { t = kp_typeread(s) }
+    kp_want(s, "=")
+    let v = kp_expr(s)
+    return kp_node(s, KP_N_LET, line, name, t, v, m)
+}
+fn kp_statement(s: KpSrc) -> i64 {
+    let line = kp_nowline(s)
+    let w = if kp_kindat(s, 0) == KP_T_ID { kp_textat(s, 0) } else { "" }
+    if w == "let" { kp_next(s)  return kp_letrest(s, line) }
+    if w == "return" {
+        kp_next(s)
+        // a value on the same line belongs to it
+        let v = if kp_isp(s, 0, "}") or kp_nowline(s) != line { -1 } else { kp_expr(s) }
+        return kp_node(s, KP_N_RETURN, line, v, 0, 0, 0)
+    }
+    if w == "break" { kp_next(s)  return kp_node(s, KP_N_BREAK, line, 0, 0, 0, 0) }
+    if w == "continue" { kp_next(s)  return kp_node(s, KP_N_CONTINUE, line, 0, 0, 0, 0) }
+    if w == "while" {
+        kp_next(s)
+        let c = kp_expr(s)
+        let b = kp_block(s)
+        return kp_node(s, KP_N_WHILE, line, c, b, 0, 0)
+    }
+    if w == "loop" {
+        kp_next(s)
+        let c = kp_node(s, KP_N_BOOL, line, 1, 0, 0, 0)
+        let b = kp_block(s)
+        return kp_node(s, KP_N_WHILE, line, c, b, 0, 0)
+    }
+    if w == "for" {
+        kp_next(s)
+        let nl = kp_nowline(s)
+        let name = kp_wantname(s)
+        let d = kp_node(s, KP_N_PARAM, nl, name, -1, 0, 0)
+        if not kp_eatid(s, "in") { kp_fail(line, "'in' expected after the name of the loop") }
+        let a = kp_expr(s)
+        let mut z = -1
+        if kp_eat(s, "..") { z = kp_expr(s) }
+        let b = kp_block(s)
+        return kp_node(s, KP_N_FOR, line, d, a, z, b)
+    }
+    if w == "throw" {
+        kp_next(s)
+        let h0 = kp_expr(s)  return kp_node(s, KP_N_THROW, line, h0, 0, 0, 0)
+    }
+    if w == "try" {
+        kp_next(s)
+        let a = kp_block(s)
+        if not kp_eatid(s, "catch") { kp_fail(kp_nowline(s), "'catch' expected after try {{..}}") }
+        let nl = kp_nowline(s)
+        let name = kp_wantname(s)
+        let d = kp_node(s, KP_N_PARAM, nl, name, KP_TY_STR, 0, 0)
+        let c = kp_block(s)
+        return kp_node(s, KP_N_TRY, line, a, d, c, 0)
+    }
+    if w == "fn" and kp_kindat(s, 1) == KP_T_ID { kp_fail(line, "a fn with a name stands at the top of the program, not inside another") }
+    if w == "struct" or w == "use" or w == "enum" or w == "impl" or w == "actor" or w == "spawn" or w == "trait" { kp_fail(line, "'{w}' cannot stand here") }
+    let e = kp_expr(s)
+    let t = kp_textat(s, 0)
+    if kp_kindat(s, 0) == KP_T_P {
+        let op = if t == "=" { 0 } elif t == "+=" { KP_O_ADD } elif t == "-=" { KP_O_SUB } elif t == "*=" { KP_O_MUL } elif t == "/=" { KP_O_DIV } elif t == "%=" { KP_O_MOD } elif t == "&=" { KP_O_BAND } elif t == "|=" { KP_O_BOR } elif t == "^=" { KP_O_BXOR } elif t == "<<=" { KP_O_SHL } elif t == ">>=" { KP_O_SHR } else { -1 }
+        if op >= 0 {
+            kp_next(s)
+            let k = kp_kind(s, e)
+            if k != KP_N_VAR and k != KP_N_INDEX and k != KP_N_FIELD { kp_fail(line, "only a name, a field or a place in a list can get a value") }
+            let v = kp_expr(s)
+            return kp_node(s, KP_N_ASSIGN, line, e, v, op, 0)
+        }
+    }
+    return kp_node(s, KP_N_EXPR, line, e, 0, 0, 0)
+}
+
+fn kp_expr(s: KpSrc) -> i64 {
+    kp_deeper(s)
+    let e = kp_binary(s, 1)
+    kp_back(s)
+    return e
+}
+// The operator here and how tightly it binds (0: none).
+fn kp_binop(s: KpSrc) -> i64 {
+    let k = kp_kindat(s, 0)
+    let t = kp_textat(s, 0)
+    if k == KP_T_ID { return if t == "or" { KP_O_OR } elif t == "and" { KP_O_AND } else { 0 } }
+    if k != KP_T_P { return 0 }
+    return if t == "||" { KP_O_OR } elif t == "&&" { KP_O_AND } elif t == "==" { KP_O_EQ } elif t == "!=" { KP_O_NE } elif t == "<" { KP_O_LT } elif t == "<=" { KP_O_LE } elif t == ">" { KP_O_GT } elif t == ">=" { KP_O_GE }
+        elif t == "|" { KP_O_BOR } elif t == "^" { KP_O_BXOR } elif t == "&" { KP_O_BAND } elif t == "<<" { KP_O_SHL } elif t == ">>" { KP_O_SHR } elif t == "+" { KP_O_ADD } elif t == "-" { KP_O_SUB } elif t == "*" { KP_O_MUL } elif t == "/" { KP_O_DIV } elif t == "%" { KP_O_MOD } elif t == "**" { KP_O_POW } else { 0 }
+}
+fn kp_power(op: i64) -> i64 { return match op { 1 => 1, 2 => 2, 3 | 4 | 5 | 6 | 7 | 8 => 4, 9 => 5, 10 => 6, 11 => 7, 12 | 13 => 8, 14 | 15 => 9, 16 | 17 | 18 => 10, 19 => 11, _ => 0 } }
+fn kp_binary(s: KpSrc, least: i64) -> i64 {
+    let mut left = kp_unary(s)
+    let mut links = 0
+    while true {
+        let op = kp_binop(s)
+        if op == 0 { break }
+        let p = kp_power(op)
+        if p < least { break }
+        let line = kp_nowline(s)
+        kp_next(s)
+        // ** groups from the right, everything else from the left
+        kp_deeper(s)
+        let right = kp_binary(s, if op == KP_O_POW { p } else { p + 1 })
+        kp_back(s)
+        left = kp_node(s, KP_N_BIN, line, op, left, right, 0)
+        links = links + 1
+        if links > 2000 { kp_fail(line, "a calculation that is too long: give parts of it names") }
+    }
+    return left
+}
+fn kp_unary(s: KpSrc) -> i64 {
+    let line = kp_nowline(s)
+    let mut op = 0
+    if kp_isp(s, 0, "-") { op = KP_O_NEG } elif kp_isp(s, 0, "!") { op = KP_O_NOT } elif kp_isp(s, 0, "~") { op = KP_O_INV }
+    if op != 0 {
+        kp_next(s)
+        // the smallest number can only be written with its minus
+        if op == KP_O_NEG and kp_kindat(s, 0) == KP_T_INT { let i = kp_at(s, 0)  if s.tv[i] == -9223372036854775807 - 1 { kp_next(s)  let h0 = kp_node(s, KP_N_INT, line, s.tv[i], 0, 0, 0)  return kp_postfix(s, h0) } }
+        // -127 as i32: the number is below zero before it is changed
+        if op == KP_O_NEG and kp_kindat(s, 0) == KP_T_INT and kp_isid(s, 1, "as") {
+            let i = kp_at(s, 0)
+            kp_next(s)
+            let h0 = kp_node(s, KP_N_INT, line, -s.tv[i], 0, 0, 0)  return kp_casts(s, h0)
+        }
+        kp_deeper(s)
+        let e = kp_unary(s)
+        kp_back(s)
+        return kp_node(s, KP_N_UN, line, op, e, 0, 0)
+    }
+    if kp_isid(s, 0, "not") {
+        kp_next(s)
+        kp_deeper(s)
+        let e = kp_binary(s, 4)
+        kp_back(s)
+        return kp_node(s, KP_N_UN, line, KP_O_NOT, e, 0, 0)
+    }
+    let mut e = kp_primary(s)
+    e = kp_postfix(s, e)
+    return kp_casts(s, e)
+}
+fn kp_casts(s: KpSrc, first: i64) -> i64 {
+    let mut e = first
+    let mut casts = 0
+    while kp_isid(s, 0, "as") {
+        let l = kp_nowline(s)
+        kp_next(s)
+        let t = kp_typeread(s)
+        e = kp_node(s, KP_N_AS, l, e, t, 0, 0)
+        casts = casts + 1
+        if casts > 20 { kp_fail(l, "too many 'as'") }
+    }
+    return e
+}
+fn kp_args(s: KpSrc) -> i64 {
+    let a: [i64] = []
+    while not kp_eat(s, ")") {
+        push(a, kp_expr(s))
+        if len(a) > 16 { kp_fail(kp_nowline(s), "more than 16 arguments") }
+        if not kp_eat(s, ",") { kp_want(s, ")")  break }
+    }
+    return kp_list(s, a)
+}
+fn kp_postfix(s: KpSrc, first: i64) -> i64 {
+    let mut e = first
+    let mut n = 0
+    while true {
+        let line = kp_nowline(s)
+        if kp_eat(s, "(") { let h0 = kp_args(s)  e = kp_node(s, KP_N_CALL, line, e, h0, 0, 0) }
+        elif kp_eat(s, "[") {
+            let i = kp_expr(s)
+            kp_want(s, "]")
+            e = kp_node(s, KP_N_INDEX, line, e, i, 0, 0)
+        } elif kp_eat(s, ".") {
+            let name = kp_wantname(s)
+            e = kp_node(s, KP_N_FIELD, line, e, name, 0, 0)
+        } else { break }
+        n = n + 1
+        if n > 200 { kp_fail(line, "too long a chain") }
+    }
+    return e
+}
+fn kp_primary(s: KpSrc) -> i64 {
+    let i = kp_at(s, 0)
+    let k = s.tk[i]
+    let line = s.tl[i]
+    if k == KP_T_INT { kp_next(s)  return kp_node(s, KP_N_INT, line, s.tv[i], 0, 0, 0) }
+    if k == KP_T_FLT { kp_next(s)  return kp_node(s, KP_N_FLT, line, s.tv[i], 0, 0, 0) }
+    if k == KP_T_STR { kp_next(s)  let h0 = kp_name(s, s.ts[i])  return kp_node(s, KP_N_STR, line, h0, 0, 0, 0) }
+    if k == KP_T_ISTR {
+        kp_next(s)
+        let parts: [i64] = []
+        while kp_kindat(s, 0) != KP_T_ISTREND {
+            let j = kp_at(s, 0)
+            if s.tk[j] == KP_T_STR {
+                if s.ts[j] != "" { let h0 = kp_name(s, s.ts[j])  push(parts, kp_node(s, KP_N_STR, s.tl[j], h0, 0, 0, 0)) }
+                kp_next(s)
+            } elif s.tk[j] == KP_T_OPEN {
+                kp_next(s)
+                push(parts, kp_expr(s))
+                if kp_kindat(s, 0) != KP_T_CLOSE { kp_fail(kp_nowline(s), "'}}' expected in the text, found " + kp_shown(s)) }
+                kp_next(s)
+            } else { kp_fail(line, "a broken text") }
+            if len(parts) > 100 { kp_fail(line, "too many parts in one text") }
+        }
+        kp_next(s)
+        let h0 = kp_list(s, parts)  return kp_node(s, KP_N_ISTR, line, h0, 0, 0, 0)
+    }
+    if k == KP_T_P {
+        let t = s.ts[i]
+        if t == "(" {
+            kp_next(s)
+            if kp_eat(s, ")") { kp_fail(line, "an empty ()") }
+            let e = kp_expr(s)
+            if kp_isp(s, 0, ",") { kp_fail(line, "tuples are not part of programs in pages") }
+            kp_want(s, ")")
+            return e
+        }
+        if t == "[" {
+            kp_next(s)
+            let items: [i64] = []
+            while not kp_eat(s, "]") {
+                push(items, kp_expr(s))
+                if len(items) > 5000 { kp_fail(line, "a list written out with more than 5000 items") }
+                if not kp_eat(s, ",") { kp_want(s, "]")  break }
+            }
+            let h0 = kp_list(s, items)  return kp_node(s, KP_N_LIST, line, h0, 0, 0, 0)
+        }
+        if t == "{" {
+            // a map when "value :" follows, else a block
+            let mut j = 1
+            if kp_isp(s, j, "-") { j = j + 1 }
+            let kk = kp_kindat(s, j)
+            if kp_isp(s, 1, "}") or ((kk == KP_T_INT or kk == KP_T_STR or kk == KP_T_ID) and kp_isp(s, j + 1, ":")) { return kp_maplit(s) }
+            return kp_block(s)
+        }
+        if t == "|" or t == "||" {
+            kp_next(s)
+            let ps = if t == "||" { [] } else { kp_params(s, "|", false) }
+            let mut ret = -1
+            if kp_eat(s, "->") { ret = kp_typeread(s) }
+            let body = if kp_isp(s, 0, "{") { kp_block(s) } else { kp_expr(s) }
+            let h0 = kp_list(s, ps)  return kp_node(s, KP_N_LAMBDA, line, h0, ret, body, 0)
+        }
+        kp_fail(line, "a value expected, found " + kp_shown(s))
+    }
+    if k != KP_T_ID { kp_fail(line, "a value expected, found " + kp_shown(s)) }
+    let w = s.ts[i]
+    if w == "true" { kp_next(s)  return kp_node(s, KP_N_BOOL, line, 1, 0, 0, 0) }
+    if w == "false" { kp_next(s)  return kp_node(s, KP_N_BOOL, line, 0, 0, 0, 0) }
+    if w == "if" { kp_next(s)  return kp_ifrest(s, line) }
+    if w == "match" { kp_next(s)  return kp_matchrest(s, line) }
+    if w == "fn" {
+        kp_next(s)
+        kp_want(s, "(")
+        let ps = kp_params(s, ")", true)
+        let mut ret = KP_TY_UNIT
+        if kp_eat(s, "->") { ret = kp_typeread(s) }
+        let body = kp_block(s)
+        let h0 = kp_list(s, ps)  return kp_node(s, KP_N_LAMBDA, line, h0, ret, body, 0)
+    }
+    if w == "web" and kp_isp(s, 1, "::") {
+        kp_next(s)
+        kp_next(s)
+        let name = kp_wantname_any(s)
+        kp_want(s, "(")
+        let h0 = kp_args(s)  return kp_node(s, KP_N_WEB, line, name, h0, 0, 0)
+    }
+    if kp_reserved(w) { kp_fail(line, "'{w}' cannot stand here") }
+    let name = kp_name(s, w)
+    if contains(s.structs, name) and kp_isp(s, 1, "{") {
+        kp_next(s)
+        kp_next(s)
+        let fs: [i64] = []
+        while not kp_eat(s, "}") {
+            let fname = kp_wantname(s)
+            kp_want(s, ":")
+            push(fs, fname)
+            push(fs, kp_expr(s))
+            if len(fs) > 128 { kp_fail(line, "too many fields") }
+            if not kp_eat(s, ",") { kp_want(s, "}")  break }
+        }
+        let h0 = kp_list(s, fs)  return kp_node(s, KP_N_STRUCT, line, name, h0, 0, 0)
+    }
+    kp_next(s)
+    if kp_isp(s, 0, "::") { kp_fail(line, "a program in a page can only use web::") }
+    return kp_node(s, KP_N_VAR, line, name, 0, 0, 0)
+}
+// after web:: also words like "remove" are names
+fn kp_wantname_any(s: KpSrc) -> i64 {
+    let i = kp_at(s, 0)
+    if s.tk[i] != KP_T_ID { kp_fail(s.tl[i], "a name expected after web::") }
+    let n = kp_name(s, s.ts[i])
+    kp_next(s)
+    return n
+}
+fn kp_maplit(s: KpSrc) -> i64 {
+    let line = kp_nowline(s)
+    kp_want(s, "{")
+    let l: [i64] = []
+    while not kp_eat(s, "}") {
+        push(l, kp_expr(s))
+        kp_want(s, ":")
+        push(l, kp_expr(s))
+        if len(l) > 5000 { kp_fail(line, "a map written out with too many entries") }
+        if not kp_eat(s, ",") { kp_want(s, "}")  break }
+    }
+    let h0 = kp_list(s, l)  return kp_node(s, KP_N_MAP, line, h0, 0, 0, 0)
+}
+fn kp_ifrest(s: KpSrc, line: i64) -> i64 {
+    kp_deeper(s)
+    let c = kp_expr(s)
+    let t = kp_block(s)
+    let mut other = -1
+    if kp_eatid(s, "elif") { other = kp_ifrest(s, kp_nowline(s)) }
+    elif kp_eatid(s, "else") {
+        if kp_eatid(s, "if") { other = kp_ifrest(s, kp_nowline(s)) } else { other = kp_block(s) }
+    }
+    kp_back(s)
+    return kp_node(s, KP_N_IF, line, c, t, other, 0)
+}
+fn kp_matchrest(s: KpSrc, line: i64) -> i64 {
+    let v = kp_expr(s)
+    kp_want(s, "{")
+    let arms: [i64] = []
+    while not kp_eat(s, "}") {
+        let al = kp_nowline(s)
+        if kp_kindat(s, 0) == KP_T_END { kp_fail(line, "this match is never closed") }
+        let pats: [i64] = []
+        push(pats, kp_pattern(s))
+        while kp_eat(s, "|") {
+            push(pats, kp_pattern(s))
+            if len(pats) > 200 { kp_fail(al, "too many alternatives") }
+        }
+        let mut guard = -1
+        if kp_eatid(s, "if") { guard = kp_expr(s) }
+        kp_want(s, "=>")
+        let body = kp_statement(s)
+        let h0 = kp_list(s, pats)  push(arms, kp_node(s, KP_N_ARM, al, h0, guard, body, 0))
+        if len(arms) > 500 { kp_fail(al, "too many arms") }
+        kp_eat(s, ",")
+    }
+    if len(arms) == 0 { kp_fail(line, "a match without arms") }
+    let h0 = kp_list(s, arms)  return kp_node(s, KP_N_MATCH, line, v, h0, 0, 0)
+}
+fn kp_pattern(s: KpSrc) -> i64 {
+    let mut i = kp_at(s, 0)
+    let line = s.tl[i]
+    let mut neg = false
+    if kp_eat(s, "-") { neg = true  i = kp_at(s, 0) }
+    let k = s.tk[i]
+    if k == KP_T_INT {
+        kp_next(s)
+        let v = s.tv[i]
+        return kp_node(s, KP_N_PINT, line, if neg and v != -9223372036854775807 - 1 { -v } else { v }, 0, 0, 0)
+    }
+    if neg { kp_fail(line, "a number expected after -") }
+    if k == KP_T_STR { kp_next(s)  let h0 = kp_name(s, s.ts[i])  return kp_node(s, KP_N_PSTR, line, h0, 0, 0, 0) }
+    if k == KP_T_ID {
+        let w = s.ts[i]
+        kp_next(s)
+        if w == "_" { return kp_node(s, KP_N_PWILD, line, 0, 0, 0, 0) }
+        if w == "true" or w == "false" { return kp_node(s, KP_N_PBOOL, line, if w == "true" { 1 } else { 0 }, 0, 0, 0) }
+        if kp_reserved(w) or kp_isp(s, 0, "::") or kp_isp(s, 0, "(") or kp_isp(s, 0, "{") { kp_fail(line, "match takes numbers, texts, |, _ and names") }
+        let h0 = kp_name(s, w)  let h1 = kp_node(s, KP_N_PARAM, line, h0, -1, 0, 0)  return kp_node(s, KP_N_PBIND, line, h1, 0, 0, 0)
+    }
+    kp_fail(line, "match takes numbers, texts, |, _ and names, not " + kp_shown(s))
+    return 0
+}

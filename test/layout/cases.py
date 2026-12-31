@@ -389,6 +389,20 @@ add("inabs", '<div style="overflow:auto;width:100px;height:40px">a <span>b<b sty
 for d in ["inline-block", "inline-flex", "inline-grid", "inline", "inline-table"]:
     add("inabs", f'<div style="display:flex"><span style="display:{d};float:left">{words(3, 2)}</span><span style="display:{d}">x</span></div><div style="display:grid"><em style="display:{d}">{words(3, 2)}</em></div>', "em{margin:4px}")
 
+# --- ratio: natural widths of pictures and drawings from a known height ---------
+_svg = '<svg viewBox="0 0 104 27" style="{}"></svg>'
+_css = "svg,img{display:block}.g{display:grid;place-items:center;height:26px;width:max-content}.w{display:grid;place-items:center;height:26px}.f{display:flex;height:26px;justify-content:center}"
+for s in ["height:100%", "height:20px", "", "height:50%", "height:100%;max-height:10px", "height:100%;min-height:40px", "height:100%;padding:3px;border:1px solid", "height:100%;padding:3px;box-sizing:border-box", "width:auto;height:100%;max-width:50px"]:
+    v = _svg.format(s)
+    p = f'<img src="{{png:52x13}}" style="{s}">'
+    for q in (v, p):
+        add("ratio", f'<div class=f><h1 class=g style="font-size:16px;margin:0">{q}</h1></div>', _css)
+        add("ratio", f'<div class=g>{q}</div><div class=w>{q}</div>', _css)
+        add("ratio", f'<div class=f>{q}</div><div class=f style="display:inline-flex">{q}<i>x</i></div>', _css)
+        add("ratio", f'<div style="height:26px;width:max-content">{q}</div><div style="height:26px;float:left">{q}</div><div style="position:absolute;top:200px;height:26px"><a>{q}</a></div>', _css)
+        add("ratio", f'<div class=g style="grid-template-rows:20px">{q}</div><div class=g style="grid-template-columns:auto 50px;width:300px">{q}<i>x</i></div><div class=g style="height:120px">{q}<i>x</i>{q}</div>', _css)
+        add("ratio", f'<div style="height:60px"><div style="height:50%;float:left"><a>{q}</a></div></div><div style="height:auto;float:left">{q}</div>', _css)
+
 def page(name, body, css="", quirks=False):
     head = "" if quirks else "<!DOCTYPE html>"
     CASES[f"page-{name}"] = f"{head}<style>body{{margin:0;font:14px Arial}}{css}</style><body>{body}"
@@ -438,5 +452,87 @@ def big(n_blocks):
 import sites
 sites.pages(add, words)
 
+# Found with the random pages (tools/shuffle.py).
+F = ".f{float:left;width:50px;height:30px}.w{width:300px;height:30px;float:left}.c{clear:both}.t{width:200px}td{padding:0}"
+for k, (extra, cell) in enumerate([("class=t", "<div class=f></div>"), ("class=t", "x<div class=f></div>"), ("class=t", "some words of text here that<div class=f></div>"),
+        ("class=t", "some<div class=f></div><td>x<tr><td>x<td>x"), ('style="width:47%"', "some words of text here that<div class=f></div><td>x<tr><td>x<td>x"), ("", "some words of text <div class=f></div>")]):
+    add("found-cell", f"<table {extra}><tr><td>{cell}</table>", F)
+U = "unbelievably_long_words_exist"
+for st in ["overflow:hidden", "display:grid", "display:flex", "display:flow-root", "display:table", "overflow:hidden;padding:0 60px", "overflow:hidden;min-width:110px", "overflow:hidden;width:110px", "display:flow-root;min-width:min-content",
+           "display:grid;grid-template-columns:200px", "overflow:hidden;margin-left:310px", "overflow:hidden;margin-left:50px;width:100%", "display:grid;margin:0 20px", "display:flow-root;max-width:60px"]:
+    add("found-beside", f'<div style="width:400px"><div class=w></div><div style="{st}">{U}</div><div class=c></div><div class=w></div><div style="{st}">a few short words</div></div>', F)
+add("found-beside", f'<div style="width:400px"><div class=w style="width:400px"></div><div style="overflow:hidden">unb</div><div class=c></div><div class=w style="width:399px"></div><div style="overflow:hidden">unb</div></div>', F)
+add("found-beside", f"<div style='width:400px'><div class=w></div><fieldset>{U}</fieldset><div class=c></div><div class=w></div><fieldset>a few short words</fieldset></div>", F)
+S = F + ".s{overflow:auto;max-height:40px}.y{overflow-y:scroll;max-height:40px}.x{display:flex}.o{width:600px;flex:none}i{display:block;width:50px;height:60px}.ib{display:inline-block}.g{display:grid;grid-template-columns:auto auto}"
+for b in ["<div class=x><div class=s><i></i></div><div class=o>x</div></div>", "<div class=x><div class=y><i></i></div><div class=o>x</div></div>", "<div class=x><div class=s><i></i></div></div>",
+          '<div class=x><div class=s style="padding-left:10px">text that wraps because the other one is so wide<i></i></div><div class=o>x</div></div>', '<div class="s ib"><i></i></div><div class="y ib"><i></i></div><div class="s ib">some words<i></i></div>',
+          '<div class=s style="float:left"><i></i></div><div class=s style="float:left"><u>some words<i></i></u></div>', "<table><td><div class=s>some words<i></i></div><td>x</table>", '<table style="width:100%"><td><div class=s>some words<i></i></div><td>x</table>',
+          "<div class=g><div class=s>some words<i></i></div><div class=o>x</div></div>", '<div class=g style="grid-template-columns:max-content 1fr"><div class=s>some words<i></i></div><div>x</div></div>', "<div class=ib><div class=s>some words<i></i></div></div>",
+          '<div class="s ib" style="width:80px"><i></i></div><div class="s ib" style="max-width:40px"><i></i></div>', '<div style="position:relative"><div class=s style="position:absolute">some words<i></i></div><div class=y style="position:absolute;left:200px">some words<i></i></div></div>',
+          '<div style="position:relative"><div class=s style="position:absolute;width:max-content">some words<i></i></div><div class=s style="position:absolute;left:200px;min-width:90px">some words<i></i></div></div>']:
+    add("found-bar", b, S)
+add("found-clear", "<div>text <b>and</b><br><div class=f></div><div class='f c'></div><div class=f></div> more <div class='f' style='clear:left;float:right'></div> text <div class=f style='clear:right'></div></div>", F)
+add("found-empty", "<div style='overflow:hidden'><div class=f></div><span></span></div><div style='overflow:hidden'><span><div class=f></div></span></div>", F)
+add("found-collapsed", "<div style='display:table;border-collapse:collapse;border:10px solid;width:100px'></div><div style='display:table;border-collapse:collapse;border:10px solid;min-width:100px'><div style='display:table-caption'>x</div></div><table style='border-collapse:collapse;border:10px solid;width:100px'><tr></table>")
+# table parts that are positioned are no parts any more; tables in a flex row are never narrower than their words
+A = "<style>.a{position:absolute;right:9px;top:5px}td{padding:2px 5px}.f{display:flex;width:300px}table{width:200px}</style>"
+for t in ["<table><tbody class=a><tr><td>one two<td>three<tr><td>x</table>", "<table><tr class=a><td>one two</table>", "<table><tr><td class=a>one two<td>b</table>", "<table><tr><td>b<td class=a>one<td>c<tr><td>1<td>2<td>3</table>",
+          "<table><tr class=a><td>one<tr><td>two</table>", "<table><tr><td style=position:fixed;left:5px>b<td>c</table>", "<table><caption class=a>cap<tr><td>c</table>", "<table style=border-collapse:collapse><tbody class=a><tr><td>one<tbody><tr><td>two</table>"]:
+    add("found-oof", t, A)
+for t in ["<table style=width:20px><td>unbelievably_long_words</table><span>x</span>", "<div style='display:table;white-space:nowrap'>unbelievably_long_words exist here and there and</div><span>x</span>",
+          "<table style=width:20px;min-width:0;overflow:hidden><td>unbelievably_long_words</table><span>x</span>", "<table style=max-width:50px;width:auto><td>unbelievably_long_words</table><span>x</span>",
+          "<table style=width:auto;flex:1><td>unbelievably_long_words</table><span style=flex:1>x</span>"]:
+    add("found-flextable", f"<div class=f>{t}</div>", A)
+# boxes deep in each other: each is measured and then laid out, which must not double the work of the innermost every time
+def deep(kinds, n, leaf): return "".join(f"<div class={kinds[i % len(kinds)]}><i>{i}</i><u>x</u>" for i in range(n)) + leaf + "</div>" * n
+D = "<style>.r{display:flex}.c{display:flex;flex-direction:column}.g{display:grid}.r>div,.c>div{flex:1}i{width:5px}u{position:absolute;right:0}.a{position:absolute;left:40px}.p{position:relative}</style>"
+for kinds in ["rc", "r", "c", "g", "rg", "gc", "rcg"]:
+    add("found-deep", deep(kinds, 18, "<b class=a>leaf</b><b>end of it all</b>"), D)
+add("found-deep", "<div class=p>" + deep("rcg", 12, "<div class=p>" + deep("cr", 6, "<b class=a>leaf</b><div style='height:50%'>end</div>") + "</div>") + "</div>", D)
+
 # check.py repeats this page's cards to make the speed page.
 CASES["speed-001"] = big(3)
+
+# What the last known differences came from, in more shapes.
+F = "<style>body{font:16px Arial}.b{background:#ccc;height:20px}</style><body>"
+for sp in ["pre", "pre-wrap", "break-spaces"]:
+    for al in ["center", "right"]:
+        add("found-last", "<div style='width:150px;white-space:%s;text-align:%s'>ab   \ncd   </div><div style='width:90px;white-space:%s;text-align:%s'>alpha beta   gamma delta   \n  x</div>" % (sp, al, sp, al), F)
+add("found-last", "<div style='width:100px'>a <wbr>b<b id=w>x<wbr>y</b> <wbr> <wbr></div><p><wbr></p>", F)
+for st in ["max-height:5px", "max-height:80px", "height:5px", "min-height:50px", "min-height:5px", "max-height:0"]:
+    add("found-last", "<div class=b></div><div style='%s;margin:10px 0'><p style='margin:30px 0'>x</p></div><div class=b></div>" % st, F)
+for ov in ["clip", "hidden", "visible", "auto"]:
+    add("found-last", "<div style='display:inline-block;overflow:%s'>jumps<br>nobody</div> tail <div style='display:inline-block;overflow-y:%s;height:10px'>jumps<br>nobody</div> <div style='display:inline-flex;overflow:%s'>flex</div>" % (ov, ov, ov), F)
+for m in ["0 auto", "0 auto 0 0", "0 0 0 auto", "0 10px 0 auto", "0"]:
+    add("found-last", "<div style='width:400px;direction:rtl'><div style='min-width:900px;margin:%s'>jumps nobody</div><div style='width:100px;margin:%s'>jumps</div><div style='float:left;width:50px;height:40px'></div><div style='overflow:hidden;width:500px;margin:%s'>bfc</div></div>" % (m, m, m), F)
+for ls in ["disc", "circle", "square", "decimal", "lower-alpha", "'- '", "disclosure-open", "none"]:
+    add("found-last", "<ul style=\"list-style:%s inside\"><li>first item<li></li><li><p>para</p></li><li style='font-size:30px'>big <li style='width:100px'>jumps nobody evening late</ul>" % ls, F)
+for t in ["<table></table>", "<table><tr></tr></table>", "<table><tbody></tbody></table>", "<table style='width:50px'></table>", "<table style='height:50px'></table>", "<table style='border:3px solid;padding:4px'></table>", "<table><caption>cap</caption></table>", "<table style='border:1px solid'><tr></tr><tr></tr></table>", "<table><tr><td></td></tr><tr></tr></table>", "<table><colgroup><col width=30></colgroup></table>"]:
+    add("found-last", "<div class=b></div>" + t + "<div class=b></div>", F)
+for where in ["<tr style='visibility:collapse'><td>gone</td></tr><tr><td>here</td></tr>", "<tr><td>here</td></tr><tr style='visibility:collapse'><td>gone<br>two</td><td>wide wide</td></tr><tr><td>end</td></tr>", "<tbody style='visibility:collapse'><tr><td>a</td></tr><tr><td>b</td></tr></tbody><tbody><tr><td>c</td></tr></tbody>", "<tr><td rowspan=2>two<br>rows<br>high</td><td>a</td></tr><tr style='visibility:collapse'><td>b</td></tr><tr><td>c</td></tr>"]:
+    for tb in ["", "border-collapse:collapse", "height:200px"]:
+        add("found-last", "<style>td{border:2px solid}</style><table style='%s'>%s</table><div class=b></div>" % (tb, where), F)
+for bs in [(10, 2, 1, 10), (5, 2, 1, 5), (1, 9, 1, 1), (1, 1, 9, 1), (3, 3, 3, 12)]:
+    add("found-last", "<table style='border-collapse:collapse'><tr><td style='border:%dpx solid'>a</td><td style='border:%dpx solid'>b</td></tr><tr><td style='border:%dpx solid'>c</td><td style='border:%dpx solid'>d</td></tr></table><table style='border-collapse:collapse;border:4px solid'><tr><td>a<td style='border:%dpx solid'>b<tr><td style='border:%dpx solid'>c<td>d</table>" % (bs + (bs[1], bs[2])), F)
+for d in ["column", "column-reverse", "row", "row-reverse"]:
+    for j in ["left", "right", "start", "end", "flex-start", "flex-end"]:
+        add("found-last", "<div style='display:flex;flex-direction:%s;justify-content:%s;height:120px;width:200px'><div>a</div><div>bb</div></div>" % (d, j), F)
+for o in ["min-height:200px", "height:200px", "", "max-height:200px"]:
+    add("found-last", "<div style='display:flex;flex-direction:column;%s;width:300px'><div style='flex:1;display:flex'><div style='height:100%%;background:#ccc'>full</div><div style='flex:1;overflow:auto'>jumps</div></div><div style='flex:1'><div style='height:50%%'>half</div></div><div>foot</div></div>" % o, F)
+for st in ["min-height:40px", "min-height:48px", "min-height:18px", "min-height:50%", "max-height:40px", "max-height:18px", "min-height:10px;max-height:12px"]:
+    add("found-last", "<div class=b></div><div style='%s;margin:10px 0'><p style='margin:30px 0'>x</p></div><div class=b></div><div style='%s'><div style='%s;margin-bottom:5px'><p>y<p style='margin-bottom:-4px'>x</p></div></div><div class=b></div>" % (st, st, st), F)
+for th in ["height:200px", "height:300px;border-spacing:9px"]:
+    for rows in ["<tbody><tr><td>a<tr><td>b</tbody><tbody><tr><td>c</tbody>", "<tbody><tr><td>a<tr style=height:50px><td>b</tbody><tbody><tr style=height:40px><td>c</tbody>", "<thead><tr><td>h</thead><tbody><tr><td>a<br>a<tr><td>b</tbody><tbody><tr><td>c</tbody><tfoot><tr><td>f</tfoot>", "<thead><tr><td>h</thead><tfoot><tr><td>f<br>g</tfoot>", "<tbody style=height:60px><tr><td>a<tr><td>b</tbody><tbody><tr><td>c</tbody>", "<tr><td rowspan=2>x<br>y<br>z<td>a<tr><td>b<tr style=height:20%><td>c<td>d"]:
+        add("found-last", "<style>td{border:2px solid}</style><table style='%s'>%s</table><div class=b></div>" % (th, rows), F)
+for rows in ["<tbody><tr style=height:30%><td>a<tr><td>b</tbody><tbody><tr style=height:50%><td>c<tr><td>d</tbody>", "<tbody style=height:20%><tr><td>a<tr><td>b</tbody><tbody><tr><td>c</tbody>", "<tr style=height:30%><td>a<tr style=height:30%><td>b", "<tr style=height:80%><td>a<tr style=height:80%><td>b<tr><td>c", "<tbody style=height:60px><tr><td>a<tr style=height:10px><td>b</tbody><tbody style=height:40px><tr><td>c</tbody>"]:
+    for th in ["height:200px", ""]:
+        add("found-last", "<style>td{border:2px solid}</style><table style='%s'>%s</table><div class=b></div>" % (th, rows), F)
+B = "<style>body{font:12px Arial}div.n{width:20px}div.w{width:300px}button,input{padding:0;border:0}</style><body>"
+for d in ["flex", "block", "grid", "inline-flex", "table", "inline-block", "flow-root"]:
+    add("found-button", "<div class=n><button style='display:%s'>jumps nobody</button></div><div class=w><button style='display:%s;margin-left:auto'>jumps nobody</button><button style='display:%s;margin:0 auto;padding:3px 9px'>x<br>jumps</button><button style='display:%s;width:50%%'>half</button><button style='display:%s;min-width:120px'>min</button><button style='display:%s;max-width:30px'>jumps nobody</button></div>" % ((d,) * 6), B)
+    add("found-button", "<div class=w><div style='float:left;width:100px;height:30px'></div><button style='display:%s'>jumps nobody evening</button><button style='display:%s;margin:0 5px'>jumps nobody evening late how brown dog fox over</button></div><div style='display:flex;width:300px'><div style='width:1%%'><button style='display:%s'>jumps <i>y</i></button></div><button style='display:%s;width:1%%'>jumps</button><div style='display:flex;flex-direction:column;flex:1'><button style='display:%s'>stretched</button><button style='display:%s;align-self:center'>centred</button></div></div>" % ((d,) * 6), B)
+for d in ["display:flex", "display:grid", "display:flex;flex-direction:column", "display:flex;justify-content:space-between", "display:grid;grid-template-columns:1fr 1fr"]:
+    for inner in ["x<br>jumps", "<br>", "<b>a</b><br><b>c</b>", "a<br><b>c</b>", "a <wbr>b<b>c</b> <wbr>", "<b>a</b> <br> <b>c</b>"]:
+        add("found-flexbr", "<div style='%s;width:200px;border:1px solid'>%s</div><div>end</div>" % (d, inner), B)
+for d in ["flex", "grid", "inline-flex"]:
+    add("found-narrow", "<div style='display:%s;max-width:30px;text-align:center'>jumps nobody</div><p><div style='display:%s;width:30px;text-align:center'><span>jumps nobody</span></div><p><button style='display:%s;max-width:30px'><span>jumps nobody</span></button><p><button style='display:%s;width:30px'>jumps nobody</button>" % ((d,) * 4), B)

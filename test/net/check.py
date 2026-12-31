@@ -48,6 +48,7 @@ class R:
         self.body = bytes.fromhex(f[8])
         self.headers = dict(x.split("=", 1) for x in f[9].split("\x01") if "=" in x)
         self.file = f[10]
+        self.proto = f[13] if len(f) > 13 else ""
 
     def __repr__(self):
         return "<%d %d %s %r %s size=%d %r>" % (self.id, self.status, self.url, self.error, self.flags, self.size, self.body[:120])

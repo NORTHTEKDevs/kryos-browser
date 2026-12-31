@@ -379,3 +379,5 @@ def urls(d):
 ALL = [basics, pool, redirects, cache, cookies, sites, download, damaged, urls]
 import streams
 ALL += streams.ALL
+import h2t
+ALL += h2t.ALL

@@ -40,6 +40,10 @@ use bsvg
 use banim
 use bsmil
 use laforeign
+use pgproc
+use bobs
+use lagen
+use cssel
 
 //web show CaretPosition
 
@@ -61,6 +65,8 @@ let PG_SHOWN = 71      // number * 8: 1 when something must be painted
 // --- layout ------------------------------------------------------------------
 
 fn bv_b(h: [i64]) -> i64 { return bl_pg(h, PG_BOXES) >> 3 }
+// Was the running window ever laid out? Without a view its place is 0, which is the styles.
+fn bv_laid(h: [i64], w: World) -> bool { return if bv_b(h) == 0 { false } else { len(w[bv_b(h)]) > 0 } }
 fn bv_vw(x: [La]) -> i64 { return x[0].v[LV_VW] }
 fn bv_vh(x: [La]) -> i64 { return x[0].v[LV_VH] }
 fn bv_fresh(x: [La]) -> bool { return x[0].v[LV_NOREUSE] != 0 }
@@ -248,13 +254,19 @@ fn bv_flush(h: [i64], w: World) {
     }
     bv_own(h, w)
 }
-// Place, size, what it can scroll and the lines of every box.
+// Place, size, what it can scroll, the lines and the style of every box, also in shadow trees: BV_ROW numbers for each.
+let BV_ROW = 9
 fn bv_all(h: [i64], w: World, b: [i64], d: i64) -> [i64] {
     let out: [i64] = []
+    bv_allin(h, w, b, d, out)
+    return out
+}
+fn bv_allin(h: [i64], w: World, b: [i64], d: i64, out: [i64]) {
     let mut n = dm_walk(h, d, d)
     while n != 0 {
         let box = if dm_iselement(h, n) { h[n + DN_BOX] >> 3 } else { 0 }
-        if box > 0 {
+        if box >= len(b) { push(VSLOW, "layout WRONG: a box that is gone, " + bv_saypath(h, n)) }
+        if box > 0 and box < len(b) {
             push(out, n)
             push(out, b[box + BX_X])
             push(out, b[box + BX_Y])
@@ -266,10 +278,24 @@ fn bv_all(h: [i64], w: World, b: [i64], d: i64) -> [i64] {
             if b[box + BX_KIND] == BK_BLOCK { let mut l = b[box + BX_LINES]  while l != 0 { sum = (sum * 31 + b[l + BX_X] * 7 + b[l + BX_Y] * 3 + b[l + BX_H]) & 1099511627775  l = b[l + BX_NEXT] } }
             if b[box + BX_KIND] == BK_BLOCK and b[box + BX_MARKLEN] > 0 and b[box + BX_NODE] == n { let mut k = 0  while k < b[box + BX_MARKLEN] { sum = (sum * 31 + VX[bv_no(h, w)][0].tpool[b[box + BX_MARK] + k]) & 1099511627775  k = k + 1 } }
             push(out, sum)
+            push(out, b[box + BX_STYLE])
         }
+        if dm_iselement(h, n) { let s = sel_shadowof(h, n)  if s != 0 { bv_allin(h, w, b, s, out) } }
         n = dm_walk(h, n, d)
     }
-    return out
+}
+fn bv_sayrow(h: [i64], got: [i64], want: [i64], q: i64) -> str { return bv_saypath(h, want[q]) + " has {got[q + 1]} {got[q + 2]} {got[q + 3]} {got[q + 4]} {got[q + 5]} {got[q + 6]} {got[q + 7]} style {got[q + 8]}, right {want[q + 1]} {want[q + 2]} {want[q + 3]} {want[q + 4]} {want[q + 5]} {want[q + 6]} {want[q + 7]} style {want[q + 8]}" }
+fn bv_saypath(h: [i64], e: i64) -> str {
+    let mut s = bn_say(h, e)
+    let mut u = sel_flatup(h, e)
+    let mut k = 0
+    while u != 0 and k < 5 { s = s + " in " + bn_say(h, u)  u = sel_flatup(h, u)  k = k + 1 }
+    return s
+}
+fn bv_within(h: [i64], n: i64, top: i64) -> bool {
+    let mut u = n
+    while u != 0 and u != top { u = sel_flatup(h, u) }
+    return u != 0
 }
 // For tests (--log 1000000): does a layout that kept what was still right give what a layout from nothing gives?
 fn bv_proof(h: [i64], w: World, i: i64, d: i64) {
@@ -280,18 +306,26 @@ fn bv_proof(h: [i64], w: World, i: i64, d: i64) {
     la_layout_of(h, w[y], w[k], VX[i], VF[0].list, d)
     let want = bv_all(h, w, w[k], d)
     let mut bad = 0
+    let mut deep = -1
+    let moving = cs_moving(w[y]) > 0
     let mut q = 0
     while q < len(want) and q < len(got) {
         let mut f = 0
-        while f < 8 and got[q + f] == want[q + f] { f = f + 1 }
-        if f < 8 {
-            if bad == 0 { push(VSLOW, "layout WRONG: " + bn_say(h, want[q]) + " has {got[q + 1]} {got[q + 2]} {got[q + 3]} {got[q + 4]} {got[q + 5]} {got[q + 6]} {got[q + 7]}, right {want[q + 1]} {want[q + 2]} {want[q + 3]} {want[q + 4]} {want[q + 5]} {want[q + 6]} {want[q + 7]}") }
+        // (while something moves, what can be scrolled follows when it has arrived)
+        while f < BV_ROW and (got[q + f] == want[q + f] or moving and (f == 5 or f == 6)) { f = f + 1 }
+        if f < BV_ROW {
+            if bad == 0 { push(VSLOW, "layout WRONG: " + bv_sayrow(h, got, want, q)) }
+            // the innermost box of another size is where it began
+            if got[q + 3] != want[q + 3] or got[q + 4] != want[q + 4] or got[q + 5] != want[q + 5] or got[q + 6] != want[q + 6] {
+                if deep < 0 { deep = q } elif bv_within(h, want[q], want[deep]) { deep = q }
+            }
             bad = bad + 1
-            if f == 0 { break }
+            if f == 0 { push(VSLOW, "layout WRONG: " + bv_saypath(h, got[q]) + " stands where nothing should")  break }
         }
-        q = q + 8
+        q = q + BV_ROW
     }
     if bad > 1 { push(VSLOW, "layout WRONG in {bad} boxes") }
+    if deep > 0 { push(VSLOW, "layout WRONG, innermost: " + bv_sayrow(h, got, want, deep)) }
     if bad == 0 { push(VSLOW, "layout good") }
 }
 fn bn_say(h: [i64], e: i64) -> str {
@@ -303,6 +337,53 @@ fn bv_follow(h: [i64], y: [i64], b: [i64], x: [La], seen: i64) {
     x[0].v[LV_FOLLOWED] = seen
     if len(b) > LB_SIZE { if b[LA_ROOT] != 0 { lf_follow(h, y, b, x, b[LA_ROOT], 0) } }
 }
+// What the painter reads from the style of the one box an element has, and nothing else does.
+fn la_boxonly(id: i64) -> bool {
+    if id >= SP_border_top_color and id < SP_border_top_color + 4 { return true }
+    if id >= SP_border_tl_x and id <= SP_border_bl_x + 1 { return true }
+    return id == SP_opacity or id == SP_background or id == SP_background_color or id == SP_box_shadow or id == SP_outline_color or id == SP_outline_style or id == SP_outline_width or id == SP_outline_offset or id == SP_transform or id == SP_translate or id == SP_rotate or id == SP_scale or id == SP_transform_origin_x or id == SP_transform_origin_y or id == SP_transform_origin_z or id == SP_filter or id == SP_backdrop_filter or id == SP_transition or id == SP_animation or id == SP_cursor or id == SP_cursor_image or id == SP_customs or id == SP_fill or id == SP_stroke
+}
+// The style of e changed in something only the painter reads: its box takes the new one. False: the box must
+// be made again, because its letters, pieces of lines or the size of what can be scrolled depend on it.
+fn la_restyled(h: [i64], y: [i64], b: [i64], e: i64) -> bool {
+    let s = h[e + DN_STYLE] >> 3
+    let c = h[e + DN_BOX] >> 3
+    if s == 0 { return true }
+    if c <= 0 or c >= len(b) { return y[s + SP_display] != V_contents }
+    if b[c + BX_NODE] != e or b[c + BX_PART] != 0 { return false }
+    if b[c + BX_KIND] == BK_INLINE or b[c + BX_KIND] == BK_TABLE { return false }
+    let old = b[c + BX_STYLE]
+    if old == s { return true }
+    let mut i = 0
+    while i < SP_SIZE { if y[old + i] != y[s + i] and not la_boxonly(i) { return false }  i = i + 1 }
+    if la_transformed(y, old) != la_transformed(y, s) { return false }
+    if la_hastransform(y, old) or la_hastransform(y, s) {
+        // how far the page can be scrolled is worked out when it has arrived
+        let moved = y[old + SP_transform] != y[s + SP_transform] or y[old + SP_translate] != y[s + SP_translate] or y[old + SP_rotate] != y[s + SP_rotate] or y[old + SP_scale] != y[s + SP_scale]
+        if moved and not cs_movingat(y, e) { return false }
+    }
+    b[c + BX_STYLE] = s
+    return true
+}
+// Gives the boxes the new styles of what only has to be painted again.
+fn bv_restyled(h: [i64], w: World, i: i64) {
+    let c = h[375] >> 3
+    let n = len(w[c])
+    let mut k = bl_pg(h, PG_TAKEN) >> 3
+    if k >= n { return }
+    let y = h[373] >> 3
+    let b = bv_b(h)
+    let there = len(w[b]) > LB_SIZE
+    while k < n {
+        let e = w[c][k]
+        let how = w[c][k + 1]
+        k = k + 2
+        if e == 0 or how == 1 or not there { continue }
+        if how == 2 { if la_restyled(h, w[y], w[b], e) { continue } }
+        dm_touch(h, e)
+    }
+    bl_put(h, PG_TAKEN, n * 8)
+}
 fn bv_own(h: [i64], w: World) {
     let d = h[H_DOC] >> 3
     if d == 0 { return }
@@ -310,6 +391,7 @@ fn bv_own(h: [i64], w: World) {
     let mut turn = 0
     while turn < 4 {
         bs_flush(h, w)
+        bv_restyled(h, w, i)
         let vw = w[WN][WN_WIDTH] * 64
         let vh = w[WN][WN_HEIGHT] * 64
         if bv_vw(VX[i]) != vw or bv_vh(VX[i]) != vh { la_viewport(VX[i], vw, vh) }
@@ -326,6 +408,8 @@ fn bv_own(h: [i64], w: World) {
         bv_changed(h)
         if la_makefaces(VX[i], VF) { continue }
         fo_wanted(h, w, i)
+        // fonts of Windows are here in a moment, and nobody should measure or see letters of another one
+        if len(VWANT) > 0 and len(PW) > 0 { pg_fonts(true)  if bv_fresh(VX[i]) { continue } }
         if h[H_HERE] != 0 { bv_frames(h, w, i) }
         if not bv_containers(h, w, i) { break }
         turn = turn + 1
@@ -440,13 +524,16 @@ fn b_el_rects(h: [i64], w: World, at: i64, n: i64) -> i64 {
     return bv_rectlist(h, w, r)
 }
 //web Range.getClientRects
-fn b_ra_rects(h: [i64], w: World, at: i64, n: i64) -> i64 { return bv_rectlist(h, w, bv_rangerects(h, w, h[at - 5] >> 3)) }
+fn b_ra_rects(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let r = bv_rangerects(h, w, h[at - 5] >> 3)
+    return bv_rectlist(h, w, r)
+}
 //web Range.getBoundingClientRect
 fn b_ra_bounds(h: [i64], w: World, at: i64, n: i64) -> i64 {
     let r = bv_rangerects(h, w, h[at - 5] >> 3)
     if len(r) == 0 { return bu_rect(h, 0, 0, 0, 0) }
     let o: [i64] = []
-    la_union(r, o)
+    la_joined(r, o)
     return bu_rect(h, o[0] - w[WN][WN_SCROLLX], o[1] - w[WN][WN_SCROLLY], o[2], o[3])
 }
 // Whole elements give their boxes, the rest the letters. From the page's corner.
@@ -1004,9 +1091,9 @@ fn b_scrollIntoView(h: [i64], w: World, at: i64, n: i64) -> i64 {
 // The numbers are looked up before the call: a call among the arguments that might write makes the
 // compiler copy the lists in front of it, here the whole memory of the page.
 
-fn bv_lhit(h: [i64], w: World, px: i64, py: i64, out: [i64]) -> i64 { let y = h[373] >> 3  let b = bv_b(h)  let i = bv_no(h, w)  return la_hit(h, w[y], w[b], VX[i], px, py, out) }
+fn bv_lhit(h: [i64], w: World, px: i64, py: i64, out: [i64]) -> i64 { let y = h[373] >> 3  let b = bv_b(h)  let i = bv_no(h, w)  return la_hit(h, w[y], w[b], VX[i], VF[0], px, py, out) }
 fn bv_lmodel(h: [i64], w: World, e: i64, out: [i64]) -> bool { let y = h[373] >> 3  let b = bv_b(h)  let i = bv_no(h, w)  return la_model(h, w[y], w[b], VX[i], e, out) }
-fn bv_lposition(h: [i64], w: World, px: i64, py: i64, out: [i64]) -> bool { let y = h[373] >> 3  let b = bv_b(h)  let i = bv_no(h, w)  return la_position(h, w[y], w[b], VX[i], px, py, out) }
+fn bv_lposition(h: [i64], w: World, px: i64, py: i64, out: [i64]) -> bool { let y = h[373] >> 3  let b = bv_b(h)  let i = bv_no(h, w)  return la_position(h, w[y], w[b], VX[i], VF[0], px, py, out) }
 fn bv_lfieldat(h: [i64], w: World, e: i64, px: i64, py: i64) -> i64 { let y = h[373] >> 3  let b = bv_b(h)  let i = bv_no(h, w)  return la_fieldat(h, w[y], w[b], VX[i], e, px, py) }
 fn bv_lcaret(h: [i64], w: World, e: i64, at: i64, out: [i64]) -> bool { let y = h[373] >> 3  let b = bv_b(h)  let i = bv_no(h, w)  return la_caret(h, w[y], w[b], VX[i], e, at, out) }
 fn bv_lbounds(h: [i64], w: World, e: i64, out: [i64]) -> bool { let y = h[373] >> 3  let b = bv_b(h)  let i = bv_no(h, w)  return la_bounds(h, w[y], w[b], VX[i], e, out) or sb_rects(h, w, e, out) }

@@ -1387,9 +1387,17 @@ fn cs_adopt(h: [i64], y: [i64], tree: i64, ids: [i64]) {
 }
 
 // --- freeing -----------------------------------------------------------------
+let CU_BOXES: [i64] = []   // the styles boxes still show, told before a sweep
+let CU_STATE = [0, 0]      // 1: boxes show styles and have not told which, so nothing is swept; how many of those told were not there
+// Will the next cs_update or cs_tick free the styles nobody has any more?
+fn cs_sweepdue(y: [i64]) -> bool { return y[CY_ICOUNT] > y[CY_LIMIT] }
 fn cu_sweep(h: [i64], y: [i64]) {
     let root = cs_root(y)
     y[CY_EPOCH] = y[CY_EPOCH] + 1
+    while len(CU_BOXES) > 0 {
+        let s = pop(CU_BOXES)
+        if cm_known(y, s) { cm_mark(y, s) } else { CU_STATE[1] = CU_STATE[1] + 1 }
+    }
     cm_mark(y, y[root + R_INITIAL])
     ca_mark(h, y)
     let v = y[root + R_RECS]
@@ -1427,7 +1435,7 @@ fn cu_paintonly(id: i64) -> bool {
     if id >= SP_border_tl_x and id <= SP_border_bl_x + 1 { return true }
     return id == SP_background or id == SP_background_color or id == SP_box_shadow or id == SP_opacity or id == SP_cursor or id == SP_cursor_image or id == SP_outline_style or id == SP_outline_width or id == SP_outline_offset or id == SP_text_decoration_style or id == SP_fill or id == SP_stroke or id == SP_transform or id == SP_translate or id == SP_rotate or id == SP_scale or id == SP_transform_origin_x or id == SP_transform_origin_y or id == SP_transform_origin_z or id == SP_filter or id == SP_backdrop_filter or id == SP_transition or id == SP_animation or id == SP_customs or id == SP_flags or id == SP_nominal
 }
-// 0 the same, 1 layout, 2 paint only
+// 0 the same, 1 layout, 2 paint only (3: also or only of a pseudo element)
 fn cs_diff(y: [i64], a: i64, b: i64) -> i64 {
     if a == b { return 0 }
     if a == 0 or b == 0 { return 1 }
@@ -1458,7 +1466,7 @@ fn cu_one(h: [i64], y: [i64], w: [Cw], e: i64, ps: i64, changed: [i64]) -> bool 
     k = 1
     while pseudo and k <= 12 {
         let d = cs_diff(y, before[k - 1], y[rec + ER_PSEUDO + k])
-        if d == 1 or (d != 0 and how == 0) { how = d }
+        if d == 1 { how = 1 } elif d != 0 and how != 1 { how = 3 }
         k = k + 1
     }
     h[e + DN_STYLE] = s * 8
@@ -1466,22 +1474,9 @@ fn cu_one(h: [i64], y: [i64], w: [Cw], e: i64, ps: i64, changed: [i64]) -> bool 
     if how != 0 {
         push(changed, e)
         push(changed, how)
-        if how == 1 { dm_touch(h, e)  ct_relayout(h, e) }
+        if how == 1 { dm_touch(h, e) }
     }
     return old != s
-}
-// the boxes of a shadow tree belong below its host
-fn ct_relayout(h: [i64], e: i64) {
-    if h[CT_SHADOWS] == 0 { return }
-    let mut tree = sel_treeof(h, e)
-    let mut n = 0
-    while tree != 0 and n < 100 {
-        let mut u = h[tree + 17] >> 3
-        let host = u
-        while u != 0 and not dm_bit(h, u, DB_LAYBELOW) { dm_setbit(h, u, DB_LAYBELOW)  u = dm_parent(h, u) }
-        tree = sel_treeof(h, host)
-        n = n + 1
-    }
 }
 // the element children of e, and of its shadow root
 fn ct_kids(h: [i64], e: i64, out: [i64]) {
@@ -1530,7 +1525,7 @@ fn cu_textscan(h: [i64], y: [i64], doc: i64) {
     }
 }
 // Works out the styles that are out of date. changed gets pairs (element,
-// 1 its boxes must be made again, 2 only painting). Gives how many elements
+// 1 its boxes must be made again, 2 only painting, 3 painting of its pseudo elements too). Gives how many elements
 // were computed.
 @capabilities(compute)
 fn cs_update(h: [i64], y: [i64], doc: i64, changed: [i64]) -> i64 {
@@ -1540,7 +1535,7 @@ fn cs_update(h: [i64], y: [i64], doc: i64, changed: [i64]) -> i64 {
     if shadows { cs_dirtytrees(h, y) }
     cs_reindex(h, y)
     y[root + R_PARTIAL] = 0
-    if y[CY_ICOUNT] > y[CY_LIMIT] { cu_sweep(h, y) }
+    if cs_sweepdue(y) and CU_STATE[0] == 0 { cu_sweep(h, y) }
     let ix = y[root + R_INDEX]
     let uses = y[ix + IX_USES]
     let full = y[root + R_FULL] != 0
@@ -1667,6 +1662,7 @@ fn cs_update(h: [i64], y: [i64], doc: i64, changed: [i64]) -> i64 {
 // inherited value moved, the children are marked: run cs_update after.
 @capabilities(compute)
 fn cs_tick(h: [i64], y: [i64], changed: [i64]) -> i64 {
+    if cs_sweepdue(y) and CU_STATE[0] == 0 { cu_sweep(h, y) }
     let v = y[cs_root(y) + R_ANIM]
     let nodes: [i64] = []
     let seen: map<i64, i64> = {}
@@ -1770,6 +1766,16 @@ fn cs_pseudo(h: [i64], y: [i64], e: i64, which: i64) -> i64 {
     let r = ce_rec(h, y, e)
     if r == 0 or which < 1 or which > 12 { return 0 }
     return y[r + ER_PSEUDO + which]
+}
+// The style s with other values in some places: pairs (SP_, value). Styles are shared and never changed,
+// and a style that is not made here is unknown to the sweep: what it points to would be thrown away.
+fn cs_with(y: [i64], s: i64, change: [i64]) -> i64 {
+    let st: [i64] = []
+    let mut i = 0
+    while i < SP_SIZE { push(st, y[s + i])  i = i + 1 }
+    i = 0
+    while i < len(change) { st[change[i]] = change[i + 1]  i = i + 2 }
+    return ci_make(y, y[cs_root(y) + R_DEFCUSTOM], st)
 }
 // A style for a box that no element made: inherited values from parent, the
 // rest initial.
