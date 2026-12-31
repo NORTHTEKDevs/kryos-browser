@@ -37,7 +37,7 @@ def one(name, parts):
         if proof:
             bad += [f"{f.name}: {l}"[:400] for l in got if "proof WRONG" in l or "layout WRONG" in l][:6]
             if sum("proof good" in l for l in got) < 5: bad.append(f"{f.name}: hardly any picture was compared")
-            got = [l for l in got if "proof " not in l and not re.search(r"layout (good|WRONG)", l)]
+            got = [l for l in got if "proof " not in l and not re.search(r"layout (good|WRONG)|^net (h2|http/1\.1) [0-9]", l)]
         for i in range(max(len(want), len(got))):
             w, g = want[i] if i < len(want) else ("", None), got[i] if i < len(got) else None
             ok = g is not None and w[1] is not None and (g == w[1].rstrip() if w[0] == "=" else re.search(w[1], g) is not None)

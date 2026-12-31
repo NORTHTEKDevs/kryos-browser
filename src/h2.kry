@@ -1,0 +1,513 @@
+// HTTP/2 (RFC 9113): one connection, as a machine that takes the bytes that came and gives the
+// bytes to send and what happened. It touches nothing itself, so it can be tried with any bytes.
+//
+// The caller: h2_new, h2_open for each request, h2_data for its body, h2_feed for what came in;
+// then it sends c[0].out and reads the events. c[0].dead: nothing more will come of it.
+
+use h2_hpack
+
+let H2_WINDOW = 2097152          // what a stream may swin before we take it
+let H2_CONN_WINDOW = 16777216
+let H2_FRAME = 16384             // the largest frame we take
+let H2_HEAD_MOST = 262144        // header lines of one answer, packed and unpacked
+let H2_CONT_MOST = 64
+let H2_FLOOD = 1000              // frames that carry nothing, beyond four for each that does
+let H2_MAX_ID = 2147483647
+
+// error codes
+let H2_NO_ERROR = 0
+let H2_PROTOCOL = 1
+let H2_INTERNAL = 2
+let H2_FLOW = 3
+let H2_CLOSED = 5
+let H2_SIZE = 6
+let H2_REFUSED = 7
+let H2_CANCEL = 8
+let H2_COMPRESSION = 9
+let H2_CALM = 11
+
+// event kinds
+let H2E_HEAD = 1        // the final head of an answer: status, names, values; end: nothing follows
+let H2E_DATA = 2        // bytes; end: the answer is complete
+let H2E_END = 3         // the answer is complete (no bytes came with it)
+let H2E_RESET = 4       // this stream is over without an answer or in the middle of one: code
+let H2E_GOAWAY = 5      // streams above `stream` were not looked at and no new one may begin: code
+
+struct H2Ev { kind: i64, stream: i64, status: i64, code: i64, end: bool, names: [str], values: [str], data: [i64] }
+
+// state: 1 open, 2 our side is done, 3 over
+struct H2St { id: i64, state: i64, swin: i64, rwin: i64, owed: i64, head: bool, interim: i64, reset: bool, length: i64, got: i64, nobody: bool }
+
+struct H2 {
+    inb: [i64], out: [i64], tab: [H2Tab], streams: [H2St], events: [H2Ev],
+    next: i64, peer_frame: i64, peer_window: i64, peer_streams: i64,
+    swin: i64, rwin: i64, owed: i64,
+    block: [i64], block_of: i64, block_end: bool, conts: i64,
+    empty: i64, full: i64, live: i64,
+    greeted: bool, goaway: i64, dead: bool, error: i64
+}
+
+@capabilities(compute)
+fn h2_put32(out: [i64], v: i64) { push(out, (v >> 24) & 255)  push(out, (v >> 16) & 255)  push(out, (v >> 8) & 255)  push(out, v & 255) }
+@capabilities(compute)
+fn h2_u32(b: [i64], at: i64) -> i64 { return (b[at] << 24) | (b[at + 1] << 16) | (b[at + 2] << 8) | b[at + 3] }
+
+@capabilities(compute)
+fn h2_frame(out: [i64], n: i64, kind: i64, flags: i64, stream: i64) {
+    push(out, (n >> 16) & 255)
+    push(out, (n >> 8) & 255)
+    push(out, n & 255)
+    push(out, kind)
+    push(out, flags)
+    h2_put32(out, stream)
+}
+
+// A new connection with its greeting already in `out`.
+@capabilities(compute)
+fn h2_new() -> [H2] {
+    let inb: [i64] = []
+    let out: [i64] = []
+    let block: [i64] = []
+    let streams: [H2St] = []
+    let events: [H2Ev] = []
+    // "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
+    for x in [80, 82, 73, 32, 42, 32, 72, 84, 84, 80, 47, 50, 46, 48, 13, 10, 13, 10, 83, 77, 13, 10, 13, 10] { push(out, x) }
+    // no push, our window, the largest header list, and no old-style priorities
+    h2_frame(out, 24, 4, 0, 0)
+    for p in [[2, 0], [4, H2_WINDOW], [6, H2_HEAD_MOST], [9, 1]] { push(out, p[0] >> 8)  push(out, p[0] & 255)  h2_put32(out, p[1]) }
+    h2_frame(out, 4, 8, 0, 0)
+    h2_put32(out, H2_CONN_WINDOW - 65535)
+    return [H2 { inb: inb, out: out, tab: h2_tab_new(), streams: streams, events: events, next: 1, peer_frame: 16384, peer_window: 65535, peer_streams: 100, swin: 65535, rwin: H2_CONN_WINDOW, owed: 0, block: block, block_of: 0, block_end: false, conts: 0, empty: 0, full: 0, live: 0, greeted: false, goaway: H2_MAX_ID, dead: false, error: 0 }]
+}
+
+@capabilities(compute)
+fn h2_find(c: [H2], id: i64) -> i64 {
+    let mut i = 0
+    let n = len(c[0].streams)
+    while i < n { if c[0].streams[i].id == id { return i }  i = i + 1 }
+    return -1
+}
+
+// May one more request begin?
+@capabilities(compute)
+fn h2_room(c: [H2]) -> bool { return not c[0].dead and c[0].goaway == H2_MAX_ID and c[0].next < H2_MAX_ID - 2 and c[0].live < min(c[0].peer_streams, 100) }
+
+@capabilities(compute)
+fn h2_event(c: [H2], kind: i64, stream: i64, status: i64, code: i64, end: bool, names: [str], values: [str], data: [i64]) {
+    push(c[0].events, H2Ev { kind: kind, stream: stream, status: status, code: code, end: end, names: names, values: values, data: data })
+}
+@capabilities(compute)
+fn h2_tell(c: [H2], kind: i64, stream: i64, status: i64, code: i64, end: bool) {
+    let n: [str] = []
+    let v: [str] = []
+    let d: [i64] = []
+    h2_event(c, kind, stream, status, code, end, n, v, d)
+}
+
+// Stream i is over: its slot may be used again.
+@capabilities(compute)
+fn h2_over(c: [H2], i: i64) {
+    if c[0].streams[i].state == 3 { return }
+    c[0].streams[i].state = 3
+    c[0].live = c[0].live - 1
+}
+
+// The answer of stream i is complete. A body that is still being sent is not wanted any more.
+@capabilities(compute)
+fn h2_ended(c: [H2], i: i64) {
+    if c[0].streams[i].state == 1 {
+        h2_frame(c[0].out, 4, 3, 0, c[0].streams[i].id)
+        h2_put32(c[0].out, H2_NO_ERROR)
+        c[0].streams[i].reset = true
+    }
+    h2_over(c, i)
+}
+
+// Gives up one stream.
+@capabilities(compute)
+fn h2_reset(c: [H2], id: i64, code: i64) {
+    let i = h2_find(c, id)
+    if i < 0 or c[0].streams[i].state == 3 or c[0].dead { return }
+    h2_over(c, i)
+    c[0].streams[i].reset = true
+    h2_frame(c[0].out, 4, 3, 0, id)
+    h2_put32(c[0].out, code)
+}
+// A stream that broke the rules: it goes, the others stay.
+@capabilities(compute)
+fn h2_stream_error(c: [H2], id: i64, code: i64) {
+    h2_reset(c, id, code)
+    h2_tell(c, H2E_RESET, id, 0, code, true)
+}
+
+// The connection cannot go on.
+@capabilities(compute)
+fn h2_fail(c: [H2], code: i64) {
+    if c[0].dead { return }
+    h2_frame(c[0].out, 8, 7, 0, 0)
+    h2_put32(c[0].out, 0)
+    h2_put32(c[0].out, code)
+    c[0].dead = true
+    c[0].error = code
+}
+
+// Starts a request. block: the packed header lines. end: there is no body. 0 when there is no room.
+@capabilities(compute)
+fn h2_open(c: [H2], block: [i64], end: bool, head: bool) -> i64 {
+    if not h2_room(c) { return 0 }
+    let id = c[0].next
+    c[0].next = id + 2
+    c[0].live = c[0].live + 1
+    let s = H2St { id: id, state: if end { 2 } else { 1 }, swin: c[0].peer_window, rwin: H2_WINDOW, owed: 0, head: false, interim: 0, reset: false, length: -1, got: 0, nobody: head }
+    let mut i = 0
+    while i < len(c[0].streams) { if c[0].streams[i].state == 3 { break }  i = i + 1 }
+    if i == len(c[0].streams) { push(c[0].streams, s) } else { c[0].streams[i] = s }
+    let most = c[0].peer_frame
+    let n = len(block)
+    let mut at = 0
+    let mut first = true
+    while first or at < n {
+        let k = min(most, n - at)
+        let done = at + k >= n
+        h2_frame(c[0].out, k, if first { 1 } else { 9 }, (if done { 4 } else { 0 }) | (if first and end { 1 } else { 0 }), id)
+        let mut j = at
+        while j < at + k { push(c[0].out, block[j])  j = j + 1 }
+        at = at + k
+        first = false
+    }
+    return id
+}
+
+// How many bytes of the body of stream id may go now.
+@capabilities(compute)
+fn h2_sendable(c: [H2], id: i64) -> i64 {
+    let i = h2_find(c, id)
+    if i < 0 or c[0].streams[i].state != 1 or c[0].dead { return 0 }
+    return max(0, min(min(c[0].swin, c[0].streams[i].swin), c[0].peer_frame))
+}
+// A piece of the body, at most h2_sendable long.
+@capabilities(compute)
+fn h2_data(c: [H2], id: i64, data: [i64], end: bool) {
+    let i = h2_find(c, id)
+    if i < 0 or c[0].streams[i].state != 1 or c[0].dead { return }
+    let n = len(data)
+    h2_frame(c[0].out, n, 0, if end { 1 } else { 0 }, id)
+    for x in data { push(c[0].out, x) }
+    c[0].swin = c[0].swin - n
+    c[0].streams[i].swin = c[0].streams[i].swin - n
+    if end { c[0].streams[i].state = 2 }
+}
+
+// The caller has used n bytes of stream id: the other side may send as many again.
+@capabilities(compute)
+fn h2_used(c: [H2], id: i64, n: i64) {
+    let i = h2_find(c, id)
+    if i < 0 or n <= 0 or c[0].streams[i].state == 3 or c[0].dead { return }
+    c[0].streams[i].owed = c[0].streams[i].owed + n
+    let owed = c[0].streams[i].owed
+    if owed >= H2_WINDOW / 4 {
+        h2_frame(c[0].out, 4, 8, 0, id)
+        h2_put32(c[0].out, owed)
+        c[0].streams[i].rwin = c[0].streams[i].rwin + owed
+        c[0].streams[i].owed = 0
+    }
+}
+// Bytes arrived on the connection, whatever became of them: its window opens again.
+@capabilities(compute)
+fn h2_conn_used(c: [H2], n: i64) {
+    c[0].owed = c[0].owed + n
+    if c[0].owed >= H2_CONN_WINDOW / 4 {
+        h2_frame(c[0].out, 4, 8, 0, 0)
+        h2_put32(c[0].out, c[0].owed)
+        c[0].rwin = c[0].rwin + c[0].owed
+        c[0].owed = 0
+    }
+}
+
+// Ping, for a connection that has been silent.
+@capabilities(compute)
+fn h2_ping(c: [H2]) {
+    h2_frame(c[0].out, 8, 6, 0, 0)
+    for x in [1, 2, 3, 4, 5, 6, 7, 8] { push(c[0].out, x) }
+}
+// We are done with it.
+@capabilities(compute)
+fn h2_bye(c: [H2]) { h2_fail(c, H2_NO_ERROR) }
+
+// --- what comes in -----------------------------------------------------------
+
+// Has stream id ever been opened by us?
+@capabilities(compute)
+fn h2_idle(c: [H2], id: i64) -> bool { return (id & 1) == 0 or id >= c[0].next }
+
+@capabilities(compute)
+fn h2_in_data(c: [H2], id: i64, flags: i64, p: [i64]) {
+    if id == 0 or h2_idle(c, id) { h2_fail(c, H2_PROTOCOL)  return }
+    let n = len(p)
+    if n > c[0].rwin { h2_fail(c, H2_FLOW)  return }
+    c[0].rwin = c[0].rwin - n
+    h2_conn_used(c, n)
+    let mut from = 0
+    let mut to = n
+    if (flags & 8) != 0 {
+        if n < 1 or p[0] >= n { h2_fail(c, H2_PROTOCOL)  return }
+        from = 1
+        to = n - p[0]
+    }
+    let end = (flags & 1) != 0
+    let i = h2_find(c, id)
+    if i < 0 or c[0].streams[i].state == 3 {
+        // ones we gave up may still be on their way
+        if i >= 0 and not c[0].streams[i].reset { h2_fail(c, H2_CLOSED) }
+        c[0].empty = c[0].empty + 1
+        return
+    }
+    if n > c[0].streams[i].rwin { h2_stream_error(c, id, H2_FLOW)  return }
+    c[0].streams[i].rwin = c[0].streams[i].rwin - n
+    if not c[0].streams[i].head { h2_stream_error(c, id, H2_PROTOCOL)  return }
+    // padding is used at once
+    h2_used(c, id, n - (to - from))
+    if to == from and not end { c[0].empty = c[0].empty + 1  return }
+    let out: [i64] = []
+    let mut k = from
+    while k < to { push(out, p[k])  k = k + 1 }
+    c[0].streams[i].got = c[0].streams[i].got + len(out)
+    let length = c[0].streams[i].length
+    if length >= 0 and (c[0].streams[i].got > length or end and c[0].streams[i].got != length) { h2_stream_error(c, id, H2_PROTOCOL)  return }
+    if c[0].streams[i].nobody and len(out) > 0 { h2_stream_error(c, id, H2_PROTOCOL)  return }
+    c[0].full = c[0].full + 1
+    if end { h2_ended(c, i) }
+    let none_: [str] = []
+    let none2: [str] = []
+    h2_event(c, H2E_DATA, id, 0, 0, end, none_, none2, out)
+}
+
+// A whole header block is here.
+@capabilities(compute)
+fn h2_block(c: [H2]) {
+    let id = c[0].block_of
+    let end = c[0].block_end
+    c[0].block_of = 0
+    let names: [str] = []
+    let values: [str] = []
+    let code = h2_unpack(c[0].tab, c[0].block, names, values, H2_HEAD_MOST)
+    while len(c[0].block) > 0 { pop(c[0].block) }
+    if code == 1 { h2_fail(c, H2_COMPRESSION)  return }
+    if code == 2 { h2_fail(c, H2_CALM)  return }
+    let i = h2_find(c, id)
+    if i < 0 or c[0].streams[i].state == 3 {
+        if i >= 0 and not c[0].streams[i].reset { h2_fail(c, H2_CLOSED) }
+        c[0].empty = c[0].empty + 1
+        return
+    }
+    let trailer = c[0].streams[i].head
+    let mut status = 0
+    let n: [str] = []
+    let v: [str] = []
+    let mut k = 0
+    let mut length = -1
+    while k < len(names) {
+        let name = names[k]
+        let value = values[k]
+        if name == ":status" {
+            if trailer or status != 0 or len(n) > 0 or len(value) != 3 { h2_stream_error(c, id, H2_PROTOCOL)  return }
+            let mut j = 0
+            while j < 3 { let d = byte_at(value, j)  if d < 48 or d > 57 { h2_stream_error(c, id, H2_PROTOCOL)  return }  status = status * 10 + d - 48  j = j + 1 }
+        } else {
+            // no other words of the protocol, no capitals, nothing that speaks of the connection
+            if len(name) == 0 or byte_at(name, 0) == 58 or name != to_lower(name) or index_of(name, " ") >= 0 { h2_stream_error(c, id, H2_PROTOCOL)  return }
+            if name == "connection" or name == "keep-alive" or name == "transfer-encoding" or name == "upgrade" or name == "proxy-connection" { h2_stream_error(c, id, H2_PROTOCOL)  return }
+            if name == "content-length" {
+                let mut x = 0
+                let mut j = 0
+                while j < len(value) { let d = byte_at(value, j)  if d < 48 or d > 57 or x > 100000000000000 { h2_stream_error(c, id, H2_PROTOCOL)  return }  x = x * 10 + d - 48  j = j + 1 }
+                if len(value) == 0 or length >= 0 and length != x { h2_stream_error(c, id, H2_PROTOCOL)  return }
+                length = x
+            }
+            push(n, name)
+            push(v, value)
+        }
+        k = k + 1
+    }
+    let none_: [i64] = []
+    if trailer {
+        if not end { h2_stream_error(c, id, H2_PROTOCOL)  return }
+        if c[0].streams[i].length >= 0 and c[0].streams[i].got != c[0].streams[i].length { h2_stream_error(c, id, H2_PROTOCOL)  return }
+        c[0].full = c[0].full + 1
+        h2_ended(c, i)
+        h2_tell(c, H2E_END, id, 0, 0, true)
+        return
+    }
+    if status < 100 or status == 101 { h2_stream_error(c, id, H2_PROTOCOL)  return }
+    if status < 200 {
+        c[0].streams[i].interim = c[0].streams[i].interim + 1
+        if end or c[0].streams[i].interim > 20 { h2_stream_error(c, id, H2_PROTOCOL)  return }
+        c[0].empty = c[0].empty + 1
+        return
+    }
+    c[0].streams[i].head = true
+    if status == 204 or status == 304 { c[0].streams[i].nobody = true }
+    if not c[0].streams[i].nobody { c[0].streams[i].length = length }
+    if end and not c[0].streams[i].nobody and length > 0 { h2_stream_error(c, id, H2_PROTOCOL)  return }
+    c[0].full = c[0].full + 1
+    if end { h2_ended(c, i) }
+    h2_event(c, H2E_HEAD, id, status, 0, end, n, v, none_)
+}
+
+@capabilities(compute)
+fn h2_in_headers(c: [H2], id: i64, flags: i64, p: [i64]) {
+    if id == 0 or h2_idle(c, id) { h2_fail(c, H2_PROTOCOL)  return }
+    let mut from = 0
+    let mut to = len(p)
+    if (flags & 8) != 0 {
+        if to < 1 { h2_fail(c, H2_PROTOCOL)  return }
+        from = 1
+        to = to - p[0]
+    }
+    if (flags & 32) != 0 { from = from + 5 }
+    if from > to { h2_fail(c, H2_PROTOCOL)  return }
+    c[0].block_of = id
+    c[0].block_end = (flags & 1) != 0
+    c[0].conts = 0
+    let mut i = from
+    while i < to { push(c[0].block, p[i])  i = i + 1 }
+    if (flags & 4) != 0 { h2_block(c) }
+}
+
+@capabilities(compute)
+fn h2_in_settings(c: [H2], id: i64, flags: i64, p: [i64]) {
+    if id != 0 { h2_fail(c, H2_PROTOCOL)  return }
+    if (flags & 1) != 0 { if len(p) != 0 { h2_fail(c, H2_SIZE) }  return }
+    if len(p) % 6 != 0 { h2_fail(c, H2_SIZE)  return }
+    let mut at = 0
+    while at < len(p) {
+        let what = (p[at] << 8) | p[at + 1]
+        let v = h2_u32(p, at + 2)
+        if what == 2 and v != 0 { h2_fail(c, H2_PROTOCOL)  return }
+        if what == 3 { c[0].peer_streams = v }
+        if what == 4 {
+            if v > H2_MAX_ID { h2_fail(c, H2_FLOW)  return }
+            let d = v - c[0].peer_window
+            c[0].peer_window = v
+            let mut i = 0
+            while i < len(c[0].streams) {
+                if c[0].streams[i].state != 3 {
+                    let w = c[0].streams[i].swin + d
+                    if w > H2_MAX_ID { h2_fail(c, H2_FLOW)  return }
+                    c[0].streams[i].swin = w
+                }
+                i = i + 1
+            }
+        }
+        if what == 5 {
+            if v < 16384 or v > 16777215 { h2_fail(c, H2_PROTOCOL)  return }
+            c[0].peer_frame = min(v, 65536)
+        }
+        at = at + 6
+    }
+    h2_frame(c[0].out, 0, 4, 1, 0)
+}
+
+@capabilities(compute)
+fn h2_one(c: [H2], kind: i64, flags: i64, id: i64, p: [i64]) {
+    if not c[0].greeted {
+        if kind != 4 or (flags & 1) != 0 { h2_fail(c, H2_PROTOCOL)  return }
+        c[0].greeted = true
+    }
+    if c[0].block_of != 0 {
+        // nothing may come between the parts of a header block
+        if kind != 9 or id != c[0].block_of { h2_fail(c, H2_PROTOCOL)  return }
+        c[0].conts = c[0].conts + 1
+        if c[0].conts > H2_CONT_MOST or len(c[0].block) + len(p) > H2_HEAD_MOST { h2_fail(c, H2_CALM)  return }
+        for x in p { push(c[0].block, x) }
+        if (flags & 4) != 0 { h2_block(c) }
+        return
+    }
+    let n = len(p)
+    if kind == 0 { h2_in_data(c, id, flags, p) }
+    elif kind == 1 { h2_in_headers(c, id, flags, p) }
+    elif kind == 2 {
+        c[0].empty = c[0].empty + 1
+        if id == 0 { h2_fail(c, H2_PROTOCOL) }
+        elif n != 5 { h2_fail(c, H2_SIZE) }
+    } elif kind == 3 {
+        if n != 4 { h2_fail(c, H2_SIZE)  return }
+        if id == 0 or h2_idle(c, id) { h2_fail(c, H2_PROTOCOL)  return }
+        c[0].empty = c[0].empty + 1
+        let i = h2_find(c, id)
+        if i >= 0 and c[0].streams[i].state != 3 {
+            h2_over(c, i)
+            c[0].streams[i].reset = true
+            h2_tell(c, H2E_RESET, id, 0, h2_u32(p, 0), true)
+        }
+    } elif kind == 4 {
+        c[0].empty = c[0].empty + 1
+        h2_in_settings(c, id, flags, p)
+    } elif kind == 5 { h2_fail(c, H2_PROTOCOL) }
+    elif kind == 6 {
+        if id != 0 { h2_fail(c, H2_PROTOCOL)  return }
+        if n != 8 { h2_fail(c, H2_SIZE)  return }
+        c[0].empty = c[0].empty + 1
+        if (flags & 1) == 0 { h2_frame(c[0].out, 8, 6, 1, 0)  for x in p { push(c[0].out, x) } }
+    } elif kind == 7 {
+        if id != 0 { h2_fail(c, H2_PROTOCOL)  return }
+        if n < 8 { h2_fail(c, H2_SIZE)  return }
+        c[0].empty = c[0].empty + 1
+        let last = h2_u32(p, 0) & H2_MAX_ID
+        c[0].goaway = min(c[0].goaway, last)
+        let mut i = 0
+        while i < len(c[0].streams) {
+            if c[0].streams[i].state != 3 and c[0].streams[i].id > last { h2_over(c, i)  c[0].streams[i].reset = true }
+            i = i + 1
+        }
+        h2_tell(c, H2E_GOAWAY, last, 0, h2_u32(p, 4), true)
+    } elif kind == 8 {
+        if n != 4 { h2_fail(c, H2_SIZE)  return }
+        let d = h2_u32(p, 0) & H2_MAX_ID
+        if id == 0 {
+            if d == 0 { h2_fail(c, H2_PROTOCOL)  return }
+            c[0].swin = c[0].swin + d
+            if c[0].swin > H2_MAX_ID { h2_fail(c, H2_FLOW) }
+        } else {
+            if h2_idle(c, id) { h2_fail(c, H2_PROTOCOL)  return }
+            let i = h2_find(c, id)
+            if i < 0 or c[0].streams[i].state == 3 { c[0].empty = c[0].empty + 1  return }
+            if d == 0 { h2_stream_error(c, id, H2_PROTOCOL)  return }
+            let w = c[0].streams[i].swin + d
+            if w > H2_MAX_ID { h2_stream_error(c, id, H2_FLOW)  return }
+            c[0].streams[i].swin = w
+            // tiny steps without end are a flood too
+            if d < 1024 { c[0].empty = c[0].empty + 1 }
+        }
+    } elif kind == 9 { h2_fail(c, H2_PROTOCOL) }
+    else { c[0].empty = c[0].empty + 1 }
+}
+
+// Takes what came and does all there is to do with it.
+@capabilities(compute)
+fn h2_feed(c: [H2], data: [i64]) {
+    if c[0].dead { return }
+    for x in data { push(c[0].inb, x) }
+    let n = len(c[0].inb)
+    let mut at = 0
+    while n - at >= 9 and not c[0].dead {
+        let size = (c[0].inb[at] << 16) | (c[0].inb[at + 1] << 8) | c[0].inb[at + 2]
+        if size > H2_FRAME { h2_fail(c, H2_SIZE)  break }
+        if n - at < 9 + size { break }
+        let kind = c[0].inb[at + 3]
+        let flags = c[0].inb[at + 4]
+        let id = ((c[0].inb[at + 5] << 24) | (c[0].inb[at + 6] << 16) | (c[0].inb[at + 7] << 8) | c[0].inb[at + 8]) & H2_MAX_ID
+        let p: [i64] = []
+        let mut i = at + 9
+        while i < at + 9 + size { push(p, c[0].inb[i])  i = i + 1 }
+        at = at + 9 + size
+        h2_one(c, kind, flags, id, p)
+        if c[0].empty > H2_FLOOD + 4 * c[0].full { h2_fail(c, H2_CALM) }
+    }
+    if at > 0 {
+        let rest: [i64] = []
+        let mut i = at
+        while i < n { push(rest, c[0].inb[i])  i = i + 1 }
+        c[0].inb = rest
+    }
+}

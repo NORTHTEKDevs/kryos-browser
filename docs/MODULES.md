@@ -222,6 +222,9 @@ Made by `python tools/modules.py` from the first comment of each file in `src/`.
 ## Other
 
 - `encode`: Character encodings of the WHATWG Encoding Standard
+- `h2`: HTTP/2 (RFC 9113): one connection, as a machine that takes the bytes that came and gives the bytes to send and what happened.
+- `h2_hpack`: HPACK (RFC 7541): how HTTP/2 packs header lines.
+- `h2_net`: HTTP/2 on the wire: a network thread whose connection agreed on h2 stays with that site and carries all requests to it at once.
 - `hidb`: indexedDB, the side of the browser process.
 - `jintldat1`: en-GB, de, fr, es, it, pt, pt-PT, nl.
 - `jintldat2`: sv, da, nb, fi, pl, cs, sk, hu.
