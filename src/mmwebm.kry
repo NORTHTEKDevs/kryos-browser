@@ -1,0 +1,368 @@
+// Sound and film containers, part 3: WebM (and Matroska). Prefix mm_.
+use mmbase
+
+let MM_EB_HEADER = 440786851       // 1A45DFA3
+let MM_EB_SEGMENT = 408125543      // 18538067
+let MM_EB_SEEKHEAD = 290298740     // 114D9B74
+let MM_EB_INFO = 357149030         // 1549A966
+let MM_EB_TRACKS = 374648427       // 1654AE6B
+let MM_EB_CLUSTER = 524531317      // 1F43B675
+let MM_EB_CUES = 475249515         // 1C53BB6B
+
+// A number of EBML at p: [value, bytes], [-1, 0] when it is no number. keep: with the bits that mark its length (ids).
+// A size with all bits set means "unknown": -2.
+@capabilities(compute)
+fn mm_vint(b: [i64], p: i64, end: i64, keep: bool) -> [i64] {
+    if p >= end { return [-1, 0] }
+    let first = mm_at(b, p)
+    let mut n = 1
+    let mut mark = 128
+    while n <= 8 and (first & mark) == 0 { n = n + 1  mark = mark >> 1 }
+    if n > 8 or p + n > end { return [-1, 0] }
+    let mut v = if keep { first } else { first & (mark - 1) }
+    let mut all = (first & (mark - 1)) == mark - 1
+    let mut i = 1
+    while i < n {
+        let c = mm_at(b, p + i)
+        if c != 255 { all = false }
+        v = (v & 36028797018963967) << 8 | c
+        i = i + 1
+    }
+    if all and not keep { return [-2, n] }
+    return [v, n]
+}
+// The element at p: [id, content, end, size], [0, end, end, 0] when there is none inside [p, end).
+@capabilities(compute)
+fn mm_elem(b: [i64], p: i64, end: i64) -> [i64] {
+    let id = mm_vint(b, p, end, true)
+    if id[1] == 0 or id[1] > 4 { return [0, end, end, 0] }
+    let size = mm_vint(b, p + id[1], end, false)
+    if size[1] == 0 { return [0, end, end, 0] }
+    let from = p + id[1] + size[1]
+    let n = if size[0] < 0 or size[0] > end - from { end - from } else { size[0] }
+    return [id[0], from, from + n, size[0]]
+}
+@capabilities(compute)
+fn mm_uint(b: [i64], from: i64, to: i64) -> i64 {
+    let n = to - from
+    let v = if n < 1 or n > 8 { 0 } else { mm_be(b, from, n) }
+    return if v < 0 { 0 } else { v }
+}
+// A float of 4 or 8 bytes as a whole number, 0 when it is none or not between 0 and 2^50.
+@capabilities(compute)
+fn mm_float(b: [i64], from: i64, to: i64) -> i64 {
+    let n = to - from
+    if n != 4 and n != 8 { return 0 }
+    let v = if n == 4 { mm_be(b, from, 4) } else { mm_be(b, from, 4) << 32 | mm_be(b, from + 4, 4) }
+    let mbits = if n == 4 { 23 } else { 52 }
+    let e = if n == 4 { (v >> 23 & 255) - 127 } else { (v >> 52 & 2047) - 1023 }
+    if v < 0 or e < 0 or e > 50 or (n == 4 and v >= 2147483648) { return 0 }
+    let m = (v & ((1 << mbits) - 1)) | (1 << mbits)
+    return if e >= mbits { m << (e - mbits) } else { (m + (1 << (mbits - e - 1))) >> (mbits - e) }
+}
+@capabilities(compute)
+fn mm_codecname(b: [i64], at: i64) -> i64 {
+    if mm_at(b, at) == 86 and mm_at(b, at + 1) == 95 {
+        // V_VP9 V_AV1 V_MPEG4/ISO/AVC
+        if mm_at(b, at + 2) == 86 and mm_at(b, at + 3) == 80 { return if mm_at(b, at + 4) == 57 { MM_VP9 } else { MM_UNKNOWN } }
+        if mm_at(b, at + 2) == 65 { return MM_AV1 }
+        if mm_at(b, at + 2) == 77 and mm_at(b, at + 7) == 73 and mm_at(b, at + 12) == 65 { return MM_H264 }
+        return MM_UNKNOWN
+    }
+    if mm_at(b, at) == 65 and mm_at(b, at + 1) == 95 {
+        // A_OPUS A_AAC A_MPEG/L3
+        if mm_at(b, at + 2) == 79 { return MM_OPUS }
+        if mm_at(b, at + 2) == 65 { return MM_AAC }
+        if mm_at(b, at + 2) == 77 { return MM_MP3 }
+    }
+    return MM_UNKNOWN
+}
+@capabilities(compute)
+fn mm_trackentry(d: [Demux], b: [i64], from: i64, to: i64) {
+    let t = mm_track(d)
+    if t < 0 { return }
+    let mut p = from
+    let mut k = 0
+    while p < to and k < 100 {
+        let x = mm_elem(b, p, to)
+        p = x[2]
+        k = k + 1
+        if x[0] == 215 { d[0].tracks[t + MM_ID] = mm_uint(b, x[1], x[2]) }
+        elif x[0] == 131 { let v = mm_uint(b, x[1], x[2])  d[0].tracks[t + MM_KIND] = if v == 1 { 1 } elif v == 2 { 2 } else { 0 } }
+        elif x[0] == 134 { d[0].tracks[t + MM_CODEC] = mm_codecname(b, x[1]) }
+        elif x[0] == 25506 { mm_config(d, t, b, x[1], x[2] - x[1]) }
+        elif x[0] == 2352003 { d[0].tracks[t + MM_DDUR] = mm_uint(b, x[1], x[2]) / 1000 }
+        elif x[0] == 22186 { d[0].tracks[t + MM_DELAY] = mm_uint(b, x[1], x[2]) / 1000 }
+        elif x[0] == 224 {
+            let mut q = x[1]
+            let mut j = 0
+            while q < x[2] and j < 100 {
+                let y = mm_elem(b, q, x[2])
+                q = y[2]
+                j = j + 1
+                if y[0] == 176 { d[0].tracks[t + MM_WIDTH] = mm_uint(b, y[1], y[2]) }
+                if y[0] == 186 { d[0].tracks[t + MM_HEIGHT] = mm_uint(b, y[1], y[2]) }
+            }
+        } elif x[0] == 225 {
+            let mut q = x[1]
+            let mut j = 0
+            while q < x[2] and j < 100 {
+                let y = mm_elem(b, q, x[2])
+                q = y[2]
+                j = j + 1
+                if y[0] == 181 { d[0].tracks[t + MM_RATE] = mm_float(b, y[1], y[2]) }
+                if y[0] == 159 { d[0].tracks[t + MM_CHANS] = mm_uint(b, y[1], y[2]) }
+                if y[0] == 25188 { d[0].tracks[t + MM_BITS] = mm_uint(b, y[1], y[2]) }
+            }
+        }
+    }
+    d[0].tracks[t + MM_SCALE] = 1000000
+    if d[0].tracks[t + MM_DDUR] < 0 or d[0].tracks[t + MM_DDUR] > 10000000 { d[0].tracks[t + MM_DDUR] = 0 }
+    let c = d[0].tracks[t + MM_CONF]
+    let n = d[0].tracks[t + MM_CONFLEN]
+    if d[0].tracks[t + MM_CODEC] == MM_H264 and n > 4 {
+        d[0].tracks[t + MM_PROFILE] = d[0].conf[c + 1] << 16 | d[0].conf[c + 2] << 8 | d[0].conf[c + 3]
+        d[0].tracks[t + MM_NAL] = (d[0].conf[c + 4] & 3) + 1
+    }
+}
+@capabilities(compute)
+fn mm_ticks(d: [Demux], ticks: i64) -> i64 {
+    if ticks < -1099511627 or ticks > 1099511627 { return 0 }
+    let s = d[0].scale
+    return ticks * (s / 1000) + ticks * (s % 1000) / 1000
+}
+@capabilities(compute)
+fn mm_info(d: [Demux], b: [i64], from: i64, to: i64) {
+    let mut p = from
+    let mut k = 0
+    let mut dur = 0
+    while p < to and k < 100 {
+        let x = mm_elem(b, p, to)
+        p = x[2]
+        k = k + 1
+        if x[0] == 2807729 { let v = mm_uint(b, x[1], x[2])  if v >= 1000 and v <= 1000000000 { d[0].scale = v } }
+        if x[0] == 17545 { dur = mm_float(b, x[1], x[2]) }
+    }
+    d[0].duration = mm_ticks(d, dur)
+}
+// Where to jump to for a time (Cues).
+@capabilities(compute)
+fn mm_cuelist(d: [Demux], b: [i64], from: i64, to: i64) {
+    d[0].cues = []
+    let mut p = from
+    let mut k = 0
+    while p < to and k < 100000 {
+        let x = mm_elem(b, p, to)
+        p = x[2]
+        k = k + 1
+        if x[0] != 187 { continue }
+        let mut q = x[1]
+        let mut time = -1
+        let mut place = -1
+        let mut j = 0
+        while q < x[2] and j < 20 {
+            let y = mm_elem(b, q, x[2])
+            q = y[2]
+            j = j + 1
+            if y[0] == 179 { time = mm_ticks(d, mm_uint(b, y[1], y[2])) }
+            if y[0] == 183 {
+                let mut r = y[1]
+                let mut m = 0
+                while r < y[2] and m < 20 {
+                    let z = mm_elem(b, r, y[2])
+                    r = z[2]
+                    m = m + 1
+                    if z[0] == 241 and place < 0 { place = mm_uint(b, z[1], z[2]) }
+                }
+            }
+        }
+        if time >= 0 and place >= 0 and place < 1099511627776 { push(d[0].cues, time)  push(d[0].cues, d[0].segment + place) }
+    }
+}
+// Where the cues are (SeekHead), for a player that wants to jump: into c.
+@capabilities(compute)
+fn mm_seekhead(d: [Demux], b: [i64], from: i64, to: i64) {
+    let mut p = from
+    let mut k = 0
+    while p < to and k < 100 {
+        let x = mm_elem(b, p, to)
+        p = x[2]
+        k = k + 1
+        if x[0] != 19899 { continue }
+        let mut q = x[1]
+        let mut id = 0
+        let mut place = -1
+        let mut j = 0
+        while q < x[2] and j < 10 {
+            let y = mm_elem(b, q, x[2])
+            q = y[2]
+            j = j + 1
+            if y[0] == 21419 { id = mm_uint(b, y[1], y[2]) }
+            if y[0] == 21420 { place = mm_uint(b, y[1], y[2]) }
+        }
+        if id == MM_EB_CUES and place >= 0 and place < 1099511627776 { d[0].c = d[0].segment + place }
+    }
+}
+// The frames of a block whose content begins at p and is `size` long, of which the bytes to `end` are here.
+// false: more bytes are needed.
+@capabilities(compute)
+fn mm_block(d: [Demux], b: [i64], p: i64, size: i64, end: i64, grouped: bool) -> bool {
+    let tn = mm_vint(b, p, end, false)
+    if tn[1] == 0 { return false }
+    let head = tn[1] + 3
+    if p + head > end { return false }
+    let mut t = 0
+    while t < len(d[0].tracks) and d[0].tracks[t + MM_ID] != tn[0] { t = t + MM_T }
+    if t >= len(d[0].tracks) { return true }
+    let mut rel = mm_be(b, p + tn[1], 2)
+    if rel >= 32768 { rel = rel - 65536 }
+    let flags = mm_at(b, p + tn[1] + 2)
+    // in a group it is a key frame until a reference says otherwise
+    let isk = if grouped { 1 } elif (flags & 128) != 0 { 1 } else { 0 }
+    let lacing = flags >> 1 & 3
+    let time = mm_ticks(d, d[0].time + rel)
+    let dur = d[0].tracks[t + MM_DDUR]
+    let at = d[0].pos + p
+    if lacing == 0 {
+        if size < head { return true }
+        mm_sample(d, t / MM_T, at + head, size - head, time, time, dur, isk)
+        return true
+    }
+    if p + head + 1 > end { return false }
+    let n = mm_at(b, p + head) + 1
+    let sizes: [i64] = []
+    let mut q = p + head + 1
+    let mut sum = 0
+    if lacing == 1 {
+        // Xiph: each size as bytes of 255 and one that ends it
+        for i in 0..n - 1 {
+            let mut v = 0
+            let mut k = 0
+            while k < 4096 {
+                if q >= end { return false }
+                let c = mm_at(b, q)
+                q = q + 1
+                v = v + c
+                k = k + 1
+                if c < 255 { break }
+            }
+            push(sizes, v)
+            sum = sum + v
+        }
+    } elif lacing == 3 {
+        let mut v = 0
+        for i in 0..n - 1 {
+            let x = mm_vint(b, q, end, false)
+            if x[1] == 0 { return false }
+            q = q + x[1]
+            if x[0] < 0 or x[0] > 36028797018963967 { return true }
+            // after the first one: differences, signed by half the range
+            if i == 0 { v = x[0] } else { v = v + x[0] - ((1 << (7 * x[1] - 1)) - 1) }
+            if v < 0 or v > 33554432 { return true }
+            push(sizes, v)
+            sum = sum + v
+        }
+    }
+    let used = q - p
+    let rest = size - used
+    if rest < 0 { return true }
+    if lacing == 2 { for i in 0..n - 1 { push(sizes, rest / n) }  sum = (rest / n) * (n - 1) }
+    if sum > rest { return true }
+    push(sizes, rest - sum)
+    let mut off = at + used
+    let mut i = 0
+    while i < len(sizes) {
+        let when = time + i * dur
+        mm_sample(d, t / MM_T, off, sizes[i], when, when, dur, isk)
+        off = off + sizes[i]
+        i = i + 1
+    }
+    return true
+}
+@capabilities(compute)
+fn mm_master(d: [Demux], b: [i64], kind: i64, from: i64, len_: i64) {
+    if kind == MM_EB_TRACKS {
+        d[0].tracks = []
+        d[0].conf = []
+        let mut p = from
+        let mut k = 0
+        while p < from + len_ and k < 100 {
+            let x = mm_elem(b, p, from + len_)
+            p = x[2]
+            k = k + 1
+            if x[0] == 174 { mm_trackentry(d, b, x[1], x[2]) }
+        }
+        d[0].ready = len(d[0].tracks) > 0
+        d[0].fragments = true
+    } elif kind == MM_EB_INFO { mm_info(d, b, from, from + len_) }
+    elif kind == MM_EB_CUES { mm_cuelist(d, b, from, from + len_) }
+    elif kind == MM_EB_SEEKHEAD { mm_seekhead(d, b, from, from + len_) }
+    elif kind == 231 { d[0].time = mm_uint(b, from, from + len_) }
+    else {
+        // BlockDuration (155) and ReferenceBlock (251) speak of the block before them
+        let s = len(d[0].samples) - MM_S
+        if s >= 0 and d[0].a == 2 {
+            if kind == 251 { d[0].samples[s + MM_SKEY] = 0 }
+            else { d[0].samples[s + MM_SDUR] = mm_ticks(d, mm_uint(b, from, from + len_)) }
+        }
+    }
+}
+// As mm_step_mp4. Segment, Cluster and BlockGroup are gone into, not waited for.
+@capabilities(compute)
+fn mm_step_webm(d: [Demux], b: [i64], at: i64, n: i64) -> i64 {
+    let id = mm_vint(b, at, n, true)
+    if id[1] == 0 {
+        if n - at >= 8 { d[0].bad = "not WebM"  return -1 }
+        return 0
+    }
+    if id[1] > 4 { d[0].bad = "not WebM"  return -1 }
+    let size = mm_vint(b, at + id[1], n, false)
+    if size[1] == 0 {
+        if n - at >= 12 { d[0].bad = "not WebM"  return -1 }
+        return 0
+    }
+    let head = id[1] + size[1]
+    let kind = id[0]
+    let len_ = size[0]
+    if len_ > 1099511627776 { d[0].bad = "an element of an impossible size"  return -1 }
+    if kind == MM_EB_SEGMENT { d[0].segment = d[0].pos + at + head  return head }
+    if kind == MM_EB_CLUSTER { d[0].time = 0  return head }
+    if kind == 160 { d[0].a = 1  return head }
+    if len_ < 0 { d[0].bad = "an element without a size"  return -1 }
+    if kind == MM_EB_TRACKS or kind == MM_EB_INFO or kind == MM_EB_CUES or kind == MM_EB_SEEKHEAD or kind == 231 or kind == 155 or kind == 251 {
+        if len_ > MM_MOSTHEAD { d[0].bad = "a header too large"  return -1 }
+        if n - at - head < len_ { return 0 }
+        mm_master(d, b, kind, at + head, len_)
+        return head + len_
+    }
+    if kind == 163 or kind == 161 {
+        // SimpleBlock and Block: only their heads are needed
+        let avail = n - at - head
+        let end = at + head + (if avail < len_ { avail } else { len_ })
+        let before = len(d[0].samples)
+        if not mm_block(d, b, at + head, len_, end, kind == 161) {
+            if avail >= len_ or avail >= 1048576 { return head + len_ }
+            return 0
+        }
+        if kind == 161 and len(d[0].samples) > before { d[0].a = 2 }
+        return if d[0].bad == "" { head + len_ } else { -1 }
+    }
+    return head + len_
+}
+// Blocks give no durations where the track says none: a sample lasts until the next one of its track.
+@capabilities(compute)
+fn mm_durations(d: [Demux], from: i64) {
+    let last = [-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1]
+    let mut s = len(d[0].samples) - MM_S
+    let mut back = 0
+    while s >= 0 and back < 64 {
+        let t = d[0].samples[s + MM_STRACK]
+        if last[t] >= 0 and d[0].samples[s + MM_SDUR] == 0 {
+            let v = last[t] - d[0].samples[s + MM_SPTS]
+            if v > 0 and v < 10000000 { d[0].samples[s + MM_SDUR] = v }
+        }
+        last[t] = d[0].samples[s + MM_SPTS]
+        if s < from { back = back + 1 }
+        s = s - MM_S
+    }
+}

@@ -1,0 +1,843 @@
+// Sound and film in the page: what <video> and <audio> do. The file is read here (mm_*), the media process
+// (avproc) decodes and keeps time, the browser plays its ring. Here are the states and events of the element,
+// the picture painted into the page and the controls we draw ourselves. Prefix mv_.
+use std::ffi::{read_i32, write_i64}
+use raw
+use prc
+use js
+use jsk
+use jval
+use jnum
+use jgen
+use jworld
+use jbase
+use dom
+use bweb
+use btab
+use bnode
+use bevent
+use bload
+use bwin
+use bhtml
+use battr
+use pgproc
+use bmisc
+use bview
+use mmbase
+use mmdemux
+use mmmp4
+use avshare
+use path
+use ptbox
+
+let LD_MEDIA = 12
+let PG_MVLIST = 170         // list: the elements that have a player
+let PG_MVPLAYS = 171         // list: element, promise of play() pairs that wait
+let MV_LOAD = 12           // b of a BT_MEDIA task: run the load of element a
+let MV_RESOLVE = 4         // b: the waiting promises of a are fulfilled
+let MV_MOSTBYTES = 134217728
+
+struct MvP {
+    e: i64,
+    serial: i64,           // number of the fetch that counts
+    url: str,
+    state: i64,            // 0 nothing, 1 fetching, 2 read
+    n: i64,                // bytes of the file
+    ready: i64,
+    net: i64,
+    vt: i64,               // tracks (offset in Demux.tracks), -1 none
+    at: i64,
+    paused: i64,
+    ended: i64,
+    seeking: i64,
+    autod: i64,            // autoplay was looked at
+    time: i64,             // us
+    dur: i64,
+    seek: i64,             // number of the last jump
+    next: i64,             // next picture sample to send, and next sound sample: the tables hold one track after another
+    nexta: i64,
+    eos: i64,
+    open: i64,             // the media process knows this player
+    vw: i64,
+    vh: i64,
+    frame: i64,            // place of the picture in the pool, -1 none
+    fw: i64,
+    fh: i64,
+    fresh: i64,            // the picture changed and is not painted
+    took: i64,
+    x0: i64,               // where it is painted, device px; x1 <= x0: not on the screen
+    y0: i64,
+    x1: i64,
+    y1: i64,
+    shw: i64,              // what the media process was told: seen, width, height
+    shh: i64,
+    seen: i64,
+    stale: i64,            // controls or picture have to be painted again
+    moved: i64,            // ms of the last mouse move over it
+    tick: i64,             // ms of the last timeupdate
+}
+
+let MVS: [MvP] = []
+let MVD: [[Demux]] = []
+let MVF: [[i64]] = []      // the file, 8 bytes in a number
+let MVW: [Wire] = []       // to the media process
+let MVM: [i64] = []        // 0 asked for the process, 1 pool view, 2 events, 3 codecs known, 4 nothing plays since (ms),
+                           // 5 player with the keys + 1, 6 player whose bar is dragged + 1, 7 map of the wire
+
+fn mv_m() { while len(MVM) < 8 { push(MVM, 0) } }
+fn mv_find(e: i64) -> i64 { let mut i = 0  while i < len(MVS) { if MVS[i].e == e { return i }  i = i + 1 }  return -1 }
+fn mv_video(h: [i64], e: i64) -> bool { return ((h[e + 1] >> 19) & 65535) == IF_HTMLVideoElement }
+fn mv_new(e: i64) -> MvP {
+    return MvP { e: e, serial: 0, url: "", state: 0, n: 0, ready: 0, net: 0, vt: -1, at: -1, paused: 1, ended: 0, seeking: 0, autod: 0, time: 0, dur: 0, seek: 1, next: 0, nexta: 0, eos: 0, open: 0, vw: 0, vh: 0, frame: -1, fw: 0, fh: 0, fresh: 0, took: -1, x0: 0, y0: 0, x1: 0, y1: 0, shw: -1, shh: -1, seen: -1, stale: 0, moved: 0, tick: 0 }
+}
+// The player of an element, made when there is none; -1 when all are taken.
+fn mv_of(h: [i64], e: i64) -> i64 {
+    mv_m()
+    let i = mv_find(e)
+    if i >= 0 { return i }
+    if len(MVS) < AV_PLAYERS {
+        let p = mv_new(e)
+        push(MVS, p)
+        push(MVD, mm_new())
+        push(MVF, [])
+        let l = jl_push(h, bl_list(h, PG_MVLIST), e * 8 + 1)
+        bl_put(h, PG_MVLIST, j_ref(l))
+        return len(MVS) - 1
+    }
+    let mut k = 0
+    while k < len(MVS) {
+        if MVS[k].paused == 1 and not dm_bit(h, MVS[k].e, DB_IN) {
+            mv_close(k)
+            let p = mv_new(e)
+            MVS[k] = p
+            let l = bl_pg(h, PG_MVLIST) >> 3
+            h[l + 2 + k] = e * 8 + 1
+            return k
+        }
+        k = k + 1
+    }
+    return -1
+}
+
+// --- to the media process ----------------------------------------------------
+
+@capabilities(ffi, crypto, compute)
+fn mv_tell(kind: i64, words: [i64]) { if len(MVW) > 0 { wr_say(MVW, kind, words) } }
+@capabilities(ffi, crypto, compute)
+fn mv_send(kind: i64, words: [i64], b: [i64], n: i64) {
+    if len(MVW) == 0 { return }
+    let p = alloc(n + 16)
+    let mut i = 0
+    while i < n { write_i64(p + i, b[i >> 3])  i = i + 8 }
+    wr_send(MVW, ms_new(kind, words, p, n))
+    free_bytes(p, n + 16)
+}
+fn mv_close(i: i64) {
+    if MVS[i].open == 1 { mv_tell(AM_CLOSE, [i]) }
+    MVS[i].open = 0
+    MVS[i].frame = -1
+}
+fn mv_need(h: [i64], w: World) {
+    mv_m()
+    if len(MVW) == 0 and MVM[0] == 0 { MVM[0] = 1  bq_say(h, w, 70, [], 0) }
+}
+fn mv_loudness(h: [i64], e: i64) -> i64 {
+    if mv_muted(h, e) { return 0 }
+    return (j_f64(h[bi_media(h, e)]) * 1000.0) as i64
+}
+fn mv_muted(h: [i64], e: i64) -> bool {
+    let v = h[bi_media(h, e) + 3]
+    return if v == 0 { dm_hasattr(h, e, h[K_muted]) } else { v == TRUE }
+}
+fn mv_speed(h: [i64], e: i64) -> i64 { return (j_f64(h[bi_media(h, e) + 1]) * 1000.0) as i64 }
+// Tells the media process about a player whose file is read, at the time it stands at.
+fn mv_open(h: [i64], w: World, i: i64) {
+    if MVS[i].state != 2 or MVS[i].open == 1 or len(MVW) == 0 { return }
+    let d = MVD[i]
+    let v = MVS[i].vt
+    let a = MVS[i].at
+    let words = [i, if v >= 0 { d[0].tracks[v + MM_CODEC] } else { 0 }, if v >= 0 { d[0].tracks[v + MM_WIDTH] } else { 0 }, if v >= 0 { d[0].tracks[v + MM_HEIGHT] } else { 0 }, if a >= 0 { d[0].tracks[a + MM_CODEC] } else { 0 }, if a >= 0 { d[0].tracks[a + MM_RATE] } else { 0 }, if a >= 0 { d[0].tracks[a + MM_CHANS] } else { 0 }, if a >= 0 { d[0].tracks[a + MM_BITS] } else { 0 }]
+    let conf: [i64] = []
+    let mut cn = 0
+    if a >= 0 {
+        let from = d[0].tracks[a + MM_CONF]
+        let k = d[0].tracks[a + MM_CONFLEN]
+        while cn < k and cn < 4096 and from + cn < len(d[0].conf) { mm_put(conf, cn, d[0].conf[from + cn])  cn = cn + 1 }
+    }
+    mv_send(AM_OPEN, words, conf, cn)
+    MVS[i].open = 1
+    MVS[i].shw = -1
+    MVS[i].seen = -1
+    mv_tell(AM_VOL, [i, mv_loudness(h, MVS[i].e)])
+    mv_show(i, 1, 0, 0)
+    mv_jump(i, MVS[i].time)
+    if MVS[i].paused == 0 { mv_tell(AM_PLAY, [i, 1, mv_speed(h, MVS[i].e)]) }
+}
+fn mv_show(i: i64, seen: i64, wide: i64, high: i64) {
+    if MVS[i].open == 0 or (MVS[i].seen == seen and MVS[i].shw == wide and MVS[i].shh == high) { return }
+    MVS[i].seen = seen
+    MVS[i].shw = wide
+    MVS[i].shh = high
+    mv_tell(AM_SHOW, [i, seen, wide, high])
+}
+// The next samples to send are from the last key picture (or piece of sound) at or before t.
+fn mv_jump(i: i64, t: i64) {
+    let d = MVD[i]
+    let v = if MVS[i].vt >= 0 { MVS[i].vt / MM_T } else { -1 }
+    let a = if MVS[i].at >= 0 { MVS[i].at / MM_T } else { -1 }
+    let mut s = 0
+    let mut vs = 0
+    let mut as_ = 0
+    while s < len(d[0].samples) {
+        if d[0].samples[s + MM_SKEY] == 1 and d[0].samples[s + MM_SPTS] <= t {
+            if d[0].samples[s + MM_STRACK] == v { vs = s }
+            if d[0].samples[s + MM_STRACK] == a { as_ = s }
+        }
+        s = s + MM_S
+    }
+    MVS[i].next = vs
+    MVS[i].nexta = as_
+    MVS[i].eos = 0
+    MVS[i].seek = MVS[i].seek + 1
+    mv_tell(AM_SEEK, [i, t, MVS[i].seek])
+}
+// Sends the units of one track that are due soon, from sample `from`. Gives where to go on: past the end when the
+// track has no more.
+fn mv_feedtrack(i: i64, trk: i64, which: i64, from: i64) -> i64 {
+    let d = MVD[i]
+    let horizon = MVS[i].time + 1500000
+    let mut sent = 0
+    let mut s = from
+    while s + MM_S <= len(d[0].samples) and sent < 100 {
+        if d[0].samples[s + MM_STRACK] == trk {
+            if d[0].samples[s + MM_SDTS] > horizon { break }
+            let size = d[0].samples[s + MM_SSIZE]
+            let off = d[0].samples[s + MM_SOFF]
+            if off >= 0 and size > 0 and size <= 8388608 and off + size <= MVS[i].n {
+                let out: [i64] = []
+                let n = mm_unit(d, trk * MM_T, d[0].samples[s + MM_SKEY] == 1, MVF[i], off, size, out)
+                mv_send(AM_UNIT, [i, which, d[0].samples[s + MM_SPTS], d[0].samples[s + MM_SDUR], d[0].samples[s + MM_SKEY], MVS[i].seek], out, n)
+                sent = sent + 1
+            }
+        }
+        s = s + MM_S
+    }
+    return s
+}
+fn mv_feed(i: i64) {
+    if MVS[i].open == 0 or MVS[i].eos == 1 { return }
+    let end = len(MVD[i][0].samples)
+    let mut over = true
+    if MVS[i].vt >= 0 { let s = mv_feedtrack(i, MVS[i].vt / MM_T, 1, MVS[i].next)  MVS[i].next = s  if s + MM_S <= end { over = false } }
+    if MVS[i].at >= 0 { let s = mv_feedtrack(i, MVS[i].at / MM_T, 2, MVS[i].nexta)  MVS[i].nexta = s  if s + MM_S <= end { over = false } }
+    if over { MVS[i].eos = 1  mv_tell(AM_EOS, [i, MVS[i].seek]) }
+}
+
+// --- loading -----------------------------------------------------------------
+
+// The address of what is loaded, found again in the element (without the events of mv_address).
+fn mv_current(h: [i64], e: i64) -> str {
+    let a = dm_attr(h, e, h[K_src])
+    if a != 0 { let t = bx_url(h, e, a)  return js_str(h, t) }
+    let mut c = dm_firstel(h, e)
+    while c != 0 {
+        if dm_is(h, c, h[K_source]) {
+            let src = dm_attr(h, c, h[K_src])
+            let ty = dm_attr(h, c, h[K_type])
+            if src != 0 and (ty == 0 or mv_cantype(js_str(h, ty)) != "") { let t = bx_url(h, c, src)  return js_str(h, t) }
+        }
+        c = dm_nextel(h, c)
+    }
+    return ""
+}
+// The address the element plays: its src, else the first <source> whose type we can play. "" none.
+fn mv_address(h: [i64], w: World, e: i64) -> str {
+    let a = dm_attr(h, e, h[K_src])
+    if a != 0 { let t = bx_url(h, e, a)  return js_str(h, t) }
+    let mut c = dm_firstel(h, e)
+    while c != 0 {
+        if dm_is(h, c, h[K_source]) {
+            let src = dm_attr(h, c, h[K_src])
+            let ty = dm_attr(h, c, h[K_type])
+            if src != 0 and (ty == 0 or mv_cantype(js_str(h, ty)) != "") { let t = bx_url(h, c, src)  return js_str(h, t) }
+            let ok = be_fire(h, w, c, h[K_error], false, false)
+        }
+        c = dm_nextel(h, c)
+    }
+    return ""
+}
+fn mv_cantype(t: str) -> str {
+    let s = to_lower(t)
+    let base = trim(split(s, ";")[0])
+    let coded = index_of(s, "codecs") >= 0
+    let known = base == "video/mp4" or base == "audio/mp4" or base == "audio/x-m4a" or base == "video/webm" or base == "audio/webm"
+    if base == "audio/mpeg" or base == "audio/mp3" or base == "audio/aac" or base == "audio/wav" or base == "audio/x-wav" or base == "audio/wave" { return "probably" }
+    if not known { return "" }
+    if not coded { return "maybe" }
+    let at = index_of(s, "codecs")
+    let list = replace(replace(substr(s, at + 6, len(s)), "=", ""), "\"", "")
+    for part in split(list, ",") {
+        let c = trim(part)
+        if not (starts_with(c, "avc1") or starts_with(c, "avc3") or starts_with(c, "mp4a") or starts_with(c, "vp9") or starts_with(c, "vp09") or c == "mp3" or starts_with(c, "av01") or c == "opus") { return "" }
+    }
+    return "probably"
+}
+// The load algorithm, run from a task. forced: load() was called.
+fn mv_load(h: [i64], w: World, e: i64, forced: bool) {
+    let i = mv_of(h, e)
+    if i < 0 { bi_unplayable(h, w, e, 0)  return }
+    let url = mv_address(h, w, e)
+    if url == MVS[i].url and MVS[i].state != 0 and not forced { return }
+    let d = bi_media(h, e)
+    h[d + 5] = 0
+    let had = MVS[i].state != 0
+    mv_close(i)
+    if had { mv_reject(h, w, e, "AbortError", "The play() request was interrupted by a new load request.")  bl_fire(h, e, h[K_emptied]) }
+    let serial = MVS[i].serial + 1
+    let was = MVS[i].paused
+    let p = mv_new(e)
+    MVS[i] = p
+    MVS[i].serial = serial
+    MVS[i].paused = if had { 1 } else { was }
+    MVD[i] = mm_new()
+    MVF[i] = []
+    mv_poster(h, w, e)
+    if url == "" {
+        MVS[i].net = if dm_hasattr(h, e, h[K_src]) { 3 } else { 0 }
+        if dm_hasattr(h, e, h[K_src]) { bi_unplayable(h, w, e, 0) }
+        return
+    }
+    MVS[i].url = url
+    MVS[i].state = 1
+    MVS[i].net = 2
+    bl_fire(h, e, h[K_loadstart])
+    let u = js_text(h, url)
+    let no = bl_ask(h, w, LD_MEDIA, u, e * 8 + 1, serial * 8, 0, 1)
+}
+fn mv_poster(h: [i64], w: World, e: i64) {
+    if not mv_video(h, e) { return }
+    let a = dm_attr(h, e, h[K_poster])
+    if a == 0 { return }
+    let u = bx_url(h, e, a)
+    let p = bm_picture(h, w, u, 0)
+    bn_setextra(h, e, EX_IMAGE, j_ref(p))
+}
+fn mv_fail(h: [i64], w: World, i: i64) {
+    let e = MVS[i].e
+    MVS[i].state = 0
+    MVS[i].net = 3
+    MVS[i].ready = 0
+    mv_close(i)
+    mv_reject(h, w, e, "NotSupportedError", "The element has no supported sources.")
+    bi_unplayable(h, w, e, 0)
+}
+// The file came.
+fn mv_answer(h: [i64], w: World, e: i64, serial: i64, status: i64, bytes: [i64]) {
+    let i = mv_find(e)
+    if i < 0 or MVS[i].serial != serial { return }
+    let n = len(bytes)
+    if status < 200 or status >= 300 or n == 0 or n > MV_MOSTBYTES { mv_fail(h, w, i)  return }
+    let data = mm_pack(bytes)
+    MVF[i] = data
+    MVS[i].n = n
+    let d = mm_new()
+    mm_feed(d, data, 0, n, n)
+    // (a `let` of a list is a copy as soon as it is written: store the reader when it is done)
+    MVD[i] = d
+    if not d[0].ready { mv_fail(h, w, i)  return }
+    let mut t = 0
+    while t + MM_T <= len(d[0].tracks) {
+        let kind = d[0].tracks[t + MM_KIND]
+        let codec = d[0].tracks[t + MM_CODEC]
+        if codec != MM_UNKNOWN {
+            if kind == 1 and MVS[i].vt < 0 and mv_video(h, e) { MVS[i].vt = t }
+            if kind == 2 and MVS[i].at < 0 { MVS[i].at = t }
+        }
+        t = t + MM_T
+    }
+    // an <audio> with a film plays its sound
+    if MVS[i].vt < 0 and MVS[i].at < 0 { mv_fail(h, w, i)  return }
+    let mut dur = d[0].duration
+    let mut s = 0
+    let mut last = 0
+    while s < len(d[0].samples) { last = max(last, d[0].samples[s + MM_SPTS] + d[0].samples[s + MM_SDUR])  s = s + MM_S }
+    if dur <= 0 { dur = last }
+    MVS[i].dur = dur
+    MVS[i].state = 2
+    MVS[i].net = 1
+    MVS[i].ready = 1
+    let v = MVS[i].vt
+    if v >= 0 {
+        MVS[i].vw = max(1, min(8192, d[0].tracks[v + MM_WIDTH]))
+        MVS[i].vh = max(1, min(8192, d[0].tracks[v + MM_HEIGHT]))
+        bv_naturalat(h, w, e, MVS[i].vw * 64, MVS[i].vh * 64)
+    }
+    bl_fire(h, e, h[K_durationchange])
+    if v >= 0 { bl_fire(h, e, h[K_resize]) }
+    bl_fire(h, e, h[K_loadedmetadata])
+    MVS[i].stale = 1
+    MVS[i].seeking = 0
+    mv_need(h, w)
+    mv_open(h, w, i)
+    // play() was called while the file came
+    if MVS[i].paused == 0 { mv_tell(AM_PLAY, [i, 1, mv_speed(h, e)]) }
+}
+
+// --- what scripts and the controls ask for -----------------------------------
+
+fn mv_allowed(h: [i64], w: World, e: i64) -> bool { return w[WN][WN_USER] > 0 or w[WN][WN_LINE] == 0 or mv_muted(h, e) }
+fn mv_wait(h: [i64], e: i64, p: i64) {
+    let l = jl_push(h, jl_push(h, bl_list(h, PG_MVPLAYS), e * 8 + 1), p * 8 + 1)
+    bl_put(h, PG_MVPLAYS, j_ref(l))
+}
+fn mv_settle(h: [i64], w: World, e: i64, name: str, msg: str) {
+    let l = bl_pg(h, PG_MVPLAYS) >> 3
+    if l == 0 { return }
+    let mut i = 0
+    while i < jl_len(h, l) {
+        if h[l + 2 + i] != e * 8 + 1 { i = i + 2  continue }
+        let p = h[l + 3 + i] >> 3
+        bl_cut(h, l, i, 2)
+        if name == "" { jq_fulfill(h, p, UNDEF) } else {
+            let x = bx_exception(h, js_text(h, name), js_text(h, msg))
+            jq_reject(h, w, p, x)
+        }
+    }
+}
+fn mv_reject(h: [i64], w: World, e: i64, name: str, msg: str) { mv_settle(h, w, e, name, msg) }
+// Starts playing: events, and the promises when there is enough to play.
+fn mv_start(h: [i64], w: World, i: i64) {
+    let e = MVS[i].e
+    if MVS[i].ended == 1 { mv_seek(h, i, 0) }
+    if MVS[i].paused == 1 {
+        MVS[i].paused = 0
+        MVS[i].stale = 1
+        bl_fire(h, e, h[K_play])
+        if MVS[i].ready >= 3 { bl_fire(h, e, h[K_playing]) } else { bl_fire(h, e, h[K_waiting]) }
+    }
+    if MVS[i].ready >= 3 { bl_task(h, TK_INTERNAL, BT_MEDIA * 8, e * 8 + 1, MV_RESOLVE * 8) }
+    if MVS[i].state == 2 { mv_need(h, w)  mv_open(h, w, i)  mv_tell(AM_PLAY, [i, 1, mv_speed(h, e)]) }
+}
+fn mv_play(h: [i64], w: World, e: i64) -> i64 {
+    let p = jq_new(h)
+    let i = mv_of(h, e)
+    let d = bi_media(h, e)
+    if i < 0 or h[d + 5] != 0 { let x = bx_exception(h, js_text(h, "NotSupportedError"), js_text(h, "The element has no supported sources."))  jq_reject(h, w, p, x)  return p * 8 + 1 }
+    if not mv_allowed(h, w, e) { let x = bx_exception(h, js_text(h, "NotAllowedError"), js_text(h, "play() failed because the user didn't interact with the document first."))  jq_reject(h, w, p, x)  return p * 8 + 1 }
+    if MVS[i].state == 0 {
+        if mv_address(h, w, e) == "" and dm_firstel(h, e) == 0 and not dm_hasattr(h, e, h[K_src]) { let x = bx_exception(h, js_text(h, "NotSupportedError"), js_text(h, "The element has no supported sources."))  jq_reject(h, w, p, x)  return p * 8 + 1 }
+        mv_load(h, w, e, false)
+    }
+    mv_wait(h, e, p)
+    mv_start(h, w, i)
+    return p * 8 + 1
+}
+fn mv_pause(h: [i64], w: World, e: i64) {
+    let i = mv_find(e)
+    if i < 0 or MVS[i].paused == 1 { return }
+    MVS[i].paused = 1
+    MVS[i].stale = 1
+    mv_tell(AM_PLAY, [i, 0, mv_speed(h, e)])
+    bl_fire(h, e, h[K_timeupdate])
+    bl_fire(h, e, h[K_pause])
+    mv_reject(h, w, e, "AbortError", "The play() request was interrupted by a call to pause().")
+}
+fn mv_seek(h: [i64], i: i64, t: i64) {
+    let to = if t < 0 { 0 } elif t > MVS[i].dur and MVS[i].dur > 0 { MVS[i].dur } else { t }
+    MVS[i].time = to
+    MVS[i].ended = 0
+    MVS[i].stale = 1
+    if MVS[i].state != 2 { return }
+    MVS[i].seeking = 1
+    bl_fire(h, MVS[i].e, h[K_seeking])
+    if MVS[i].open == 1 { mv_jump(i, to)  if MVS[i].paused == 0 { mv_tell(AM_PLAY, [i, 1, mv_speed(h, MVS[i].e)]) } }
+}
+// Loudness, mute or speed of an element changed.
+fn mv_changed(h: [i64], e: i64) {
+    let i = mv_find(e)
+    if i < 0 { return }
+    MVS[i].stale = 1
+    if MVS[i].open == 0 { return }
+    mv_tell(AM_VOL, [i, mv_loudness(h, e)])
+    mv_tell(AM_PLAY, [i, 1 - MVS[i].paused, mv_speed(h, e)])
+}
+
+// --- from the media process and the host --------------------------------------
+
+// PM_AVSTARTED: the wire, the picture memory, the event of the media process. All 0: there is none.
+@capabilities(ffi, crypto, compute)
+fn mv_started(h: [i64], w: World, map: i64, pool: i64, ev: i64, mine: i64) {
+    mv_m()
+    MVM[0] = 0
+    if map == 0 or pool == 0 {
+        let mut i = 0
+        while i < len(MVS) { if MVS[i].state == 2 { mv_fail(h, w, i) }  i = i + 1 }
+        return
+    }
+    let wire = wr_new(pr_view(map), ev, mine, true)
+    push(MVW, wire[0])
+    MVM[1] = pr_view(pool)
+    MVM[4] = raw_ms()
+    let mut i = 0
+    while i < len(MVS) { mv_open(h, w, i)  i = i + 1 }
+}
+// The media process is gone.
+fn mv_gone(h: [i64], w: World, asked: bool) {
+    mv_m()
+    while len(MVW) > 0 { let x = pop(MVW) }
+    MVM[0] = 0
+    MVM[1] = 0
+    let mut i = 0
+    while i < len(MVS) {
+        MVS[i].open = 0
+        MVS[i].frame = -1
+        if not asked and MVS[i].paused == 0 { mv_pause(h, w, MVS[i].e) }
+        i = i + 1
+    }
+}
+fn mv_got(h: [i64], w: World, m: i64) {
+    let k = ms_kind(m)
+    if k == MA_HELLO { return }
+    let i = ms_at(m, 0)
+    if i < 0 or i >= len(MVS) or MVS[i].open == 0 { return }
+    let e = MVS[i].e
+    if k == MA_FRAME {
+        let off = ms_at(m, 1)
+        let fw = ms_at(m, 2)
+        let fh = ms_at(m, 3)
+        if ms_at(m, 5) != MVS[i].seek or off < 0 or fw <= 0 or fh <= 0 or fw > 4096 or fh > 4096 or off + fw * fh * 4 > AV_POOL { return }
+        MVS[i].frame = off
+        MVS[i].fw = fw
+        MVS[i].fh = fh
+        MVS[i].fresh = 1
+    } elif k == MA_SEEKED {
+        if ms_at(m, 1) != MVS[i].seek { return }
+        if MVS[i].seeking == 1 { MVS[i].seeking = 0  bl_fire(h, e, h[K_timeupdate])  bl_fire(h, e, h[K_seeked]) }
+        if MVS[i].ready < 4 {
+            MVS[i].ready = 4
+            bl_fire(h, e, h[K_loadeddata])
+            bl_fire(h, e, h[K_canplay])
+            if MVS[i].paused == 0 { bl_fire(h, e, h[K_playing])  bl_task(h, TK_INTERNAL, BT_MEDIA * 8, e * 8 + 1, MV_RESOLVE * 8) }
+            bl_fire(h, e, h[K_canplaythrough])
+            bl_fire(h, e, h[K_suspend])
+            if MVS[i].paused == 1 and MVS[i].autod == 0 and dm_hasattr(h, e, h[K_autoplay]) and mv_muted(h, e) { MVS[i].autod = 1  mv_start(h, w, i) }
+        }
+    } elif k == MA_TIME {
+        if ms_at(m, 3) != MVS[i].seek or MVS[i].seeking == 1 { return }
+        let t = ms_at(m, 1)
+        if t == MVS[i].time { return }
+        MVS[i].time = max(0, if MVS[i].dur > 0 and t > MVS[i].dur { MVS[i].dur } else { t })
+        let now = raw_ms()
+        if MVS[i].paused == 0 and now - MVS[i].tick >= 250 { MVS[i].tick = now  MVS[i].stale = 1  bl_fire(h, e, h[K_timeupdate]) }
+    } elif k == MA_ENDED {
+        if ms_at(m, 1) != MVS[i].seek { return }
+        MVS[i].time = MVS[i].dur
+        if dm_hasattr(h, e, h[K_loop]) { mv_seek(h, i, 0)  return }
+        MVS[i].ended = 1
+        MVS[i].paused = 1
+        MVS[i].stale = 1
+        mv_tell(AM_PLAY, [i, 0, mv_speed(h, e)])
+        bl_fire(h, e, h[K_timeupdate])
+        bl_fire(h, e, h[K_pause])
+        bl_fire(h, e, h[K_ended])
+    } elif k == MA_ERROR {
+        h[bi_media(h, e) + 5] = 0
+        mv_fail(h, w, i)
+    }
+}
+// Once in every turn of the page. Gives the longest the page may sleep, -1 for ever.
+@capabilities(ffi, crypto, compute)
+fn mv_turn(h: [i64], w: World, hidden: bool) -> i64 {
+    if len(MVW) == 0 { return -1 }
+    wr_pump(MVW)
+    let mut m = wr_next(MVW)
+    while m != 0 {
+        mv_got(h, w, m)
+        ms_free(m)
+        m = wr_next(MVW)
+    }
+    let mut playing = false
+    let mut i = 0
+    while i < len(MVS) {
+        if MVS[i].open == 1 {
+            if MVS[i].paused == 0 { playing = true }
+            // nobody sees it: nothing is converted or painted, the sound goes on
+            if hidden { mv_show(i, 0, MVS[i].shw, MVS[i].shh) }
+            elif MVS[i].seen == 0 { mv_show(i, 1, MVS[i].shw, MVS[i].shh) }
+            mv_feed(i)
+        }
+        i = i + 1
+    }
+    let now = raw_ms()
+    if playing { MVM[4] = now }
+    elif now - MVM[4] > 30000 {
+        bq_say(h, w, 71, [], 0)
+        mv_gone(h, w, true)
+        return -1
+    }
+    return if playing { 20 } else { 200 }
+}
+
+// --- painting ----------------------------------------------------------------
+
+// The rectangles of films that have a new picture or new controls.
+fn mv_rects(h: [i64], rects: [i64], dy: i64) {
+    let mut i = 0
+    while i < len(MVS) {
+        if MVS[i].x1 > MVS[i].x0 {
+            if dy != 0 { MVS[i].y0 = MVS[i].y0 - dy  MVS[i].y1 = MVS[i].y1 - dy }
+            if MVS[i].fresh == 1 or MVS[i].stale == 1 { pg_add(rects, MVS[i].x0, MVS[i].y0, MVS[i].x1, MVS[i].y1) }
+        }
+        MVS[i].stale = 0
+        i = i + 1
+    }
+}
+fn mv_dirty() -> bool {
+    let mut i = 0
+    while i < len(MVS) { if (MVS[i].fresh == 1 or MVS[i].stale == 1) and MVS[i].x1 > MVS[i].x0 { return true }  i = i + 1 }
+    return false
+}
+@capabilities(ffi, crypto, compute)
+fn mv_blit(g: [Gfx], px: [i64], i: i64, dx: i64, dy: i64, dw: i64, dh: i64) {
+    let off = MVS[i].frame
+    let fw = MVS[i].fw
+    let fh = MVS[i].fh
+    if off < 0 or MVM[1] == 0 or dw <= 0 or dh <= 0 { return }
+    let base = MVM[1] + off
+    let wide = g[0].w
+    let x0 = max(max(dx, g[0].x0), 0)
+    let x1 = min(min(dx + dw, g[0].x1), wide)
+    let y0 = max(max(dy, g[0].y0), 0)
+    let y1 = min(min(dy + dh, g[0].y1), g[0].h)
+    let mut y = y0
+    while y < y1 {
+        let sy = (y - dy) * fh / dh
+        let row = base + sy * fw * 4
+        let mut x = x0
+        while x < x1 {
+            px[y * wide + x] = (read_i32(row + ((x - dx) * fw / dw) * 4) & 16777215) | 4278190080
+            x = x + 1
+        }
+        y = y + 1
+    }
+}
+// The content of a <video> or <audio>: picture or poster's place, then the controls. at: where a picture of its
+// shape goes (object-fit), empty while its size is not known. Gives true when the film's picture was painted.
+fn mv_paint(h: [i64], w: World, g: [Gfx], px: [i64], e: i64, x0: i64, y0: i64, cw: i64, ch: i64, fit: [f64], k: f64) -> bool {
+    let i = mv_find(e)
+    if i < 0 { return false }
+    MVS[i].x0 = x0
+    MVS[i].y0 = y0
+    MVS[i].x1 = x0 + cw
+    MVS[i].y1 = y0 + ch
+    let mut painted = false
+    if MVS[i].vt >= 0 and len(fit) == 4 {
+        let dw = (fit[2] + 0.5) as i64
+        let dh = (fit[3] + 0.5) as i64
+        mv_show(i, 1, min(4096, dw), min(4096, dh))
+        // the poster stays until the film is played or moved
+        let poster = dm_hasattr(h, e, h[K_poster]) and MVS[i].paused == 1 and MVS[i].time == 0
+        if MVS[i].frame >= 0 and not poster {
+            mv_blit(g, px, i, x0 + ((fit[0] + 0.5) as i64), y0 + ((fit[1] + 0.5) as i64), dw, dh)
+            painted = true
+        }
+    }
+    if MVS[i].fresh == 1 { MVS[i].fresh = 0  if MVS[i].frame >= 0 { mv_tell(AM_TOOK, [i, MVS[i].frame]) } }
+    if dm_hasattr(h, e, h[K_controls]) and (not mv_video(h, e) or MVS[i].paused == 1 or raw_ms() - MVS[i].moved < 2500) {
+        mv_controls(h, w, g, px, i, k)
+    }
+    return painted
+}
+// The bar: play, time, progress, loudness and (for films) the whole screen. Sizes in CSS px times k.
+// Gives x, width of each part for the mouse: play 0 1, track 2 3, mute 4 5, full 6 7, top 8, height 9.
+fn mv_layout(h: [i64], i: i64, k: f64) -> [i64] {
+    let u = (k * 8.0 + 0.5) as i64
+    let video = mv_video(h, MVS[i].e)
+    let high = min(5 * u, MVS[i].y1 - MVS[i].y0)
+    let top = MVS[i].y1 - high
+    let left = MVS[i].x0
+    let right = MVS[i].x1
+    let full = if video { 5 * u } else { 0 }
+    let mute = 5 * u
+    let play = 5 * u
+    let time = if right - left > 40 * u { 13 * u } else { 0 }
+    let track = left + play + time
+    return [left, play, track + u, max(0, right - full - mute - u - track - u), right - full - mute, mute, right - full, full, top, high]
+}
+fn mv_controls(h: [i64], w: World, g: [Gfx], px: [i64], i: i64, k: f64) {
+    let l = mv_layout(h, i, k)
+    let top = l[8]
+    let high = l[9]
+    if high < 8 or MVS[i].x1 - MVS[i].x0 < 4 * high / 2 { return }
+    let video = mv_video(h, MVS[i].e)
+    let dark = video or (w[WN][WN_FLAGS] & 4) != 0
+    let back = if video { 3422552064 } elif dark { 4280953386 } else { 4294046193 }
+    let ink = if dark { 4294967295 } else { 4280229663 }
+    let faint = if dark { 1728053247 } else { 1713381407 }
+    pb_rect(g, px, MVS[i].x0, top, MVS[i].x1, top + high, back)
+    let u = high / 5
+    let mid = top + high / 2
+    // play or pause
+    let cx = l[0] + l[1] / 2
+    let p: [f64] = []
+    if MVS[i].paused == 1 {
+        pa_move(p, (cx - u) as f64, (mid - u * 3 / 2) as f64)
+        pa_line(p, (cx + u * 3 / 2) as f64, mid as f64)
+        pa_line(p, (cx - u) as f64, (mid + u * 3 / 2) as f64)
+        pa_close(p)
+        pa_fill(g, px, p, pa_identity(), pa_solid(ink), false)
+    } else {
+        pb_rect(g, px, cx - u, mid - u * 3 / 2, cx - u / 3, mid + u * 3 / 2, ink)
+        pb_rect(g, px, cx + u / 3, mid - u * 3 / 2, cx + u, mid + u * 3 / 2, ink)
+    }
+    if l[2] - u > l[0] + l[1] + 4 * u {
+        let now = MVS[i].time / 1000000
+        let all = MVS[i].dur / 1000000
+        let text = "{now / 60}:{(now % 60) / 10}{now % 10} / {all / 60}:{(all % 60) / 10}{all % 10}"
+        mv_digits(g, px, text, l[0] + l[1], mid, u, ink)
+    }
+    if l[3] > 2 * u {
+        let done = if MVS[i].dur > 0 { l[3] * min(1000, MVS[i].time * 1000 / MVS[i].dur) / 1000 } else { 0 }
+        pb_rect(g, px, l[2], mid - u / 3, l[2] + l[3], mid + u / 3, faint)
+        pb_rect(g, px, l[2], mid - u / 3, l[2] + done, mid + u / 3, ink)
+        pb_rect(g, px, l[2] + done - u / 2, mid - u, l[2] + done + u / 2, mid + u, ink)
+    }
+    // loudspeaker
+    let sx = l[4] + l[5] / 2 - u
+    let s: [f64] = []
+    pa_move(s, (sx - u / 2) as f64, (mid - u / 2) as f64)
+    pa_line(s, sx as f64, (mid - u / 2) as f64)
+    pa_line(s, (sx + u) as f64, (mid - u * 3 / 2) as f64)
+    pa_line(s, (sx + u) as f64, (mid + u * 3 / 2) as f64)
+    pa_line(s, sx as f64, (mid + u / 2) as f64)
+    pa_line(s, (sx - u / 2) as f64, (mid + u / 2) as f64)
+    pa_close(s)
+    pa_fill(g, px, s, pa_identity(), pa_solid(ink), false)
+    if mv_muted(h, MVS[i].e) { pb_rect(g, px, sx + u * 3 / 2, mid - u / 4, sx + u * 5 / 2, mid + u / 4, ink) }
+    else {
+        pb_rect(g, px, sx + u * 3 / 2, mid - u / 2, sx + u * 7 / 4, mid + u / 2, ink)
+        pb_rect(g, px, sx + u * 9 / 4, mid - u, sx + u * 5 / 2, mid + u, ink)
+    }
+    if l[7] > 0 {
+        // four corners
+        let a = l[6] + l[7] / 2
+        let r = u * 3 / 2
+        let t = max(1, u / 3)
+        for q in 0..4 {
+            let qx = if q % 2 == 0 { a - r } else { a + r }
+            let qy = if q / 2 == 0 { mid - r } else { mid + r }
+            let ix = if q % 2 == 0 { qx + u } else { qx - u }
+            let iy = if q / 2 == 0 { qy + u } else { qy - u }
+            pb_rect(g, px, min(qx, ix), if q / 2 == 0 { qy } else { qy - t }, max(qx, ix), if q / 2 == 0 { qy + t } else { qy }, ink)
+            pb_rect(g, px, if q % 2 == 0 { qx } else { qx - t }, min(qy, iy), if q % 2 == 0 { qx + t } else { qx }, max(qy, iy), ink)
+        }
+    }
+}
+// Figures, colon and slash as strokes on a grid of 2 by 4: each digit is made of the seven usual bars.
+fn mv_digits(g: [Gfx], px: [i64], text: str, x: i64, mid: i64, u: i64, ink: i64) {
+    let bars = [63, 6, 91, 79, 102, 109, 125, 7, 127, 111]
+    let t = max(1, u / 4)
+    let wd = u
+    let half = u
+    let mut at = x
+    let n = len(text)
+    let mut i = 0
+    while i < n {
+        let c = byte_at(text, i)
+        if c >= 48 and c <= 57 {
+            let b = bars[c - 48]
+            let top = mid - half
+            if (b & 1) != 0 { pb_rect(g, px, at, top, at + wd, top + t, ink) }
+            if (b & 2) != 0 { pb_rect(g, px, at + wd - t, top, at + wd, mid, ink) }
+            if (b & 4) != 0 { pb_rect(g, px, at + wd - t, mid, at + wd, mid + half, ink) }
+            if (b & 8) != 0 { pb_rect(g, px, at, mid + half - t, at + wd, mid + half, ink) }
+            if (b & 16) != 0 { pb_rect(g, px, at, mid, at + t, mid + half, ink) }
+            if (b & 32) != 0 { pb_rect(g, px, at, top, at + t, mid, ink) }
+            if (b & 64) != 0 { pb_rect(g, px, at, mid - t / 2, at + wd, mid - t / 2 + t, ink) }
+            at = at + wd + t * 2
+        } elif c == 58 {
+            pb_rect(g, px, at, mid - half / 2, at + t, mid - half / 2 + t, ink)
+            pb_rect(g, px, at, mid + half / 2, at + t, mid + half / 2 + t, ink)
+            at = at + t * 3
+        } elif c == 47 {
+            for s in 0..4 { pb_rect(g, px, at + (3 - s) * t, mid - half + s * half / 2, at + (4 - s) * t, mid - half + (s + 1) * half / 2, ink) }
+            at = at + t * 6
+        } else { at = at + t * 2 }
+        i = i + 1
+    }
+}
+
+// --- mouse and keys ----------------------------------------------------------
+
+fn mv_toggle(h: [i64], w: World, i: i64) {
+    let e = MVS[i].e
+    if MVS[i].paused == 0 { mv_pause(h, w, e) } else { mv_start(h, w, i) }
+}
+fn mv_mutetoggle(h: [i64], i: i64) {
+    let e = MVS[i].e
+    let on = mv_muted(h, e)
+    h[bi_media(h, e) + 3] = j_bool(not on)
+    mv_changed(h, e)
+    bl_fire(h, e, h[K_volumechange])
+}
+fn mv_fullscreen(h: [i64], w: World, i: i64) {
+    let e = MVS[i].e
+    if pm_full(h) == e { let was = pm_leave(h, w) } else { pm_fullchange(h, w, e, true) }
+    MVS[i].stale = 1
+}
+// The mouse at x, y (device px): kind 1 a button went down, 2 up, others it moved. A film's picture toggles
+// playing when it has controls.
+fn mv_mouse(h: [i64], w: World, kind: i64, x: i64, y: i64, button: i64, k: f64) {
+    mv_m()
+    if MVM[6] > 0 {
+        let i = MVM[6] - 1
+        if kind == 2 { MVM[6] = 0  return }
+        let l = mv_layout(h, i, k)
+        if l[3] > 0 { mv_seek(h, i, MVS[i].dur * max(0, min(l[3], x - l[2])) / l[3]) }
+        return
+    }
+    let mut i = 0
+    while i < len(MVS) {
+        if x >= MVS[i].x0 and x < MVS[i].x1 and y >= MVS[i].y0 and y < MVS[i].y1 and dm_bit(h, MVS[i].e, DB_IN) {
+            let e = MVS[i].e
+            if not dm_hasattr(h, e, h[K_controls]) { return }
+            let now = raw_ms()
+            if now - MVS[i].moved > 200 { MVS[i].stale = 1 }
+            MVS[i].moved = now
+            if kind != 1 or button != 0 { return }
+            MVM[5] = i + 1
+            let l = mv_layout(h, i, k)
+            if y < l[8] { if mv_video(h, e) { mv_toggle(h, w, i) }  return }
+            if x < l[0] + l[1] { mv_toggle(h, w, i) }
+            elif x >= l[2] and x < l[2] + l[3] { MVM[6] = i + 1  mv_seek(h, i, MVS[i].dur * (x - l[2]) / max(1, l[3])) }
+            elif x >= l[4] and x < l[4] + l[5] { mv_mutetoggle(h, i) }
+            elif l[7] > 0 and x >= l[6] { mv_fullscreen(h, w, i) }
+            return
+        }
+        i = i + 1
+    }
+    if kind == 1 { MVM[5] = 0 }
+}
+// A key while a player has the keys (its controls were clicked last). true: it was ours.
+fn mv_key(h: [i64], w: World, vk: i64, mods: i64) -> bool {
+    mv_m()
+    if MVM[5] == 0 or mods != 0 { return false }
+    let i = MVM[5] - 1
+    if i >= len(MVS) or not dm_bit(h, MVS[i].e, DB_IN) { return false }
+    if vk == 32 { mv_toggle(h, w, i) }
+    elif vk == 37 { mv_seek(h, i, MVS[i].time - 5000000) }
+    elif vk == 39 { mv_seek(h, i, MVS[i].time + 5000000) }
+    elif vk == 38 or vk == 40 {
+        let e = MVS[i].e
+        let d = bi_media(h, e)
+        let v = j_f64(h[d]) + (if vk == 38 { 0.1 } else { -0.1 })
+        h[d] = j_num(if v < 0.0 { 0.0 } elif v > 1.0 { 1.0 } else { v })
+        mv_changed(h, e)
+        bl_fire(h, e, h[K_volumechange])
+    }
+    elif vk == 77 { mv_mutetoggle(h, i) }
+    elif vk == 70 and mv_video(h, MVS[i].e) { mv_fullscreen(h, w, i) }
+    else { return false }
+    w[WN][WN_USER] = w[WN][WN_USER] + 1
+    return true
+}

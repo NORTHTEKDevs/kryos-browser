@@ -1,0 +1,184 @@
+// The media process tried from outside, without a browser: this program is the page (it reads the film with our
+// readers and sends the units) and the browser (it takes the sound out of the ring as fast as a sound card would,
+// and never makes a sound).
+//   play.exe <film> <what>      what: all (play to the end) | seek <ms> | speed <per mille> | open (no lock)
+use std::ffi::{open, sym, call1, call2, call3, call4, read_i16, read_i32, read_i64, write_i16, write_i32, write_i64}
+use raw
+use prc
+use avshare
+use avmf
+use avproc
+use mmbase
+use mmdemux
+
+let PY_W = 320
+let PY_H = 240
+
+struct Film { data: [i64], n: i64 }
+
+@capabilities(all)
+fn py_load(path: str) -> Film {
+    let l = raw_load(path)
+    let data: [i64] = []
+    let mut i = 0
+    while i < len(l) { mm_put(data, i, l[i])  i = i + 1 }
+    return Film { data: data, n: len(l) }
+}
+// A message with a block of bytes.
+@capabilities(all)
+fn py_send(w: [Wire], kind: i64, words: [i64], b: [i64], n: i64) {
+    let p = alloc(n + 16)
+    let mut i = 0
+    while i < n { write_i64(p + i, b[i >> 3])  i = i + 8 }
+    wr_send(w, ms_new(kind, words, p, n))
+    free_bytes(p, n + 16)
+}
+@capabilities(all)
+fn py_cpu(p: Proc) -> i64 {
+    let t = wn_zero(32)
+    raw_calln(wn_k("GetProcessTimes"), [p.process, t, t + 8, t + 16, t + 24])
+    let r = (read_i64(t + 16) + read_i64(t + 24)) / 10
+    free_bytes(t, 32)
+    return r
+}
+@capabilities(all)
+fn main() {
+    let a = args()
+    if len(a) > 1 { if a[1] == "--media" { ap_main(a)  return } }
+    let film = py_load(a[1])
+    let d = mm_new()
+    mm_feed(d, film.data, 0, film.n, film.n)
+    if len(d[0].samples) == 0 { println("nothing read: {d[0].bad}")  exit(1) }
+    let map = pr_memory(WR_ALL, true)
+    let ringm = pr_memory(AV_RINGBYTES, true)
+    let poolm = pr_memory(AV_POOL, true)
+    let theirs = pr_event(true)
+    let mine = pr_event(true)
+    let ring = pr_view(ringm)
+    let pool = pr_view(poolm)
+    let w = wr_new(pr_view(map), theirs, mine, true)
+    let std = raw_calln(wn_k("GetStdHandle"), [0 - 11])
+    call3(wn_k("SetHandleInformation"), std, 1, 1)
+    let open_ = a[2] == "open"
+    let t0 = raw_us()
+    let p = pr_start(a[0], "--media {map} {theirs} {mine} {ringm} {poolm}" + (if open_ { " open" } else { "" }), map, [map, theirs, mine, ringm, poolm], theirs, std, open_)
+    if p.process == 0 { println("no process {p.pid}")  exit(1) }
+    let mut vt = -1
+    let mut at_ = -1
+    let mut t = 0
+    while t < len(d[0].tracks) {
+        if d[0].tracks[t + MM_KIND] == 1 { vt = t }
+        if d[0].tracks[t + MM_KIND] == 2 { at_ = t }
+        t = t + MM_T
+    }
+    let conf: [i64] = []
+    let mut cn = 0
+    if at_ >= 0 { let mut i = 0  while i < d[0].tracks[at_ + MM_CONFLEN] { cn = mm_put(conf, cn, d[0].conf[d[0].tracks[at_ + MM_CONF] + i])  i = i + 1 } }
+    let v = if vt >= 0 { d[0].tracks[vt + MM_CODEC] } else { 0 }
+    let au = if at_ >= 0 { d[0].tracks[at_ + MM_CODEC] } else { 0 }
+    py_send(w, AM_OPEN, [1, v, if vt >= 0 { d[0].tracks[vt + MM_WIDTH] } else { 0 }, if vt >= 0 { d[0].tracks[vt + MM_HEIGHT] } else { 0 }, au, if at_ >= 0 { d[0].tracks[at_ + MM_RATE] } else { 0 }, if at_ >= 0 { d[0].tracks[at_ + MM_CHANS] } else { 0 }, if at_ >= 0 { d[0].tracks[at_ + MM_BITS] } else { 0 }], conf, cn)
+    py_send(w, AM_SHOW, [1, 1, PY_W, PY_H], [], 0)
+    let speed = if a[2] == "speed" { parse_int(a[3]) } else { 1000 }
+    let seek = if a[2] == "seek" { parse_int(a[3]) * 1000 } else { 0 }
+    if a[2] == "mute" { py_send(w, AM_VOL, [1, 0], [], 0) }
+    py_send(w, AM_SEEK, [1, seek, 1], [], 0)
+    // from the last key picture before the place
+    let mut s = 0
+    let mut start = 0
+    while s < len(d[0].samples) {
+        if d[0].samples[s + MM_STRACK] * MM_T == vt and d[0].samples[s + MM_SKEY] == 1 and d[0].samples[s + MM_SPTS] <= seek { start = s }
+        s = s + MM_S
+    }
+    s = start
+    let mut units = 0
+    while s < len(d[0].samples) {
+        let trk = d[0].samples[s + MM_STRACK] * MM_T
+        let out: [i64] = []
+        let n = mm_unit(d, trk, d[0].samples[s + MM_SKEY] == 1, film.data, d[0].samples[s + MM_SOFF], d[0].samples[s + MM_SSIZE], out)
+        if trk == vt or trk == at_ {
+            py_send(w, AM_UNIT, [1, if trk == vt { 1 } else { 2 }, d[0].samples[s + MM_SPTS], d[0].samples[s + MM_SDUR], d[0].samples[s + MM_SKEY], 1], out, n)
+            units = units + 1
+        }
+        s = s + MM_S
+    }
+    py_send(w, AM_EOS, [1, 1], [], 0)
+    let mut frames = 0
+    let mut numbers: [i64] = []
+    let mut ready = 0
+    let mut seeked = 0
+    let mut ended = 0
+    let mut bad = 0
+    let mut last = 0
+    let mut began = 0
+    let mut heard = 0       // sound frames taken from the ring
+    let mut peak = 0
+    let mut cross = 0       // how often the left side crossed zero upwards
+    let mut before = 0
+    let mut start_us = 0
+    let mut cpu0 = 0
+    while raw_us() - t0 < 12000000 and ended == 0 and bad == 0 {
+        wr_pump(w)
+        let m = wr_next(w)
+        if m != 0 {
+            let k = ms_kind(m)
+            if k == MA_HELLO { ready = 1  println("ready in {(raw_us() - t0) / 1000} ms, h264 {ms_at(m, 1)} aac {ms_at(m, 2)} vp9 {ms_at(m, 4)}") }
+            if k == MA_FRAME {
+                let off = ms_at(m, 1)
+                let fw = ms_at(m, 2)
+                let fh = ms_at(m, 3)
+                let mut num = 0
+                for bit in 0..16 {
+                    let x = bit * fw / 16 + fw / 32
+                    if (read_i32(pool + off + ((fh / 4) * fw + x) * 4) & 255) > 128 { num = num | (1 << bit) }
+                }
+                push(numbers, num)
+                frames = frames + 1
+                if frames == 1 { println("first picture {fw}x{fh} number {num} time {ms_at(m, 4)} after {(raw_us() - t0) / 1000} ms") }
+                wr_say(w, AM_TOOK, [1, off])
+            }
+            if k == MA_SEEKED {
+                seeked = 1
+                // play once there is something to see
+                wr_say(w, AM_PLAY, [1, 1, speed])
+                began = raw_us()
+                cpu0 = py_cpu(p)
+            }
+            if k == MA_TIME { last = ms_at(m, 1) }
+            if k == MA_ENDED { ended = 1 }
+            if k == MA_ERROR { bad = 1 }
+            ms_free(m)
+        }
+        // the sound card: takes what is due
+        if began != 0 {
+            let written = read_i64(ring)
+            let played = read_i64(ring + 8)
+            if start_us == 0 and written > played { start_us = raw_us() - played * 1000000 / AV_RATE_OUT }
+            if start_us != 0 {
+                let mut due = (raw_us() - start_us) * AV_RATE_OUT / 1000000
+                if due > written { due = written }
+                let mut i = played
+                while i < due {
+                    let x = read_i32(ring + AV_RHEAD + (i % AV_RING) * 4)
+                    let l = x << 48 >> 48
+                    if l > peak { peak = l }
+                    if before < 0 and l >= 0 { cross = cross + 1 }
+                    before = l
+                    heard = heard + 1
+                    i = i + 1
+                }
+                if due > played { write_i64(ring + 8, due) }
+            }
+        }
+        if m == 0 { wr_wait(w, 3) }
+        if not pr_alive(p) { println("the process ended with {pr_code(p)}")  exit(1) }
+    }
+    let wall = if began == 0 { 1 } else { raw_us() - began }
+    let cpu = py_cpu(p) - cpu0
+    let mut inorder = 0
+    let mut i = 1
+    while i < len(numbers) { if numbers[i] > numbers[i - 1] { inorder = inorder + 1 }  i = i + 1 }
+    println("units {units} seeked {seeked} ended {ended} error {bad}")
+    println("pictures {frames} rising {inorder} first {if frames > 0 { numbers[0] } else { -1 }} last {if frames > 0 { numbers[frames - 1] } else { -1 }}")
+    println("sound {heard} frames, peak {peak}, {cross} waves, time {last} us, played {wall / 1000} ms, processor {cpu / 1000} ms = {cpu * 100 / wall} %")
+    pr_kill(p)
+}

@@ -16,6 +16,7 @@ use cstab
 use csprop
 use style
 use bweb
+use bmedia
 use btab
 use bnode
 use bevent
@@ -50,6 +51,8 @@ use blater
 use bidb
 use cssheet
 use cstok
+use bcsp
+use field
 
 //web show HTML*Element
 
@@ -515,7 +518,7 @@ let PI_W = 3
 let PI_H = 4
 let PI_SLOT = 5        // number * 8: the list of the world with its bytes
 let PI_WAIT = 6        // list block: elements that wait for it (0: a background)
-let PI_SHAPE = 7       // number * 8: 1 it has only a shape and no size of its own
+let PI_SHAPE = 7       // number * 8: 1 it has only a shape and no size of its own; of a lost one: 1 it was stopped as a tracker
 let PI_WORDS = 8
 let PG_PICS = 53       // object: address -> picture
 let WPIC = 64          // first list of the world for the bytes of pictures
@@ -553,7 +556,7 @@ fn bm_pictured(h: [i64], w: World, p: i64, status: i64, kind_: str, bytes: [i64]
         while len(w) < WPIC { push(w, []) }
         h[p + PI_SLOT] = len(w) * 8
         push(w, bytes)
-    }
+    } elif kind_ == "@stopped" { h[p + PI_SHAPE] = 8 }
     pt_came()
     bl_put(h, PG_SHOWN, 8)
     let l = h[p + PI_WAIT] >> 3
@@ -573,7 +576,8 @@ fn bm_pictured(h: [i64], w: World, p: i64, status: i64, kind_: str, bytes: [i64]
 }
 fn bm_sized(h: [i64], w: World, e: i64, p: i64) {
     if h[p + PI_STATE] == 8 and h[p + PI_SHAPE] != 0 { bv_shaped(h, w, e, (h[p + PI_W] >> 3) * 64, (h[p + PI_H] >> 3) * 64) }
-    elif h[p + PI_STATE] == 8 { bv_naturalat(h, w, e, (h[p + PI_W] >> 3) * 64, (h[p + PI_H] >> 3) * 64) } else { bv_naturalat(h, w, e, -1, 0) }
+    elif h[p + PI_STATE] == 8 { bv_naturalat(h, w, e, (h[p + PI_W] >> 3) * 64, (h[p + PI_H] >> 3) * 64) }
+    elif h[p + PI_SHAPE] != 0 { bv_naturalat(h, w, e, 0, 0) } else { bv_naturalat(h, w, e, -1, 0) }
 }
 // Width and height from the first bytes of a picture file.
 fn bm_measure(b: [i64]) -> [i64] {
@@ -622,33 +626,46 @@ fn bm_there(h: [i64], url: i64) -> bool {
     let q = sh_find(h, h[t + 2] >> 3, js_atom(h, url))
     return if q < 0 { false } else { h[(jo_slot(h, t, q >> 4) >> 3) + PI_STATE] == 8 }
 }
-// An <img> gets another source.
+// An <img>, a button with a picture, an <object> or <embed> gets another source.
 fn bm_image(h: [i64], w: World, e: i64) {
-    let u = bm_source(h, w, e)
+    let k = (h[e + 1] >> 19) & 65535
+    let mut u = bm_source(h, w, e)
+    if u != 0 and (k == IF_HTMLObjectElement or k == IF_HTMLEmbedElement) { if not cy_url(h, w, "object-src", js_str(h, u), e, false) { u = 0 } }
     if u == 0 {
-        let had = bn_extra(h, e, EX_IMAGE) != 0
         bn_setextra(h, e, EX_IMAGE, 0)
-        if dm_hasattr(h, e, h[K_src]) or dm_hasattr(h, e, h[K_srcset]) { bl_fire(h, e, h[K_error]) }
-        if had { bv_naturalat(h, w, e, -1, 0) }
+        if dm_hasattr(h, e, if k == IF_HTMLObjectElement { h[K_data] } else { h[K_src] }) or k == IF_HTMLImageElement and dm_hasattr(h, e, h[K_srcset]) { bl_fire(h, e, h[K_error]) }
+        // an <embed> of nothing is nothing
+        if k != IF_HTMLEmbedElement or dm_hasattr(h, e, h[K_src]) or dm_hasattr(h, e, h[K_type]) { bv_naturalat(h, w, e, -1, 0) }
         return
     }
     if not bm_there(h, u) { if lz_waits(h, w, e) { return } }
     let p = bm_picture(h, w, u, e)
     bn_setextra(h, e, EX_IMAGE, j_ref(p))
-    if h[p + PI_STATE] == 0 { bl_hold(h, 1)  return }
+    if h[p + PI_STATE] == 0 { bv_nolonger(h, w, e, false)  bl_hold(h, 1)  return }
     bm_sized(h, w, e, p)
     bl_fire(h, e, if h[p + PI_STATE] == 8 { h[K_load] } else { h[K_error] })
 }
+fn bm_pictype(t: i64, h: [i64]) -> bool {
+    if t == 0 { return true }
+    let a = trim(js_str(h, bx_low(h, t)))
+    let q = index_of(a, ";")
+    let s = if q >= 0 { trim(substr(a, 0, q)) } else { a }
+    return s == "" or s == "image/png" or s == "image/jpeg" or s == "image/jpg" or s == "image/webp" or s == "image/gif" or s == "image/bmp" or s == "image/x-icon" or s == "image/svg+xml"
+}
 // The address e shows: the best of <picture>, srcset and src. 0 when there is none.
 fn bm_source(h: [i64], w: World, e: i64) -> i64 {
+    let k = (h[e + 1] >> 19) & 65535
+    if k != IF_HTMLImageElement {
+        // an object of another kind is nothing for us: what is in it is shown
+        if k != IF_HTMLInputElement and (not bm_pictype(dm_attr(h, e, h[K_type]), h) or dm_hasattr(h, e, h[K_classid])) { return 0 }
+        return bm_address(h, e, dm_attr(h, e, if k == IF_HTMLObjectElement { h[K_data] } else { h[K_src] }))
+    }
     let p = dm_parent(h, e)
     if p != 0 { if dm_is(h, p, h[K_picture]) {
         let mut c = dm_firstel(h, p)
         while c != 0 and c != e {
             if dm_is(h, c, h[K_source]) and dm_hasattr(h, c, h[K_srcset]) and bs_mediafits(h, w, bs_media(h, c)) {
-                let t = dm_attr(h, c, h[K_type])
-                let s = if t == 0 { "" } else { js_str(h, bx_low(h, t)) }
-                if s == "" or s == "image/png" or s == "image/jpeg" or s == "image/jpg" or s == "image/webp" or s == "image/gif" or s == "image/bmp" or s == "image/x-icon" or s == "image/svg+xml" {
+                if bm_pictype(dm_attr(h, c, h[K_type]), h) {
                     let u = bm_srcset(h, w, c, dm_attr(h, c, h[K_srcset]), 0)
                     if u != 0 { return u }
                 }
@@ -659,6 +676,9 @@ fn bm_source(h: [i64], w: World, e: i64) -> i64 {
     let src = dm_attr(h, e, h[K_src])
     let set = dm_attr(h, e, h[K_srcset])
     if set != 0 { let u = bm_srcset(h, w, e, set, src)  if u != 0 { return u } }
+    return bm_address(h, e, src)
+}
+fn bm_address(h: [i64], e: i64, src: i64) -> i64 {
     if src == 0 { return 0 }
     if js_len(h, src) == 0 { return 0 }
     let u = bh_full(h, trim(js_str(h, src)), dm_doc(h, e))
@@ -1138,8 +1158,9 @@ fn b_tab_index(h: [i64], w: World, at: i64, n: i64) -> i64 {
 fn bm_inserted(h: [i64], w: World, e: i64, k: i64) {
     if k == IF_HTMLIFrameElement or k == IF_HTMLFrameElement { fr_load(h, w, e) }
     elif k == IF_HTMLMetaElement { mx_metacame(h, w, e) }
-    elif k == IF_HTMLImageElement { if bn_extra(h, e, EX_IMAGE) == 0 { bm_image(h, w, e) } }
-    elif k == IF_HTMLSourceElement { let p = dm_parent(h, e)  if p != 0 { let q = (h[p + 1] >> 19) & 65535  if (q == IF_HTMLVideoElement or q == IF_HTMLAudioElement) and not dm_hasattr(h, p, h[K_src]) { bl_task(h, TK_INTERNAL, BT_MEDIA * 8, p * 8 + 1, e * 8 + 1) } } }
+    elif k == IF_HTMLImageElement or k == IF_HTMLObjectElement or k == IF_HTMLEmbedElement or k == IF_HTMLInputElement { if bn_extra(h, e, EX_IMAGE) == 0 { bm_image(h, w, e) } }
+    elif k == IF_HTMLVideoElement or k == IF_HTMLAudioElement { bi_load(h, e) }
+    elif k == IF_HTMLSourceElement { let p = dm_parent(h, e)  if p != 0 { let q = (h[p + 1] >> 19) & 65535  if (q == IF_HTMLVideoElement or q == IF_HTMLAudioElement) and not dm_hasattr(h, p, h[K_src]) { bl_task(h, TK_INTERNAL, BT_MEDIA * 8, p * 8 + 1, MV_LOAD * 8) } } }
 }
 fn bm_gone(h: [i64], w: World, e: i64, k: i64) {
     if k == IF_HTMLImageElement { lz_drop(h, e) }
@@ -1154,6 +1175,12 @@ fn bm_attr(h: [i64], w: World, e: i64, k: i64, name: i64, old: i64, value: i64) 
     elif k == IF_HTMLImageElement {
         if (name == h[K_src] or name == h[K_srcset] or name == h[K_sizes] or name == h[K_crossorigin]) and (value != 0 or old != 0) { bm_image(h, w, e) }
         elif name == h[K_loading] and lz_drop(h, e) { bm_image(h, w, e) }
+        elif name == h[K_alt] or name == h[K_title] { bv_nolonger(h, w, e, true) }
+    } elif k == IF_HTMLInputElement {
+        if fd_kind(h, e) != FT_IMAGE { return }
+        if name == h[K_src] or name == h[K_type] { bm_image(h, w, e) } elif name == h[K_alt] or name == h[K_title] or name == h[K_value] { bv_nolonger(h, w, e, true) }
+    } elif k == IF_HTMLObjectElement or k == IF_HTMLEmbedElement {
+        if (name == h[K_type] or name == (if k == IF_HTMLObjectElement { h[K_data] } else { h[K_src] })) and dm_bit(h, e, DB_IN) { bm_image(h, w, e) }
     } elif k == IF_HTMLIFrameElement or k == IF_HTMLFrameElement {
         if (name == h[K_src] or name == h[K_srcdoc]) and dm_bit(h, e, DB_IN) and value != 0 { fr_load(h, w, e) }
         elif name == h[K_loading] and lz_drop(h, e) { fr_load(h, w, e) }
@@ -1179,7 +1206,10 @@ fn bm_task(h: [i64], w: World, kind: i64, a: i64, b: i64) {
     if kind == BT_ESEVENT { es_task(h, w, a >> 3, b)  return }
     if kind == BT_ESAGAIN { es_reopen(h, w, a >> 3)  return }
     if kind == BT_SUBMIT { bf_task(h, w, a, b)  return }
-    if kind == BT_MEDIA { bi_unplayable(h, w, a >> 3, b >> 3)  return }
+    if kind == BT_MEDIA {
+        if b == MV_LOAD * 8 { mv_load(h, w, a >> 3, false) } elif b == MV_RESOLVE * 8 { mv_settle(h, w, a >> 3, "", "") } else { bi_unplayable(h, w, a >> 3, b >> 3) }
+        return
+    }
     if kind == BT_FRAME { fr_text(h, w, a >> 3, b)  return }
     if kind == BT_LOOK { bg_told(h, w)  return }
     if kind == BT_PERF { pf_told(h, w)  return }
@@ -1193,6 +1223,7 @@ fn bm_aborted(h: [i64], w: World, kind: i64, a: i64, b: i64, reason: i64) {
 }
 fn bm_answer(h: [i64], w: World, kind: i64, whom: i64, a: i64, b: i64, status: i64, kind_: str, charset: str, url: str, bytes: [i64]) {
     if kind == LD_IMAGE { bm_pictured(h, w, whom >> 3, status, kind_, bytes)  return }
+    if kind == LD_MEDIA { mv_answer(h, w, whom >> 3, a >> 3, status, bytes)  return }
     if kind == LD_FONT { fo_answer(h, w, whom >> 3, status, bytes)  return }
     if kind == LD_MODULE { mx_answer(h, w, whom >> 3, status, kind_, bytes)  return }
     if kind == LD_WORKER { wk_answer(h, w, whom >> 3, a, b, status, kind_, url, bytes)  return }
