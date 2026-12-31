@@ -1,5 +1,5 @@
 # wasm/core and wasm/jsapi of web-platform-tests in the script engine without a page (test/wasm/build.sh).
-#   python test/wasm/wpt.py [core|jsapi|name part ...]   SHOW=n failures per file, N processes
+#   python test/wasm/wpt.py [core|jsapi|name part ...]   SHOW=n failures per file, N processes, STRESS=1 cleans the memory all the time
 import concurrent.futures as cf, os, pathlib, re, subprocess, sys, time
 here = pathlib.Path(__file__).resolve().parent; root = here.parent.parent
 wpt = pathlib.Path(os.environ.get("WPT", str(pathlib.Path.home() / "kryos-tools/suites/wpt")))
@@ -30,7 +30,7 @@ def run(item):
         scripts.append(f)
     scripts.append(here / "report.js")
     t0 = time.time()
-    try: r = subprocess.run([str(exe)] + [str(s) for s in scripts], capture_output=True, timeout=60, creationflags=0x4000)
+    try: r = subprocess.run([str(exe)] + (["-stress"] if os.environ.get("STRESS") else []) + [str(s) for s in scripts], capture_output=True, timeout=60, creationflags=0x4000)
     except subprocess.TimeoutExpired: return f, 0, 1, ["hangs"], 60
     out = r.stdout.decode("utf8", "replace").replace("\r", "")
     m = re.search(r"@R (\d+) (\d+) (\d+)", out)

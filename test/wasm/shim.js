@@ -6,11 +6,12 @@ var report = function (name, e) {
   if (e === null) results.pass++;
   else results.fail.push(String(name).slice(0, 150) + " :: " + String(e && e.message !== undefined ? e.message : e).slice(0, 250));
 };
-function test(f, name) { try { f.call({ add_cleanup: function () {} }); report(name, null); } catch (e) { report(name, e); } }
+function subtest() { return { add_cleanup: function () {}, unreached_func: function (m) { return function () { throw new Error(m); }; }, step_func: function (f) { return f; } }; }
+function test(f, name) { try { var t = subtest(); f.call(t, t); report(name, null); } catch (e) { report(name, e); } }
 var chainOfTests = Promise.resolve();
 function promise_test(f, name) {
   pending++;
-  chainOfTests = chainOfTests.then(function () { return f({ add_cleanup: function () {}, unreached_func: function (m) { return function () { throw new Error(m); }; } }); })
+  chainOfTests = chainOfTests.then(function () { var t = subtest(); return f.call(t, t); })
     .then(function () { report(name, null); pending--; }, function (e) { report(name, e); pending--; });
 }
 function AssertionError(m) { var e = new Error(m); e.name = "AssertionError"; return e; }
@@ -46,6 +47,7 @@ function promise_rejects_js(t, ctor, p, m) {
 function promise_rejects_exactly(t, v, p, m) {
   return p.then(function () { throw AssertionError("should reject"); }, function (e) { assert_equals(e, v, m); });
 }
-function setup() {}
+function setup(f) { if (typeof f === "function") f(); }
+function format_value(v) { return show(v); }
 function done() {}
 if (!globalThis.console) globalThis.console = { log: function () {} };
