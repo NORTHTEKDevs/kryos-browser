@@ -232,6 +232,7 @@ Made by `python tools/modules.py` from the first comment of each file in `src/`.
 - `h2`: HTTP/2 (RFC 9113): one connection, as a machine that takes the bytes that came and gives the bytes to send and what happened.
 - `h2_hpack`: HPACK (RFC 7541): how HTTP/2 packs header lines.
 - `h2_net`: HTTP/2 on the wire: a network thread whose connection agreed on h2 stays with that site and carries all requests to it at once.
+- `hargs`: Which of the words the program was started with count.
 - `hbits`: Small things several parts of the browser itself need
 - `hheld`: What Windows itself says about a page process of ours
 - `hidb`: indexedDB, the side of the browser process.

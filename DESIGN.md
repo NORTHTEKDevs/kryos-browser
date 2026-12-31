@@ -26,6 +26,12 @@ What version 1.0 has to do is in `spec/1.0.md`, how each point is proved in `spe
   picture and the host lays the picture of the frame under it (`src/hframe.kry`, `src/bfar.kry`).
 - **The host believes no page.** A message says what a page wants; which origin it has, which cookies it may see, what it
   may load is decided from what the host itself loaded into it.
+  Where this was found broken (2026-12-31, by reading the host as a page process that was broken into; `test/browser/cases/taken.txt`
+  plays one): a page without an origin of its own could give itself any address; our own pages were known by the address of
+  the tab, not by what the host had started; the address of a tab's picture was kept with whatever characters it had. The rule
+  for new code: what a message names (an address, a place, a number) is checked against what the host holds, never the other way.
+- **Nothing behind a link is read.** Other programs start the browser with a link as the first word; a link can hold a quote
+  and words of its own behind it. Switches count only when the first word is one (`src/hargs.kry`).
 - **Our own interface** (tabs, address bar, menus, settings) is HTML and CSS drawn by our own engine, in a locked process too,
   without any JavaScript. Its logic is Kryos in the host.
 
