@@ -25,6 +25,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
         host = (self.headers.get("Host") or "").split(":")[0]
         with self.server.lock: self.server.log.append((host, self.command, self.path, dict(self.headers.items()), self.body))
         origin = self.headers.get("Origin")
+        if p == "/leaks":      # what reached the server although no program was allowed to ask
+            with self.server.lock: seen = [x[2] for x in self.server.log if "kp-leak" in x[2]]
+            return self.give(json.dumps(seen), type_="application/json")
         cors = [("Access-Control-Allow-Origin", origin or "*"), ("Access-Control-Allow-Credentials", "true"), ("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE"), ("Access-Control-Allow-Headers", "content-type, x-own")] if q.get("cors") else []
         if p == "/echo":       # what came, as a page or as JSON
             d = {"method": self.command, "host": host, "cookie": self.headers.get("Cookie", ""), "type": self.headers.get("Content-Type", ""), "body": self.body.decode("utf-8", "replace"), "query": u.query, "origin": origin or "", "referer": self.headers.get("Referer", "")}

@@ -1,0 +1,786 @@
+// Kryos programs in pages, part 5: what a program may do with the page (module `web`), how script
+// elements of type text/kryos are fetched and run, and how the page calls back into a program. Every
+// function calls what JavaScript calls for the same thing, so origin, CORS, CSP and quota rules are
+// the same, and checks the program's rights again. Prefix kp_.
+use js
+use jsk
+use jval
+use jprop
+use jrun
+use jgen
+use jworld
+use jbase
+use dom
+use url
+use bweb
+use btab
+use bnode
+use bevent
+use bload
+use bcsp
+use bpage
+use bview
+use bwin
+use bfetch
+use bform
+use bcanvas
+use bstyle
+use bstream
+use bcustom
+use bhtml
+use kpread
+use kpfacts
+use kpc
+use kprun
+use std::bits::{f64_to_bits, f64_from_bits}
+
+let mut KP_PROGS: [KpProg] = []     // the programs of this page, in the order they started
+
+let QM_KRYOS = 60           // how many programs, the rights they declare together
+let KP_SRCMAX = 1048576     // bytes of one program
+let KP_PROGMAX = 200
+let KP_HANDLERS = 4000      // listeners and timers of one program
+
+// A program as the page holds it: [head, its block, number * 8, timers (list), listeners (list)]
+let KP_R_P = 1
+let KP_R_ID = 2
+let KP_R_TIMERS = 3
+let KP_R_LIST = 4
+// Something to call back: [head, record, closure, kind * 8, number for stop * 8, number now * 8]
+let KP_C_REC = 1
+let KP_C_FN = 2
+let KP_C_KIND = 3
+let KP_C_ID = 4
+let KP_C_NO = 5
+let KP_C_WORDS = 7
+
+let KP_CB_EVENT = 1
+let KP_CB_AFTER = 2
+let KP_CB_FRAME = 3
+let KP_CB_ANSWER = 4        // the answer of fetch is there
+let KP_CB_TEXT = 5          // and its text (number now: the status)
+let KP_CB_FAIL = 6
+
+fn kp_print(h: [i64], w: World, t: str) { bp_console(h, w, 0, js_text(h, t)) }
+
+// --- starting ----------------------------------------------------------------
+
+// The script element e of type text/kryos is ready to be run or fetched. What bl_script gives back.
+fn kp_prepare(h: [i64], w: World, e: i64, src: i64, text: i64, parser: bool) -> i64 {
+    if src != 0 {
+        let u = bh_full(h, trim(js_str(h, src)), h[H_DOC] >> 3)
+        if js_len(h, src) == 0 or not u.ok { bl_fire(h, e, h[K_error])  return 0 }
+        let there = cy_upgrade(h, url_href(u))
+        if not cy_script(h, w, e, there, parser, false) { bl_fire(h, e, h[K_error])  return 0 }
+        let href = js_text(h, there)
+        j_hold(h, href)
+        bl_hold(h, 1)
+        if parser and not dm_hasattr(h, e, h[K_async]) { bl_put(h, PG_DEFER, j_ref(jl_push(h, bl_list(h, PG_DEFER), e * 8 + 1))) }
+        bl_ask(h, w, LD_SCRIPT, href, e * 8 + 1, dm_attr(h, e, h[K_charset]), href, if dm_hasattr(h, e, h[K_crossorigin]) and js_str(h, bx_low(h, dm_attr(h, e, h[K_crossorigin]))) != "use-credentials" { 4 } else { 1 })
+        return 0
+    }
+    if not cy_inline(h, w, "script-src-elem", text, e) { return 0 }
+    let url = h[(h[H_DOC] >> 3) + DN_URL]
+    if parser {
+        bl_keep(h, e, text, url, 1)
+        bl_put(h, PG_DEFER, j_ref(jl_push(h, bl_list(h, PG_DEFER), e * 8 + 1)))
+        return 0
+    }
+    kp_run(h, w, e, text, url)
+    return 1
+}
+
+// Reads, checks and runs one program.
+fn kp_run(h: [i64], w: World, e: i64, text: i64, url: i64) {
+    let sp = h[H_SP]
+    j_hold(h, e * 8 + 1)
+    j_hold(h, text)
+    j_hold(h, url)
+    be_enter(w)
+    let sp2 = h[H_SP]
+    let mut failed = ""
+    if js_len(h, text) > KP_SRCMAX { failed = "the program is too long" }
+    elif len(KP_PROGS) >= KP_PROGMAX { failed = "too many programs in one page" }
+    else {
+        try {
+            let p = kp_compile(js_str(h, text))
+            push(KP_PROGS, p)
+        } catch x {
+            if x == "stop" { throw "stop" }
+            failed = if x == "memory" or x == "stack" { "the program is too large or too deeply nested" } else { x }
+        }
+    }
+    if failed != "" {
+        kp_report(h, w, "kryos program not started, " + js_str(h, url) + ", " + failed)
+    } else {
+        let id = len(KP_PROGS) - 1
+        let rec = j_alloc(h, 6, T_VALS)
+        j_hold(h, j_ref(rec))
+        let at = kp_load_program(h, KP_PROGS[id])
+        h[rec + KP_R_P] = j_ref(at)
+        h[rec + KP_R_ID] = id * 8
+        h[rec + KP_R_TIMERS] = j_ref(jl_new(h, 4))
+        h[rec + KP_R_LIST] = j_ref(jl_new(h, 4))
+        // the program's block names its record, so that web:: finds it
+        h[at + 4] = j_ref(rec)
+        kp_tell(h, w)
+        let sp3 = h[H_SP]
+        try {
+            let msg = kp_start(h, w, KP_PROGS[id])
+            kp_after(h, w, rec, msg)
+        } catch x {
+            h[H_SP] = sp3
+            kp_drop(h, rec)
+            be_failed(h, w, x)
+        }
+    }
+    h[H_SP] = sp2
+    be_leave(h, w)
+    h[H_SP] = sp
+}
+// Says to the browser how many programs run here and what they may do together.
+fn kp_tell(h: [i64], w: World) {
+    let mut rights = 0
+    let mut i = 0
+    while i < len(KP_PROGS) { rights = rights | KP_PROGS[i].c.v[KP_V_ALL]  i = i + 1 }
+    bq_say(h, w, QM_KRYOS, [len(KP_PROGS), rights], 0)
+}
+// msg: why the program stopped, or "". A stopped program loses its handlers and timers.
+fn kp_after(h: [i64], w: World, rec: i64, msg: str) {
+    if msg == "" { return }
+    kp_drop(h, rec)
+    kp_report(h, w, "kryos program stopped, " + msg)
+}
+// As an error nobody caught: in the console, and `error` at the window.
+fn kp_report(h: [i64], w: World, msg: str) {
+    let sp = h[H_SP]
+    let t = js_text(h, msg)
+    j_hold(h, t)
+    be_report(h, w, jr_error(h, h[P_ErrorPrototype], t))
+    h[H_SP] = sp
+}
+fn kp_drop(h: [i64], rec: i64) {
+    let t = h[rec + KP_R_TIMERS] >> 3
+    let mut i = 0
+    while i < jl_len(h, t) {
+        kp_cancel(h, h[t + 2 + i] >> 3)
+        i = i + 1
+    }
+    let l = h[rec + KP_R_LIST] >> 3
+    i = 0
+    while i + 1 < jl_len(h, l) {
+        be_drop(h, h[l + 2 + i] >> 3, h[l + 3 + i] >> 3)
+        i = i + 2
+    }
+    h[rec + KP_R_TIMERS] = j_ref(jl_new(h, 4))
+    h[rec + KP_R_LIST] = j_ref(jl_new(h, 4))
+}
+
+// --- calls back into a program -----------------------------------------------
+
+// A function of the page that calls `closure` of the program of `rec`. Gives the callback block.
+fn kp_callback(h: [i64], rec: i64, closure: i64, kind_: i64) -> i64 {
+    let f = jr_native(h, NATIVE_kpfire, h[H_BASE], 1, false)
+    let cb = j_alloc(h, KP_C_WORDS, T_VALS)
+    h[cb + KP_C_REC] = j_ref(rec)
+    h[cb + KP_C_FN] = closure
+    h[cb + KP_C_KIND] = kind_ * 8
+    h[cb + 6] = f * 8 + 1
+    h[f + NX_A] = j_ref(cb)
+    return cb
+}
+fn kp_fnof(h: [i64], cb: i64) -> i64 { return h[cb + 6] }
+
+//js hidden kpfire/1
+fn kp_fire(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let cb = h[(h[at - 6] >> 3) + NX_A] >> 3
+    let rec = h[cb + KP_C_REC] >> 3
+    let id = h[rec + KP_R_ID] >> 3
+    if id >= len(KP_PROGS) { return UNDEF }
+    if KP_PROGS[id].st[KP_S_DEAD] != 0 { return UNDEF }
+    let kind_ = h[cb + KP_C_KIND] >> 3
+    let f = h[cb + KP_C_FN]
+    let mut a: [i64] = []
+    let mut q: [i64] = []
+    let arg = if n > 0 { h[at] } else { UNDEF }
+    if kind_ == KP_CB_EVENT { push(q, arg) }
+    elif kind_ == KP_CB_AFTER { kp_forgettimer(h, rec, cb) }
+    elif kind_ == KP_CB_FRAME {
+        if h[cb + KP_C_NO] == 0 { return UNDEF }
+        // the next one, before the program may say stop
+        kp_nextframe(h, cb)
+        push(a, f64_to_bits(j_f64(arg)))
+    }
+    elif kind_ == KP_CB_ANSWER { kp_respond(h, w, cb, arg)  return UNDEF }
+    elif kind_ == KP_CB_TEXT {
+        push(a, h[cb + KP_C_NO] >> 3)
+        push(q, kp_mkstr(h, js_str(h, arg)))
+    }
+    else {
+        push(a, 0)
+        push(q, kp_mkstr(h, ""))
+    }
+    be_enter(w)
+    let sp = h[H_SP]
+    try {
+        let msg = kp_call_closure(h, w, KP_PROGS[id], f, a, q)
+        kp_after(h, w, rec, msg)
+    } catch x {
+        h[H_SP] = sp
+        kp_drop(h, rec)
+        be_failed(h, w, x)
+    }
+    be_leave(h, w)
+    return UNDEF
+}
+fn kp_nextframe(h: [i64], cb: i64) {
+    let no = (bl_pg(h, PG_TIMERNO) >> 3) + 1
+    bl_put(h, PG_TIMERNO, no * 8)
+    let mut l = bl_list(h, PG_FRAMES)
+    l = jl_push(h, l, no * 8)
+    l = jl_push(h, l, kp_fnof(h, cb))
+    bl_put(h, PG_FRAMES, j_ref(l))
+    h[cb + KP_C_NO] = no * 8
+}
+// Takes a timer or a repeating frame off the page.
+fn kp_cancel(h: [i64], cb: i64) {
+    let no = h[cb + KP_C_NO] >> 3
+    if no == 0 { return }
+    h[cb + KP_C_NO] = 0
+    if (h[cb + KP_C_KIND] >> 3) == KP_CB_AFTER { bl_untimer(h, no)  return }
+    let mut k = 0
+    while k < 2 {
+        let l = (if k == 0 { bl_pg(h, PG_FRAMES) } else { bl_pg(h, PG_FRAMING) }) >> 3
+        if l != 0 {
+            let c = jl_len(h, l)
+            let mut i = 0
+            while i < c { if h[l + 2 + i] == no * 8 { h[l + 3 + i] = 0 }  i = i + 2 }
+        }
+        k = k + 1
+    }
+}
+fn kp_forgettimer(h: [i64], rec: i64, cb: i64) {
+    let t = h[rec + KP_R_TIMERS] >> 3
+    let m = jl_new(h, jl_len(h, t) + 1)
+    let mut i = 0
+    let mut l = m
+    while i < jl_len(h, t) { if h[t + 2 + i] >> 3 != cb { l = jl_push(h, l, h[t + 2 + i]) }  i = i + 1 }
+    h[rec + KP_R_TIMERS] = j_ref(l)
+}
+fn kp_keeptimer(h: [i64], rec: i64, cb: i64) {
+    let t = h[rec + KP_R_TIMERS] >> 3
+    if jl_len(h, t) >= KP_HANDLERS { kp_cancel(h, cb)  kp_err("too many timers") }
+    h[rec + KP_R_TIMERS] = j_ref(jl_push(h, t, j_ref(cb)))
+}
+
+// The answer of fetch: now its text is read.
+fn kp_respond(h: [i64], w: World, cb: i64, resp: i64) {
+    if not j_isobj(resp) { return }
+    let o = resp >> 3
+    h[cb + KP_C_NO] = j_toint(h[o + 9]) * 8
+    let p = jq_new(h)
+    j_hold(h, p * 8 + 1)
+    if h[o + BY_SIZE] >= 0 { h[o + BY_USED] = TRUE }
+    let text = kp_callback(h, h[cb + KP_C_REC] >> 3, h[cb + KP_C_FN], KP_CB_TEXT)
+    j_hold(h, j_ref(text))
+    h[text + KP_C_NO] = h[cb + KP_C_NO]
+    let fail = kp_callback(h, h[cb + KP_C_REC] >> 3, h[cb + KP_C_FN], KP_CB_FAIL)
+    j_hold(h, j_ref(fail))
+    jq_wait(h, p, 0, 0, kp_fnof(h, text), kp_fnof(h, fail))
+    if h[o + BY_STREAM] != 0 { bs_drain(h, w, h[o + BY_STREAM], o, p, 0) }
+    elif h[o + BY_MORE] == 8 {
+        let l = if h[o + BY_WAIT] == 0 { jl_new(h, 2) } else { h[o + BY_WAIT] >> 3 }
+        h[o + BY_WAIT] = j_ref(jl_push(h, jl_push(h, l, p * 8 + 1), 0))
+    } else { ft_give(h, w, o, p, 0) }
+}
+
+// --- calling what JavaScript calls -------------------------------------------
+
+// Arguments for a function of the page: this, n values to be put at the place given. k: which of
+// the forms of that function. Put h[H_SP] back afterwards.
+fn kp_frame(h: [i64], this: i64, n: i64, k: i64) -> i64 {
+    let f = jr_native(h, NATIVE_kpfire, h[H_BASE], 0, false)
+    j_hold(h, f * 8 + 1)
+    let op = j_alloc(h, OP_IFACE + 3, T_RAW)
+    h[op + 1 + OP_ID] = k << 19
+    h[op + 1 + OP_NAME] = h[H_BASE]
+    h[op + 1 + OP_IFACE] = h[H_BASE]
+    h[f + NX_B] = j_ref(op)
+    h[f + NX_A] = (op + 1 - ((h[H_WOPS] >> 3) + 1)) * 8
+    return jc_area(h, f * 8 + 1, this, n)
+}
+
+// --- the checks --------------------------------------------------------------
+
+fn kp_elname(h: [i64], e: i64) -> str { return to_lower(js_str(h, h[e + DN_NAME])) }
+// Elements that fetch something or run something.
+fn kp_loads(name: str) -> bool { return contains(" script iframe frame object embed link base meta img audio video source track portal style ", " " + name + " ") }
+fn kp_ashtml(h: [i64], e: i64) -> bool { return h[e + DN_SPACE] == 0 }
+// May an element with this name be changed or moved without the net right?
+fn kp_quietel(h: [i64], e: i64) -> bool {
+    let name = kp_elname(h, e)
+    if kp_loads(name) { return false }
+    if not kp_ashtml(h, e) and (name == "image" or name == "feimage" or name == "use" or name == "animate" or name == "set") { return false }
+    return true
+}
+// And everything inside it.
+fn kp_quiettree(h: [i64], e: i64) -> bool {
+    if not kp_quietel(h, e) { return false }
+    let mut n = dm_walk(h, e, e)
+    while n != 0 {
+        if dm_iselement(h, n) { if not kp_quietel(h, n) { return false } }
+        n = dm_walk(h, n, e)
+    }
+    return true
+}
+// Attributes that load, lead somewhere or run. address: one that set_url may set.
+fn kp_address(name: str) -> bool { return contains(" src srcset href action formaction data poster background ping xlink:href manifest imagesrcset ", " " + name + " ") }
+fn kp_badvalue(value: str) -> bool {
+    let v = to_lower(value)
+    for bad in ["url(", "image(", "image-set(", "src(", "@import", "\\", "var(", "cross-fade("] { if contains(v, bad) { return true } }
+    return false
+}
+// javascript: with whatever blanks and controls inside it.
+fn kp_runs(url: str) -> bool {
+    let mut s = ""
+    let mut i = 0
+    while i < len(url) and len(s) < 11 {
+        let c = byte_at(url, i)
+        if c < 0 { break }
+        if c > 32 { s = s + substr(url, i, i + 1) }
+        i = i + 1
+    }
+    return to_lower(s) == "javascript:"
+}
+
+// --- module web --------------------------------------------------------------
+
+fn kp_given(h: [i64], v: i64) -> i64 {
+    if v == 0 { kp_err("there is no element here (is_there tells before)") }
+    return v >> 3
+}
+fn kp_element(h: [i64], v: i64) -> i64 {
+    let e = kp_given(h, v)
+    if not dm_iselement(h, e) { kp_err("this is not an element") }
+    return e
+}
+fn kp_attrname(h: [i64], e: i64, name: str) -> i64 {
+    let v = js_text(h, name)
+    j_hold(h, v)
+    if not bn_goodname(h, v, 1) { kp_err("'" + name + "' is not a name for an attribute") }
+    return bn_attrname(h, e, v)
+}
+fn kp_classes(h: [i64], e: i64) -> [str] {
+    let v = dm_attr(h, e, h[K_class])
+    if v == 0 { return [] }
+    let t = replace(replace(replace(js_str(h, v), "\n", " "), "\t", " "), "\r", " ")
+    let mut out: [str] = []
+    for x in split(t, " ") { if x != "" { push(out, x) } }
+    return out
+}
+fn kp_changed(h: [i64], w: World) { if h[H_CEQ] != 0 { bh_react(h, w) } }
+fn kp_storage(h: [i64]) -> i64 {
+    if js_str(h, bw_origin(h)) == "null" { kp_err("this page has no storage") }
+    return bw_store(h, 1)
+}
+fn kp_f(v: i64) -> i64 { return j_num(f64_from_bits(v)) }
+
+// web:: number `no` (the order of KP_WEB), called with the rights `caps`. Number arguments are in
+// p.r from rb on, the others from place qo of the other registers. Gives what was thrown, or "".
+fn kp_web(h: [i64], w: World, p: KpProg, no: i64, caps: i64, rb: i64, qo: i64) -> str {
+    let need = if no >= 41 and no <= 43 { KP_NET } elif no == 44 { KP_READ } elif no >= 45 { KP_WRITE } else { 0 }
+    if (need & ~(caps & p.c.v[KP_V_ALL])) != 0 { return "this needs a right that the program does not declare" }
+    let net = (caps & p.c.v[KP_V_ALL] & KP_NET) != 0
+    let sp = h[H_SP]
+    let mut failed = ""
+    try {
+        kp_webdo(h, w, p, no, net, rb, qo)
+    } catch e {
+        if e == "stop" { throw "stop" }
+        if e == "js" {
+            let x = h[H_EXC]
+            h[H_EXC] = 0
+            h[H_SP] = sp
+            j_hold(h, x)
+            failed = if j_isobj(x) { js_str(h, jr_errtext(h, w, x)) } else { jr_show(h, x) }
+        } else { failed = if starts_with(e, "kp:") { substr(e, 3, len(e)) } else { "the page could not do this (" + e + ")" } }
+    }
+    h[H_SP] = sp
+    return failed
+}
+
+fn kp_webdo(h: [i64], w: World, p: KpProg, no: i64, net: bool, rb: i64, qo: i64) {
+    let rec = h[p.st[KP_S_P] + 4] >> 3
+    // the other arguments, read before anything can call back into the program
+    let q0 = h[(h[p.st[KP_S_P] + 1] >> 3) + 1 + qo]
+    let q1 = if no == 6 or no == 7 or no == 8 or no == 9 or no == 10 or no == 11 or no == 13 or no == 14 or no == 19 or no == 24 or no == 35 or no == 41 or no == 42 or no == 45 or no == 5 or no == 4 or no == 40 { h[(h[p.st[KP_S_P] + 1] >> 3) + 2 + qo] } else { 0 }
+    let q2 = if no == 6 or no == 11 or no == 24 or no == 42 { h[(h[p.st[KP_S_P] + 1] >> 3) + 3 + qo] } else { 0 }
+    j_hold(h, q0)
+    j_hold(h, q1)
+    j_hold(h, q2)
+    let doc = h[H_DOC] >> 3
+    // what the program gets back: a number, or something else
+    let mut num = 0
+    let mut val = 0
+    let mut kind_ = 0       // 1 num, 2 val
+    if no == 0 or no == 1 {
+        let sel = js_text(h, kp_totext(h, q0))
+        j_hold(h, sel)
+        let r = bs_query(h, w, doc, sel, no == 1)
+        if r == -1 { kp_err("'" + kp_totext(h, q0) + "' is not a selector") }
+        kind_ = 2
+        if no == 0 { val = if r == 0 { 0 } else { r * 8 + 1 } }
+        else {
+            let count = jl_len(h, r)
+            val = kp_newlist(h, 1, count)
+            let mut i = 0
+            while i < count { kp_push(h, val, (h[r + 2 + i] >> 3) * 8 + 1)  i = i + 1 }
+        }
+    } elif no == 2 { num = if q0 != 0 { 1 } else { 0 }  kind_ = 1 }
+    elif no == 3 {
+        let t = dm_alltext(h, kp_given(h, q0))
+        val = kp_mkstr(h, js_str(h, t))
+        kind_ = 2
+    } elif no == 4 {
+        let e = kp_element(h, q0)
+        if not net and not kp_quietel(h, e) { kp_err("set_text on <" + kp_elname(h, e) + "> needs @capabilities(net:http)") }
+        let t = js_text(h, kp_totext(h, q1))
+        j_hold(h, t)
+        bn_settext(h, w, e, t)
+        kp_changed(h, w)
+    } elif no == 5 {
+        let e = kp_element(h, q0)
+        let v = dm_attr(h, e, kp_attrname(h, e, kp_totext(h, q1)))
+        val = kp_mkstr(h, if v == 0 { "" } else { js_str(h, v) })
+        kind_ = 2
+    } elif no == 6 or no == 7 {
+        let e = kp_element(h, q0)
+        let name = kp_totext(h, q1)
+        let low = to_lower(name)
+        let value = if no == 6 { kp_totext(h, q2) } else { "" }
+        if not net {
+            let verb = if no == 6 { "set_attr" } else { "remove_attr" }
+            if not kp_quietel(h, e) { kp_err("{verb} on <" + kp_elname(h, e) + "> needs @capabilities(net:http)") }
+            if no == 6 {
+                if kp_address(low) or low == "style" or low == "srcdoc" or low == "nonce" or starts_with(low, "on") { kp_err("set_attr cannot set '" + name + "' (set_url sets addresses, with net:http)") }
+                if low == "type" and to_lower(trim(value)) == "image" { kp_err("an image button needs @capabilities(net:http)") }
+                if not kp_ashtml(h, e) and (low == "attributename" or low == "to" or low == "from" or low == "values" or low == "by" or kp_badvalue(value)) { kp_err("this value of '" + name + "' needs @capabilities(net:http)") }
+            }
+        } elif no == 6 and (starts_with(low, "on") or low == "srcdoc" or low == "nonce") { kp_err("nobody can set '" + name + "'") }
+        elif no == 6 and kp_address(low) and kp_runs(value) { kp_err("a javascript: address cannot be set") }
+        let atom = kp_attrname(h, e, name)
+        if no == 6 {
+            let v = js_text(h, value)
+            j_hold(h, v)
+            bh_setattr(h, w, e, atom, v)
+        } elif dm_attr(h, e, atom) != 0 { bh_delattr(h, w, e, atom) }
+        kp_changed(h, w)
+    } elif no >= 8 and no <= 10 {
+        let e = kp_element(h, q0)
+        let c = kp_totext(h, q1)
+        let have = kp_classes(h, e)
+        let mut out: [str] = []
+        let mut found = false
+        for x in have { if x == c { found = true }  if x != c or no != 9 { push(out, x) } }
+        if no == 10 { num = if found { 1 } else { 0 }  kind_ = 1 }
+        else {
+            if c == "" or contains(c, " ") or contains(c, "\n") or contains(c, "\t") or contains(c, "\r") { kp_err("a class name has no blanks and is not empty") }
+            if not net and not kp_quietel(h, e) { kp_err("classes of <" + kp_elname(h, e) + "> need @capabilities(net:http)") }
+            if (no == 8 and not found) or (no == 9 and found) {
+                if no == 8 { push(out, c) }
+                let v = js_text(h, join(out, " "))
+                j_hold(h, v)
+                bh_setattr(h, w, e, h[K_class], v)
+                kp_changed(h, w)
+            }
+        }
+    } elif no == 11 {
+        let e = kp_element(h, q0)
+        let name = kp_totext(h, q1)
+        let value = kp_totext(h, q2)
+        let mut i = 0
+        while i < len(name) {
+            let c = byte_at(name, i)
+            if not ((c >= 97 and c <= 122) or (c >= 65 and c <= 90) or (c >= 48 and c <= 57) or c == 45 or c == 95) { kp_err("'" + name + "' is not a style property") }
+            i = i + 1
+        }
+        if not net and kp_badvalue(value) { kp_err("this style value could load something, which needs @capabilities(net:http)") }
+        if not net and not kp_quietel(h, e) { kp_err("the style of <" + kp_elname(h, e) + "> needs @capabilities(net:http)") }
+        let style = bs_inlineof(h, w, e)
+        let at = kp_frame(h, style * 8 + 1, 3, 0)
+        h[at] = js_text(h, name)
+        h[at + 1] = js_text(h, value)
+        h[at + 2] = js_text(h, "")
+        let x = b_decl_set(h, w, at, 3)
+        kp_changed(h, w)
+    } elif no == 12 {
+        let tag = to_lower(kp_totext(h, q0))
+        let v = js_text(h, tag)
+        j_hold(h, v)
+        if not bn_goodname(h, v, 0) { kp_err("'" + tag + "' is not a name for an element") }
+        if not net and (kp_loads(tag) or contains(tag, "-") or contains(tag, ":")) { kp_err("create(\"" + tag + "\") needs @capabilities(net:http)") }
+        if contains(tag, "-") {
+            let at = kp_frame(h, doc * 8 + 1, 1, 0)
+            h[at] = v
+            val = b_createElement(h, w, at, 1)
+        } else { val = dm_element(h, doc, bx_low(h, v), DS_HTML) * 8 + 1 }
+        kind_ = 2
+    } elif no == 13 or no == 14 {
+        let a = kp_given(h, q0)
+        let b = kp_given(h, q1)
+        // append(parent, n), insert_before(n, other)
+        let parent = if no == 13 { a } else { dm_parent(h, b) }
+        let child = if no == 13 { b } else { a }
+        if parent == 0 or not dm_iselement(h, parent) { kp_err("there is no element to put it into") }
+        if not dm_iselement(h, child) { kp_err("only elements can be moved") }
+        if child == parent or bn_above(h, child, parent) { kp_err("an element cannot go inside itself") }
+        if not net {
+            let name = kp_elname(h, parent)
+            if name == "script" or name == "style" or not kp_quiettree(h, child) { kp_err("moving what loads or runs something needs @capabilities(net:http)") }
+        }
+        let mut before = if no == 13 { 0 } else { b }
+        if before == child { before = dm_next(h, child) }
+        bn_put(h, w, parent, child, before)
+        kp_changed(h, w)
+    } elif no == 15 {
+        let e = kp_given(h, q0)
+        if not net and dm_iselement(h, e) and (kp_elname(h, e) == "base" or kp_elname(h, e) == "source") { kp_err("removing this needs @capabilities(net:http)") }
+        bn_out(h, w, e, false)
+        kp_changed(h, w)
+    } elif no == 16 {
+        let up = dm_parent(h, kp_given(h, q0))
+        val = if up != 0 and dm_iselement(h, up) { up * 8 + 1 } else { 0 }
+        kind_ = 2
+    } elif no == 17 {
+        let e = kp_given(h, q0)
+        val = kp_newlist(h, 1, 4)
+        kind_ = 2
+        let mut c = dm_first(h, e)
+        while c != 0 {
+            if dm_iselement(h, c) { kp_push(h, val, c * 8 + 1) }
+            c = dm_next(h, c)
+        }
+    } elif no == 18 or no == 19 {
+        let e = kp_element(h, q0)
+        let name = kp_elname(h, e)
+        let field = kp_ashtml(h, e) and (name == "input" or name == "textarea" or name == "select")
+        if no == 18 {
+            let mut s = ""
+            if field {
+                let at = kp_frame(h, e * 8 + 1, 0, 0)
+                s = js_str(h, b_value(h, w, at, 0))
+            } else {
+                let v = dm_attr(h, e, h[K_value])
+                if v != 0 { s = js_str(h, v) }
+            }
+            val = kp_mkstr(h, s)
+            kind_ = 2
+        } else {
+            if not net and not kp_quietel(h, e) { kp_err("set_value on <" + name + "> needs @capabilities(net:http)") }
+            let v = js_text(h, kp_totext(h, q1))
+            j_hold(h, v)
+            if field {
+                if name == "input" and to_lower(kp_attror(h, e, h[K_type])) == "file" { kp_err("a program cannot choose a file") }
+                let at = kp_frame(h, e * 8 + 1, 1, 0)
+                h[at] = v
+                let x = if name == "select" { b_setselvalue(h, w, at, 1) } else { b_setvalue(h, w, at, 1) }
+            } else { bh_setattr(h, w, e, h[K_value], v) }
+            kp_changed(h, w)
+        }
+    } elif no == 20 {
+        num = if dm_bit(h, kp_element(h, q0), DB_CHECKED) { 1 } else { 0 }
+        kind_ = 1
+    } elif no == 21 {
+        let e = kp_element(h, q0)
+        if bm_canfocus(h, w, e) { bm_setfocus(h, w, e) }
+    } elif no == 22 or no == 23 {
+        let e = kp_element(h, q0)
+        let r: [i64] = []
+        let mut size = 0.0
+        if bv_ready(h, w, e) { if bv_bounds(h, w, e, r) { size = r[2 + (no - 22)] as f64 / 64.0 } }
+        num = f64_to_bits(size)
+        kind_ = 1
+    } elif no == 24 {
+        let t = kp_given(h, q0)
+        let what = kp_totext(h, q1)
+        if len(what) == 0 or len(what) > 100 { kp_err("this is not the name of an event") }
+        let l = h[rec + KP_R_LIST] >> 3
+        if jl_len(h, l) >= KP_HANDLERS * 2 { kp_err("too many listeners") }
+        let word = js_text(h, what)
+        j_hold(h, word)
+        let atom = js_atom(h, word)
+        let cb = kp_callback(h, rec, q2, KP_CB_EVENT)
+        j_hold(h, j_ref(cb))
+        be_push(h, t, atom, kp_fnof(h, cb), if be_softly(h, t, atom) { LB_PASSIVE } else { 0 }, 0)
+        let all = h[t + 13] >> 3
+        let ls = h[all + 1 + jl_len(h, all)]
+        h[rec + KP_R_LIST] = j_ref(jl_push(h, jl_push(h, l, t * 8 + 1), ls))
+    } elif no >= 25 and no <= 29 {
+        if q0 == 0 or not bx_is(h, q0, IF_Event, IT_Event) { kp_err("there is no event here") }
+        let ev = q0 >> 3
+        if no == 25 {
+            val = kp_mkstr(h, if bx_is(h, q0, IF_KeyboardEvent, IT_KeyboardEvent) { js_str(h, h[ev + EF_KeyboardEvent_key]) } else { "" })
+            kind_ = 2
+        } elif no == 26 or no == 27 {
+            let k = no - 26
+            let mut place = 0.0
+            if bx_is(h, q0, IF_MouseEvent, IT_MouseEvent) {
+                place = j_f64(h[ev + (if k == 0 { EF_MouseEvent_clientX } else { EF_MouseEvent_clientY })])
+                let e = h[ev + EV_TARGET] >> 3
+                let r: [i64] = []
+                if e != 0 and be_isnode(h, e) and dm_iselement(h, e) {
+                    // where the element's own box begins, inside the window
+                    if bv_ready(h, w, e) { if bv_bounds(h, w, e, r) { place = place - r[k] as f64 / 64.0 } }
+                }
+            }
+            num = f64_to_bits(place)
+            kind_ = 1
+        } elif no == 28 {
+            let e = h[ev + EV_TARGET] >> 3
+            val = if e != 0 and be_isnode(h, e) and dm_iselement(h, e) { e * 8 + 1 } else { 0 }
+            kind_ = 2
+        } else { be_cancel(h, ev) }
+    } elif no == 30 or no == 31 {
+        let cb = kp_callback(h, rec, q0, if no == 30 { KP_CB_AFTER } else { KP_CB_FRAME })
+        j_hold(h, j_ref(cb))
+        if no == 30 {
+            let ms = max(p.r[rb], 0)
+            h[cb + KP_C_NO] = bl_timer(h, w, 1, kp_fnof(h, cb), ms as f64, UNDEF, UNDEF) * 8
+        } else { kp_nextframe(h, cb) }
+        h[cb + KP_C_ID] = h[cb + KP_C_NO]
+        kp_keeptimer(h, rec, cb)
+        num = h[cb + KP_C_ID] >> 3
+        kind_ = 1
+    } elif no == 32 {
+        let id = p.r[rb]
+        let t = h[rec + KP_R_TIMERS] >> 3
+        let mut i = 0
+        while i < jl_len(h, t) {
+            let cb = h[t + 2 + i] >> 3
+            if (h[cb + KP_C_ID] >> 3) == id { kp_cancel(h, cb)  kp_forgettimer(h, rec, cb)  break }
+            i = i + 1
+        }
+    } elif no == 33 {
+        num = f64_to_bits(be_now(w))
+        kind_ = 1
+    } elif no == 34 {
+        let e = kp_element(h, q0)
+        if not kp_ashtml(h, e) or kp_elname(h, e) != "canvas" { kp_err("canvas() takes a <canvas> element") }
+        let at = kp_frame(h, e * 8 + 1, 1, 0)
+        h[at] = js_text(h, "2d")
+        let c = b_cg_getContext(h, w, at, 1)
+        if not j_isobj(c) { kp_err("this canvas is used another way") }
+        val = c
+        kind_ = 2
+    } elif no >= 35 and no <= 40 {
+        if q0 == 0 { kp_err("there is no canvas here") }
+        if no == 35 {
+            let color = js_text(h, kp_totext(h, q1))
+            j_hold(h, color)
+            let at = kp_frame(h, q0, 1, 0)
+            h[at] = color
+            cg_setstyle(h, w, at, ST_FILL)
+            cg_setstyle(h, w, at, ST_STROKE)
+        } elif no == 36 or no == 37 {
+            let at = kp_frame(h, q0, 4, if no == 36 { 1 } else { 0 })
+            let mut i = 0
+            while i < 4 { h[at + i] = kp_f(p.r[rb + i])  i = i + 1 }
+            let x = b_cg_rect(h, w, at, 4)
+        } elif no == 38 {
+            let mut at = kp_frame(h, q0, 0, 0)
+            let x0 = b_cg_beginPath(h, w, at, 0)
+            at = kp_frame(h, q0, 2, 0)
+            h[at] = kp_f(p.r[rb])
+            h[at + 1] = kp_f(p.r[rb + 1])
+            let x1 = b_cg_to(h, w, at, 2)
+            at = kp_frame(h, q0, 2, 1)
+            h[at] = kp_f(p.r[rb + 2])
+            h[at + 1] = kp_f(p.r[rb + 3])
+            let x2 = b_cg_to(h, w, at, 2)
+            at = kp_frame(h, q0, 1, ST_LW)
+            h[at] = kp_f(p.r[rb + 4])
+            let x3 = b_cg_setNumber(h, w, at, 1)
+            at = kp_frame(h, q0, 0, 1)
+            let x4 = b_cg_paintPath(h, w, at, 0)
+        } elif no == 39 {
+            let mut at = kp_frame(h, q0, 0, 0)
+            let x0 = b_cg_beginPath(h, w, at, 0)
+            if f64_from_bits(p.r[rb + 2]) >= 0.0 {
+                at = kp_frame(h, q0, 5, 0)
+                h[at] = kp_f(p.r[rb])
+                h[at + 1] = kp_f(p.r[rb + 1])
+                h[at + 2] = kp_f(p.r[rb + 2])
+                h[at + 3] = j_num(0.0)
+                h[at + 4] = j_num(6.283185307179586)
+                let x1 = b_cg_arc(h, w, at, 5)
+                at = kp_frame(h, q0, 0, 0)
+                let x2 = b_cg_paintPath(h, w, at, 0)
+            }
+        } else {
+            let t = js_text(h, kp_totext(h, q1))
+            j_hold(h, t)
+            let at = kp_frame(h, q0, 3, 0)
+            h[at] = t
+            h[at + 1] = kp_f(p.r[rb])
+            h[at + 2] = kp_f(p.r[rb + 1])
+            let x = b_cg_fillText(h, w, at, 3)
+        }
+    } elif no == 41 {
+        let cb = kp_callback(h, rec, q1, KP_CB_ANSWER)
+        j_hold(h, j_ref(cb))
+        let fail = kp_callback(h, rec, q1, KP_CB_FAIL)
+        j_hold(h, j_ref(fail))
+        let url = js_text(h, kp_totext(h, q0))
+        j_hold(h, url)
+        let mut answer = 0
+        try {
+            let at = kp_frame(h, h[H_GLOBAL], 2, 0)
+            h[at] = url
+            h[at + 1] = UNDEF
+            answer = b_fetch(h, w, at, 2)
+        } catch e {
+            if e != "js" { throw e }
+            h[H_EXC] = 0
+        }
+        if answer == 0 { let x = bl_timer(h, w, 1, kp_fnof(h, fail), 0.0, UNDEF, UNDEF) }
+        else { j_hold(h, answer)  jq_wait(h, answer >> 3, 0, 0, kp_fnof(h, cb), kp_fnof(h, fail)) }
+    } elif no == 42 {
+        let e = kp_element(h, q0)
+        let name = kp_totext(h, q1)
+        let value = kp_totext(h, q2)
+        if not kp_address(to_lower(name)) { kp_err("set_url sets addresses only; '" + name + "' is none") }
+        if kp_runs(value) { kp_err("a javascript: address cannot be set") }
+        let atom = kp_attrname(h, e, name)
+        let v = js_text(h, value)
+        j_hold(h, v)
+        bh_setattr(h, w, e, atom, v)
+        kp_changed(h, w)
+    } elif no == 43 {
+        let value = kp_totext(h, q0)
+        if kp_runs(value) { kp_err("a javascript: address cannot be opened") }
+        let v = js_text(h, value)
+        j_hold(h, v)
+        let x = bw_open(h, w, v, UNDEF, UNDEF)
+    } elif no == 44 {
+        let o = kp_storage(h)
+        let key = js_text(h, kp_totext(h, q0))
+        j_hold(h, key)
+        let v = bw_storeget(h, o, jk_str(h, key))
+        val = kp_mkstr(h, if v == 0 { "" } else { js_str(h, v) })
+        kind_ = 2
+    } elif no == 45 or no == 46 {
+        let o = kp_storage(h)
+        let key = js_text(h, kp_totext(h, q0))
+        j_hold(h, key)
+        if no == 46 { bw_storedel(h, w, o, key) }
+        else {
+            let v = js_text(h, kp_totext(h, q1))
+            j_hold(h, v)
+            bw_storeput(h, w, o, key, v, false)
+        }
+    } else { kp_err("broken code") }
+    // the registers may have moved while the page called back into the program
+    if kind_ == 1 { p.r[rb] = num }
+    elif kind_ == 2 { h[(h[p.st[KP_S_P] + 1] >> 3) + 1 + qo] = val }
+}
+fn kp_attror(h: [i64], e: i64, name: i64) -> str { let v = dm_attr(h, e, name)  return if v == 0 { "" } else { js_str(h, v) } }
