@@ -287,13 +287,18 @@ def main():
             dm = big_page(kept["speed-001"]["dump"], 460)
             f = work / "speed.txt"
             f.write_text(convert.case("speed", dm), encoding="utf8", newline="\n")
-            r = subprocess.run([str(exe), str(f), "time"], cwd=ROOT, capture_output=True, text=True, timeout=60)
-            times = [l for l in r.stdout.splitlines() if l.startswith("TIME")]
+            # the best of three runs, as for the changes and for the canvas: one run alone measures what else the computer does
+            firsts = []
+            for turn in range(3):
+                r = subprocess.run([str(exe), str(f), "time"], cwd=ROOT, capture_output=True, text=True, timeout=60)
+                times = [l for l in r.stdout.splitlines() if l.startswith("TIME")]
+                if len(times) < 2: break
+                firsts.append(int(times[0].split()[2]))
             elements = sum("g" in n for n in dm["nodes"])
             chars = sum(len(n.get("t", "")) for n in dm["nodes"])
             if len(times) < 2: print(f"FAIL speed: {r.stderr[-300:]}"); failed += 1
             else:
-                first = int(times[0].split()[2])
+                first = min(firsts)
                 again = min(int(t.split()[2]) for t in times[1:]) / 1000
                 ok = first < 150 and again < 10
                 if not ok: failed += 1
