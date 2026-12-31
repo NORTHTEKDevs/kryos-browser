@@ -1,0 +1,357 @@
+// Saved logins: on disk only as Windows seals it for this account, in memory of the browser itself, never in a
+// page before the person picks one. What must hold is written in spec/1.1.md; who asks for them is hlogin.kry.
+// Prefix hq_.
+use std::ffi::{call1, write_i64}
+use raw
+use stash
+use url
+use prc
+use hbits
+
+struct Login { no: i64, origin: str, name: str, word: str, note: str, made: i64, used: i64, changed: i64 }
+
+let HQ: [Login] = []
+let HQNO: map<str, i64> = {}            // origins the person does not want to be asked about, since when
+let HQN: [i64] = [1, 0]                 // number of the next login, 1: Windows would not open the file (nothing is written then)
+let HQF: [str] = [""]                    // the folder, "": nothing is kept
+let HQ_FILE = "passwords.bin"
+let HQ_HEAD = "kryos passwords 1"
+let HQ_NAME = 500                       // so many letters a name and a password may have
+let HQ_WORD = 1000
+let HQ_BYTES = 60000000               // the file is never larger than this
+let HQ_MOST = 50000
+
+// --- whose they are ----------------------------------------------------------
+
+// Four numbers and nothing else, or nothing: "10.evil.com" is not at home.
+fn hq_four(host: str) -> [i64] {
+    let none_: [i64] = []
+    let p = split(host, ".")
+    if len(p) != 4 { return none_ }
+    let r: [i64] = []
+    for x in p {
+        if len(x) < 1 or len(x) > 3 { return none_ }
+        for c in raw_codes(x) { if c < 48 or c > 57 { return none_ } }
+        push(r, parse_int(x))
+    }
+    return r
+}
+// On this computer or in the network at home.
+fn hq_near(host: str) -> bool {
+    if host == "localhost" or ends_with(host, ".localhost") or host == "[::1]" { return true }
+    let a = hq_four(host)
+    if len(a) != 4 { return false }
+    return a[0] == 127 or a[0] == 10 or a[0] == 192 and a[1] == 168 or a[0] == 172 and a[1] >= 16 and a[1] <= 31 or a[0] == 169 and a[1] == 254
+}
+// May pages of this origin have logins at all?
+fn hq_mayhave(origin: str) -> bool {
+    if origin == "" or origin == "null" { return false }
+    let u = url_parse(origin, "")
+    if not u.ok or url_origin(u) != origin { return false }
+    return u.scheme == "https" or u.scheme == "http" and hq_near(u.host)
+}
+// The origin that something from another browser's file belongs to, "" when it is no web address.
+fn hq_originof(address: str) -> str {
+    let a = trim(address)
+    if a == "" { return "" }
+    let u = url_parse(if contains(a, "://") { a } elif contains(a, ":") and not contains(a, ".") and not contains(a, "localhost") { a } else { "https://" + a }, "")
+    if not u.ok or u.host == "" { return "" }
+    if u.scheme == "http" and not hq_near(u.host) {
+        // this browser asks for https by itself, so that is where it will be needed
+        let s = url_parse("https://" + u.host, "")
+        return if u.port > 0 and u.port != 80 or not s.ok { "" } else { url_origin(s) }
+    }
+    return if u.scheme == "https" or u.scheme == "http" { url_origin(u) } else { "" }
+}
+// Text of a login that may be kept: no line ends or other control letters, not too long.
+fn hq_clean(s: str, most: i64) -> bool {
+    let c = raw_codes(s)
+    if len(c) > most { return false }
+    for x in c { if x < 32 or x == 127 { return false } }
+    return true
+}
+
+// --- which there are ---------------------------------------------------------
+
+fn hq_at(no: i64) -> i64 { let mut i = 0  while i < len(HQ) { if HQ[i].no == no { return i }  i = i + 1 }  return -1 }
+fn hq_find(origin: str, name: str) -> i64 { let mut i = 0  while i < len(HQ) { if HQ[i].origin == origin and HQ[i].name == name { return i }  i = i + 1 }  return -1 }
+// Places of the logins of an origin, the one used last first.
+fn hq_of(origin: str) -> [i64] {
+    let r: [i64] = []
+    let mut i = 0
+    while i < len(HQ) {
+        if HQ[i].origin == origin {
+            push(r, i)
+            let mut j = len(r) - 1
+            while j > 0 { if HQ[r[j - 1]].used >= HQ[i].used { break }  r[j] = r[j - 1]  j = j - 1 }
+            r[j] = i
+        }
+        i = i + 1
+    }
+    return r
+}
+// Keeps a login, over the one of the same name. Gives its number; 0: it cannot be kept.
+@capabilities(all)
+fn hq_put(origin: str, name: str, word: str, note: str, now: i64) -> i64 {
+    if word == "" or not hq_mayhave(origin) or not hq_clean(name, HQ_NAME) or not hq_clean(word, HQ_WORD) { return 0 }
+    let i = hq_find(origin, name)
+    if i >= 0 {
+        if HQ[i].word != word { HQ[i].word = word  HQ[i].changed = now }
+        if note != "" { HQ[i].note = note }
+        HQ[i].used = max(HQ[i].used, now)
+        return HQ[i].no
+    }
+    if len(HQ) >= HQ_MOST { return 0 }
+    let no = HQN[0]
+    HQN[0] = no + 1
+    push(HQ, Login { no: no, origin: origin, name: name, word: word, note: note, made: now, used: now, changed: now })
+    return no
+}
+fn hq_drop(no: i64) {
+    let i = hq_at(no)
+    if i < 0 { return }
+    let mut j = i
+    while j + 1 < len(HQ) { let x = HQ[j + 1]  HQ[j] = x  j = j + 1 }
+    let gone = pop(HQ)
+}
+fn hq_dropall() { while len(HQ) > 0 { let gone = pop(HQ) } }
+fn hq_isnever(origin: str) -> bool { return contains(HQNO, origin) }
+
+// --- on disk -----------------------------------------------------------------
+
+fn hq_text() -> str {
+    let l: [str] = [HQ_HEAD]
+    for x in HQ { push(l, "login\t" + hs_esc(x.origin) + "\t" + hs_esc(x.name) + "\t" + hs_esc(x.word) + "\t" + hs_esc(x.note) + "\t{x.made}\t{x.used}\t{x.changed}") }
+    for o in keys(HQNO) { push(l, "never\t" + hs_esc(o) + "\t{HQNO[o]}") }
+    push(l, "end")
+    return join(l, "\n")
+}
+// Takes what hq_text wrote. False: that is something else, or only a part of it.
+fn hq_take(text: str) -> bool {
+    let l = split(text, "\n")
+    if len(l) < 2 { return false }
+    if l[0] != HQ_HEAD or l[len(l) - 1] != "end" { return false }
+    let at: map<str, i64> = {}
+    let mut i = 1
+    while i < len(l) - 1 {
+        let f = split(l[i], "\t")
+        if f[0] == "login" and len(f) >= 8 {
+            let o = hs_unesc(f[1])
+            let n = hs_unesc(f[2])
+            let w = hs_unesc(f[3])
+            if w != "" and hq_mayhave(o) and not contains(at, o + "\n" + n) {
+                at[o + "\n" + n] = 1
+                push(HQ, Login { no: HQN[0], origin: o, name: n, word: w, note: hs_unesc(f[4]), made: hs_int(f[5]), used: hs_int(f[6]), changed: hs_int(f[7]) })
+                HQN[0] = HQN[0] + 1
+            }
+        } elif f[0] == "never" and len(f) >= 3 { HQNO[hs_unesc(f[1])] = hs_int(f[2]) }
+        i = i + 1
+    }
+    return true
+}
+@capabilities(all)
+fn hq_wipe(p: i64, n: i64) { let mut i = 0  while i < n { write_i64(p + i, 0)  i = i + 8 } }     // st_alloc gives 8 more than was asked for
+// Everything written to that file is on the disk itself when this is over, also if the power goes right after.
+@capabilities(all)
+fn hq_settle(path: str) -> bool {
+    let n = wn_wide(path)
+    let f = raw_calln(wn_k("CreateFileW"), [n, 1073741824, 7, 0, 3, 0, 0])
+    wn_drop(n, path)
+    if f == 0 or f == 0 - 1 { return false }
+    let ok = (call1(wn_k("FlushFileBuffers"), f) & 4294967295) != 0
+    call1(wn_k("CloseHandle"), f)
+    return ok
+}
+@capabilities(all)
+fn hq_load(folder: str) {
+    HQF[0] = folder
+    hq_dropall()
+    for o in keys(HQNO) { map_delete(HQNO, o) }
+    HQN[1] = 0
+    if folder == "" { return }
+    let path = folder + "/" + HQ_FILE
+    if file_exists(path) != 1 { return }
+    let f = st_get_file(path, HQ_BYTES + 1000000)
+    if f[1] <= 0 { if f[1] == 0 { st_free(f[0], 0) }  HQN[1] = 1  return }
+    let d = nx_dpapi("CryptUnprotectData", f[0], f[1])
+    st_free(f[0], f[1])
+    if d[1] < 0 { HQN[1] = 1  return }
+    let ok = hq_take(st_text(d[0], d[1]))
+    hq_wipe(d[0], d[1])
+    st_free(d[0], d[1])
+    if not ok { hq_dropall()  HQN[1] = 1 }
+}
+// False: it could not be written; what was on disk before is still there.
+@capabilities(all)
+fn hq_save() -> bool {
+    if HQF[0] == "" { return true }
+    if HQN[1] == 1 { return false }
+    let s = hq_text()
+    if len(s) > HQ_BYTES { return false }
+    let d = nx_dpapi("CryptProtectData", str_to_ptr(s), len(s))
+    if d[1] < 0 { return false }
+    let path = HQF[0] + "/" + HQ_FILE
+    let ok = if not st_put_file(path + ".new", 1, d[0], d[1]) { false } elif hq_settle(path + ".new") { st_rename(path + ".new", path) } else { false }
+    st_free(d[0], d[1])
+    return ok
+}
+// The file nobody can open is put aside, not thrown away, and an empty one begins.
+@capabilities(all)
+fn hq_startover(now: i64) -> bool {
+    if HQN[1] == 0 { return true }
+    if not st_rename(HQF[0] + "/" + HQ_FILE, HQF[0] + "/passwords-unreadable-{now}.bin") { return false }
+    HQN[1] = 0
+    return hq_save()
+}
+
+// --- a password nobody guesses -----------------------------------------------
+
+// A number from 0 to n - 1, each as likely as the others. bag: random bytes that are left.
+@capabilities(all)
+fn hq_dice(n: i64, bag: [i64]) -> i64 {
+    while true {
+        if len(bag) == 0 { for b in net_random(64) { push(bag, b) } }
+        if len(bag) == 0 { return -1 }
+        let b = pop(bag)
+        if b < 256 - 256 % n { return b % n }
+    }
+    return -1
+}
+// Three groups of six, with small and large letters and a figure in it and none that look alike. most: letters the field takes, 0 any
+// number. "": Windows gave no random numbers.
+@capabilities(all)
+fn hq_suggest(most: i64) -> str {
+    let small = split("a b c d e f g h i j k m n o p q r s t u v w x y z", " ")
+    let large = split("A B C D E F G H J K L M N P Q R S T U V W X Y Z", " ")
+    let figures = split("2 3 4 5 6 7 8 9", " ")
+    let all: [str] = []
+    for x in small { push(all, x) }
+    for x in large { push(all, x) }
+    for x in figures { push(all, x) }
+    let grouped = most <= 0 or most >= 20
+    let n = if grouped { 18 } else { max(4, most) }
+    let bag: [i64] = []
+    while true {
+        let r: [str] = []
+        let mut kinds = 0
+        let mut i = 0
+        while i < n {
+            let k = hq_dice(len(all), bag)
+            if k < 0 { return "" }
+            kinds = kinds | (if k < len(small) { 1 } elif k < len(small) + len(large) { 2 } else { 4 })
+            if grouped and i > 0 and i % 6 == 0 { push(r, "-") }
+            push(r, all[k])
+            i = i + 1
+        }
+        if kinds == 7 { return join(r, "") }
+    }
+    return ""
+}
+
+// --- files of other browsers -------------------------------------------------
+
+// The fields of a CSV file at p, n bytes, one after the other in out; ends: how many there are after each line.
+@capabilities(all)
+fn hq_cells(p: i64, n: i64, out: [str], ends: [i64]) {
+    let mut i = 0
+    if n >= 3 { if (ptr_byte_at(p, 0) & 255) == 239 and (ptr_byte_at(p, 1) & 255) == 187 and (ptr_byte_at(p, 2) & 255) == 191 { i = 3 } }
+    // what stands between them: whatever the first line has most of
+    let count = [0, 0, 0]
+    let mut j = i
+    let mut quoted = false
+    while j < n {
+        let c = ptr_byte_at(p, j) & 255
+        if c == 34 { quoted = not quoted }
+        elif not quoted { if c == 10 or c == 13 { break }  if c == 44 { count[0] = count[0] + 1 } elif c == 59 { count[1] = count[1] + 1 } elif c == 9 { count[2] = count[2] + 1 } }
+        j = j + 1
+    }
+    let gap = if count[1] > count[0] and count[1] >= count[2] { 59 } elif count[2] > count[0] { 9 } else { 44 }
+    while i < n {
+        // one field
+        let mut s = ""
+        if (ptr_byte_at(p, i) & 255) == 34 {
+            i = i + 1
+            let a = i
+            let mut twice = false
+            while i < n {
+                if (ptr_byte_at(p, i) & 255) == 34 { if i + 1 < n and (ptr_byte_at(p, i + 1) & 255) == 34 { twice = true  i = i + 2  continue }  break }
+                i = i + 1
+            }
+            s = st_text(p + a, i - a)
+            if twice { s = replace(s, "\"\"", "\"") }
+            i = i + 1
+            // what follows the closing quote belongs to nothing
+            while i < n { let c = ptr_byte_at(p, i) & 255  if c == gap or c == 10 or c == 13 { break }  i = i + 1 }
+        } else {
+            let a = i
+            while i < n { let c = ptr_byte_at(p, i) & 255  if c == gap or c == 10 or c == 13 { break }  i = i + 1 }
+            s = st_text(p + a, i - a)
+        }
+        push(out, s)
+        if i >= n { break }
+        let c = ptr_byte_at(p, i) & 255
+        i = i + 1
+        if c == gap { if i >= n { push(out, "") }  continue }
+        if c == 13 and i < n { if (ptr_byte_at(p, i) & 255) == 10 { i = i + 1 } }
+        push(ends, len(out))
+    }
+    if len(out) > 0 { if len(ends) == 0 { push(ends, len(out)) } elif ends[len(ends) - 1] != len(out) { push(ends, len(out)) } }
+}
+fn hq_column(head: [str], names: str) -> i64 {
+    for want in split(names, "|") { let mut i = 0  while i < len(head) { if to_lower(trim(head[i])) == want { return i }  i = i + 1 } }
+    return -1
+}
+// Takes over the logins of such a file. Gives how many are new, had another password, were there already, could not be taken;
+// a single -1: that is no file with passwords.
+@capabilities(all)
+fn hq_import(p: i64, n: i64, now: i64) -> [i64] {
+    let f: [str] = []
+    let ends: [i64] = []
+    hq_cells(p, n, f, ends)
+    if len(ends) == 0 { return [-1] }
+    let head: [str] = []
+    let mut i = 0
+    while i < ends[0] { push(head, f[i])  i = i + 1 }
+    let cu = hq_column(head, "url|login_uri|uri|website|web site|login url|address|origin|location")
+    let cn = hq_column(head, "username|login_username|user name|login name|user|login|email")
+    let cw = hq_column(head, "password|login_password|pass")
+    let ct = hq_column(head, "note|notes|comment|comments|extra")
+    if cu < 0 or cw < 0 { return [-1] }
+    let known: map<str, i64> = {}
+    i = 0
+    while i < len(HQ) { known[HQ[i].origin + "\n" + HQ[i].name] = i  i = i + 1 }
+    let r = [0, 0, 0, 0]
+    let mut line = 1
+    while line < len(ends) {
+        let a = ends[line - 1]
+        let z = ends[line]
+        line = line + 1
+        if z - a == 1 and f[a] == "" { continue }
+        let word = if a + cw < z { f[a + cw] } else { "" }
+        let name = if cn >= 0 and a + cn < z { f[a + cn] } else { "" }
+        let note = if ct >= 0 and a + ct < z { f[a + ct] } else { "" }
+        let o = if a + cu < z { hq_originof(f[a + cu]) } else { "" }
+        if o == "" or word == "" or not hq_clean(name, HQ_NAME) or not hq_clean(word, HQ_WORD) or len(HQ) >= HQ_MOST { r[3] = r[3] + 1  continue }
+        let key = o + "\n" + name
+        if contains(known, key) {
+            let k = known[key]
+            if HQ[k].word == word { r[2] = r[2] + 1  continue }
+            HQ[k].word = word
+            HQ[k].changed = now
+            r[1] = r[1] + 1
+            continue
+        }
+        push(HQ, Login { no: HQN[0], origin: o, name: name, word: word, note: note, made: now, used: 0, changed: now })
+        HQN[0] = HQN[0] + 1
+        known[key] = len(HQ) - 1
+        r[0] = r[0] + 1
+    }
+    return r
+}
+fn hq_cell(s: str) -> str { return "\"" + replace(s, "\"", "\"\"") + "\"" }
+// All of them as the file that Chrome, Edge and others take.
+fn hq_export() -> str {
+    let l: [str] = ["name,url,username,password,note"]
+    for x in HQ { push(l, hq_cell(url_parse(x.origin, "").host) + "," + hq_cell(x.origin + "/") + "," + hq_cell(x.name) + "," + hq_cell(x.word) + "," + hq_cell(x.note)) }
+    return join(l, "\r\n") + "\r\n"
+}

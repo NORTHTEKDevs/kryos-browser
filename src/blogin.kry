@@ -1,0 +1,219 @@
+// Signing in, seen from the page: which fields hold a name and a password, that the person is in one of them, that they
+// signed in with it, and filling in what they picked in the browser's own list. The page process never learns
+// of a saved login before that; which site it belongs to is for the browser to say (hlogin.kry). Prefix lg_.
+use raw
+use js
+use jsk
+use jval
+use jworld
+use dom
+use field
+use bload
+use bform
+use bmouse
+use bown
+use bview
+use jrealm
+
+let QM_LOGIN = 56      // the person is in a field for: 0 nothing of this any more, 1 a name, 2 a password, 3 a new password; x, y, width, height (1/64 px of the outermost window), letters it takes or 0
+let QM_SIGNIN = 57     // they sign in: 1 a new password, letters of the name; text: name and password
+let PG_LGFIELD = 201   // the field that was told last
+let PG_LGLAST = 203    // the same, also when the focus has gone on to a button
+let PG_LGWAIT = 202    // list block: a field for a password that may be on its way without a form, name, password, 1 new, until when, when it is looked at next (ms * 8)
+let FB_WORD = 2048     // this field was one for a password, whatever it is now ("show password")
+
+// The last word of autocomplete that says what belongs here.
+fn lg_token(h: [i64], e: i64) -> str {
+    let a = dm_attr(h, e, h[K_autocomplete])
+    if a == 0 { return "" }
+    let mut r = ""
+    for x in split(replace(replace(to_lower(js_str(h, a)), "\n", " "), "\t", " "), " ") { if x != "" and x != "webauthn" { r = x } }
+    return r
+}
+fn lg_isword(h: [i64], e: i64, k: i64) -> bool {
+    if k == FT_PASSWORD { return true }
+    if k != FT_TEXT { return false }
+    if fd_has(h, e, FB_WORD) { return true }
+    let t = lg_token(h, e)
+    return t == "current-password" or t == "new-password"
+}
+fn lg_seen(h: [i64], w: World, e: i64) -> bool {
+    let r = mo_seat(h, w, e)
+    return r[2] > 64 and r[3] > 64
+}
+// Fields for text below top that belong to form f (0: to none), also those in shadow trees.
+fn lg_collect(h: [i64], top: i64, f: i64, deep: i64, out: [i64]) {
+    let mut n = dm_walk(h, top, top)
+    while n != 0 and len(out) < 400 {
+        if dm_iselement(h, n) {
+            let k = fd_kind(h, n)
+            if k >= FT_TEXT and k <= FT_PASSWORD and k != FT_SEARCH { if fd_owner(h, n) == f { push(out, n) } }
+            if h[n + DN_SHADOW] != 0 and deep < 30 and not dm_is(h, n, h[K_template]) { lg_collect(h, h[n + DN_SHADOW] >> 3, f, deep + 1, out) }
+        }
+        n = dm_walk(h, n, top)
+    }
+}
+fn lg_attr(h: [i64], e: i64, name: i64) -> str { let a = dm_attr(h, e, name)  return if a == 0 { "" } else { " " + to_lower(js_str(h, a)) } }
+fn lg_named(s: str, words: str) -> bool { for x in split(words, " ") { if contains(s, x) { return true } }  return false }
+// The fields that belong together with form f, or with the lone field e: name, password, new password, the same again. 0: there is none.
+fn lg_group(h: [i64], w: World, f: i64, e: i64) -> [i64] {
+    let l: [i64] = []
+    if f != 0 { lg_collect(h, fd_root(h, f), f, 0, l) } else { lg_collect(h, dm_doc(h, e), 0, 0, l) }
+    let words: [i64] = []
+    for x in l { if lg_isword(h, x, fd_kind(h, x)) and not bf_isoff(h, x) and lg_seen(h, w, x) { push(words, x) } }
+    let mut cur = 0
+    let mut new = 0
+    let mut twice = 0
+    let rest: [i64] = []
+    for x in words {
+        let t = lg_token(h, x)
+        if t == "current-password" and cur == 0 { cur = x }
+        elif t == "new-password" { if new == 0 { new = x } elif twice == 0 { twice = x } }
+        elif t != "one-time-code" { push(rest, x) }
+    }
+    if cur == 0 and new == 0 and len(rest) > 0 {
+        let a = rest[0]
+        let says = lg_attr(h, a, h[K_name]) + lg_attr(h, a, h[K_id])
+        if len(rest) == 1 {
+            let form = if f == 0 { "" } else { lg_attr(h, f, h[K_name]) + lg_attr(h, f, h[K_id]) + lg_attr(h, f, h[K_action]) + lg_attr(h, f, h[K_class]) }
+            if lg_named(says, "new confirm") or lg_named(form, "signup sign-up sign_up register registr create-acc createacc create_acc join") { new = a } else { cur = a }
+        } elif len(rest) == 2 and not lg_named(says, "old cur existing") { new = a  twice = rest[1] }
+        else { cur = a  new = rest[1]  if len(rest) > 2 { twice = rest[2] } }
+    } elif cur == 0 and len(rest) > 0 and new != 0 { if twice == 0 and len(rest) == 1 and lg_named(lg_attr(h, rest[0], h[K_name]) + lg_attr(h, rest[0], h[K_id]), "conf again repeat verif retype second 2") { twice = rest[0] } else { cur = rest[0] } }
+    elif cur != 0 and new == 0 and len(rest) > 0 { new = rest[0]  if len(rest) > 1 { twice = rest[1] } }
+    // the name: what says so itself, else the last field for text before the first password; one that is not seen only when there is no other
+    let first = if len(words) > 0 { words[0] } else { 0 }
+    let mut name = 0
+    let mut rank = 0
+    let mut before = first != 0
+    for x in l {
+        if x == first { before = false }
+        if lg_isword(h, x, fd_kind(h, x)) { continue }
+        let t = lg_token(h, x)
+        if t == "one-time-code" { continue }
+        let mut k = if t == "username" { 6 } elif t == "email" and first != 0 { 4 } elif before { 2 } else { 0 }
+        if k == 0 { continue }
+        if lg_seen(h, w, x) { k = k + 1 } elif k == 4 { continue }
+        if k > rank or k == rank and k <= 3 { name = x  rank = k }
+    }
+    return [name, cur, new, twice]
+}
+fn lg_groupof(h: [i64], w: World, e: i64) -> [i64] { return lg_group(h, w, fd_owner(h, e), e) }
+// The focus came to e, or the person pressed on it once more.
+fn lg_entered(h: [i64], w: World, e: i64) {
+    let k = if e == 0 { 0 } else { fd_kind(h, e) }
+    if k == FT_PASSWORD { fd_mark(h, e, FB_WORD, true) }
+    if iu_on(h) { return }
+    let mut what = 0
+    if k >= FT_TEXT and k <= FT_PASSWORD and k != FT_SEARCH { if not bf_isoff(h, e) and not dm_hasattr(h, e, h[K_readonly]) {
+        let g = lg_groupof(h, w, e)
+        what = if e == g[1] { 2 } elif e == g[2] or e == g[3] { 3 } elif e == g[0] { 1 } else { 0 }
+        // the page suggests nothing by itself where the person did nothing
+        if what == 3 and not mo_active(w) { what = 0 }
+    } }
+    if what == 0 {
+        if bl_pg(h, PG_LGFIELD) != 0 { bl_put(h, PG_LGFIELD, 0)  bq_say(h, w, QM_LOGIN, [0, 0, 0, 0, 0, 0], 0) }
+        return
+    }
+    let r = mo_seat(h, w, e)
+    let most = fd_maxlength(h, e, k)
+    bl_put(h, PG_LGFIELD, e * 8 + 1)
+    bl_put(h, PG_LGLAST, e * 8 + 1)
+    bq_say(h, w, QM_LOGIN, [what, r[0], r[1], r[2], r[3], if most < 0 { 0 } else { most }], 0)
+}
+fn lg_say(h: [i64], w: World, name: i64, word: i64, new: bool) {
+    let a = js_len(h, name)
+    let b = js_len(h, word)
+    if a > 500 or b > 1000 or a + b == 0 { return }
+    bq_say(h, w, QM_SIGNIN, [if new { 1 } else { 0 }, a], js_join(h, name, word))
+}
+// What stands in the fields of group g: name, password, 1 when it is a new one. A password of 0: nothing to sign in with.
+fn lg_typed(h: [i64], g: [i64]) -> [i64] {
+    let name = if g[0] == 0 { h[H_BASE] } else { fd_value(h, g[0]) }
+    let mut word = 0
+    let mut new = 0
+    if g[2] != 0 {
+        let v = fd_value(h, g[2])
+        if js_len(h, v) > 0 {
+            if g[3] != 0 { if not js_same(h, v, fd_value(h, g[3])) { return [name, 0, 0] } }
+            word = v
+            new = 1
+        }
+    }
+    if word == 0 and g[1] != 0 { let v = fd_value(h, g[1])  if js_len(h, v) > 0 { word = v } }
+    return [name, word, new]
+}
+fn lg_byperson(w: World) -> bool { return w[WN][WN_LASTACT] != 0 and raw_us() / 1000 - w[WN][WN_LASTACT] < 60000 }
+// Form f goes out.
+fn lg_sent(h: [i64], w: World, f: i64) {
+    if iu_on(h) or not lg_byperson(w) { return }
+    let g = lg_group(h, w, f, f)
+    if g[0] + g[1] + g[2] == 0 { return }
+    let v = lg_typed(h, g)
+    if v[1] != 0 { bl_put(h, PG_LGWAIT, 0)  lg_say(h, w, v[0], v[1], v[2] == 1)  return }
+    // the name first, the password on the next page
+    if g[1] + g[2] == 0 { if js_len(h, v[0]) > 0 { lg_say(h, w, v[0], h[H_BASE], false) } }
+}
+// The person pressed Enter, or a button of the page: when the password is gone soon after, that was signing in.
+// `on`: what they pressed, 0 the key.
+fn lg_try(h: [i64], w: World, on: i64) {
+    let e = bl_pg(h, PG_LGLAST) >> 3
+    if e == 0 or iu_on(h) { return }
+    if not dm_bit(h, e, DB_IN) or on == e { return }
+    if on != 0 { if mo_linkof(h, on) != 0 or bf_istext(h, on) { return } }
+    let g = lg_groupof(h, w, e)
+    let v = lg_typed(h, g)
+    if v[1] == 0 {
+        if g[1] + g[2] == 0 and g[0] != 0 { if js_len(h, v[0]) > 0 { lg_say(h, w, v[0], h[H_BASE], false) } }
+        return
+    }
+    let p = if v[2] == 1 { g[2] } else { g[1] }
+    let now = raw_ms()
+    let mut l = jl_push(h, jl_new(h, 6), p * 8 + 1)
+    l = jl_push(h, jl_push(h, jl_push(h, jl_push(h, jl_push(h, l, v[0]), v[1]), v[2] * 8), (now + 30000) * 8), (now + 150) * 8)
+    bl_put(h, PG_LGWAIT, j_ref(l))
+}
+// From time to time while something waits. leaving: the page is being left.
+fn lg_turn(h: [i64], w: World, leaving: bool) -> i64 {
+    let l = bl_pg(h, PG_LGWAIT) >> 3
+    if l == 0 { return -1 }
+    let now = raw_ms()
+    if not leaving and now < h[l + 7] >> 3 { return (h[l + 7] >> 3) - now }
+    let e = h[l + 2] >> 3
+    let gone = if leaving or not dm_bit(h, e, DB_IN) { true } else { not lg_seen(h, w, e) }
+    if gone or now > h[l + 6] >> 3 {
+        bl_put(h, PG_LGWAIT, 0)
+        if gone { lg_say(h, w, h[l + 3], h[l + 4], h[l + 5] == 8) }
+        return -1
+    }
+    h[l + 7] = (now + 150) * 8
+    return 150
+}
+fn lg_set(h: [i64], w: World, e: i64, s: str) {
+    if e == 0 { return }
+    if not dm_bit(h, e, DB_IN) or bf_isoff(h, e) or dm_hasattr(h, e, h[K_readonly]) { return }
+    let k = fd_kind(h, e)
+    if k < FT_TEXT or k > FT_PASSWORD { return }
+    bf_type(h, w, e, k, js_text(h, s))
+    if dm_bit(h, e, DB_IN) { bf_commit(h, w, e, k) }
+}
+// The person picked a login (1) or a new password (2) for the field that was told.
+fn lg_fill(h: [i64], w: World, what: i64, name: str, word: str) {
+    let e = bl_pg(h, PG_LGFIELD) >> 3
+    if e == 0 { return }
+    if not mo_alive(h, e) { return }
+    let sp = h[H_SP]
+    mo_acted(w)
+    let b = mo_ref(h, e)
+    if b != 0 { jw_go(h, w, b) }
+    let g = lg_groupof(h, w, e)
+    if what == 1 {
+        if name != "" { lg_set(h, w, g[0], name) }
+        lg_set(h, w, if g[1] != 0 { g[1] } elif g[3] == 0 { g[2] } else { 0 }, word)
+    } elif what == 2 {
+        lg_set(h, w, if g[2] != 0 { g[2] } else { g[1] }, word)
+        lg_set(h, w, g[3], word)
+    }
+    jw_to(h, w, 0)
+    h[H_SP] = sp
+}
