@@ -6,6 +6,18 @@ types = {".html": "text/html; charset=utf-8", ".css": "text/css", ".js": "text/j
 
 # --- WebSocket (RFC 6455), as a server must and, on demand, as it must not
 
+def longfilm(times=40):
+    """A film of two minutes (320x240, H.264 and AAC, about 3 MB), put together from the streams of 3 seconds."""
+    import sys
+    sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "media"))
+    import mux
+    here = pathlib.Path(__file__).resolve().parent / "pages"
+    avcc, pics = mux.avc(here / "h264.au"); aac = mux.units(here / "aac.au")
+    v = mux.Track("video", "h264", pics * times, 30000, 1000, width=320, height=240, conf=avcc)
+    a = mux.Track("audio", "aac", [(x, True) for x in aac] * times, 48000, 1024, rate=48000, chans=2, conf=bytes([0x11, 0x90]))
+    return mux.mp4([v, a])[0]
+made = {}
+
 def ws_frame(op, data=b"", fin=True, rsv=0, mask=False, length=None):
     n = len(data) if length is None else length
     b = bytes([(128 if fin else 0) | rsv | op])
@@ -197,8 +209,17 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 while True: self.wfile.write(b"<p>more and more " * 4000); time.sleep(0.005)
             except OSError: return
         f = here / p.lstrip("/")
-        if ".." in p or not f.is_file(): return self.give("<!doctype html><title>Not found</title>No such page.", 404)
-        self.give(f.read_bytes(), type_=q.get("ct") or types.get(f.suffix, "application/octet-stream"), more=cors + ([("Cache-Control", "max-age=60")] if q.get("keep") else []))
+        if p == "/long.mp4":
+            if "long" not in made: made["long"] = longfilm()
+        elif ".." in p or not f.is_file(): return self.give("<!doctype html><title>Not found</title>No such page.", 404)
+        import re
+        r = re.match(r"bytes=(\d+)-(\d*)$", self.headers.get("Range", "") or "")
+        if r and f.suffix in (".mp4", ".webm", ".mp3"):
+            data = made["long"] if p == "/long.mp4" else f.read_bytes(); a = int(r[1]); b = min(int(r[2] or len(data) - 1), len(data) - 1)
+            # ?slow=N: pieces after the first N come five seconds late
+            if "slow" in q and a >= int(q["slow"]) * 524288: time.sleep(5)
+            self.send_response(206 if a < len(data) else 416); self.send_header("Content-Type", types[f.suffix]); self.send_header("Content-Range", f"bytes {a}-{b}/{len(data)}"); self.send_header("Content-Length", str(max(0, b - a + 1))); self.send_header("Accept-Ranges", "bytes"); self.end_headers(); self.wfile.write(data[a:b + 1]); return
+        self.give(made["long"] if p == "/long.mp4" else f.read_bytes(), type_=q.get("ct") or types.get(f.suffix, "application/octet-stream"), more=cors + ([("Cache-Control", "max-age=60")] if q.get("keep") else []))
     do_GET = do_POST = do_PUT = do_DELETE = do_HEAD = do
 
     def do_OPTIONS(self):
