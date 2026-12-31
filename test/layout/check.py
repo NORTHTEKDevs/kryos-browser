@@ -54,6 +54,7 @@ def build(work, main="main.kry", release=True):
     shutil.copy(HERE / "csstub.kry", src / "lacs.kry")
     shutil.copy(HERE / "selstub.kry", src / "cssel.kry")
     shutil.copy(HERE / "fieldstub.kry", src / "lafield.kry")
+    shutil.copy(HERE / "foreignstub.kry", src / "laforeign.kry")
     for f in src.glob("la*.kry"):
         t = f.read_text(encoding="utf8")
         t2 = t.replace("\nuse cshost\n", "\nuse lacs\n").replace("\nuse field\n", "\nuse lafield\n")

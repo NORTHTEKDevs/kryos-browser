@@ -57,6 +57,65 @@ fn la_h_from_w(y: [i64], b: [i64], box: i64, w: i64) -> i64 {
     return la_cap(max(0, w - la_bpw(b, box)) * la_ar(y, s, 1) / rw) + la_bph(b, box)
 }
 
+// Heights of grid areas, once they are known: item -> height.
+let LA_AREAH: map<i64, i64> = {}
+// The height percentages in this box refer to when the styles alone tell it, -1: they do not. For natural widths, which are
+// asked before anything has a place.
+fn la_cbheight(y: [i64], b: [i64], x: [La], box: i64, depth: i64) -> i64 {
+    if contains(LA_AREAH, box) { return LA_AREAH[box] }
+    let mut p = b[box + BX_PARENT]
+    let mut guard = 0
+    while p != 0 and (b[p + BX_KIND] == BK_INLINE or (b[p + BX_FLAGS] & BF_ANON) != 0) and guard < 4000 { p = b[p + BX_PARENT]  guard = guard + 1 }
+    if p == 0 or depth > 100 { return -1 }
+    let k = b[p + BX_KIND]
+    if k != BK_BLOCK and k != BK_FLEX and k != BK_GRID { return -1 }
+    let s = b[p + BX_STYLE]
+    let v = y[s + SP_height]
+    let bp = la_bph(b, p)
+    let mut hh = la_given(y, b, p, v, -1, bp)
+    let mut base = -1
+    if hh < 0 {
+        if not sp_haspct(y, v) { return -1 }
+        base = if p == b[LA_ROOT] { x[0].v[LV_VH] } else { la_cbheight(y, b, x, p, depth + 1) }
+        if base < 0 { return -1 }
+        hh = la_given(y, b, p, v, base, bp)
+        if hh < 0 { return -1 }
+    }
+    if k == BK_GRID {
+        // only a single item in a single row is as high as the grid
+        if y[s + SP_grid_template_rows] != 0 or y[s + SP_grid_template_areas] != 0 { return -1 }
+        let c = b[p + BX_FIRST]
+        if c == 0 { return -1 }
+        if b[c + BX_NEXT] != 0 { return -1 }
+    }
+    return max(0, la_clamph(y, b, p, hh, base, -1) - bp - b[p + BX_SBH])
+}
+// Its height as far as the styles tell, -1: not at all.
+fn la_knownh(y: [i64], b: [i64], x: [La], box: i64) -> i64 {
+    let v = y[b[box + BX_STYLE] + SP_height]
+    let bp = la_bph(b, box)
+    let hh = la_given(y, b, box, v, -1, bp)
+    if hh >= 0 { return la_clamph(y, b, box, hh, -1, -1) }
+    if la_isauto(v) and b[box + BX_KIND] == BK_REPLACED {
+        // stretched to the height of a row of flex items
+        let p = b[box + BX_PARENT]
+        if p == 0 { return -1 }
+        let s = b[box + BX_STYLE]
+        let ps = b[p + BX_STYLE]
+        if b[p + BX_KIND] != BK_FLEX or y[ps + SP_flex_wrap] == V_wrap or y[ps + SP_flex_wrap] == V_wrap_reverse { return -1 }
+        if y[ps + SP_flex_direction] == V_column or y[ps + SP_flex_direction] == V_column_reverse { return -1 }
+        if la_selfalign(y, p, b, box) != V_stretch or (y[s + SP_margin_top] & 15) == LK_AUTO or (y[s + SP_margin_bottom] & 15) == LK_AUTO { return -1 }
+        let room = la_cbheight(y, b, x, box, 0)
+        if room < 0 { return -1 }
+        return la_clamph(y, b, box, max(0, room - la_len(y, y[s + SP_margin_top], 0, 0) - la_len(y, y[s + SP_margin_bottom], 0, 0)), room, -1)
+    }
+    if not sp_haspct(y, v) { return -1 }
+    let base = la_cbheight(y, b, x, box, 0)
+    if base < 0 { return -1 }
+    let r = la_given(y, b, box, v, base, bp)
+    return if r < 0 { -1 } else { la_clamph(y, b, box, r, base, -1) }
+}
+
 // The definite height the style gives (before content), -1 none.
 fn la_styleh(y: [i64], b: [i64], box: i64, cbh: i64) -> i64 {
     let s = b[box + BX_STYLE]
@@ -154,11 +213,32 @@ fn la_minmax(h: [i64], y: [i64], b: [i64], x: [La], fs: [Font], box: i64) {
         lo = w
         hi = w
     } elif kind == BK_REPLACED {
-        let rh = la_given(y, b, box, y[s + SP_height], -1, la_bph(b, box))
+        let rh = la_knownh(y, b, x, box)
         let nw = b[box + BX_AUX]
         let nh = b[box + BX_AUX2]
-        let mut n = nw + bp
-        if rh >= 0 { let fromh = la_w_from_h(y, b, box, rh)  n = if fromh >= 0 { fromh } elif nh > 0 { (rh - la_bph(b, box)) * nw / nh + bp } else { n } }
+        let mut n = max(0, nw) + bp
+        if rh >= 0 {
+            let fromh = la_w_from_h(y, b, box, rh)
+            let inner = max(0, rh - la_bph(b, box))
+            if fromh >= 0 { n = fromh }
+            elif b[box + BX_COLSPAN] > 0 and b[box + BX_ROWSPAN] > 0 { n = la_cap(inner * b[box + BX_COLSPAN] / b[box + BX_ROWSPAN]) + bp }
+            elif nw > 0 and nh > 0 { n = la_cap(inner * nw / nh) + bp }
+        } else {
+            // the limits of the height count through the ratio
+            let mut rw = b[box + BX_COLSPAN]
+            let mut rr = b[box + BX_ROWSPAN]
+            if y[s + SP_aspect_ratio] != 0 and (nw <= 0 or nh <= 0 or y[y[s + SP_aspect_ratio]] == 0) { rw = la_ar(y, s, 0)  rr = la_ar(y, s, 1) }
+            elif rw == 0 or rr == 0 { rw = nw  rr = nh }
+            if rw > 0 and rr > 0 {
+                let bph = la_bph(b, box)
+                let base = if sp_haspct(y, y[s + SP_max_height]) or sp_haspct(y, y[s + SP_min_height]) { la_cbheight(y, b, x, box, 0) } else { -1 }
+                let natural = max(0, nw) * rr / rw
+                let most = la_given(y, b, box, y[s + SP_max_height], base, bph) - bph
+                let least = max(0, la_given(y, b, box, y[s + SP_min_height], base, bph) - bph)
+                if most >= 0 and natural > most { n = la_cap(max(most, least) * rw / rr) + bp }
+                elif natural < least { n = la_cap(least * rw / rr) + bp }
+            }
+        }
         lo = n
         hi = n
         if sp_haspct(y, y[s + SP_width]) or sp_haspct(y, y[s + SP_max_width]) { lo = bp }
@@ -167,7 +247,7 @@ fn la_minmax(h: [i64], y: [i64], b: [i64], x: [La], fs: [Font], box: i64) {
         hi = lo
         if sp_haspct(y, y[s + SP_width]) or sp_haspct(y, y[s + SP_max_width]) { lo = bp }
     } else {
-        let fromh = la_w_from_h(y, b, box, la_given(y, b, box, y[s + SP_height], -1, la_bph(b, box)))
+        let fromh = if y[s + SP_aspect_ratio] == 0 { -1 } else { la_w_from_h(y, b, box, la_knownh(y, b, x, box)) }
         if (y[s + SP_contain] & 17) != 0 { }
         elif kind == BK_FLEX { la_flex_minmax(h, y, b, x, fs, box)  lo = b[box + BX_MINC]  hi = b[box + BX_MAXC] }
         elif kind == BK_GRID { la_grid_minmax(h, y, b, x, fs, box)  lo = b[box + BX_MINC]  hi = b[box + BX_MAXC] }
@@ -1404,6 +1484,7 @@ fn la_layout_of(h: [i64], y: [i64], b: [i64], x: [La], fs: [Font], doc: i64) {
         x[0].v[LV_NOREUSE] = 1
     }
     x[0].v[LV_COUNTS] = 0
+    if len(LA_AREAH) > 0 { let old = keys(LA_AREAH)  let mut i = 0  while i < len(old) { map_delete(LA_AREAH, old[i])  i = i + 1 } }
     x[0].v[LV_Q] = 0
     x[0].v[LV_MODE] = h[doc + DN_MODE] >> 3
     x[0].v[LV_DEPTH] = 0
