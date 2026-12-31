@@ -470,7 +470,15 @@ for b in ["<div class=x><div class=s><i></i></div><div class=o>x</div></div>", "
           "<div class=g><div class=s>some words<i></i></div><div class=o>x</div></div>", '<div class=g style="grid-template-columns:max-content 1fr"><div class=s>some words<i></i></div><div>x</div></div>', "<div class=ib><div class=s>some words<i></i></div></div>",
           '<div class="s ib" style="width:80px"><i></i></div><div class="s ib" style="max-width:40px"><i></i></div>', '<div style="position:relative"><div class=s style="position:absolute">some words<i></i></div><div class=y style="position:absolute;left:200px">some words<i></i></div></div>',
           '<div style="position:relative"><div class=s style="position:absolute;width:max-content">some words<i></i></div><div class=s style="position:absolute;left:200px;min-width:90px">some words<i></i></div></div>']:
-    add("found-bar", b, S)
+    add("found-bar", b + "<div style='height:1000px'></div>", S)
+# in the tracks of a grid and the columns of a table the bar does not count. (On a page so short that it has no bar itself
+# Edge lays everything out twice, and then it does.)
+Z = "<div class=s>some words<i></i></div>"
+for b in [f"<div class=g><div>{Z}</div><div class=o>x</div></div>", f"<div class='g m'><div>{Z}</div><div>x</div></div>", f"<div class='g m'><div><div>{Z}</div></div><div>x</div></div>", f"<table><td><div>{Z}</div><td>x</table>",
+          f"<div class='g m'><div><table><td>{Z}</table></div><div>x</div></div>", f"<div class='g m'><div class=g style='grid-template-columns:none'>{Z}</div><div>x</div></div>", f"<div class='g m'><div class=x>{Z}</div><div>x</div></div>",
+          "<div class=g style='grid-template-columns:1fr 1fr;width:100px'><div class=s>somewords<i></i></div><div style='width:200px'>x</div></div>", f"<div class=g style='grid-template-columns:min-content 1fr;width:300px'>{Z}<div>x</div></div>",
+          f"<div class=g style='grid-template-columns:min-content 1fr;width:300px'><div>{Z}</div><div>x</div></div>", f"<div class=g style='grid-template-columns:auto auto;width:80px'><div>{Z}</div><div>some more words</div></div>"]:
+    add("found-gridbar", b + "<div style='height:1000px'></div>", S + ".m{grid-template-columns:max-content 1fr}td{padding:0}")
 add("found-clear", "<div>text <b>and</b><br><div class=f></div><div class='f c'></div><div class=f></div> more <div class='f' style='clear:left;float:right'></div> text <div class=f style='clear:right'></div></div>", F)
 add("found-empty", "<div style='overflow:hidden'><div class=f></div><span></span></div><div style='overflow:hidden'><span><div class=f></div></span></div>", F)
 add("found-collapsed", "<div style='display:table;border-collapse:collapse;border:10px solid;width:100px'></div><div style='display:table;border-collapse:collapse;border:10px solid;min-width:100px'><div style='display:table-caption'>x</div></div><table style='border-collapse:collapse;border:10px solid;width:100px'><tr></table>")

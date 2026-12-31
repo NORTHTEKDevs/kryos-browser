@@ -117,6 +117,7 @@ let BX_COLSPAN = 45
 let BX_ROWSPAN = 46
 let BX_MARK = 47      // list marker: place of its letters in the text pool
 let BX_MARKLEN = 48
+let LA_PICSIGN = 1114112     // first "letter" of a marker that is a picture; its width and height follow
 let BX_EDGES = 47     // collapsed borders: place of 4 words. Cell: whose border each side shows (box * 4 + side), 0: its own. Table: how wide its halves are
 let BX_CKF = 49       // where the floats around it stood when it was laid out, 0: none beside it
 let BX_OVW = 50       // how far the positioned boxes that belong to it reach, as BX_SCW and BX_SCH
@@ -183,6 +184,9 @@ struct La {
     fams: map<str, i64>,    // family -> its place in famname
     plain: [i64],           // per font: 1 has all of ascii, 2 not
     natural: map<i64, i64>, // node -> width * 2^32 + height, 1/64 px
+    cssize: map<str, i64>,  // address in a style (content, list-style-image) -> the same; 0 it comes, -1 broken, less: only a shape
+    csask: [i64],           // such addresses nobody asked for yet
+    cswait: [i64],          // elements that wait for one
     top: map<i64, i64>,
     scrolls: map<i64, i64>, // node -> x * 2^32 + y
     tpool: [i64],           // letters of text boxes (code points)
@@ -216,6 +220,7 @@ let LF_SIZE = 8         // 6 and 7: how narrow and wide it is, percent * 1000
 // x[0].v
 let LV_VW = 0
 let LV_VH = 1
+let LV_CAME = 31      // how many pictures of styles had arrived when this was last asked for (bv_csspics)
 let LV_MODE = 2       // quirks
 let LV_DEPTH = 3
 let LV_FBASE = 4      // first float of this block formatting context
@@ -256,6 +261,9 @@ fn la_new() -> [La] {
     let natural: map<i64, i64> = {}
     let top: map<i64, i64> = {}
     let scrolls: map<i64, i64> = {}
+    let cssize: map<str, i64> = {}
+    let csask: [i64] = []
+    let cswait: [i64] = []
     let tpool: [i64] = []
     let tmap: [i64] = []
     let words: map<i64, i64> = {}
@@ -276,7 +284,7 @@ fn la_new() -> [La] {
     let varnos: map<str, i64> = {}
     let varmap: map<i64, i64> = {}
     let varcut: map<i64, i64> = {}
-    let v: [i64] = [51200, 38400, 0, 0, 0, 0, 0, 0, 0, 0, -1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    let v: [i64] = [51200, 38400, 0, 0, 0, 0, 0, 0, 0, 0, 0, -1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
     let fall: map<i64, i64> = {}
     let named: map<str, i64> = {}
     v[LV_BAR] = 1       // long pages are the usual ones
@@ -287,7 +295,7 @@ fn la_new() -> [La] {
     let lines: [[Lsc]] = []
     let adv: [i64] = []
     while len(adv) < 8192 { push(adv, -1) }
-    return [La { named: named, faces: faces, famname: famname, own: own, ranges: ranges, made: made, asks: asks, varis: varis, varnos: varnos, varmap: varmap, varcut: varcut, wants: wants, fams: fams, plain: plain, natural: natural, top: top, scrolls: scrolls, tpool: tpool, tmap: tmap, words: words, wpool: wpool, plans: plans, planmap: planmap, fm: fm, floats: floats, oof: oof, cnames: cnames, cids: cids, cat: cat, cput: cput, cvals: cvals, facemap: facemap, fall: fall, pairs: pairs, fragat: fragat, fpool: fpool, v: v, ifcs: ifcs, lines: lines, adv: adv }]
+    return [La { cssize: cssize, csask: csask, cswait: cswait, named: named, faces: faces, famname: famname, own: own, ranges: ranges, made: made, asks: asks, varis: varis, varnos: varnos, varmap: varmap, varcut: varcut, wants: wants, fams: fams, plain: plain, natural: natural, top: top, scrolls: scrolls, tpool: tpool, tmap: tmap, words: words, wpool: wpool, plans: plans, planmap: planmap, fm: fm, floats: floats, oof: oof, cnames: cnames, cids: cids, cat: cat, cput: cput, cvals: cvals, facemap: facemap, fall: fall, pairs: pairs, fragat: fragat, fpool: fpool, v: v, ifcs: ifcs, lines: lines, adv: adv }]
 }
 // An attribute by name (ascii), without making a text in the heap for the name.
 fn la_attr(h: [i64], e: i64, name: str) -> i64 {
@@ -404,6 +412,17 @@ fn la_shaped(h: [i64], x: [La], node: i64, w: i64, hh: i64) {
 fn la_natural(h: [i64], x: [La], node: i64, w: i64, hh: i64) {
     x[0].natural[node] = max(0, min(1073741824, w)) * 4294967296 + max(0, min(1073741824, hh))
     dm_touch(h, node)
+}
+// The picture of node will not come: its words, or what is in it, stand for it.
+fn la_nopicture(h: [i64], x: [La], node: i64) { if not la_lost(x, node) { x[0].natural[node] = -1  dm_touch(h, node) } }
+fn la_lost(x: [La], node: i64) -> bool { return if contains(x[0].natural, node) { x[0].natural[node] == -1 } else { false } }
+// A picture named in a style: its size as in natural; 0 while it comes, -1 when it is broken.
+fn la_cssize(h: [i64], x: [La], url: i64, node: i64) -> i64 {
+    let t = js_str(h, url)
+    let mut v = 0
+    if contains(x[0].cssize, t) { v = x[0].cssize[t] } else { x[0].cssize[t] = 0  push(x[0].csask, url) }
+    if v == 0 { push(x[0].cswait, node) }
+    return v
 }
 // The page's own scroll position. All places are measured from the page's corner,
 // those of fixed boxes too: they move along.
