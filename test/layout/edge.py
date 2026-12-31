@@ -2,12 +2,28 @@
 import base64, json, os, pathlib, shutil, socket, struct, subprocess, tempfile, time, urllib.request
 EDGE = r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe"
 
+def tie(p):
+    """Puts a started program into a job that ends with this script, however the script ends: no Edge stays behind."""
+    import ctypes
+    from ctypes import wintypes as W
+    k = ctypes.WinDLL("kernel32", use_last_error=True)
+    k.CreateJobObjectW.restype = W.HANDLE; k.CreateJobObjectW.argtypes = [ctypes.c_void_p, W.LPCWSTR]
+    k.SetInformationJobObject.argtypes = [W.HANDLE, ctypes.c_int, ctypes.c_void_p, W.DWORD]
+    k.AssignProcessToJobObject.argtypes = [W.HANDLE, W.HANDLE]
+    j = k.CreateJobObjectW(None, None)
+    info = (ctypes.c_ulonglong * 18)()          # JOBOBJECT_EXTENDED_LIMIT_INFORMATION, 144 bytes
+    info[2] = 0x2000                            # LimitFlags: KILL_ON_JOB_CLOSE
+    k.SetInformationJobObject(j, 9, info, 144)
+    k.AssignProcessToJobObject(j, int(p._handle))
+    return j                                    # Windows closes it with the script
+
 class Edge:
     def __init__(self, width=800, height=600):
         self.dir = tempfile.mkdtemp(prefix="kb-edge-")
         self.p = subprocess.Popen([EDGE, "--headless=new", "--remote-debugging-port=0", "--user-data-dir=" + self.dir,
             "--no-first-run", "--disable-gpu", "--force-device-scale-factor=1", f"--window-size={width},{height}",
             "--allow-file-access-from-files", "about:blank"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.job = tie(self.p)
         f = pathlib.Path(self.dir) / "DevToolsActivePort"
         for i in range(200):
             if f.exists() and len(f.read_text().split()) > 1: break
