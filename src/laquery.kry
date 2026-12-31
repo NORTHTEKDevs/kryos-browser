@@ -30,6 +30,15 @@ fn la_boxof(h: [i64], b: [i64], node: i64) -> i64 {
     return if p == b[LA_ROOT] { box } else { 0 }
 }
 
+// The box around box: the one it is placed in, for a part of a line the block with the line.
+fn la_around(b: [i64], box: i64) -> i64 {
+    if b[box + BX_REL] != 0 or b[box + BX_KIND] != BK_INLINE { return b[box + BX_REL] }
+    let mut p = b[box + BX_PARENT]
+    let mut guard = 0
+    while p != 0 and b[p + BX_KIND] == BK_INLINE and guard < 4000 { p = b[p + BX_PARENT]  guard = guard + 1 }
+    return p
+}
+
 fn la_scrollx(b: [i64], x: [La], box: i64) -> i64 {
     let n = b[box + BX_NODE]
     if n == 0 or (b[box + BX_FLAGS] & BF_SCROLL) == 0 or not contains(x[0].scrolls, n) { return 0 }
@@ -548,9 +557,14 @@ fn la_offset_in(y: [i64], b: [i64], x: [La], block: i64, px: i64, py: i64, out: 
 
 // --- hit testing -----------------------------------------------------------------
 
-fn la_zindex(y: [i64], s: i64) -> i64 {
-    let v = y[s + SP_z_index]
-    return if (v & 15) == LK_NUM { (v >> 4) / 1000 } else { 0 }
+// (z-index counts only for positioned boxes and for the children of flex and grid boxes)
+fn la_zindex(y: [i64], b: [i64], box: i64) -> i64 {
+    let v = y[b[box + BX_STYLE] + SP_z_index]
+    return if (v & 15) == LK_NUM and ((b[box + BX_FLAGS] & BF_POSITIONED) != 0 or la_initem(b, box)) { (v >> 4) / 1000 } else { 0 }
+}
+fn la_initem(b: [i64], box: i64) -> bool {
+    let k = b[b[box + BX_PARENT] + BX_KIND]
+    return b[box + BX_PARENT] != 0 and (k == BK_FLEX or k == BK_GRID)
 }
 // Does the box paint as one unit above its normal place?
 fn la_layered(y: [i64], b: [i64], box: i64) -> bool {
@@ -572,7 +586,8 @@ fn la_inlayer(y: [i64], b: [i64], piece: i64, stop: i64) -> i64 {
 fn la_stacking(y: [i64], b: [i64], box: i64) -> bool {
     let s = b[box + BX_STYLE]
     if (b[box + BX_FLAGS] & BF_POSITIONED) != 0 and ((y[s + SP_z_index] & 15) == LK_NUM or y[s + SP_position] == V_fixed or y[s + SP_position] == V_sticky) { return true }
-    return y[s + SP_opacity] < 1000 or y[s + SP_transform] != 0 or y[s + SP_translate] != 0 or y[s + SP_rotate] != 0 or y[s + SP_scale] != 0 or y[s + SP_filter] != 0 or y[s + SP_isolation] == V_isolate or (y[s + SP_will_change] & 7) != 0
+    if (y[s + SP_z_index] & 15) == LK_NUM and la_initem(b, box) { return true }
+    return y[s + SP_opacity] < 1000 or y[s + SP_transform] != 0 or y[s + SP_translate] != 0 or y[s + SP_rotate] != 0 or y[s + SP_scale] != 0 or y[s + SP_filter] != 0 or y[s + SP_isolation] == V_isolate or (y[s + SP_will_change] & 7) != 0 or y[s + SP_clip_path] != 0 or y[s + SP_mask] != 0 or y[s + SP_backdrop_filter] != 0 or (y[s + SP_mix_blend_mode] != V_normal and y[s + SP_mix_blend_mode] != 0) or (y[s + SP_contain] & 6) != 0 or ((y[s + SP_perspective] & 15) == 0 and y[s + SP_perspective] > 0)
 }
 
 // Turns a point back through a box's transform. The box is at (bx, by).
@@ -707,11 +722,34 @@ fn la_layers(y: [i64], b: [i64], x: [La], box: i64, px: i64, py: i64, out: [i64]
         c = b[c + BX_NEXT]
     }
 }
+// The old clip: rect() of a box placed absolutely. r: x0 y0 x1 y1 of what stays, from the corner of its border box.
+fn la_clipcut(y: [i64], b: [i64], box: i64, r: [i64]) -> bool {
+    let s = b[box + BX_STYLE]
+    let c = y[s + SP_clip]
+    if c == 0 or y[s + SP_position] != V_absolute and y[s + SP_position] != V_fixed { return false }
+    push(r, la_len(y, y[c + 3], 0, 0))
+    push(r, la_len(y, y[c], 0, 0))
+    push(r, la_len(y, y[c + 1], 0, b[box + BX_W]))
+    push(r, la_len(y, y[c + 2], 0, b[box + BX_H]))
+    return true
+}
+fn la_cutaway(y: [i64], b: [i64], x: [La], box: i64, px: i64, py: i64) -> bool {
+    if y[b[box + BX_STYLE] + SP_clip] == 0 { return false }
+    let r: [i64] = []
+    if not la_clipcut(y, b, box, r) { return false }
+    let o: [i64] = [0, 0]
+    la_origin(y, b, x, b[box + BX_REL], o)
+    let ox = o[0] + b[box + BX_X]
+    let oy = o[1] + b[box + BX_Y]
+    return px < ox + r[0] or py < oy + r[1] or px >= ox + r[2] or py >= oy + r[3]
+}
 // Is the point cut off by an overflow clip between the box and `stop`?
 fn la_clippedaway(y: [i64], b: [i64], x: [La], box: i64, px: i64, py: i64) -> bool {
+    if la_cutaway(y, b, x, box, px, py) { return true }
     let mut p = b[box + BX_REL]
     let mut guard = 0
     while p != 0 and guard < 4000 {
+        if la_cutaway(y, b, x, p, px, py) { return true }
         if (b[p + BX_FLAGS] & BF_CLIP) != 0 and p != b[LA_ROOT] {
             let o: [i64] = [0, 0]
             la_origin(y, b, x, b[p + BX_REL], o)
@@ -739,15 +777,15 @@ fn la_hit_context(h: [i64], y: [i64], b: [i64], x: [La], box: i64, unused: i64, 
     let order: [i64] = []
     let mut i = 0
     while i < n and i < 20000 {
-        let z = la_zindex(y, b[layers[i] + BX_STYLE])
+        let z = la_zindex(y, b, layers[i])
         let mut j = len(order) - 1
         push(order, layers[i])
-        while j >= 0 and la_zindex(y, b[order[j] + BX_STYLE]) > z { order[j + 1] = order[j]  j = j - 1 }
+        while j >= 0 and la_zindex(y, b, order[j]) > z { order[j + 1] = order[j]  j = j - 1 }
         order[j + 1] = layers[i]
         i = i + 1
     }
     i = len(order) - 1
-    while i >= 0 and la_zindex(y, b[order[i] + BX_STYLE]) >= 0 {
+    while i >= 0 and la_zindex(y, b, order[i]) >= 0 {
         let hit = la_hit_layer(h, y, b, x, order[i], pt[0], pt[1], out, depth)
         if hit != 0 { return hit }
         i = i - 1
