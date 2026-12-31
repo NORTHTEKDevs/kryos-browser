@@ -4,6 +4,9 @@
     delete window.__pdf;
     var el = function (id) { return document.getElementById(id); };
     var box = el("pages"), sc = el("sc"), num = el("num"), pages = [], sizes, zoom = 1, turn = 0, fitting = false, now = 0;
+    // a document this long at most keeps the text of every page, for finding; a longer one only of the pages
+    // near the window, or memory would grow with every page seen
+    var ALL = 40;
     var measure = document.createElement("canvas").getContext("2d");
     measure.font = "100px sans-serif";
 
@@ -111,6 +114,10 @@
             var p = pages[k];
             if (p.canvas && (k < now - 4 || k > i + 4)) { p.canvas.width = p.canvas.height = 0; p.canvas.remove(); p.canvas = null; p.at = 0; }
         }
+        if (pages.length > ALL) for (var t = 0; t < pages.length; t++) {
+            var old = pages[t];
+            if (old.text && (t < now - 6 || t > i + 6)) { old.text.remove(); old.text = null; }
+        }
         var scale = css() * devicePixelRatio;
         for (var n = 0; n < near.length; n++) {
             var q = pages[near[n]], w = sizes[near[n]];
@@ -131,7 +138,7 @@
             later();
             return;
         }
-        if (!textTimer) textTimer = setTimeout(words, 30);
+        if (!textTimer && pages.length <= ALL) textTimer = setTimeout(words, 30);
     }
     function say(i, lost) {
         var p = pages[i], W = sizes[i][0], H = sizes[i][1];
@@ -144,7 +151,7 @@
             p.box.appendChild(d);
         }
     }
-    // the text of all pages comes bit by bit, for selecting and for finding
+    // the text of all pages of a short document comes bit by bit, for selecting and for finding
     function words() {
         textTimer = 0;
         var end = performance.now() + 12;
