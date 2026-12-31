@@ -670,7 +670,8 @@ fn pg_loop(h: [i64], w: World) {
         // a moving picture is due
         if VFDUE[0] != 0 and not hidden { if now >= VFDUE[0] { active = true } else { wait = pg_least(wait, VFDUE[0] - now) } }
         let restless = not hidden and pg_restless(h, w)
-        if (active or restless or PS[PS_FULL] == 1) and not hidden and (PS[PS_MODE] == 0 or h[(h[H_DOC] >> 3) + DN_STATE] != 0) {
+        let early = PS[PS_MODE] != 2 and bs_waits(h)
+        if (active or restless or PS[PS_FULL] == 1) and not hidden and not early and (PS[PS_MODE] == 0 or h[(h[H_DOC] >> 3) + DN_STATE] != 0) {
             let gone = now - PS[PS_LAST]
             // while the page still comes in, no more than a quarter of the time goes into pictures of it
             let rest = if PS[PS_MODE] == 0 and h[(h[H_DOC] >> 3) + DN_STATE] != 16 and now - PS[PS_HAND] > 300 { max(15, min(1000, PS[PS_COST] * 4)) } else { 15 }
@@ -687,7 +688,7 @@ fn pg_loop(h: [i64], w: World) {
                 // what ran for the picture may have set timers: look again before waiting
                 wait = 0
             }
-        } elif hidden and active { active = false  bv_flush(h, w)  pg_say(w)  wait = 0 }
+        } elif hidden and active and not early { active = false  bv_flush(h, w)  pg_say(w)  wait = 0 }
         if PS[PS_CH] != 0 { wait = pg_least(wait, PS[PS_BLINK] - now) }
         if wait != 0 and len(PLATER) == 0 { wr_wait(PW, wait)  if wait > 0 { active = true } }
     }
@@ -806,6 +807,7 @@ fn pg_paint(h: [i64], w: World, must: bool) {
     if not same and PS[PS_CH] != 0 { pg_add(rects, PS[PS_CX], PS[PS_CY], PS[PS_CX] + PS[PS_CW], PS[PS_CY] + PS[PS_CH]) }
     if full { pt_farnone()  while len(rects) > 0 { pop(rects) }  push(rects, 0)  push(rects, 0)  push(rects, pw)  push(rects, ph) }
     if len(rects) == 0 and same { return }
+    if not full { pg_backs(VP[i], rects, k, sx, sy, dy) }
     let mut x0 = pw
     let mut y0 = ph
     let mut x1 = 0
@@ -853,23 +855,92 @@ fn pg_paint(h: [i64], w: World, must: bool) {
     wr_say(PW, HM_PICTURE, [PS[PS_SEQ], x0, y0, x1 - x0, y1 - y0, if len(size) == 4 { size[2] } else { 0 }, if len(size) == 4 { size[3] } else { 0 }, w[WN][WN_SCROLLX], w[WN][WN_SCROLLY], VP[i][0].v[0], PS[PS_TIME]])
 }
 fn pg_floor(x: f64) -> i64 { let n = x as i64  return if n as f64 > x { n - 1 } else { n } }
-// One more rectangle, cut to the window; joined with one it overlaps.
+// A blur of what is behind (backdrop-filter) reads the picture around each of its points: it is painted whole
+// or not at all, and only once.
+@capabilities(ffi, crypto, compute)
+fn pg_backs(p: [Pt], r: [i64], k: f64, sx: i64, sy: i64, dy: i64) {
+    let f: [i64] = []
+    pt_backs(p, f)
+    if len(f) == 0 { return }
+    let g: [i64] = []
+    let mut q = 0
+    while q < len(f) {
+        let ax = if f[q + 4] == 0 { sx } else { 0 }
+        let ay = if f[q + 4] == 0 { sy } else { 0 }
+        let x0 = max(0, pg_floor(f[q] as f64 * k / 64.0) - ax - 1)
+        let y0 = max(0, pg_floor(f[q + 1] as f64 * k / 64.0) - ay - 1)
+        let x1 = min(PS[PS_W], pg_floor(f[q + 2] as f64 * k / 64.0) - ax + 2)
+        let y1 = min(PS[PS_H], pg_floor(f[q + 3] as f64 * k / 64.0) - ay + 2)
+        if x1 > x0 and y1 > y0 {
+            push(g, x0)  push(g, y0)  push(g, x1)  push(g, y1)
+            if dy != 0 and f[q + 4] != 0 { pg_add(r, x0, min(y0, y0 - dy), x1, max(y1, y1 - dy)) }
+        }
+        q = q + 5
+    }
+    let mut more = true
+    while more {
+        more = false
+        q = 0
+        while q < len(g) {
+            let mut i = 0
+            while i < len(r) {
+                if g[q] < r[i + 2] and g[q + 2] > r[i] and g[q + 1] < r[i + 3] and g[q + 3] > r[i + 1] and (g[q] < r[i] or g[q + 1] < r[i + 1] or g[q + 2] > r[i + 2] or g[q + 3] > r[i + 3]) {
+                    r[i] = min(r[i], g[q])
+                    r[i + 1] = min(r[i + 1], g[q + 1])
+                    r[i + 2] = max(r[i + 2], g[q + 2])
+                    r[i + 3] = max(r[i + 3], g[q + 3])
+                    more = true
+                }
+                i = i + 4
+            }
+            q = q + 4
+        }
+    }
+    // what lies in another one is painted with it
+    q = 0
+    while q < len(r) {
+        let mut i = 0
+        let mut inside = false
+        while i < len(r) and not inside {
+            inside = i != q and r[i] <= r[q] and r[i + 1] <= r[q + 1] and r[i + 2] >= r[q + 2] and r[i + 3] >= r[q + 3]
+            i = i + 4
+        }
+        if inside { pg_drop(r, q) } else { q = q + 4 }
+    }
+}
+fn pg_drop(r: [i64], i: i64) {
+    let e = len(r) - 4
+    r[i] = r[e]
+    r[i + 1] = r[e + 1]
+    r[i + 2] = r[e + 2]
+    r[i + 3] = r[e + 3]
+    pop(r)  pop(r)  pop(r)  pop(r)
+}
+// One more rectangle, cut to the window; joined with one when that is hardly more to paint than both
+// (a strip below and one at the side stay two), or when there are many.
 fn pg_add(r: [i64], x0: i64, y0: i64, x1: i64, y1: i64) {
     let a = max(0, x0)
     let b = max(0, y0)
     let c = min(PS[PS_W], x1)
     let d = min(PS[PS_H], y1)
     if c <= a or d <= b { return }
+    let mut best = -1
+    let mut least = 0
     let mut i = 0
     while i < len(r) {
-        if a < r[i + 2] and c > r[i] and b < r[i + 3] and d > r[i + 1] {
-            r[i] = min(r[i], a)
-            r[i + 1] = min(r[i + 1], b)
-            r[i + 2] = max(r[i + 2], c)
-            r[i + 3] = max(r[i + 3], d)
-            return
-        }
+        if a >= r[i] and b >= r[i + 1] and c <= r[i + 2] and d <= r[i + 3] { return }
+        let more = (max(r[i + 2], c) - min(r[i], a)) * (max(r[i + 3], d) - min(r[i + 1], b)) - (r[i + 2] - r[i]) * (r[i + 3] - r[i + 1]) - (c - a) * (d - b)
+        if best < 0 or more < least { best = i  least = more }
         i = i + 4
+    }
+    if best >= 0 and (least < 4096 or len(r) >= 48) {
+        let x0 = min(r[best], a)
+        let y0 = min(r[best + 1], b)
+        let x1 = max(r[best + 2], c)
+        let y1 = max(r[best + 3], d)
+        pg_drop(r, best)
+        pg_add(r, x0, y0, x1, y1)
+        return
     }
     push(r, a)
     push(r, b)
@@ -887,6 +958,7 @@ fn pg_proof(h: [i64], w: World, i: i64, pw: i64, ph: i64, k: f64, what: str) {
     else { pt_draw(h, w, w[y], w[b], VX[i], VF[0], VP[i], px, pw, ph, k, w[WN][WN_SCROLLX], w[WN][WN_SCROLLY], 0, 0, pw, ph) }
     let keep = if PCLEAR[0] == 1 { 4294967295 } else { 16777215 }
     let r: [i64] = [pw, ph, 0, 0]
+    let seen: [str] = []
     let mut n = 0
     let mut q = 0
     while q < pw * ph {
@@ -896,6 +968,8 @@ fn pg_proof(h: [i64], w: World, i: i64, pw: i64, ph: i64, k: f64, what: str) {
         if a != c and not (q % pw >= PS[PS_CX] and q % pw < PS[PS_CX] + PS[PS_CW] and q / pw >= PS[PS_CY] and q / pw < PS[PS_CY] + PS[PS_CH]) {
             if abs((a & 255) - (c & 255)) + abs(((a >> 8) & 255) - ((c >> 8) & 255)) + abs(((a >> 16) & 255) - ((c >> 16) & 255)) > 24 {
                 n = n + 1
+                if n == 1 { pg_around(px, pw, ph, q) }
+                if n < 5 { push(seen, "{q % pw},{q / pw}: {c & 16777215} for {a & 16777215}") }
                 r[0] = min(r[0], q % pw)
                 r[1] = min(r[1], q / pw)
                 r[2] = max(r[2], q % pw + 1)
@@ -904,7 +978,25 @@ fn pg_proof(h: [i64], w: World, i: i64, pw: i64, ph: i64, k: f64, what: str) {
         }
         q = q + 1
     }
-    push(VSLOW, if n > 0 { "proof WRONG: {n} pixels in {r}, painted {what}" } else { "proof good" })
+    push(VSLOW, if n > 0 { "proof WRONG: {n} pixels in {r} (" + join(seen, "; ") + "), painted {what}" } else { "proof good" })
+}
+// Both pictures around pixel q, for the test log.
+@capabilities(ffi, crypto, compute)
+fn pg_around(px: [i64], pw: i64, ph: i64, q: i64) {
+    let mut y = max(0, q / pw - 6)
+    let from = max(0, q % pw - 5)
+    while y < min(ph, q / pw + 7) {
+        let mut a = ""
+        let mut c = ""
+        let mut x = from
+        while x < min(pw, from + 12) {
+            a = a + " {px[y * pw + x] & 16777215}"
+            c = c + " {raw_get4(PS[PS_MAP] + (y * pw + x) * 4) & 16777215}"
+            x = x + 1
+        }
+        push(VSLOW, "around {from},{y} has{c} should{a}")
+        y = y + 1
+    }
 }
 // Moves what is in the picture memory up by dy rows (down when it is less than 0).
 @capabilities(ffi, crypto, compute)

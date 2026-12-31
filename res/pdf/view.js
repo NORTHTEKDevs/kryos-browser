@@ -164,17 +164,22 @@
             var runs = JSON.parse(pdf.text(i, turn)), W = sizes[i][0], H = sizes[i][1];
             var t = document.createElement("div");
             t.className = "tx";
+            // what is copied has a new line where the page has one, and a blank where it leaves a gap
+            var last = null, endX = 0, lineY = 0;
             for (var k = 0; k < runs.length; k++) {
                 var r = runs[k], x = r[0], y = r[1], wide = r[2], size = r[3], angle = r[4];
                 var span = document.createElement("span");
                 span.textContent = r[5];
+                if (last && !angle && Math.abs(y - lineY) < size * 0.4 && x > endX - size * 0.4) {
+                    if (x > endX + size * 0.15 && !/\s$/.test(last.textContent) && !/^\s/.test(r[5])) last.textContent += " ";
+                } else if (last) t.appendChild(document.createElement("br"));
+                last = span; endX = x + wide; lineY = y;
                 var tall = measure.measureText(r[5]).width * size / 100;
                 x += Math.sin(angle) * size * 0.8;
                 y -= Math.cos(angle) * size * 0.8;
                 span.style.cssText = "left:" + (x * 100 / W).toFixed(3) + "%;top:" + (y * 100 / H).toFixed(3) + "%;font-size:calc(var(--s) * " + size.toFixed(2) + "px);transform:" +
                     (angle ? "rotate(" + angle.toFixed(4) + "rad) " : "") + "scaleX(" + (tall > 0 && wide > 0 ? wide / tall : 1).toFixed(4) + ")";
                 t.appendChild(span);
-                t.appendChild(document.createTextNode("\n"));
             }
             p.box.appendChild(t);
             p.text = t;

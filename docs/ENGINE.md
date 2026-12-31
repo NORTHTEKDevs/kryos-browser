@@ -156,3 +156,22 @@ their points, so `measureText` needs no outlines at all.
 - `proof WRONG`: the picture put together from parts differs from one painted at once.
 - `styles WRONG`: something that stays points at a record that is thrown away; somebody forgot to name a kid in `cs_make`.
   Lengths and lists of words are left out, there a number may look like a place.
+
+## Typing and editing against Edge
+`tools/acts.py NAME` does the steps of `test/browser/acts/NAME.txt` (click, drag, key, type, run a script) in Edge on
+`test/browser/pages/NAME.html`, asks the page's `snap()` after each and writes `test/browser/cases/NAME.txt`. So a new rule is first
+asked for, then written. What typing over a selection keeps: the element of the first selected letter (`ed_ahead`, `ed_cutout` with keep),
+after Backspace the looks of what went (`ek_looks`). Up in the first line goes to its start and still remembers the place in the line.
+
+## Text that is copied
+`bm_picked` in `src/bhtml.kry` walks what is selected with a small state (`st`): lines are owed, not written, and paid by the next letter.
+Out of the flow means no line of its own. Closed `<details>` and `user-select: none` are left out.
+
+## Handlers in attributes, templates
+`onclick="..."` becomes a function only when it is first needed; the text waits in `h[H_HANDLERS]`. The content of a `<template>` belongs to a
+document of its own without a window (`DN_INERT`), so its scripts do not run and its pictures do not load.
+
+## Painting a part of the window
+`pg_paint` collects rectangles (`pg_add`: joined only when that costs hardly more). When the page scrolled, the picture is moved and only the
+strip that came in, the scrollbar and what stays put are painted. `backdrop-filter` reads the picture around each point, so a rectangle that
+touches such a group grows until it holds all of it, and rectangles inside others go (`pg_backs`).
