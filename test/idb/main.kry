@@ -1,0 +1,409 @@
+// The store of indexedDB (src/hidb.kry) on its own: check.py builds and runs it. argument: a folder for logs.
+use raw
+use stash
+use net
+use hidb
+
+let TB: [i64] = [0, 0, 0]     // random state, failures, transaction numbers
+
+fn tk_rand(n: i64) -> i64 {
+    TB[0] = (wrapping_add(wrapping_mul(TB[0], 6364136223846793005), 1442695040888963407))
+    return ((TB[0] >> 33) & 2147483647) % n
+}
+fn tk_check(ok: bool, what: str) { if ok { println("ok   " + what) } else { println("FAIL " + what)  TB[1] = TB[1] + 1 } }
+// Everything the store holds in memory is forgotten; the logs stay.
+fn tk_reset() {
+    while len(HDM) > 0 { pop(HDM) }
+    while len(HDOR) > 0 { pop(HDOR) }
+    for k in keys(HDORAT) { map_delete(HDORAT, k) }
+    while len(HDCO) > 0 { pop(HDCO) }
+    while len(HDRQ) > 0 { pop(HDRQ) }
+    while len(HDTX) > 0 { pop(HDTX) }
+    while len(HDOUT) > 0 { pop(HDOUT) }
+}
+fn tk_bytes(b: [i64]) -> [i64] {
+    let out: [i64] = [len(b)]
+    let mut w = 0
+    let mut i = 0
+    while i < len(b) {
+        w = w | (b[i] << (56 - (i & 7) * 8))
+        i = i + 1
+        if (i & 7) == 0 or i == len(b) { push(out, w)  w = 0 }
+    }
+    return out
+}
+fn tk_add(u: [i64], l: [i64]) { for x in l { push(u, x) } }
+// The answers so far, one list each: client, words ...
+fn tk_answers() -> [[i64]] {
+    let r: [[i64]] = []
+    let mut i = 0
+    while i < len(HDOUT) {
+        let n = HDOUT[i + 1]
+        let a: [i64] = [HDOUT[i]]
+        let mut k = 0
+        while k < n { push(a, HDOUT[i + 2 + k])  k = k + 1 }
+        push(r, a)
+        i = i + 2 + n
+    }
+    while len(HDOUT) > 0 { pop(HDOUT) }
+    return r
+}
+fn tk_show(a: [[i64]]) -> str { let l: [str] = []  for x in a { let p: [str] = []  for v in x { push(p, "{v}") }  push(l, join(p, " ")) }  return join(l, " | ") }
+@capabilities(all)
+fn tk_send(client: i64, u: [i64]) -> [[i64]] { hd_message(client, "https://a.example", false, u)  return tk_answers() }
+fn tk_name(s: str) -> [i64] { let u: [i64] = [len(s)]  for c in raw_codes(s) { push(u, c) }  return u }
+// Opens database "d" at version v with transaction number no: the connection, or -1.
+@capabilities(all)
+fn tk_open(client: i64, v: i64, no: i64) -> i64 {
+    let u: [i64] = [HD_OPEN, 1, v, no]
+    tk_add(u, tk_name("d"))
+    let a = tk_send(client, u)
+    for x in a { if x[1] == HDA_UPGRADE or x[1] == HDA_SUCCESS { return x[3] } }
+    return -1
+}
+@capabilities(all)
+fn tk_start(client: i64, conn: i64, no: i64, mode: i64, store: i64) -> [[i64]] { return tk_send(client, [HD_START, conn, no, mode, 1, store]) }
+// put: index 1 on the same bytes as the value's first number when ik >= 0
+@capabilities(all)
+fn tk_put(client: i64, no: i64, k: i64, v: i64, ik: i64, unique: i64, nooverwrite: i64) -> i64 {
+    let u: [i64] = [HD_REQUEST, no, 7, HDR_PUT, 1, nooverwrite, 0, 0]
+    tk_add(u, tk_bytes([16, k >> 8, k & 255]))
+    if ik < 0 { push(u, 0) } else {
+        tk_add(u, [1, 1, unique, 3])
+        tk_add(u, tk_bytes([16, ik >> 8, ik & 255, 16, k >> 8, k & 255]))
+    }
+    tk_add(u, [1, v])
+    let a = tk_send(client, u)
+    return if len(a) == 1 and a[0][1] == HDA_RESULT { a[0][4] } else { -1 }
+}
+// all records of index as [first key bytes as number, value]
+@capabilities(all)
+fn tk_all(client: i64, no: i64, index: i64, back: i64) -> [i64] {
+    let u: [i64] = [HD_REQUEST, no, 8, HDR_QUERY, 1, index]
+    tk_add(u, tk_bytes([]))
+    tk_add(u, tk_bytes([255]))
+    tk_add(u, [4 + back, -1, 0])
+    let a = tk_send(client, u)
+    let out: [i64] = []
+    if len(a) != 1 or a[0][4] != 0 { return [-1] }
+    let mut i = 6
+    let mut n = 0
+    while n < a[0][5] {
+        let bytes = a[0][i]
+        let w = a[0][i + 1]
+        push(out, (w >> 40) & 65535)
+        i = i + 1 + ((bytes + 7) >> 3) + 1
+        let c = a[0][i]
+        push(out, a[0][i + 1])
+        i = i + 1 + c
+        n = n + 1
+    }
+    return out
+}
+fn tk_eq(a: [i64], b: [i64]) -> bool { return hd_same(a, b) }
+
+// --- the map against a simple model ------------------------------------------
+
+fn tk_rkey() -> [i64] {
+    let b: [i64] = []
+    let n = tk_rand(12)
+    let mut i = 0
+    while i < n { push(b, if tk_rand(3) == 0 { tk_rand(256) } else { tk_rand(3) * 127 })  i = i + 1 }
+    return tk_bytes(b)
+}
+fn tk_text(k: [i64]) -> str {
+    let l: [str] = []
+    let mut i = 0
+    while i < k[0] { let b = hd_byte(k, i)  push(l, "{b + 1000}")  i = i + 1 }
+    return join(l, "")
+}
+fn tk_map() {
+    hd_start()
+    let model: map<str, i64> = {}
+    let kept: map<str, i64> = {}
+    let mut keys_: [[i64]] = []
+    let mut round = 0
+    let mut bad = 0
+    while round < 60000 {
+        let what = tk_rand(10)
+        let k = if what >= 5 and len(keys_) > 0 { keys_[tk_rand(len(keys_))] } else { tk_rkey() }
+        let t = tk_text(k)
+        if what < 7 or round < 20000 {
+            let v = tk_rand(1000000)
+            if not contains(kept, t) { push(keys_, k)  kept[t] = 1 }
+            model[t] = v
+            hd_mapput(k, [v])
+        } else {
+            if contains(model, t) { map_delete(model, t) }
+            hd_mapdel(k)
+        }
+        let r = hd_get(k)
+        if contains(model, t) != (r >= 0) or r >= 0 and HDM[0].a[hd_valat(HDM[0].a, r)] != model[t] { bad = bad + 1 }
+        if round % 20000 == 19999 { HDM[0].dead = 100000000  hd_tidy() }
+        round = round + 1
+    }
+    tk_check(bad == 0, "60000 random puts and deletes, each read back ({bad} wrong)")
+    // in order, forward and backward
+    let mut p = hd_find([0])
+    let mut n = 0
+    let mut prev = ""
+    let mut order = 0
+    while true {
+        let r = hd_rec(p)
+        if r < 0 { break }
+        let t = tk_text(hd_keyof(r))
+        // the texts have 4 letters a byte, so their order is the order of the bytes
+        if n > 0 and t <= prev { order = order + 1 }
+        if not contains(model, t) { order = order + 1 }
+        prev = t
+        n = n + 1
+        p = hd_next(p)
+    }
+    tk_check(order == 0 and n == len(keys(model)), "walking gives the {len(keys(model))} keys of the model in byte order ({n}, {order} wrong)")
+    let mut back = 0
+    p = hd_prev(hd_find(tk_bytes([255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255])))
+    while p >= 0 { back = back + 1  p = hd_prev(p) }
+    tk_check(back == n, "walking backwards meets all of them ({back})")
+    tk_reset()
+}
+
+// --- the protocol --------------------------------------------------------------
+
+@capabilities(all)
+fn tk_two_writers() {
+    let c = tk_open(1, 1, 100)
+    tk_check(c > 0, "a new database is upgraded")
+    let a = tk_send(1, [HD_COMMIT, 100])
+    tk_check(len(a) >= 1 and a[len(a) - 1][1] == HDA_DONE and a[len(a) - 1][3] == 0, "the upgrade commits")
+    let c2 = tk_open(2, 0, 0)
+    tk_check(c2 > 0 and c2 != c, "a second page opens it without upgrading")
+    let g1 = tk_start(1, c, 101, 1, 1)
+    tk_check(len(g1) == 1 and g1[0][1] == HDA_GRANT, "the first writer may go")
+    let g2 = tk_start(2, c2, 201, 1, 1)
+    tk_check(len(g2) == 0, "the second writer waits")
+    let g3 = tk_start(2, c2, 202, 0, 1)
+    tk_check(len(g3) == 0, "a reader behind a waiting writer waits")
+    let g4 = tk_start(2, c2, 203, 1, 2)
+    tk_check(len(g4) == 1, "a writer of another store does not wait")
+    let g5 = tk_start(1, c, 102, 0, 3)
+    let g6 = tk_start(2, c2, 204, 0, 3)
+    tk_check(len(g5) == 1 and len(g6) == 1, "two readers go together")
+    tk_check(tk_put(1, 101, 5, 50, -1, 0, 0) == 0, "the writer writes")
+    let d = tk_send(1, [HD_COMMIT, 101])
+    tk_check(len(d) == 2 and d[0][1] == HDA_DONE and d[1][1] == HDA_GRANT and d[1][2] == 201, "at its end the second writer goes: " + tk_show(d))
+    tk_check(tk_put(2, 201, 6, 60, -1, 0, 0) == 0, "it writes")
+    let e = tk_send(2, [HD_ABORT, 201])
+    tk_check(len(e) == 1 and e[0][2] == 202, "after its abort the reader goes: " + tk_show(e))
+    tk_check(tk_eq(tk_all(2, 202, 0, 0), [5, 50]), "the reader sees what was committed, not what was aborted")
+    // a page dies in the middle of writing
+    tk_send(2, [HD_COMMIT, 202])
+    tk_start(2, c2, 205, 1, 1)
+    tk_check(tk_put(2, 205, 7, 70, -1, 0, 0) == 0, "writes before dying")
+    let w = tk_start(1, c, 103, 1, 1)
+    tk_check(len(w) == 0, "another waits")
+    hd_gone(2)
+    let after = tk_answers()
+    tk_check(len(after) == 1 and after[0][0] == 1 and after[0][2] == 103, "the dead page's transaction ends, the next starts")
+    tk_check(tk_eq(tk_all(1, 103, 0, 0), [5, 50]), "what the dead page wrote is undone")
+    // versionchange and blocked
+    let c3 = tk_open(3, 0, 0)
+    let u: [i64] = [HD_OPEN, 9, 2, 300]
+    tk_add(u, tk_name("d"))
+    let v = tk_send(3, u)
+    tk_check(len(v) == 2 and v[0][1] == HDA_VCHANGE and v[1][1] == HDA_VCHANGE, "a higher version: the open connections hear it " + tk_show(v))
+    let seq = v[0][5]
+    tk_send(1, [HD_VCDONE, c, seq])
+    let b = tk_send(3, [HD_VCDONE, c3, seq])
+    tk_check(len(b) == 1 and b[0][1] == HDA_BLOCKED, "nobody closed: blocked")
+    tk_send(3, [HD_CLOSE, c3])
+    tk_send(1, [HD_COMMIT, 103])
+    let z = tk_send(1, [HD_CLOSE, c])
+    tk_check(len(z) >= 1 and z[0][1] == HDA_UPGRADE and z[0][4] == 1 and z[0][5] == 2, "when the last closes, the upgrade starts " + tk_show(z))
+    let ab = tk_send(3, [HD_ABORT, 300])
+    let c4 = tk_open(4, 0, 0)
+    tk_check(c4 > 0, "after an aborted upgrade it opens")
+    let l = tk_send(4, [HD_LIST, 5])
+    tk_check(len(l) == 1 and l[0][3] == 1 and l[0][4] == 1, "the version is the one of before: " + tk_show(l))
+    let del: [i64] = [HD_DELETE, 11]
+    tk_add(del, tk_name("d"))
+    let dv = tk_send(5, del)
+    tk_send(4, [HD_VCDONE, c4, dv[0][5]])
+    let dd = tk_send(4, [HD_CLOSE, c4])
+    tk_check(len(dd) == 1 and dd[0][1] == HDA_DELETED, "deleted when closed")
+    let l2 = tk_send(4, [HD_LIST, 6])
+    tk_check(l2[0][3] == 0, "no database is left")
+    tk_reset()
+}
+
+@capabilities(all)
+fn tk_indexes() {
+    let c = tk_open(1, 1, 100)
+    let mut ok = tk_put(1, 100, 1, 10, 500, 1, 0) == 0 and tk_put(1, 100, 2, 20, 400, 1, 0) == 0
+    tk_check(ok, "records with a unique index")
+    tk_check(tk_put(1, 100, 3, 30, 500, 1, 0) == HDE_CONSTRAINT, "the same index key again is refused")
+    tk_check(tk_put(1, 100, 1, 11, 500, 1, 0) == 0, "the same record may keep its index key")
+    tk_check(tk_put(1, 100, 1, 12, -1, 0, 1) == HDE_CONSTRAINT, "add does not replace")
+    tk_check(tk_eq(tk_all(1, 100, 1, 0), [400, 20, 500, 11]), "the index is in the order of its keys")
+    tk_check(tk_eq(tk_all(1, 100, 1, 1), [500, 11, 400, 20]), "and backwards")
+    tk_check(tk_eq(tk_all(1, 100, 0, 0), [1, 11, 2, 20]), "the records in the order of their keys")
+    tk_check(tk_put(1, 100, 1, 13, 300, 1, 0) == 0 and tk_eq(tk_all(1, 100, 1, 0), [300, 13, 400, 20]), "an overwritten record leaves no old index entry")
+    let u: [i64] = [HD_REQUEST, 100, 1, HDR_DELETE, 1]
+    tk_add(u, tk_bytes([16, 0, 1]))
+    tk_add(u, tk_bytes([16, 0, 1, 255]))
+    tk_send(1, u)
+    tk_check(tk_eq(tk_all(1, 100, 1, 0), [400, 20]) and tk_eq(tk_all(1, 100, 0, 0), [2, 20]), "delete takes the index entry too")
+    HDOR[0].quota = HDOR[0].size + 400
+    let mut full = 0
+    let mut i = 0
+    while i < 50 and full == 0 { full = tk_put(1, 100, 100 + i, i, -1, 0, 0)  i = i + 1 }
+    tk_check(full == HDE_QUOTA and i > 1 and HDOR[0].size <= HDOR[0].quota, "the quota stops writing ({i} went in)")
+    HDOR[0].quota = HD_QUOTA
+    tk_send(1, [HD_ABORT, 100])
+    tk_check(HDOR[0].size <= 64, "an aborted new database leaves no more than the count of databases ({HDOR[0].size} bytes)")
+    tk_reset()
+}
+
+// --- the log -------------------------------------------------------------------
+
+@capabilities(all)
+fn tk_logfile() -> str { return hd_file(1) }
+@capabilities(all)
+fn tk_read(path: str) -> [i64] { let f = st_get_file(path, 100000000)  if f[1] < 0 { return [] }  let b = st_bytes(f[0], f[1])  st_free(f[0], f[1])  return b }
+@capabilities(all)
+fn tk_write(path: str, b: [i64], n: i64) {
+    let p = st_alloc(n)
+    let mut i = 0
+    while i < n { ptr_set_byte(p, i, b[i])  i = i + 1 }
+    st_put_file(path, 1, p, n)
+    st_free(p, n)
+}
+@capabilities(all)
+fn tk_state(client: i64) -> [i64] {
+    let c = tk_open(client, 0, 0)
+    tk_start(client, c, 900, 1, 1)
+    let r = tk_all(client, 900, 0, 0)
+    tk_send(client, [HD_COMMIT, 900])
+    tk_send(client, [HD_CLOSE, c])
+    return r
+}
+@capabilities(all)
+fn tk_logs(folder: str) {
+    hd_begin(folder)
+    let c = tk_open(1, 1, 100)
+    tk_put(1, 100, 1, 10, 7, 0, 0)
+    tk_send(1, [HD_COMMIT, 100])
+    tk_start(1, c, 101, 1, 1)
+    tk_put(1, 101, 2, 20, 8, 0, 0)
+    tk_send(1, [HD_COMMIT, 101])
+    let path = tk_logfile()
+    let before = tk_read(path)
+    tk_start(1, c, 102, 1, 1)
+    tk_put(1, 102, 1, 11, 9, 0, 0)
+    tk_put(1, 102, 3, 30, 6, 0, 0)
+    tk_send(1, [HD_COMMIT, 102])
+    let after = tk_read(path)
+    tk_check(len(after) > len(before) + 100, "a commit is appended to the log ({len(before)} to {len(after)} bytes)")
+    tk_reset()
+    hd_begin(folder)
+    tk_check(tk_eq(tk_state(5), [1, 11, 2, 20, 3, 30]), "read again after a restart")
+    let mut bad = 0
+    let mut n = len(before)
+    while n < len(after) {
+        tk_reset()
+        tk_write(path, after, n)
+        hd_begin(folder)
+        if not tk_eq(tk_state(5), [1, 10, 2, 20]) { bad = bad + 1 }
+        n = n + 1
+    }
+    tk_check(bad == 0, "cut at each of the {len(after) - len(before)} bytes of the last commit: the state before it ({bad} wrong)")
+    // after a cut the next commit is kept
+    tk_reset()
+    tk_write(path, after, len(after) - 3)
+    hd_begin(folder)
+    let c2 = tk_open(1, 0, 0)
+    tk_start(1, c2, 101, 1, 1)
+    tk_put(1, 101, 4, 40, -1, 0, 0)
+    tk_send(1, [HD_COMMIT, 101])
+    tk_reset()
+    hd_begin(folder)
+    tk_check(tk_eq(tk_state(5), [1, 10, 2, 20, 4, 40]), "a commit after a cut log is kept")
+    // damaged bytes anywhere never stop anything
+    let whole = tk_read(path)
+    let mut k = 0
+    while k < 200 {
+        tk_reset()
+        let b: [i64] = []
+        for x in whole { push(b, x) }
+        let at = tk_rand(len(b))
+        b[at] = b[at] ^ (1 << tk_rand(8))
+        tk_write(path, b, len(b))
+        hd_begin(folder)
+        tk_state(5)
+        k = k + 1
+    }
+    tk_check(true, "200 damaged logs open")
+    st_remove(path)
+    tk_reset()
+    // the same record again and again: the log is written anew
+    hd_begin(folder)
+    let c3 = tk_open(1, 1, 100)
+    tk_send(1, [HD_COMMIT, 100])
+    let mut i = 0
+    while i < 3000 {
+        tk_start(1, c3, 200 + i, 1, 1)
+        tk_put(1, 200 + i, i % 5, i, i % 5, 0, 0)
+        tk_send(1, [HD_COMMIT, 200 + i])
+        i = i + 1
+    }
+    let size = len(tk_read(tk_logfile()))
+    tk_check(size < 1500000, "3000 commits over 5 records: the log stays small ({size} bytes)")
+    tk_reset()
+    hd_begin(folder)
+    tk_check(tk_eq(tk_state(5), [0, 2995, 1, 2996, 2, 2997, 3, 2998, 4, 2999]), "and holds the last values")
+    hd_clear(false)
+    tk_check(len(tk_read(tk_logfile())) == 0, "clearing removes the file")
+    tk_reset()
+    hd_begin("")
+}
+
+@capabilities(all)
+fn tk_hostile() {
+    let c = tk_open(1, 1, 100)
+    let mut k = 0
+    while k < 30000 {
+        let u: [i64] = []
+        let op = 1 + tk_rand(9)
+        push(u, op)
+        if op == 7 { push(u, 100)  push(u, 1)  push(u, 1 + tk_rand(8))  push(u, 1 + tk_rand(2)) }
+        let n = tk_rand(14)
+        let mut i = 0
+        while i < n {
+            let r = tk_rand(8)
+            push(u, if r == 0 { -1 } elif r == 1 { 1 << 62 } elif r == 2 { tk_rand(100000) } elif r == 3 { 0 - tk_rand(100000) } else { tk_rand(4) })
+            i = i + 1
+        }
+        tk_send(1 + tk_rand(3), u)
+        k = k + 1
+    }
+    tk_check(true, "30000 nonsense messages")
+    hd_gone(1)
+    hd_gone(2)
+    hd_gone(3)
+    hd_clear(false)
+    tk_answers()
+    let c2 = tk_open(9, 1, 100)
+    tk_check(c2 > 0, "the store still works after them")
+    tk_reset()
+}
+
+@capabilities(all)
+fn main() {
+    let a = args()
+    TB[0] = 12345
+    tk_map()
+    tk_two_writers()
+    tk_indexes()
+    tk_logs(a[1])
+    tk_hostile()
+    println(if TB[1] == 0 { "ALL GOOD" } else { "{TB[1]} FAILED" })
+}
