@@ -492,3 +492,38 @@ add("found-deep", "<div class=p>" + deep("rcg", 12, "<div class=p>" + deep("cr",
 
 # check.py repeats this page's cards to make the speed page.
 CASES["speed-001"] = big(3)
+
+# What the last known differences came from, in more shapes.
+F = "<style>body{font:16px Arial}.b{background:#ccc;height:20px}</style><body>"
+for sp in ["pre", "pre-wrap", "break-spaces"]:
+    for al in ["center", "right"]:
+        add("found-last", "<div style='width:150px;white-space:%s;text-align:%s'>ab   \ncd   </div><div style='width:90px;white-space:%s;text-align:%s'>alpha beta   gamma delta   \n  x</div>" % (sp, al, sp, al), F)
+add("found-last", "<div style='width:100px'>a <wbr>b<b id=w>x<wbr>y</b> <wbr> <wbr></div><p><wbr></p>", F)
+for st in ["max-height:5px", "max-height:80px", "height:5px", "min-height:50px", "min-height:5px", "max-height:0"]:
+    add("found-last", "<div class=b></div><div style='%s;margin:10px 0'><p style='margin:30px 0'>x</p></div><div class=b></div>" % st, F)
+for ov in ["clip", "hidden", "visible", "auto"]:
+    add("found-last", "<div style='display:inline-block;overflow:%s'>jumps<br>nobody</div> tail <div style='display:inline-block;overflow-y:%s;height:10px'>jumps<br>nobody</div> <div style='display:inline-flex;overflow:%s'>flex</div>" % (ov, ov, ov), F)
+for m in ["0 auto", "0 auto 0 0", "0 0 0 auto", "0 10px 0 auto", "0"]:
+    add("found-last", "<div style='width:400px;direction:rtl'><div style='min-width:900px;margin:%s'>jumps nobody</div><div style='width:100px;margin:%s'>jumps</div><div style='float:left;width:50px;height:40px'></div><div style='overflow:hidden;width:500px;margin:%s'>bfc</div></div>" % (m, m, m), F)
+for ls in ["disc", "circle", "square", "decimal", "lower-alpha", "'- '", "disclosure-open", "none"]:
+    add("found-last", "<ul style=\"list-style:%s inside\"><li>first item<li></li><li><p>para</p></li><li style='font-size:30px'>big <li style='width:100px'>jumps nobody evening late</ul>" % ls, F)
+for t in ["<table></table>", "<table><tr></tr></table>", "<table><tbody></tbody></table>", "<table style='width:50px'></table>", "<table style='height:50px'></table>", "<table style='border:3px solid;padding:4px'></table>", "<table><caption>cap</caption></table>", "<table style='border:1px solid'><tr></tr><tr></tr></table>", "<table><tr><td></td></tr><tr></tr></table>", "<table><colgroup><col width=30></colgroup></table>"]:
+    add("found-last", "<div class=b></div>" + t + "<div class=b></div>", F)
+for where in ["<tr style='visibility:collapse'><td>gone</td></tr><tr><td>here</td></tr>", "<tr><td>here</td></tr><tr style='visibility:collapse'><td>gone<br>two</td><td>wide wide</td></tr><tr><td>end</td></tr>", "<tbody style='visibility:collapse'><tr><td>a</td></tr><tr><td>b</td></tr></tbody><tbody><tr><td>c</td></tr></tbody>", "<tr><td rowspan=2>two<br>rows<br>high</td><td>a</td></tr><tr style='visibility:collapse'><td>b</td></tr><tr><td>c</td></tr>"]:
+    for tb in ["", "border-collapse:collapse", "height:200px"]:
+        add("found-last", "<style>td{border:2px solid}</style><table style='%s'>%s</table><div class=b></div>" % (tb, where), F)
+for bs in [(10, 2, 1, 10), (5, 2, 1, 5), (1, 9, 1, 1), (1, 1, 9, 1), (3, 3, 3, 12)]:
+    add("found-last", "<table style='border-collapse:collapse'><tr><td style='border:%dpx solid'>a</td><td style='border:%dpx solid'>b</td></tr><tr><td style='border:%dpx solid'>c</td><td style='border:%dpx solid'>d</td></tr></table><table style='border-collapse:collapse;border:4px solid'><tr><td>a<td style='border:%dpx solid'>b<tr><td style='border:%dpx solid'>c<td>d</table>" % (bs + (bs[1], bs[2])), F)
+for d in ["column", "column-reverse", "row", "row-reverse"]:
+    for j in ["left", "right", "start", "end", "flex-start", "flex-end"]:
+        add("found-last", "<div style='display:flex;flex-direction:%s;justify-content:%s;height:120px;width:200px'><div>a</div><div>bb</div></div>" % (d, j), F)
+for o in ["min-height:200px", "height:200px", "", "max-height:200px"]:
+    add("found-last", "<div style='display:flex;flex-direction:column;%s;width:300px'><div style='flex:1;display:flex'><div style='height:100%%;background:#ccc'>full</div><div style='flex:1;overflow:auto'>jumps</div></div><div style='flex:1'><div style='height:50%%'>half</div></div><div>foot</div></div>" % o, F)
+for st in ["min-height:40px", "min-height:48px", "min-height:18px", "min-height:50%", "max-height:40px", "max-height:18px", "min-height:10px;max-height:12px"]:
+    add("found-last", "<div class=b></div><div style='%s;margin:10px 0'><p style='margin:30px 0'>x</p></div><div class=b></div><div style='%s'><div style='%s;margin-bottom:5px'><p>y<p style='margin-bottom:-4px'>x</p></div></div><div class=b></div>" % (st, st, st), F)
+for th in ["height:200px", "height:300px;border-spacing:9px"]:
+    for rows in ["<tbody><tr><td>a<tr><td>b</tbody><tbody><tr><td>c</tbody>", "<tbody><tr><td>a<tr style=height:50px><td>b</tbody><tbody><tr style=height:40px><td>c</tbody>", "<thead><tr><td>h</thead><tbody><tr><td>a<br>a<tr><td>b</tbody><tbody><tr><td>c</tbody><tfoot><tr><td>f</tfoot>", "<thead><tr><td>h</thead><tfoot><tr><td>f<br>g</tfoot>", "<tbody style=height:60px><tr><td>a<tr><td>b</tbody><tbody><tr><td>c</tbody>", "<tr><td rowspan=2>x<br>y<br>z<td>a<tr><td>b<tr style=height:20%><td>c<td>d"]:
+        add("found-last", "<style>td{border:2px solid}</style><table style='%s'>%s</table><div class=b></div>" % (th, rows), F)
+for rows in ["<tbody><tr style=height:30%><td>a<tr><td>b</tbody><tbody><tr style=height:50%><td>c<tr><td>d</tbody>", "<tbody style=height:20%><tr><td>a<tr><td>b</tbody><tbody><tr><td>c</tbody>", "<tr style=height:30%><td>a<tr style=height:30%><td>b", "<tr style=height:80%><td>a<tr style=height:80%><td>b<tr><td>c", "<tbody style=height:60px><tr><td>a<tr style=height:10px><td>b</tbody><tbody style=height:40px><tr><td>c</tbody>"]:
+    for th in ["height:200px", ""]:
+        add("found-last", "<style>td{border:2px solid}</style><table style='%s'>%s</table><div class=b></div>" % (th, rows), F)
