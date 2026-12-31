@@ -1,6 +1,7 @@
 // The web platform for scripts, part 6: how a page lives. The reader and its scripts, what
 // must be loaded, timers, and one turn of all that waits. The host calls bl_start, bl_feed,
 // bl_answer and bl_turn; what the page wants from it stands in w[WQ] (QM_...).
+use kpweb
 use js
 use jsk
 use jval
@@ -39,6 +40,7 @@ use csp
 use banim
 use bperf
 use bwork
+use bahead
 
 // More of the world.
 let WR = 6             // the state of the HTML reader
@@ -205,10 +207,13 @@ fn bl_start(h: [i64], w: World) {
     while len(w[at]) > 0 { pop(w[at]) }
     while i < len(r) { push(w[at], r[i])  i = i + 1 }
     h[d + DN_PARSER] = r[0]
+    ah_begin(h)
 }
 // More letters of the page (units), and whether these were the last.
 fn bl_feed(h: [i64], w: World, u: [i64], last: bool) {
+    let before = len(w[h[374] >> 3]) - w[h[374] >> 3][HR_POS]
     hr_feed(h, w[h[374] >> 3], u, 0, len(u))
+    ah_fed(h, len(w[h[374] >> 3]) - w[h[374] >> 3][HR_POS] - before)
     if last { hr_end(h, w[h[374] >> 3])  bl_setbit(h, PB_LAST) }
 }
 
@@ -418,7 +423,7 @@ fn bl_framed(h: [i64], w: World) {
 fn bl_read(h: [i64], w: World) -> bool {
     if bl_bit(h, PB_READ) { return bl_finish(h, w) }
     if (h[H_DOC] & 7) == 0 { return false }
-    if bl_bit(h, PB_HELD) { return false }
+    if bl_bit(h, PB_HELD) { ah_look(h, w)  return false }
     if bl_pg(h, PG_XSCRIPTS) != 0 { return bl_readxml(h, w) }
     if h[(h[H_DOC] >> 3) + DN_PARSER] == 0 or len(w[h[374] >> 3]) == 0 { return false }
     let got = hr_run(h, w[h[374] >> 3], 60000)
@@ -468,6 +473,7 @@ fn bl_finish(h: [i64], w: World) -> bool {
     }
     if not bl_bit(h, PB_LOADED) and bl_pg(h, PG_HOLD) == 0 and bl_count(h, PG_ORDER) == 0 {
         bl_setbit(h, PB_LOADED)
+        ah_over()
         bl_ready(h, w, 2)
         be_fire(h, w, h[H_GLOBAL] >> 3, h[K_load], false, false)
         be_rest(h, w)
@@ -504,6 +510,15 @@ fn bl_ask(h: [i64], w: World, kind: i64, url: i64, whom: i64, a: i64, b: i64, bi
     }
     if starts_with(s, "blob:") or starts_with(s, "data:") and kind != LD_FRAME { bl_task(h, TK_INTERNAL, BT_NEAR * 8, no * 8, url) }
     else {
+        let q = ah_take(kind, bits, s)
+        if q >= 0 {
+            // it was asked for already: the load goes on under the number it has
+            let n = AHEAD[q].no
+            let at = bl_pg(h, PG_LOADS) >> 3
+            h[at + 2 + jl_len(h, at) - 6] = n * 8
+            if AHEAD[q].state == 1 { AHEAD[q].state = 2  bl_task(h, TK_INTERNAL, BT_NEAR * 8, n * 8, js_text(h, "ahead:")) } else { ah_cut(q) }
+            return n
+        }
         if (whom & 7) == 1 and (kind == LD_SCRIPT or kind == LD_SHEET or kind == LD_FRAME or kind == LD_EARLY) { rf_of(h, w, whom >> 3) }
         pf_began(h, w, no, kind, whom, s)
         bq_say(h, w, QM_LOAD, [no, kind, bits], if kind == LD_FRAME { fa_ask(h, whom >> 3, s, b) } else { js_text(h, s) })
@@ -512,6 +527,7 @@ fn bl_ask(h: [i64], w: World, kind: i64, url: i64, whom: i64, a: i64, b: i64, bi
 }
 // The answer: status (0: it failed), type and charset from the header, the address it came from, the bytes.
 fn bl_answer(h: [i64], w: World, no: i64, status: i64, kind_: str, charset: str, url: str, bytes: [i64]) {
+    if ah_came(h, w, no, status, kind_, charset, url, bytes) { return }
     let l = bl_pg(h, PG_LOADS) >> 3
     if l == 0 { return }
     let n = jl_len(h, l)
@@ -600,6 +616,7 @@ fn bl_kind(h: [i64], e: i64) -> i64 {
     let s = if t != 0 { trim(js_str(h, bx_low(h, t))) } else { "text/" + js_str(h, bx_low(h, l)) }
     if s == "module" { return 2 }
     if s == "importmap" { return 3 }
+    if s == "text/kryos" { return 4 }
     return if bl_isjs(s) { 1 } else { 0 }
 }
 fn bl_isjs(s: str) -> bool {
@@ -621,6 +638,7 @@ fn bl_script(h: [i64], w: World, e: i64, parser: bool) -> i64 {
         let ev = trim(js_str(h, bx_low(h, dm_attr(h, e, h[K_event]))))
         if ev != "onload" and ev != "onload()" { return 0 }
     }
+    if kind == 4 { return kp_prepare(h, w, e, src, text, parser) }
     let base = bh_base(h, h[H_DOC] >> 3)
     let force = not parser and not bn_noforce(h, e)
     let later_ = dm_hasattr(h, e, h[K_async]) or force
@@ -669,6 +687,7 @@ fn bl_keep(h: [i64], e: i64, text: i64, url: i64, kind: i64) {
 }
 // Runs the text of a classic script element.
 fn bl_run(h: [i64], w: World, e: i64, text: i64, url: i64) {
+    if bl_kind(h, e) == 4 { kp_run(h, w, e, text, url)  return }
     let sp = h[H_SP]
     let old = h[H_SCRIPT]
     j_hold(h, old)
@@ -744,6 +763,8 @@ fn bl_unheld(h: [i64], w: World) {
         if h[e + DN_MORE] == 0 or bl_pg(h, PG_SHEETS) != 0 { return }
         bl_put(h, PG_WAIT, 0)
         bl_runloaded(h, w, e)
+        // it wrote another script that has to come first
+        if bl_pg(h, PG_WAIT) != 0 { return }
         // was it in the middle of document.write?
         if not bl_goon(h, w) { return }
     }
@@ -843,9 +864,12 @@ fn rf_document(h: [i64], w: World, policy: i64) {
 fn rf_next(h: [i64], w: World, policy: i64) { if policy > 0 { bq_say(h, w, QM_REFER, [1, policy], 0) } }
 // What element e says for itself: rel=noreferrer on a link or a form, else its referrerpolicy.
 fn rf_elem(h: [i64], e: i64) -> i64 {
-    let rel = dm_attr(h, e, js_atomof(h, "rel"))
+    // the names first: a call among the arguments that writes makes a copy of the page's memory
+    let word = js_atomof(h, "rel")
+    let rel = dm_attr(h, e, word)
     if rel != 0 { for x in split(replace(to_lower(js_str(h, rel)), "\t", " "), " ") { if x == "noreferrer" { return 1 } } }
-    let a = dm_attr(h, e, js_atomof(h, "referrerpolicy"))
+    let other = js_atomof(h, "referrerpolicy")
+    let a = dm_attr(h, e, other)
     return if a == 0 { 0 } else { url_refindex(js_str(h, a), false) }
 }
 fn rf_of(h: [i64], w: World, e: i64) { rf_next(h, w, rf_elem(h, e)) }

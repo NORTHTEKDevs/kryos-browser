@@ -25,7 +25,7 @@ Other browsers ignore a script of a type they do not know. A page can therefore 
   writes what the site keeps needs `fs:read` or `fs:write`, and so does everything that calls it, exactly as in Kryos itself.
   A program that breaks this is refused before its first line runs, with file, line and the missing right in the console.
 - A program without `net:http` cannot reach the network in ANY way, also not by a trick: see "No way around" below.
-- The site panel shows how many Kryos programs run in the page and which rights they declare together.
+- The site panel shows how many Kryos programs run in the page and which rights they declare together (message QM_KRYOS, `HKRYOS` in host.kry, `hu_maydo` in hui.kry).
 
 ## What runs, and when
 

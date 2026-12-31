@@ -46,3 +46,40 @@ Rounding must match Chrome where it shows. Screen scale and zoom come in as one 
 (websocket by hand, standard library only), own `--user-data-dir` in your work folder, always end the process you started, nothing on screen.
 Tests in the project keep Edge's answers in a file, so that they run without Edge; a switch (`--fresh`) asks Edge again.
 Text widths depend on fonts: use `fonts/text.ttf` through @font-face and Windows fonts by name.
+
+## How things that wait work
+- **Slots** (bnode.kry `bs_`): the nodes of a slot are looked up each time (`bs_assigned`), nothing is stored. `bs_moves` runs after a
+  part of a shadow tree came in and before one goes, `bs_changed` when a child of a host comes or goes, `bs_renamed` for a new name.
+  They only note the slots (`H_SLOTS`); the events go out with the mutation observers (`bo_tell`), and who listens is asked then.
+- **What the reader made** (`H_NEWS`, hread.kry `hr_news`): the page looks at new elements after each step of reading (`bp_news`).
+  A new kind of element needs a line in `hr_news` and in `bp_wants`/`bp_inserted`. `TRUE` in the list stands before a node that came into a host.
+- **loading=lazy** (blater.kry): `lz_waits` keeps a picture or frame back, `lz_look` starts it when it is within 1250 px.
+- **SVG animations** (bsmil.kry): the clock of a drawing is stored as time + 1 when it is stopped, so 0 means "runs".
+- **Fonts on their way** (pttext.kry `PXCOMING`): letters without a font stay empty while one is loading, instead of showing boxes.
+
+## Drawings in pages
+- The outermost `<svg>` is one box (BK_REPLACED); what is in it has no boxes. `sb_place` (bsvg.kry) gives the place of an element inside it.
+- `<foreignObject>` (laforeign.kry) is a box below that box, laid out at its own size, with the drawing's matrix as its transform. When only
+  the matrix changed, `lf_follow` puts it in place without a new layout.
+
+## From a changed style to the screen
+
+- A box keeps the style it was made with (`BX_STYLE`). `cs_update` and `cs_tick` write pairs (element, how) into the list `w[h[375] >> 3]`: 1 boxes must be made again (the element is marked at once), 2 only painting, 3 painting that also concerns `::before` and the like. `bv_restyled` (bview.kry) works off 2 and 3 before anybody measures or paints: `la_restyled` gives the box the new style where it stands when only the painter reads what changed (`la_boxonly`), else the element is marked like for 1. **A new property the painter reads belongs into `cu_paintonly`, and into `la_boxonly` only if it is not inherited and nothing but the box of the element shows it.**
+- While a transform moves, the box only gets the style; how far things can be scrolled is worked out again when it has arrived.
+- `cs_moving` counts what wants another picture. What rests at its last picture (`fill: both`) or is paused does not count, else the page would draw for ever.
+- Every picture of a moving element makes a new style record. `cu_sweep` frees those nobody has; boxes tell theirs before that (`la_styles` into `CU_BOXES`).
+- Case `fade` checks all this with pixels. A computed style that is right proves nothing about what is seen.
+
+## Layers of painting
+- `la_stacking`: does a box hold its layers together? `la_layered`: is it painted by the stacking context above? Children of flex and grid
+  boxes count with a z-index even when they are not positioned. `PI_CUT` is the old `clip: rect()`, `PI_CLIP` overflow, `PI_GROUP` everything
+  that is drawn apart first (opacity, transform, filter, mask).
+- `BX_REL` is the box a place is measured from; an inline box has none (0): use `la_around`.
+- A bar at the side is decided first and the content laid out again before the one at the bottom is.
+
+## Mistakes the compiler does not tell
+- `f(x, g(x))` when g writes to x: f gets a copy from before. Take g's result into a `let` first. `tools/copies.py` lists them; none may be about h, y or b
+  of the layout. This holds for `x: [La]` too.
+- Style records are shared: equal ones are the same record. Make a changed one with `ci_make`.
+
+All files with one line each: [MODULES.md](MODULES.md).

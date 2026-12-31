@@ -1,0 +1,207 @@
+// Kryos programs in pages, part 2: what has to be known about names before code can be written: which are
+// changed, which a closure takes with it. And what web:: offers. Prefix kp_.
+use kpread
+
+// what happens to a declared name
+let KP_F_CAPRO = 1        // taken by a closure that only reads it
+let KP_F_SET = 2          // gets a new value outside of closures that take it
+let KP_F_CAPSET = 4       // taken by a closure that gives it values
+let KP_F_WRITTEN = 8      // something may be changed through it
+let KP_F_FIELD = 16       // a field of it gets a value
+let KP_F_GLOBAL = 32
+
+struct KpFacts {
+    flags: map<i64, i64>,     // declaration -> KF_
+    use_: map<i64, i64>,      // KP_N_VAR node -> declaration (0: none, a function or nothing)
+    caps: map<i64, i64>,      // KP_N_LAMBDA node -> place in xs of the captured declarations
+    own: map<i64, i64>,       // lambda * 1000000 + declaration: the closure gives it values
+    globals: map<i64, i64>,   // name -> declaration
+    fns: map<i64, i64>,       // name -> KP_N_FN node
+    env: [i64],               // declarations in scope, the innermost last
+    level: map<i64, i64>,     // declaration -> how many lambdas around it
+    lams: [i64],              // the lambdas around, the innermost last
+    taken: [[i64]]            // for each of them what it takes
+}
+
+fn kp_flag(f: KpFacts, d: i64, bit: i64) { f.flags[d] = f.flags[d] | bit }
+fn kp_has_flag(f: KpFacts, d: i64, bit: i64) -> bool { return (f.flags[d] & bit) != 0 }
+fn kp_boxed(f: KpFacts, d: i64) -> bool { let x = f.flags[d]  return (x & KP_F_CAPRO) != 0 and (x & KP_F_SET) != 0 and (x & KP_F_GLOBAL) == 0 }
+
+fn kp_lookup(s: KpSrc, f: KpFacts, name: i64) -> i64 {
+    let mut i = len(f.env) - 1
+    while i >= 0 {
+        if kp_a(s, f.env[i]) == name { return f.env[i] }
+        i = i - 1
+    }
+    return if contains(f.globals, name) { f.globals[name] } else { 0 }
+}
+fn kp_declare(f: KpFacts, d: i64) {
+    if len(f.env) >= 2000 { kp_fail(0, "too many names at once") }
+    push(f.env, d)
+    f.level[d] = len(f.lams)
+}
+fn kp_popto(f: KpFacts, n: i64) { while len(f.env) > n { pop(f.env) } }
+
+// A name is used here: note which declaration it is and whether closures have to take it along.
+fn kp_used(s: KpSrc, f: KpFacts, node: i64, how: i64) {
+    let d = kp_lookup(s, f, kp_a(s, node))
+    f.use_[node] = d
+    if d == 0 { return }
+    let own = len(f.lams) > f.level[d] and (f.flags[d] & KP_F_GLOBAL) == 0
+    if own {
+        let mut i = f.level[d]
+        while i < len(f.lams) {
+            let mut have = false
+            for x in f.taken[i] { if x == d { have = true } }
+            if not have {
+                if len(f.taken[i]) >= 64 { kp_fail(kp_line(s, node), "a closure that takes more than 64 names along") }
+                push(f.taken[i], d)
+                kp_flag(f, d, KP_F_CAPRO | KP_F_WRITTEN)
+            }
+            if how == 1 { f.own[f.lams[i] * 1000000 + d] = 1 }
+            i = i + 1
+        }
+    }
+    if how == 1 {
+        if own { kp_flag(f, d, KP_F_CAPSET) } else { kp_flag(f, d, KP_F_SET) }
+    }
+}
+// The name a place like a[i].x.y hangs on: something is changed through it.
+fn kp_root(s: KpSrc, f: KpFacts, n0: i64, field: bool) {
+    let mut n = n0
+    let mut only = true
+    while true {
+        let k = kp_kind(s, n)
+        if k == KP_N_INDEX { n = kp_a(s, n)  only = false }
+        elif k == KP_N_FIELD { n = kp_a(s, n) }
+        else { break }
+    }
+    if kp_kind(s, n) == KP_N_VAR {
+        let d = f.use_[n]
+        if d != 0 { kp_flag(f, d, KP_F_WRITTEN)  if field and only { kp_flag(f, d, KP_F_FIELD) } }
+    }
+}
+
+fn kp_walk(s: KpSrc, f: KpFacts, n: i64) {
+    if n < 0 { return }
+    let k = kp_kind(s, n)
+    let a = kp_a(s, n)
+    let b = kp_b(s, n)
+    let c = kp_c(s, n)
+    if k == KP_N_VAR { kp_used(s, f, n, 0) }
+    elif k == KP_N_BIN { kp_walk(s, f, b)  kp_walk(s, f, c) }
+    elif k == KP_N_UN { kp_walk(s, f, b) }
+    elif k == KP_N_AS or k == KP_N_EXPR or k == KP_N_THROW or k == KP_N_FIELD { kp_walk(s, f, a) }
+    elif k == KP_N_INDEX { kp_walk(s, f, a)  kp_walk(s, f, b) }
+    elif k == KP_N_RETURN { kp_walk(s, f, a)  if a >= 0 { kp_root(s, f, a, false) } }
+    elif k == KP_N_ISTR or k == KP_N_LIST or k == KP_N_MAP { kp_walklist(s, f, a) }
+    elif k == KP_N_CALL {
+        kp_walk(s, f, a)
+        kp_walklist(s, f, b)
+        // a callee may change what it is given; push(a.f(..)) the first one
+        let mut i = 0
+        while i < kp_count(s, b) { kp_root(s, f, kp_item(s, b, i), false)  i = i + 1 }
+        if kp_kind(s, a) == KP_N_FIELD { kp_root(s, f, kp_a(s, a), false) }
+    } elif k == KP_N_WEB { kp_walklist(s, f, b) }
+    elif k == KP_N_STRUCT {
+        let mut i = 1
+        while i < kp_count(s, b) { kp_walk(s, f, kp_item(s, b, i))  i = i + 2 }
+    } elif k == KP_N_LAMBDA {
+        let mark = len(f.env)
+        push(f.lams, n)
+        push(f.taken, [])
+        if len(f.lams) > 8 { kp_fail(kp_line(s, n), "closures inside each other too deeply") }
+        let mut i = 0
+        while i < kp_count(s, a) { kp_declare(f, kp_item(s, a, i))  i = i + 1 }
+        kp_walk(s, f, c)
+        kp_popto(f, mark)
+        pop(f.lams)
+        let took = pop(f.taken)
+        f.caps[n] = kp_list(s, took)
+    } elif k == KP_N_IF { kp_walk(s, f, a)  kp_walk(s, f, b)  kp_walk(s, f, c) }
+    elif k == KP_N_MATCH {
+        kp_walk(s, f, a)
+        let mut i = 0
+        while i < kp_count(s, b) {
+            let arm = kp_item(s, b, i)
+            let mark = len(f.env)
+            let ps = kp_a(s, arm)
+            let mut j = 0
+            while j < kp_count(s, ps) {
+                let p = kp_item(s, ps, j)
+                if kp_kind(s, p) == KP_N_PBIND { kp_declare(f, kp_a(s, p)) }
+                j = j + 1
+            }
+            kp_walk(s, f, kp_b(s, arm))
+            kp_walk(s, f, kp_c(s, arm))
+            kp_popto(f, mark)
+            i = i + 1
+        }
+    } elif k == KP_N_BLOCK {
+        let mark = len(f.env)
+        kp_walklist(s, f, a)
+        kp_popto(f, mark)
+    } elif k == KP_N_LET { kp_walk(s, f, c)  kp_declare(f, n) }
+    elif k == KP_N_ASSIGN {
+        kp_walk(s, f, b)
+        if kp_kind(s, a) == KP_N_VAR { kp_used(s, f, a, 1)  if f.use_[a] != 0 and c != 0 { kp_flag(f, f.use_[a], KP_F_WRITTEN) } }
+        else { kp_walk(s, f, a)  kp_root(s, f, a, true) }
+    } elif k == KP_N_WHILE { kp_walk(s, f, a)  kp_walk(s, f, b) }
+    elif k == KP_N_FOR {
+        kp_walk(s, f, b)
+        kp_walk(s, f, c)
+        let mark = len(f.env)
+        kp_declare(f, a)
+        kp_walk(s, f, kp_d(s, n))
+        kp_popto(f, mark)
+    } elif k == KP_N_TRY {
+        kp_walk(s, f, a)
+        let mark = len(f.env)
+        kp_declare(f, b)
+        kp_walk(s, f, c)
+        kp_popto(f, mark)
+    }
+}
+fn kp_walklist(s: KpSrc, f: KpFacts, l: i64) {
+    let mut i = 0
+    while i < kp_count(s, l) { kp_walk(s, f, kp_item(s, l, i))  i = i + 1 }
+}
+fn kp_facts(s: KpSrc) -> KpFacts {
+    let f = KpFacts { flags: {}, use_: {}, caps: {}, own: {}, globals: {}, fns: {}, env: [], level: {}, lams: [], taken: [] }
+    for d in s.decls {
+        let k = kp_kind(s, d)
+        let name = kp_a(s, d)
+        if k == KP_N_FN {
+            if contains(f.fns, name) { kp_fail(kp_line(s, d), "there are two functions with the name " + s.strs[name]) }
+            f.fns[name] = d
+        }
+    }
+    // top-level values see the ones above them
+    for d in s.decls {
+        if kp_kind(s, d) == KP_N_LET {
+            let name = kp_a(s, d)
+            if contains(f.globals, name) or contains(f.fns, name) { kp_fail(kp_line(s, d), "the name " + s.strs[name] + " is taken") }
+            kp_walk(s, f, kp_c(s, d))
+            f.globals[name] = d
+            f.level[d] = 0
+            kp_flag(f, d, KP_F_GLOBAL | KP_F_WRITTEN)
+        }
+    }
+    for d in s.decls {
+        if kp_kind(s, d) == KP_N_FN {
+            kp_popto(f, 0)
+            let ps = kp_b(s, d)
+            let mut i = 0
+            while i < kp_count(s, ps) { kp_declare(f, kp_item(s, ps, i))  i = i + 1 }
+            kp_walk(s, f, kp_d(s, d))
+            kp_popto(f, 0)
+        }
+    }
+    return f
+}
+
+// --- what web:: offers -------------------------------------------------------
+
+// name, types of the parameters, type of the result, right needed. Types: N Node E Event C Canvas S str
+// I i64 F f64 B bool L [Node] V nothing, 1 fn(Event), 0 fn(), 2 fn(f64), 3 fn(i64, str).
+let KP_WEB = "find S N 0;find_all S L 0;is_there N B 0;text N S 0;set_text NS V 0;attr NS S 0;set_attr NSS V 0;remove_attr NS V 0;add_class NS V 0;remove_class NS V 0;has_class NS B 0;set_style NSS V 0;create S N 0;append NN V 0;insert_before NN V 0;remove N V 0;parent N N 0;children N L 0;value N S 0;set_value NS V 0;checked N B 0;focus N V 0;width N F 0;height N F 0;on NS1 V 0;key E S 0;x E F 0;y E F 0;target E N 0;prevent E V 0;after I0 I 0;every_frame 2 I 0;stop I V 0;now - F 0;canvas N C 0;fill CS V 0;rect CFFFF V 0;clear CFFFF V 0;line CFFFFF V 0;circle CFFF V 0;write CSFF V 0;fetch S3 V 1;set_url NSS V 1;open S V 1;load S S 2;save SS V 4;forget S V 4"

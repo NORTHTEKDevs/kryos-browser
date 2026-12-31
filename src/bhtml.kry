@@ -46,6 +46,10 @@ use bfar
 use bsock
 use bwork
 use bperf
+use blater
+use bidb
+use cssheet
+use cstok
 
 //web show HTML*Element
 
@@ -410,6 +414,8 @@ fn b_defaultView(h: [i64], w: World, at: i64, n: i64) -> i64 {
 }
 //web get Document.hidden #0
 //web get Document.visibilityState #1
+//web get Document.webkitHidden #0
+//web get Document.webkitVisibilityState #1
 fn b_doc_hidden(h: [i64], w: World, at: i64, n: i64) -> i64 {
     let no = (w[WN][WN_FLAGS] & 1) != 0 or h[at - 5] != h[H_DOC]
     return if bx_k(h, at) == 0 { j_bool(no) } else { js_text(h, if no { "hidden" } else { "visible" }) }
@@ -609,6 +615,13 @@ fn bm_svgsize(b: [i64]) -> [i64] {
     return [if v[0] > 0 { v[0] } else { 300 }, if v[1] > 0 { v[1] } else { 150 }]
 }
 
+// Is the picture of this address here already?
+fn bm_there(h: [i64], url: i64) -> bool {
+    if bl_pg(h, PG_PICS) == 0 { return false }
+    let t = bl_pg(h, PG_PICS) >> 3
+    let q = sh_find(h, h[t + 2] >> 3, js_atom(h, url))
+    return if q < 0 { false } else { h[(jo_slot(h, t, q >> 4) >> 3) + PI_STATE] == 8 }
+}
 // An <img> gets another source.
 fn bm_image(h: [i64], w: World, e: i64) {
     let u = bm_source(h, w, e)
@@ -619,6 +632,7 @@ fn bm_image(h: [i64], w: World, e: i64) {
         if had { bv_naturalat(h, w, e, -1, 0) }
         return
     }
+    if not bm_there(h, u) { if lz_waits(h, w, e) { return } }
     let p = bm_picture(h, w, u, e)
     bn_setextra(h, e, EX_IMAGE, j_ref(p))
     if h[p + PI_STATE] == 0 { bl_hold(h, 1)  return }
@@ -650,67 +664,111 @@ fn bm_source(h: [i64], w: World, e: i64) -> i64 {
     let u = bh_full(h, trim(js_str(h, src)), dm_doc(h, e))
     return if u.ok { js_text(h, url_href(u)) } else { 0 }
 }
+// A list of pictures as srcset= gives it: address after address, each with how wide it is or for which
+// sharpness (HTML standard, "parse a srcset attribute").
 fn bm_srcset(h: [i64], w: World, e: i64, set: i64, src: i64) -> i64 {
     let s = js_str(h, set)
-    let words = split(join(split(join(split(s, "\n"), " "), "\t"), " "), " ")
+    let c: [i64] = js_bytesof(s)
+    let n = len(c)
     let urls: [str] = []
-    let dens: [i64] = []     // thousandths
-    let width = bm_sizes(h, w, e)
-    let mut url = ""
-    let mut d = 0
+    let dens: [f64] = []
+    let mut wide = false       // some say their width
+    let mut one = false        // one is for the plain sharpness
+    let mut size = -1.0
     let mut i = 0
-    while i <= len(words) {
-        let mut t = if i < len(words) { words[i] } else { "," }
-        i = i + 1
-        if t == "" { continue }
-        let mut end = false
-        while ends_with(t, ",") { t = substr(t, 0, len(t) - 1)  end = true }
-        if t != "" {
-            if url == "" { url = t  d = 0 }
-            elif ends_with(t, "w") { let x = be_int(substr(t, 0, len(t) - 1))  d = if x <= 0 { -1 } else { x * 1000 / max(width, 1) } }
-            elif ends_with(t, "x") { let x = j_f64(jn_parsefloat(h, js_text(h, substr(t, 0, len(t) - 1))))  d = if x != x or x < 0.0 { -1 } else { (x * 1000.0) as i64 } }
+    while true {
+        while i < n { if bm_space(c[i]) or c[i] == 44 { i = i + 1 } else { break } }
+        if i >= n { break }
+        let from = i
+        while i < n { if bm_space(c[i]) { break }  i = i + 1 }
+        let mut to = i
+        let words: [str] = []
+        if c[to - 1] == 44 { while to > from { if c[to - 1] != 44 { break }  to = to - 1 } }
+        else {
+            // what is said about it, up to the next comma outside of brackets
+            let mut at = -1
+            let mut deep = 0
+            while i <= n {
+                let x = if i < n { c[i] } else { 44 }
+                if deep == 0 and (bm_space(x) or x == 44) {
+                    if at >= 0 { push(words, substr(s, at, i))  at = -1 }
+                    if x == 44 { i = i + 1  break }
+                } else {
+                    if at < 0 { at = i }
+                    if x == 40 { deep = 1 } elif x == 41 { deep = 0 }
+                }
+                i = i + 1
+            }
         }
-        if end and url != "" { if d >= 0 { push(urls, url)  push(dens, if d == 0 { 1000 } else { d }) }  url = "" }
+        let mut d = -1.0
+        let mut broad = 0
+        let mut tall = 0
+        let mut good = true
+        for t in words {
+            let last = substr(t, len(t) - 1, len(t))
+            let v = substr(t, 0, len(t) - 1)
+            if last == "w" { let k = bm_count(v)  if k <= 0 or broad != 0 or d >= 0.0 { good = false } else { broad = k } }
+            elif last == "h" { let k = bm_count(v)  if k <= 0 or tall != 0 or d >= 0.0 { good = false } else { tall = k } }
+            elif last == "x" { let k = bm_float(h, v)  if k < 0.0 or broad != 0 or tall != 0 or d >= 0.0 { good = false } else { d = k } }
+            else { good = false }
+        }
+        if tall != 0 and broad == 0 { good = false }
+        if not good { continue }
+        if broad != 0 {
+            if size < 0.0 { size = max(bm_sizes(h, w, e), 0.001) }
+            wide = true
+            d = (broad as f64) / size
+        } elif d < 0.0 { d = 1.0 }
+        if d == 1.0 { one = true }
+        push(urls, substr(s, from, to))
+        push(dens, d)
     }
-    if src != 0 { if js_len(h, src) > 0 and not contains(s, "w") { push(urls, js_str(h, src))  push(dens, 1000) } }
-    let scale = w[WN][WN_SCALE]
+    if src != 0 and not wide and not one { if js_len(h, src) > 0 { push(urls, js_str(h, src))  push(dens, 1.0) } }
+    // from the least sharp to the sharpest: the next one is taken when the screen is nearer to it. Of the same the first
+    let scale = w[WN][WN_SCALE] as f64 / 1000.0
     let mut best = -1
     i = 0
-    while i < len(urls) {
-        if best < 0 { best = i }
-        elif dens[best] < scale { if dens[i] > dens[best] { best = i } }
-        elif dens[i] >= scale and dens[i] < dens[best] { best = i }
-        i = i + 1
+    while i < len(dens) { if best < 0 or dens[i] < dens[best] { best = i }  i = i + 1 }
+    while best >= 0 {
+        let mut next = -1
+        i = 0
+        while i < len(dens) { if dens[i] > dens[best] and (next < 0 or dens[i] < dens[max(next, 0)]) { next = i }  i = i + 1 }
+        if next < 0 { break }
+        if dens[next] >= scale and not (scale <= 1.0 and scale > dens[best]) and scale < sqrt(dens[best] * dens[next]) { break }
+        best = next
+        if dens[best] >= scale { break }
     }
     if best < 0 { return 0 }
     let u = bh_full(h, urls[best], dm_doc(h, e))
     return if u.ok { js_text(h, url_href(u)) } else { 0 }
 }
+fn bm_space(c: i64) -> bool { return c == 32 or (c >= 9 and c <= 13 and c != 11) }
+fn bm_count(s: str) -> i64 {
+    if s == "" or len(s) > 12 { return -1 }
+    let c = js_bytesof(s)
+    let mut r = 0
+    for x in c { if x < 48 or x > 57 { return -1 }  r = r * 10 + x - 48 }
+    return r
+}
+// a number as HTML writes it, -1 when it is none or less than nothing
+fn bm_float(h: [i64], s: str) -> f64 {
+    if s == "" { return -1.0 }
+    for x in js_bytesof(s) { if (x < 48 or x > 57) and x != 46 and x != 45 and x != 101 and x != 69 and x != 43 { return -1.0 } }
+    if starts_with(s, "+") or starts_with(s, ".e") or ends_with(s, ".") or ends_with(s, "e") { return -1.0 }
+    let v = j_f64(jn_parsefloat(h, js_text(h, s)))
+    return if v != v or v < 0.0 { -1.0 } else { v }
+}
 // sizes=: how wide the picture will be, in px
-fn bm_sizes(h: [i64], w: World, e: i64) -> i64 {
+fn bm_sizes(h: [i64], w: World, e: i64) -> f64 {
     let a = dm_attr(h, e, h[K_sizes])
-    let vw = w[WN][WN_WIDTH]
+    let vw = w[WN][WN_WIDTH] as f64
     if a == 0 { return vw }
-    let parts = split(js_str(h, a), ",")
-    let mut i = 0
-    while i < len(parts) {
-        let t = trim(parts[i])
-        i = i + 1
-        let cut = str_find(t, ")")
-        let mut len_ = t
-        if starts_with(t, "(") and cut > 0 {
-            // the last word is the length, the rest the question
-            let ws = split(t, " ")
-            len_ = ws[len(ws) - 1]
-            if not bs_mediafits(h, w, trim(substr(t, 0, len(t) - len(len_)))) { continue }
-        }
-        let x = j_f64(jn_parsefloat(h, js_text(h, len_)))
-        if x != x { return vw }
-        if ends_with(len_, "vw") { return (x * (vw as f64) / 100.0) as i64 }
-        if ends_with(len_, "em") { return (x * 16.0) as i64 }
-        return x as i64
-    }
-    return vw
+    let text = js_str(h, a)
+    if starts_with(to_lower(trim(text)), "auto") { let s = lz_width(h, w, e)  if s > 0 { return s as f64 } }
+    let t: [i64] = []
+    ct_str(h, text, t)
+    let r = cq_sizes(h, w[h[373] >> 3], t)
+    return if r < 0 { vw } else { r as f64 / 64.0 }
 }
 //web get HTMLImageElement.naturalWidth #0
 //web get HTMLImageElement.naturalHeight #1
@@ -720,7 +778,7 @@ fn b_img_get(h: [i64], w: World, at: i64, n: i64) -> i64 {
     let e = h[at - 5] >> 3
     let p = bn_extra(h, e, EX_IMAGE) >> 3
     let k = bx_k(h, at)
-    if k == 2 { return j_bool(p == 0 or h[p + PI_STATE] != 0) }
+    if k == 2 { return j_bool(if p == 0 { not lz_open(h, e) } else { h[p + PI_STATE] != 0 }) }
     if k == 3 { return if p == 0 { h[H_BASE] } else { h[p + PI_URL] } }
     if p == 0 { return JZERO }
     return j_int(h[p + (if k == 0 { PI_W } else { PI_H })] >> 3)
@@ -1084,7 +1142,9 @@ fn bm_inserted(h: [i64], w: World, e: i64, k: i64) {
     elif k == IF_HTMLSourceElement { let p = dm_parent(h, e)  if p != 0 { let q = (h[p + 1] >> 19) & 65535  if (q == IF_HTMLVideoElement or q == IF_HTMLAudioElement) and not dm_hasattr(h, p, h[K_src]) { bl_task(h, TK_INTERNAL, BT_MEDIA * 8, p * 8 + 1, e * 8 + 1) } } }
 }
 fn bm_gone(h: [i64], w: World, e: i64, k: i64) {
+    if k == IF_HTMLImageElement { lz_drop(h, e) }
     if k == IF_HTMLIFrameElement or k == IF_HTMLFrameElement {
+        lz_drop(h, e)
         fr_gone(h, w, e)
     } elif k == IF_HTMLDialogElement { if bn_extra(h, e, EX_MODAL) != 0 { bn_setextra(h, e, EX_MODAL, 0)  bm_offtop(h, e) } }
     if bn_extra(h, e, EX_POPOVER) != 0 { bm_popped(h, e) }
@@ -1093,8 +1153,10 @@ fn bm_attr(h: [i64], w: World, e: i64, k: i64, name: i64, old: i64, value: i64) 
     if k == IF_HTMLCanvasElement { if name == h[K_width] or name == h[K_height] { cg_attr(h, w, e) } }
     elif k == IF_HTMLImageElement {
         if (name == h[K_src] or name == h[K_srcset] or name == h[K_sizes] or name == h[K_crossorigin]) and (value != 0 or old != 0) { bm_image(h, w, e) }
+        elif name == h[K_loading] and lz_drop(h, e) { bm_image(h, w, e) }
     } elif k == IF_HTMLIFrameElement or k == IF_HTMLFrameElement {
         if (name == h[K_src] or name == h[K_srcdoc]) and dm_bit(h, e, DB_IN) and value != 0 { fr_load(h, w, e) }
+        elif name == h[K_loading] and lz_drop(h, e) { fr_load(h, w, e) }
     } elif k == IF_HTMLVideoElement or k == IF_HTMLAudioElement {
         if name == h[K_src] and value != 0 { bi_load(h, e) }
     } elif k == IF_HTMLSourceElement {
@@ -1121,6 +1183,7 @@ fn bm_task(h: [i64], w: World, kind: i64, a: i64, b: i64) {
     if kind == BT_FRAME { fr_text(h, w, a >> 3, b)  return }
     if kind == BT_LOOK { bg_told(h, w)  return }
     if kind == BT_PERF { pf_told(h, w)  return }
+    if kind == BT_IDB { ib_task(h, w, a >> 3, b)  return }
     if kind == BT_PERFFULL { pf_full(h, w, a >> 3)  return }
     bw_task(h, w, kind, a, b)
 }

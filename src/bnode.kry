@@ -891,6 +891,7 @@ fn bn_out(h: [i64], w: World, c: i64, quiet: bool) {
     if h[H_WATCHED] != 0 { bo_removed(h, w, p, c, quiet) }
     let was = (h[c + 12] & 128) != 0
     let slotted = if h[H_SHADOWS] != 0 { h[c + 6] } else { 0 }
+    if slotted != 0 { bs_moves(h, w, p, c) }
     dm_remove(h, c)
     if was { bn_left(h, w, c, p) }
     if slotted != 0 { bs_changed(h, w, p, c) }
@@ -915,7 +916,7 @@ fn bn_link(h: [i64], w: World, p: i64, c: i64, before: i64) {
     if h[c + DN_DOC] != d * 8 + 1 { bn_adopt(h, w, c, d) }
     if h[H_RANGES] != 0 { br_inserted(h, p, if before == 0 { -1 } else { bn_index(h, before) }, 1) }
     dm_insert(h, p, c, before)
-    if h[H_SHADOWS] != 0 { bs_changed(h, w, p, c) }
+    if h[H_SHADOWS] != 0 { bs_changed(h, w, p, c)  bs_moves(h, w, p, c) }
 }
 // After it: what the elements in c do when they come into the document.
 fn bn_came(h: [i64], w: World, c: i64) {
@@ -1727,10 +1728,12 @@ fn bn_hasclassq(h: [i64], e: i64, name: i64) -> bool {
 //web get HTMLAllCollection.length
 //web get NodeList.length
 //web get StyleSheetList.length
+//web get DOMStringList.length
 fn b_list_length(h: [i64], w: World, at: i64, n: i64) -> i64 { let l = bn_items(h, h[at - 5] >> 3)  return j_int(jl_len(h, l)) }
 //web HTMLCollection.item
 //web NodeList.item
 //web StyleSheetList.item
+//web DOMStringList.item
 fn b_list_item(h: [i64], w: World, at: i64, n: i64) -> i64 {
     let l = bn_items(h, h[at - 5] >> 3)
     let i = j_f64(h[at]) as i64
@@ -1930,6 +1933,13 @@ fn b_tl_replace(h: [i64], w: World, at: i64, n: i64) -> i64 {
     while i < c { let x = if h[l + 2 + i] == a { b } else { h[l + 2 + i] }  if not bn_tokenhas(h, r, x) { r = jl_push(h, r, x) }  i = i + 1 }
     bn_tokenwrite(h, w, o, r)
     return TRUE
+}
+//web DOMStringList.contains
+fn b_strings_contains(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let l = bn_items(h, h[at - 5] >> 3)
+    let mut i = 0
+    while i < jl_len(h, l) { if js_same(h, h[l + 2 + i], h[at]) { return TRUE }  i = i + 1 }
+    return FALSE
 }
 //web DOMTokenList.contains
 fn b_tl_contains(h: [i64], w: World, at: i64, n: i64) -> i64 { let t = js_atom(h, h[at])  let l = bn_tokens(h, h[at - 5] >> 3)  return j_bool(bn_tokenhas(h, l, t)) }
@@ -2565,6 +2575,19 @@ fn b_assigned(h: [i64], w: World, at: i64, n: i64) -> i64 {
     while i < k { if not els or dm_iselement(h, h[l + 2 + i] >> 3) { ja_push(h, r, h[l + 2 + i]) }  i = i + 1 }
     return r * 8 + 1
 }
+fn jl_has(h: [i64], l: i64, x: i64) -> bool {
+    let n = jl_len(h, l)
+    let mut i = 0
+    while i < n { if h[l + 2 + i] == x { return true }  i = i + 1 }
+    return false
+}
+fn bs_samelist(h: [i64], a: i64, b: i64) -> bool {
+    let n = jl_len(h, a)
+    if jl_len(h, b) != n { return false }
+    let mut i = 0
+    while i < n { if h[a + 2 + i] != h[b + 2 + i] { return false }  i = i + 1 }
+    return true
+}
 //web HTMLSlotElement.assign
 fn b_slotassign(h: [i64], w: World, at: i64, n: i64) -> i64 {
     let slot = h[at - 5] >> 3
@@ -2575,9 +2598,36 @@ fn b_slotassign(h: [i64], w: World, at: i64, n: i64) -> i64 {
         l = jl_push(h, l, h[at + i])
         i = i + 1
     }
-    bn_setextra(h, slot, EX_REFS, j_ref(l))
-    bs_signal(h, w, slot)
+    // a node is in one slot only
     let s = bs_rootof(h, slot)
+    let hand = s != 0 and (h[s + SR_BITS] & 32) != 0
+    let mut o = if s != 0 { dm_walk(h, s, s) } else { 0 }
+    let mut seen = false
+    while o != 0 {
+        if o == slot {
+            let was = bs_assigned(h, slot)
+            bn_setextra(h, slot, EX_REFS, j_ref(l))
+            seen = true
+            let now = bs_assigned(h, slot)
+            if hand and not bs_samelist(h, was, now) { bs_signal(h, w, slot) }
+        } elif bs_isslot(h, o) {
+            let q = bn_extra(h, o, EX_REFS) >> 3
+            if q != 0 {
+                let k = jl_len(h, q)
+                let mut rest = jl_new(h, k)
+                i = 0
+                while i < k { if not jl_has(h, l, h[q + 2 + i]) { rest = jl_push(h, rest, h[q + 2 + i]) }  i = i + 1 }
+                if jl_len(h, rest) != k {
+                    let was = bs_assigned(h, o)
+                    bn_setextra(h, o, EX_REFS, j_ref(rest))
+                    let now = bs_assigned(h, o)
+                    if hand and not bs_samelist(h, was, now) { bs_signal(h, w, o) }
+                }
+            }
+        }
+        o = dm_walk(h, o, s)
+    }
+    if not seen { bn_setextra(h, slot, EX_REFS, j_ref(l)) }
     if s != 0 { dm_touch(h, h[s + SR_HOST] >> 3) }
     return UNDEF
 }
@@ -2588,16 +2638,98 @@ fn b_assignedSlot(h: [i64], w: World, at: i64, n: i64) -> i64 {
     if s == 0 { return NULL }
     return if (h[bs_rootof(h, s) + SR_BITS] & 8) != 0 { NULL } else { s * 8 + 1 }
 }
+fn bs_holds(h: [i64], slot: i64, n: i64) -> bool {
+    let l = bn_extra(h, slot, EX_REFS) >> 3
+    if l == 0 { return false }
+    let k = jl_len(h, l)
+    let mut i = 0
+    while i < k { if h[l + 2 + i] == n * 8 + 1 { return true }  i = i + 1 }
+    return false
+}
+// Has the host a child for slots of this name?
+fn bs_wantsname(h: [i64], host: i64, name: i64) -> bool {
+    let mut c = dm_first(h, host)
+    while c != 0 {
+        if dm_istext(h, c) { if name == h[H_BASE] { return true } }
+        elif dm_iselement(h, c) { if bs_slotname(h, c, h[K_slot]) == name { return true } }
+        c = dm_next(h, c)
+    }
+    return false
+}
+// The slots in c just came into the shadow tree of p, or are about to leave it: they and those that
+// had their nodes before (or get them now) are told.
+fn bs_at(l: [i64], v: i64) -> i64 {
+    let mut i = 0
+    while i < len(l) { if l[i] == v { return i }  i = i + 1 }
+    return -1
+}
+fn bs_moves(h: [i64], w: World, p: i64, c: i64) {
+    if not dm_iselement(h, c) { return }
+    let s = bs_rootof(h, p)
+    if s == 0 { return }
+    let mut n = c
+    while n != 0 { if bs_isslot(h, n) { break }  n = dm_walk(h, n, c) }
+    if n == 0 { return }
+    let host = h[s + SR_HOST] >> 3
+    if (h[s + SR_BITS] & 32) != 0 {
+        while n != 0 { if bs_isslot(h, n) { let l = bn_extra(h, n, EX_REFS) >> 3  if l != 0 { if jl_len(h, l) > 0 { bs_signal(h, w, n) } } }  n = dm_walk(h, n, c) }
+        return
+    }
+    let taken: [i64] = []      // names
+    let mut o = dm_walk(h, s, s)
+    while o != 0 and o != c { if bs_isslot(h, o) { push(taken, bs_slotname(h, o, h[K_name])) }  o = dm_walk(h, o, s) }
+    let got: [i64] = []
+    while n != 0 {
+        if bs_isslot(h, n) {
+            let name = bs_slotname(h, n, h[K_name])
+            if bs_at(taken, name) < 0 {
+                push(taken, name)
+                if bs_wantsname(h, host, name) { push(got, name)  bs_signal(h, w, n) }
+            }
+        }
+        n = dm_walk(h, n, c)
+    }
+    if len(got) == 0 { return }
+    o = dm_over(h, c, s)
+    while o != 0 and len(got) > 0 {
+        if bs_isslot(h, o) {
+            let i = bs_at(got, bs_slotname(h, o, h[K_name]))
+            if i >= 0 { bs_signal(h, w, o)  got[i] = got[len(got) - 1]  let _last = pop(got) }
+        }
+        o = dm_walk(h, o, s)
+    }
+}
+// Slot e of the tree s had this name, or has it now: told are e and the next one of the name, when e is the first.
+fn bs_renamed(h: [i64], w: World, s: i64, e: i64, name: i64) {
+    let mut first = true
+    let mut n = dm_walk(h, s, s)
+    while n != 0 {
+        if n == e {
+            if not bs_wantsname(h, h[s + SR_HOST] >> 3, name) { return }
+            bs_signal(h, w, e)
+            first = false
+        } elif bs_isslot(h, n) { if bs_slotname(h, n, h[K_name]) == name { if not first { bs_signal(h, w, n) }  return } }
+        n = dm_walk(h, n, s)
+    }
+}
 // A child of a host, or something inside a shadow tree, came or went.
 fn bs_changed(h: [i64], w: World, p: i64, c: i64) {
     if dm_iselement(h, p) {
         let s = h[p + DN_SHADOW] >> 3
-        if s != 0 { if bn_isshadow(h, s) {
+        if s != 0 { if bn_isshadow(h, s) and (dm_iselement(h, c) or dm_istext(h, c)) {
             dm_touch(h, p)
             dm_restyle(h, p)
             let name = if dm_iselement(h, c) { bs_slotname(h, c, h[K_slot]) } else { h[H_BASE] }
+            let hand = (h[s + SR_BITS] & 32) != 0
             let mut n = dm_walk(h, s, s)
-            while n != 0 { if bs_isslot(h, n) { if bs_slotname(h, n, h[K_name]) == name { bs_signal(h, w, n)  break } }  n = dm_walk(h, n, s) }
+            while n != 0 {
+                if bs_isslot(h, n) {
+                    // slots filled by hand lose what goes, and are given nothing
+                    if hand { if dm_parent(h, c) == 0 and bs_holds(h, n, c) { bs_signal(h, w, n) } }
+                    elif bs_slotname(h, n, h[K_name]) == name { bs_signal(h, w, n)  break }
+                }
+                n = dm_walk(h, n, s)
+            }
         } }
         if bs_isslot(h, p) and bs_rootof(h, p) != 0 { let l = bs_assigned(h, p)  if jl_len(h, l) == 0 { bs_signal(h, w, p) } }
     }

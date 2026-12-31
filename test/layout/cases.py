@@ -389,6 +389,20 @@ add("inabs", '<div style="overflow:auto;width:100px;height:40px">a <span>b<b sty
 for d in ["inline-block", "inline-flex", "inline-grid", "inline", "inline-table"]:
     add("inabs", f'<div style="display:flex"><span style="display:{d};float:left">{words(3, 2)}</span><span style="display:{d}">x</span></div><div style="display:grid"><em style="display:{d}">{words(3, 2)}</em></div>', "em{margin:4px}")
 
+# --- ratio: natural widths of pictures and drawings from a known height ---------
+_svg = '<svg viewBox="0 0 104 27" style="{}"></svg>'
+_css = "svg,img{display:block}.g{display:grid;place-items:center;height:26px;width:max-content}.w{display:grid;place-items:center;height:26px}.f{display:flex;height:26px;justify-content:center}"
+for s in ["height:100%", "height:20px", "", "height:50%", "height:100%;max-height:10px", "height:100%;min-height:40px", "height:100%;padding:3px;border:1px solid", "height:100%;padding:3px;box-sizing:border-box", "width:auto;height:100%;max-width:50px"]:
+    v = _svg.format(s)
+    p = f'<img src="{{png:52x13}}" style="{s}">'
+    for q in (v, p):
+        add("ratio", f'<div class=f><h1 class=g style="font-size:16px;margin:0">{q}</h1></div>', _css)
+        add("ratio", f'<div class=g>{q}</div><div class=w>{q}</div>', _css)
+        add("ratio", f'<div class=f>{q}</div><div class=f style="display:inline-flex">{q}<i>x</i></div>', _css)
+        add("ratio", f'<div style="height:26px;width:max-content">{q}</div><div style="height:26px;float:left">{q}</div><div style="position:absolute;top:200px;height:26px"><a>{q}</a></div>', _css)
+        add("ratio", f'<div class=g style="grid-template-rows:20px">{q}</div><div class=g style="grid-template-columns:auto 50px;width:300px">{q}<i>x</i></div><div class=g style="height:120px">{q}<i>x</i>{q}</div>', _css)
+        add("ratio", f'<div style="height:60px"><div style="height:50%;float:left"><a>{q}</a></div></div><div style="height:auto;float:left">{q}</div>', _css)
+
 def page(name, body, css="", quirks=False):
     head = "" if quirks else "<!DOCTYPE html>"
     CASES[f"page-{name}"] = f"{head}<style>body{{margin:0;font:14px Arial}}{css}</style><body>{body}"

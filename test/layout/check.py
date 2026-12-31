@@ -54,6 +54,7 @@ def build(work, main="main.kry", release=True):
     shutil.copy(HERE / "csstub.kry", src / "lacs.kry")
     shutil.copy(HERE / "selstub.kry", src / "cssel.kry")
     shutil.copy(HERE / "fieldstub.kry", src / "lafield.kry")
+    shutil.copy(HERE / "foreignstub.kry", src / "laforeign.kry")
     for f in src.glob("la*.kry"):
         t = f.read_text(encoding="utf8")
         t2 = t.replace("\nuse cshost\n", "\nuse lacs\n").replace("\nuse field\n", "\nuse lafield\n")
@@ -83,11 +84,27 @@ def merged(flat):
         out.append(r)
     return out
 
+def shut(nodes):
+    """What is inside a closed <details>, its summary left aside: Edge still tells where it would be, we make no boxes for it."""
+    out, at, seen = set(), None, False
+    for i, n in enumerate(nodes):
+        if at is not None and n["d"] <= at: at = None
+        if at is None:
+            if n.get("g") == "details" and "open" not in n["a"]: at, seen, inside = n["d"], False, None
+            continue
+        if n["d"] == at + 1:
+            inside = n.get("g") == "summary" and not seen
+            seen = seen or inside
+        if not inside: out.add(i)
+    return out
+
 def compare(dm, got):
     """-> (good, total, first differences)"""
     good = total = 0
     bad = []
+    closed = shut(dm["nodes"])
     for i, n in enumerate(dm["nodes"]):
+        if i in closed: continue
         want = merged([v for r in n["r"] for v in r])
         have = merged(got.get(i, []))
         count = max(len(want), len(have))
