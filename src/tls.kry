@@ -34,12 +34,13 @@ struct Line {
     inb: i64, have: i64, at: i64, rec: i64, pa: i64, pz: i64, outb: i64,
     hold: [i64], got: [Session],
     calls: [i64], shake: i64, stop: i64, stop_id: i64, subject: str, issuer: str,
-    grew: bool      // Windows trusts somebody we had not heard of: read its list again
+    grew: bool,     // Windows trusts somebody we had not heard of: read its list again
+    h2ask: bool, proto: str     // h2 is offered too; what was agreed ("h2" or "http/1.1")
 }
 struct Trust { roots: [Cert], banned: [Cert] }
 
 // The server's first answer.
-struct Hi { ok: bool, version: i64, suite: i64, random: [i64], retry: bool, group: i64, share: [i64], cookie: [i64], psk: bool, ems: bool, reneg: bool }
+struct Hi { ok: bool, version: i64, suite: i64, random: [i64], retry: bool, group: i64, share: [i64], cookie: [i64], psk: bool, ems: bool, reneg: bool, h2: bool }
 
 let T_IN = 65536
 let T_REC = 18000
@@ -72,7 +73,7 @@ fn t_label(bits: i64, key: [i64], label: str, data: [i64], size: i64) -> [i64] {
 
 @capabilities(all)
 fn t_new(host: str, port: i64) -> [Line] {
-    return [Line { fd: -1, open: false, why: "", ended: false, over: false, slow: false, ready: false, version: 0, suite: 0, group: 0, resumed: false, retried: false, limit: 20000, rx: aead_none(), tx: aead_none(), riv: [], wiv: [], rn: 0, wn: 0, sealed: false, hidden: false, rs: [], ws: [], res: [], host: host, port: port, until: 0, inb: 0, have: 0, at: 0, rec: 0, pa: 0, pz: 0, outb: 0, hold: [], got: [], calls: [], shake: 30000, stop: 0, stop_id: 1, subject: "", issuer: "", grew: false }]
+    return [Line { fd: -1, open: false, why: "", ended: false, over: false, slow: false, ready: false, version: 0, suite: 0, group: 0, resumed: false, retried: false, limit: 20000, rx: aead_none(), tx: aead_none(), riv: [], wiv: [], rn: 0, wn: 0, sealed: false, hidden: false, rs: [], ws: [], res: [], host: host, port: port, until: 0, inb: 0, have: 0, at: 0, rec: 0, pa: 0, pz: 0, outb: 0, hold: [], got: [], calls: [], shake: 30000, stop: 0, stop_id: 1, subject: "", issuer: "", grew: false, h2ask: false, proto: "http/1.1" }]
 }
 
 @capabilities(all)
@@ -489,14 +490,15 @@ fn t_message(l: [Line], until: i64) -> [i64] {
 
 // `shares` is a list of (group, key) entries ready for the wire. With a
 // session, the last 2 + 1 + hash bytes are the binder, still zero.
-fn t_hello(host: str, random: [i64], id: [i64], shares: [i64], cookie: [i64], offer: [Session], age: i64) -> [i64] {
+fn t_hello(host: str, random: [i64], id: [i64], shares: [i64], cookie: [i64], offer: [Session], age: i64, h2: bool) -> [i64] {
     let mut e: [i64] = []
     if len(cert_address(host)) == 0 { t_app(e, t_extra(0, t_block(b_join([0], t_block(b_text(host)))))) }
     t_app(e, t_extra(10, t_block([17, 236, 0, 29, 0, 23, 0, 24])))
     t_app(e, t_extra(11, [1, 0]))
     // ECDSA P-256, P-384, P-521, RSA-PSS 256, 384, 512, and the older RSA
     t_app(e, t_extra(13, t_block([4, 3, 5, 3, 8, 4, 8, 5, 8, 6, 4, 1, 5, 1, 6, 1, 6, 3])))
-    t_app(e, t_extra(16, t_block(b_join([8], b_text("http/1.1")))))
+    let http1 = b_join([8], b_text("http/1.1"))
+    t_app(e, t_extra(16, t_block(if h2 { b_join(b_join([2], b_text("h2")), http1) } else { http1 })))
     t_app(e, t_extra(23, []))
     t_app(e, t_extra(43, [4, 3, 4, 3, 3]))
     t_app(e, t_extra(45, [1, 1]))
@@ -535,7 +537,7 @@ fn t_bind(hello: [i64], s: Session, before: [i64]) {
 
 @capabilities(compute)
 fn t_parse_hello(m: [i64], id: [i64]) -> Hi {
-    let mut r = Hi { ok: false, version: 0, suite: 0, random: [], retry: false, group: 0, share: [], cookie: [], psk: false, ems: false, reneg: false }
+    let mut r = Hi { ok: false, version: 0, suite: 0, random: [], retry: false, group: 0, share: [], cookie: [], psk: false, ems: false, reneg: false, h2: false }
     let n = len(m)
     if n < 42 or m[0] != 2 or m[4] != 3 { return r }
     r.version = 768 + m[5]
@@ -588,7 +590,12 @@ fn t_parse_hello(m: [i64], id: [i64]) -> Hi {
             r.reneg = true
         } elif kind == 0 or kind == 11 or kind == 16 {
             other = true
-            if kind == 16 and not b_same(b_cut(m, q, q + size), b_join([0, 9, 8], b_text("http/1.1"))) { return r }
+            // the old handshake names the language here
+            if kind == 16 {
+                let said = b_cut(m, q, q + size)
+                if b_same(said, b_join([0, 3, 2], b_text("h2"))) { r.h2 = true }
+                elif not b_same(said, b_join([0, 9, 8], b_text("http/1.1"))) { return r }
+            }
         } else {
             return r
         }
@@ -706,7 +713,7 @@ fn t_shake(l: [Line], trust: Trust, offer: [Session]) -> str {
     t_app(shares, b_join(t_two(29), t_block(x25519_public(secret))))
     let mut age = 0
     if len(offer) == 1 { age = ((net_time() - offer[0].born) * 1000 + offer[0].add) & 4294967295 }
-    let mut hello = t_hello(host, random, id, shares, [], offer, age)
+    let mut hello = t_hello(host, random, id, shares, [], offer, age, l[0].h2ask)
     if len(offer) == 1 { t_bind(hello, offer[0], []) }
     if not t_send_all(l, 22, hello) { return "The connection was cut." }
     let mut answer = t_message(l, until)
@@ -745,7 +752,7 @@ fn t_shake(l: [Line], trust: Trust, offer: [Session]) -> str {
         said = t_message_of(254, hash_of(bits, hello))
         t_app(said, answer)
         if len(offered) == 1 and t_bits(offered[0].suite) != bits { offered = [] }
-        hello = t_hello(host, random, id, shares, hi.cookie, offered, age)
+        hello = t_hello(host, random, id, shares, hi.cookie, offered, age, l[0].h2ask)
         if len(offered) == 1 { t_bind(hello, offered[0], said) }
         l[0].version = 771
         let sent = t_send(l, 20, [1], 0, 1)
@@ -804,7 +811,11 @@ fn t_shake(l: [Line], trust: Trust, offer: [Session]) -> str {
         let kind = (m1[p] << 8) | m1[p + 1]
         let z = (m1[p + 2] << 8) | m1[p + 3]
         if p + 4 + z > n1 or kind == 42 or kind == 51 or kind == 43 or kind == 41 { return "The site broke the rules of the connection." }
-        if kind == 16 and not b_same(b_cut(m1, p + 4, p + 4 + z), b_join([0, 9, 8], b_text("http/1.1"))) { return "The site wants a language we do not speak." }
+        if kind == 16 {
+            let said = b_cut(m1, p + 4, p + 4 + z)
+            if l[0].h2ask and b_same(said, b_join([0, 3, 2], b_text("h2"))) { l[0].proto = "h2" }
+            elif not b_same(said, b_join([0, 9, 8], b_text("http/1.1"))) { return "The site wants a language we do not speak." }
+        }
         p = p + 4 + z
     }
     if p != n1 { return "The site broke the rules of the connection." }
@@ -881,6 +892,10 @@ fn t_old(l: [Line], trust: Trust, hi: Hi, answer: [i64], hello: [i64], random: [
     if not hi.reneg { return "The site uses an old, unsafe way of encrypting." }
     l[0].version = 771
     l[0].suite = hi.suite
+    if hi.h2 {
+        if not l[0].h2ask { return "The site broke the rules of the connection." }
+        l[0].proto = "h2"
+    }
     let bits = t_bits(hi.suite)
     let said = b_join(hello, answer)
     let m1 = t_message(l, until)
@@ -974,8 +989,9 @@ fn t_usable(s: Session, host: str, port: i64, now: i64) -> bool {
 }
 
 @capabilities(all)
-fn t_open(host: str, port: i64, trust: Trust, offer: [Session], lim: TlsLimits) -> [Line] {
+fn t_open(host: str, port: i64, trust: Trust, offer: [Session], lim: TlsLimits, h2: bool) -> [Line] {
     let l = t_new(host, port)
+    l[0].h2ask = h2
     l[0].calls = tn_calls()
     l[0].stop = lim.stop
     l[0].stop_id = lim.stop_id
@@ -1010,7 +1026,7 @@ fn t_name(host: str) -> str {
 }
 
 @capabilities(all)
-fn tls_open(host: str, port: i64, trust: Trust) -> [Line] { return t_open(t_name(host), port, trust, [], tls_limits()) }
+fn tls_open(host: str, port: i64, trust: Trust) -> [Line] { return t_open(t_name(host), port, trust, [], tls_limits(), false) }
 
 // Like tls_open, but uses up one kept session for this host when there is one.
 @capabilities(all)
@@ -1019,6 +1035,11 @@ fn tls_open_with(host: str, port: i64, trust: Trust, store: [Session]) -> [Line]
 // The same with the caller's time limits and stop flag. `store` may be empty.
 @capabilities(all)
 fn tls_open_limited(host: str, port: i64, trust: Trust, store: [Session], lim: TlsLimits) -> [Line] {
+    return tls_open_alpn(host, port, trust, store, lim, false)
+}
+// The same, offering HTTP/2 beside HTTP/1.1: the caller looks at Line.proto.
+@capabilities(all)
+fn tls_open_alpn(host: str, port: i64, trust: Trust, store: [Session], lim: TlsLimits, h2: bool) -> [Line] {
     let name = t_name(host)
     let now = net_time()
     let offer: [Session] = []
@@ -1033,7 +1054,7 @@ fn tls_open_limited(host: str, port: i64, trust: Trust, store: [Session], lim: T
         i = len(rest) - 1
         while i >= 0 { push(store, rest[i])  i = i - 1 }
     }
-    return t_open(name, port, trust, offer, lim)
+    return t_open(name, port, trust, offer, lim, h2)
 }
 
 @capabilities(compute)
