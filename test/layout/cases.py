@@ -587,3 +587,58 @@ for st in ["", "direction:rtl", "column-count:2", "column-count:auto;column-widt
                  "<p>one two</p><p style='break-before:column'>three</p><p>four</p><p style='break-after:column'>five</p><p>six</p>",
                  "<p>" + words(25) + "</p><p class=k>" + words(12, 2) + "</p><p>" + words(8, 4) + "</p>"]:
         add("found-columns", "<div class=r style='%s'>%s</div><div>end</div><div class='r m' style='%s'>%s</div><div>end</div>" % (st, body, st, body), _C)
+_T = "Hamburg office 1/2 0123 (fi) Waffle 11"
+for f in ["Arial", "Calibri", "Cambria", "Segoe UI", "Georgia", "Times New Roman", "Constantia"]:
+    for props in [["font-variant:small-caps", "font-variant:all-small-caps"], ["font-variant-numeric:%s" % n for n in ["tabular-nums", "proportional-nums", "lining-nums", "oldstyle-nums", "diagonal-fractions", "ordinal", "slashed-zero"]],
+                  ["font-variant-ligatures:none", "font-variant-ligatures:discretionary-ligatures", "font-feature-settings:'liga' 0", "font-feature-settings:'kern' 0", "font-feature-settings:'tnum'", "font-feature-settings:'smcp','onum' 1", "font-feature-settings:'numr'", "font-feature-settings:'ss01' 1"], ["font-variant-position:sub", "font-variant-position:super"]]:
+        add("found-features", "".join("<div><span style=\"%s\">%s</span> <b>end</b></div>" % (p, _T) for p in props), font="20px %s" % f)
+# places with "safe" and "unsafe", and align-content on boxes that are neither flex nor grid
+_L = ".r{height:40px;width:50px;border:1px solid;margin:30px 45px;float:left;position:relative}.b *{height:60px;width:70px;flex:none;background:#ccc}.s *{height:10px;width:10px;background:#ccc}p{margin:4px}td{height:50px}.q *{position:absolute}"
+_V = ["center", "end", "safe center", "unsafe center", "safe end", "unsafe flex-end", "safe start", "space-around", "space-evenly", "space-between", "stretch", "baseline", "last baseline", "normal", "center safe"]
+for d in ["flex", "grid", "flex;flex-direction:column", "flex;flex-wrap:wrap", "flex;flex-direction:row-reverse", "flex;flex-direction:column-reverse", "flex;direction:rtl", "grid;direction:rtl", "flex;flex-direction:column;direction:rtl", "block", "flow-root", "inline-block"]:
+    for prop in ["align-content", "justify-content", "align-items", "justify-items"]:
+        if d in ("block", "flow-root", "inline-block") and prop != "align-content": continue
+        for k in ["b", "s", "b q"]:
+            add("found-safe", "".join("<div class='r %s' style='display:%s;%s:%s'><b></b></div>" % (k, d, prop, v) for v in _V), _L)
+for v in _V:
+    add("found-safe", "<div class=r style='align-content:%s;height:90px;width:90px'><p>one</p><p>two</p><b style='position:absolute'>x</b><i style='float:left'>f</i></div><div class=r style='align-content:%s;width:90px'>one<br>two<br>three<br>four</div><div class=r style='align-content:%s;height:auto;min-height:70px'>a</div><div class=r style='align-content:%s;overflow:auto'><p>a<p>b<p>c<p>d</div><table><tr><td style='align-content:%s'>a<td>b<br>c<td style='align-content:%s;vertical-align:bottom'>b<br>c<td style='vertical-align:top;align-content:%s'>d</table>" % ((v,) * 7), _L)
+# pictures, drawings and films as items of flex boxes: which get their height from the stretched width
+_I = ['<img src="{png:30x20}"%s>', '<canvas width=30 height=20%s></canvas>', '<svg viewBox="0 0 30 20"%s></svg>', '<svg width=30 height=20%s></svg>', '<video%s></video>', '<iframe%s></iframe>', '<input type=range%s>', '<progress%s></progress>', '<textarea%s></textarea>', '<img src="{png:30x20}" width=60 height=20%s>']
+for d in ["flex-direction:column", "flex-direction:column;height:70px", "flex-direction:column;align-items:center", "height:50px", "", "align-items:center;height:50px", "flex-wrap:wrap;height:90px", "flex-direction:column;flex-wrap:wrap;height:60px", "flex-direction:column;max-height:50px;overflow:auto"]:
+    for i in range(0, len(_I), 2):
+        for st in ["", " style='max-width:50px'", " style='flex:1'", " style='min-height:0;min-width:0;flex:1 1 0'", " style='padding:3px;border:1px solid;margin:2px'", " style='width:50%'"]:
+            add("found-items", "".join("<div class=r style='%s'>%s<b>text</b></div>" % (d, (t % st)) for t in _I[i:i + 2]), "body{font:16px/20px Arial}.r{display:flex;width:90px;margin:8px;float:left;border:1px solid}")
+for d in ["flex", "grid", "flex;flex-direction:column", "inline-flex"]:
+    add("found-items", "".join("<button style='display:%s;%s'>Begin<img src=\"{png:9x4}\"><i>x<br>y</i></button>" % (d, k) for k in ["", "height:60px", "width:120px", "align-items:center", "align-items:end;height:60px"]))
+# boxes that hold nothing but empty boxes: where their margins put them, and the floats before them
+import random as _R
+_r = _R.Random(77)
+def _nest(d):
+    out = ""
+    for _ in range(_r.randint(1, 3)):
+        k = _r.random()
+        m = "margin:%dpx 0 %dpx" % (_r.choice([0, 5, 12, 20, -6]), _r.choice([0, 7, 16, -9]))
+        if k < .3: out += "<i class=f></i>"
+        elif k < .6 and d < 3: out += "<div style='%s'>%s</div>" % (m, _nest(d + 1))
+        elif k < .7: out += "<b style='display:block;%s'>x</b>" % m
+        elif k < .75: out += "<i style='position:absolute'>a</i>"
+        elif k < .8: out += "<p style='%s;clear:left'></p>" % m
+        else: out += "<p style='%s'></p>" % m
+    return out
+for i in range(90):
+    o = ["", "border-top:1px solid", "display:flow-root", "padding-top:3px", "border-bottom:2px solid", "position:relative"][i % 6]
+    add("found-empties", "<section style='%s'>%s</section><section style='%s'>%s</section>" % (o, _nest(0), o, _nest(0)), ".f{float:left;width:20px;height:9px;margin:2px}p{margin:0}")
+for b in ["<pre></pre>", "<div><p></p></div>", "<p></p><p style='margin:30px'></p>", "<div><div><p></p></div><i class=f></i></div>"]:
+    add("found-empties", "<i class=f></i><i class=f></i>" + b, ".f{float:left;width:20px;height:9px;margin:2px}")
+# collapsed borders of different widths, also from right to left
+for d in ["", " dir=rtl"]:
+    for st in ["", "border:4px solid", "border-left:6px solid", "border-right:7px solid;border-top:3px solid"]:
+        for q in ["<tr><td class=k>S<td>M<td>T<tr><td>1<td>2<td>3", "<tr><td>S<td colspan=2 class=k>M<tr><td>1<td>2<td rowspan=2>3<tr><td>4<td>5", "<tr class=k><td>S<td>M<td>T<tbody class=k><tr><td>1<td>2<td class=k>3<tr><td>1<td>2<td>3", "<col class=k><col><col><tr><td>S<td>M<td>T<tr><td>1<td>2<td>3"]:
+            add("found-halves", "<table%s style='%s'>%s</table><table%s style='%s;width:200px'>%s</table>" % (d, st, q, d, st, q), "table{border-collapse:collapse;margin:9px}td{border:1px solid;padding:2px 5px}.k{border:5px solid}")
+# pages Edge was asked about one by one (tools/lay.py try): "= name" begins a group
+import os as _os
+_group = ""
+for _l in open(_os.path.join(_os.path.dirname(_os.path.abspath(__file__)), "probes.txt"), encoding="utf8"):
+    _l = _l.rstrip("\n")
+    if _l.startswith("= "): _group = _l[2:]
+    elif _l: add(_group, _l, ".f{float:left;width:20px;height:9px;margin:2px}p{margin:0}")

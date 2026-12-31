@@ -5,15 +5,17 @@ Looks at the child process that has used most time so far (-busy 2: the second,
   itself      time in a function's own code; what the runtime does counts for the Kryos function that called it
   with calls  a function and all it calls, each sample once
   -under F    what F and the functions below it cost, by function called directly from F, and itself
-  -of F       who calls F"""
+  -of F       who calls F
+  -spots F    which instructions of F itself: distance from its start"""
 import bisect, collections, ctypes as C, re, struct, subprocess, sys, time
 from ctypes import wintypes as W
-a = sys.argv[1:]; mapf = a.pop(0); secs = float(a.pop(0)); pause = 0.0; under = of = None; main = False; top = 30; nth = 1
+a = sys.argv[1:]; mapf = a.pop(0); secs = float(a.pop(0)); pause = 0.0; under = of = spots = None; main = False; top = 30; nth = 1
 while a[0].startswith("-"):
     o = a.pop(0)
     if o == "-pause": pause = float(a.pop(0))
     elif o == "-under": under = a.pop(0)
     elif o == "-of": of = a.pop(0)
+    elif o == "-spots": spots = a.pop(0)
     elif o == "-n": top = int(a.pop(0))
     elif o == "-busy": nth = int(a.pop(0))
     elif o == "-main": main = True
@@ -92,7 +94,7 @@ def sample():
         k.ReadProcessMemory(ph, lo, buf, n, C.byref(got))
     k.ResumeThread(th)
     def q(x): return struct.unpack_from("<Q", buf, x - lo)[0] if lo <= x <= lo + n - 8 else 0
-    st = []; first = True
+    global leaf; leaf = rip; st = []; first = True
     while rip and len(st) < 600:
         m = mod(rip)
         if not m: break
@@ -113,13 +115,14 @@ def sample():
     return st
 rt = re.compile(r"^(\[|_ZN|_RN|kryos_|__|mem|\?|str|_?free|malloc|_?exp|_?log|_?pow|sin|cos|sqrt|floor|ceil|NtdllDefault|anon)")
 own, incl, sub, who, n, idle, end = collections.Counter(), collections.Counter(), collections.Counter(), collections.Counter(), 0, 0, time.time() + secs
-rts = collections.Counter()
+rts = collections.Counter(); at = collections.Counter(); leaf = 0
 while prog.poll() is None and time.time() < end:
     try: s = sample()
     except (struct.error, IndexError): continue
     if not s: continue
     if any(x.startswith("wr_wait") for x in s[:12]) or len(s) > 2 and "pg_loop" in s[:4] and s[1] == "kryos_ffi_dlcall2": idle += 1; time.sleep(0.008); continue
     n += 1; i = 0
+    if spots == s[0]: at[leaf - exe.base + pref - keys[bisect.bisect(keys, leaf - exe.base + pref) - 1]] += 1
     while i < len(s) and rt.match(s[i]): i += 1
     own[s[i] if i < len(s) else s[0]] += 1
     if i: rts[(s[i - 1], s[i] if i < len(s) else "?")] += 1
@@ -132,4 +135,5 @@ n = max(n, 1); print(f"samples {n}, resting {idle}")
 def show(t, c, m): print("-- " + t); print("\n".join(f"{100 * v / n:5.1f} %  {f[-80:] if isinstance(f, str) else f[1][-40:] + ' > ' + f[0][-60:]}" for f, v in c.most_common(m)))
 if under: show("directly below " + under, sub, top)
 if of: show("callers of " + of, who, top)
-if not under and not of: show("itself, with the runtime", own, top); show("runtime work, by caller", rts, top); show("with calls", collections.Counter({f: v for f, v in incl.items() if not rt.match(f)}), top * 2)
+if spots: show("inside " + spots, collections.Counter({f"+{f:x}": v for f, v in at.items()}), top)
+if not under and not of and not spots: show("itself, with the runtime", own, top); show("runtime work, by caller", rts, top); show("with calls", collections.Counter({f: v for f, v in incl.items() if not rt.match(f)}), top * 2)

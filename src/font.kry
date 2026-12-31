@@ -5,7 +5,7 @@
 use std::math::{sqrt, sin, cos, atan2}
 use pict
 
-struct Font { b: [i64], upem: i64, long: bool, cmap: i64, kind: i64, glyf: i64, loca: i64, hmtx: i64, wide: i64, count: i64, asc: f64, desc: f64, at: [i64], coords: [i64], wides: [i64], cff: [i64], uvs: i64, symbol: bool, ok: bool }
+struct Font { b: [i64], upem: i64, long: bool, cmap: i64, kind: i64, glyf: i64, loca: i64, hmtx: i64, wide: i64, count: i64, asc: f64, desc: f64, at: [i64], coords: [i64], no: i64, cff: [i64], uvs: i64, symbol: bool, ok: bool }
 struct Glyph { w: i64, h: i64, left: i64, top: i64, cov: [i64], px: [i64] }
 struct Fonts { list: [Font], glyphs: [Glyph], seen: map<i64, i64>, wides: map<i64, i64>, used: [i64] }
 // An outline being made. m: a b c d dx dy. cur: x y startx starty open.
@@ -177,7 +177,7 @@ fn font_face(b0: [i64], index: i64) -> Font {
         glyf: at[4], loca: at[5], hmtx: at[6],
         wide: f_u16(b, hhea + 34), count: count,
         asc: (f_i16(b, hhea + 4) as f64) / u, desc: ((0 - f_i16(b, hhea + 6)) as f64) / u,
-        at: at, coords: nothing, wides: nothing, cff: cff, uvs: uvs, symbol: symbol,
+        at: at, coords: nothing, no: 0, cff: cff, uvs: uvs, symbol: symbol,
         ok: count > 0 and head > 0 and (at[4] > 0 or len(cff) > 0 or at[20] > 0 or at[22] > 0)
     }
 }
@@ -305,6 +305,35 @@ fn font_axes(f: Font) -> [i64] {
     return out
 }
 
+// Widths that had to be taken from outlines: [last number given, then pairs of font * 65536 + glyph and
+// width in 1/64 units]. Not in the font itself: a struct is handed over by value, so writing there would
+// copy the whole file each time and be lost.
+let FW: [i64] = []
+let FW_ROOM = 32768
+
+fn f_newno() -> i64 {
+    if len(FW) == 0 {
+        let mut i = 0
+        while i <= FW_ROOM * 2 { push(FW, 0)  i = i + 1 }
+    }
+    FW[0] = FW[0] + 1
+    return FW[0]
+}
+fn f_wideat(k: i64) -> i64 { return 1 + (((k * 40503) >> 3) & (FW_ROOM - 1)) * 2 }
+fn f_keptwide(no: i64, g: i64) -> i64 {
+    if no == 0 or g < 0 or g > 65535 { return -1 }
+    let k = no * 65536 + g
+    let p = f_wideat(k)
+    return if FW[p] == k { FW[p + 1] } else { -1 }
+}
+fn f_keepwide(no: i64, g: i64, v: i64) {
+    if no == 0 or g < 0 or g > 65535 { return }
+    let k = no * 65536 + g
+    let p = f_wideat(k)
+    FW[p] = k
+    FW[p + 1] = v
+}
+
 // The same font at chosen axis values (tags and values in the axis' own units).
 fn font_instance(f: Font, tags: [i64], values: [f64]) -> Font {
     let axes = font_axes(f)
@@ -354,22 +383,28 @@ fn font_instance(f: Font, tags: [i64], values: [f64]) -> Font {
         i = i + 1
     }
     let nothing: [i64] = []
-    // Without a table of widths each width comes from the outline: it is kept here (0: not known yet).
-    let wides: [i64] = []
-    if any and f.at[12] <= 0 and f.at[9] > 0 {
-        i = 0
-        while i < f.count { push(wides, 0)  i = i + 1 }
-    }
+    // Without a table of widths each width comes from the outline: it is kept in FW under this number.
+    let no = if any and f.at[12] <= 0 and f.at[9] > 0 { f_newno() } else { 0 }
     let mut out = Font {
         b: f.b, upem: f.upem, long: f.long, cmap: f.cmap, kind: f.kind, glyf: f.glyf, loca: f.loca, hmtx: f.hmtx,
         wide: f.wide, count: f.count, asc: f.asc, desc: f.desc, at: f.at,
-        coords: if any { coords } else { nothing }, wides: wides, cff: f.cff, uvs: f.uvs, symbol: f.symbol, ok: f.ok
+        coords: if any { coords } else { nothing }, no: no, cff: f.cff, uvs: f.uvs, symbol: f.symbol, ok: f.ok
     }
     if any and f.at[13] > 0 {
         out.asc = f.asc + f_mvar(out, 1751216995) / (f.upem as f64)
         out.desc = f.desc - f_mvar(out, 1751413603) / (f.upem as f64)
     }
     return out
+}
+
+// The same font at seven tenths of the size, for small capitals.
+@capabilities(compute)
+fn font_smaller(f: Font) -> Font {
+    return Font {
+        b: f.b, upem: (f.upem * 10 + 3) / 7, long: f.long, cmap: f.cmap, kind: f.kind, glyf: f.glyf, loca: f.loca, hmtx: f.hmtx,
+        wide: f.wide, count: f.count, asc: f.asc * 0.7, desc: f.desc * 0.7, at: f.at,
+        coords: f.coords, no: f.no, cff: f.cff, uvs: f.uvs, symbol: f.symbol, ok: f.ok
+    }
 }
 
 // Weight 1..1000, width in percent, slant in degrees (clockwise positive, as
@@ -474,13 +509,14 @@ fn font_units(f: Font, g: i64) -> f64 {
         return max(0.0, w + f_delta(f, store, outer, inner))
     }
     if f.at[9] > 0 and f.glyf > 0 {
-        if g >= 0 and g < len(f.wides) and f.wides[g] > 0 { return (f.wides[g] - 1) as f64 / 64.0 }
+        let known = f_keptwide(f.no, g)
+        if known >= 0 { return known as f64 / 64.0 }
         let e: [f64] = []
         let s = f_shape(false)
         f_truetype(f, g, s.m, s, 0, e)
         // The two edges of the glyph, already moved: their distance is the whole width.
         if len(e) >= 2 { w = max(0.0, e[1] - e[0]) }
-        if g >= 0 and g < len(f.wides) { f.wides[g] = (w * 64.0 + 0.5) as i64 + 1 }
+        f_keepwide(f.no, g, (w * 64.0 + 0.5) as i64)
     }
     return w
 }

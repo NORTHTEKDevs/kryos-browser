@@ -93,7 +93,8 @@ def num(v): return [f"i{int(float(v) * 1000)}"]
 ALIGN = {"first baseline": "baseline", "last baseline": "last_baseline"}
 def align(v):
     v = v.replace("flow-", "flex-")    # Edge prints flex-end as flow-end
-    v = re.sub(r"^(safe|unsafe) ", "", v)
+    if v.startswith("safe "): return ["j4096:" + v[5:]]
+    if v.startswith("unsafe "): return ["j8192:" + v[7:]]
     if v.startswith("legacy"): v = v.split()[-1]
     return [kw(ALIGN.get(v, v))]
 
@@ -293,6 +294,17 @@ def style(values):
         put(p.replace("-", "_"), num(v[p]))
     lc = v["-webkit-line-clamp"]
     put("line_clamp", num(0 if lc == "none" else lc))
+    names = "small-caps all-small-caps petite-caps all-petite-caps unicase titling-caps lining-nums oldstyle-nums proportional-nums tabular-nums diagonal-fractions stacked-fractions ordinal slashed-zero no-common-ligatures common-ligatures discretionary-ligatures no-discretionary-ligatures historical-ligatures no-historical-ligatures contextual no-contextual sub super".split()
+    bits = 0
+    for p in ("caps", "numeric", "ligatures", "position"):
+        for w in v.get("font-variant-" + p, "").split():
+            if w in names: bits |= 1 << names.index(w)
+            elif w == "none" and p == "ligatures": bits |= 1 << 14 | 1 << 17 | 1 << 19 | 1 << 21
+    if bits: put("font_variant", [f"i{bits}"])
+    ff = v.get("font-feature-settings", "normal")
+    if ff != "normal":
+        parts = [w.split() for w in ff.split(",")]
+        put("font_features", ["[", f"i{len(parts)}"] + [t for w in parts for t in (f"i{int.from_bytes(w[0][1:5].encode(), 'big')}", f"i{w[1] if len(w) > 1 else 1}")] + ["]"])
     for p in ("break-inside", "break-before", "break-after", "column-fill"):
         if v.get(p): put(p.replace("-", "_"), [kw(v[p])])
     if v.get("box-decoration-break"): put("box_decoration_break", [kw(v["box-decoration-break"])])

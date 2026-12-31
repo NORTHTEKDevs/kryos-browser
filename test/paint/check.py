@@ -45,7 +45,7 @@ def compare(a, b):
     pixels = worst(ImageChops.difference(a, b)).histogram()
     return sum(blocks[20:]) / (small[0] * small[1]), sum(pixels[48:]) / (a.width * a.height)
 
-LIMIT = {"tables": 0.02, "article": 0.03, "text": 0.04, "order": 0.02, "boxes": 0.02, "grad": 0.02}
+LIMIT = {"dots": 0.01, "bleed": 0.004, "tables": 0.02, "article": 0.03, "text": 0.04, "order": 0.02, "boxes": 0.02, "grad": 0.02}
 
 def main():
     names = [a for a in sys.argv[1:] if a != "-v"]
@@ -60,10 +60,12 @@ def main():
     if "-v" in sys.argv: print(log)
     fails = 0
     e = edge.Edge(W, H)
+    bars = None
     try:
         for p, o, w, h, s in jobs:
             if not o.exists(): print(f"FAIL {p.stem}: no picture"); fails += 1; continue
-            a = Image.open(o).convert("RGB"); b = theirs(e, p, w, h, s / 100)
+            if p.stem == "scrollbars": bars = bars or edge.Edge(W, H, bars=True)
+            a = Image.open(o).convert("RGB"); b = theirs(bars if p.stem == "scrollbars" else e, p, w, h, s / 100)
             blocks, pixels = compare(a, b)
             b.save(out / f"{p.stem}.edge.png"); a.save(out / f"{p.stem}.ours.png")
             both = Image.new("RGB", (a.width * 2 + 8, a.height), (255, 0, 255)); both.paste(a, (0, 0)); both.paste(b, (a.width + 8, 0)); both.save(out / f"{p.stem}.both.png")
@@ -72,6 +74,7 @@ def main():
             print(f"{'ok  ' if ok else 'FAIL'} {p.stem}: blocks off {100 * blocks:.2f} %, pixels off {100 * pixels:.2f} %")
     finally:
         e.close()
+        if bars: bars.close()
     print("ALL GOOD" if not fails else f"{fails} FAILED")
     return 1 if fails else 0
 sys.exit(main())

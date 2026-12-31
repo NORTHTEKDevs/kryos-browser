@@ -3,11 +3,11 @@ import base64, json, os, pathlib, shutil, socket, struct, subprocess, tempfile, 
 EDGE = r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe"
 
 class Edge:
-    def __init__(self, width=800, height=600):
+    def __init__(self, width=800, height=600, bars=False):
         self.dir = tempfile.mkdtemp(prefix="kb-edge-")
         self.p = subprocess.Popen([EDGE, "--headless=new", "--remote-debugging-port=0", "--user-data-dir=" + self.dir,
             "--no-first-run", "--disable-gpu", "--force-device-scale-factor=1", f"--window-size={width},{height}",
-            "--hide-scrollbars=0", "--allow-file-access-from-files", "about:blank"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            *([] if bars else ["--hide-scrollbars"]), "--allow-file-access-from-files", "about:blank"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         f = pathlib.Path(self.dir) / "DevToolsActivePort"
         for i in range(200):
             if f.exists() and len(f.read_text().split()) > 1: break

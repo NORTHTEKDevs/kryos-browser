@@ -48,6 +48,7 @@ let CF_KEPT = 2
 let CF_FORCED = 4
 let CF_TAB = 8
 let CF_ATOM = 16
+let CF_SMALL = 32         // a small capital: made a capital here, drawn smaller
 
 struct Ifc { cp: [i64], cf: [i64], dom: [i64], it: [i64], items: [i64], pieces: [i64], brk: [i64], lv: [i64], ty: [i64], rb: [i64] }
 
@@ -125,6 +126,8 @@ fn la_collecttext(y: [i64], b: [i64], x: [La], cp: [i64], cf: [i64], dom: [i64],
     let n = b[box + BX_AUX2]
     la_item(items, cp, IT_TEXT, box)
     let keep = ws == V_preserve or ws == V_break_spaces or ws == V_preserve_spaces
+    let fv = y[b[box + BX_STYLE] + SP_font_variant]
+    let caps = if (fv & 10) != 0 { 2 } elif (fv & 5) != 0 { 1 } else { 0 }
     let mut i = 0
     while i < n {
         let mut c = x[0].tpool[at + i]
@@ -148,6 +151,10 @@ fn la_collecttext(y: [i64], b: [i64], x: [La], cp: [i64], cf: [i64], dom: [i64],
                 la_letter(cp, cf, dom, itl, items, 32, CF_SPACE, pos)
                 state[0] = 1
             }
+        } elif caps != 0 {
+            let d = la_upper(c)
+            la_letter(cp, cf, dom, itl, items, d, if d != c or caps == 2 and la_lowercase(c) != c { CF_SMALL } else { 0 }, pos)
+            state[0] = 0
         } else {
             la_letter(cp, cf, dom, itl, items, c, 0, pos)
             state[0] = 0
@@ -514,12 +521,15 @@ fn la_shape(x: [La], fs: [Font], font: i64, size: i64, kind: i64, cps: [i64], a:
     while i < z { push(word, cps[i])  i = i + 1 }
     let rtl = (kind & 1) != 0
     let script = shape_script(word)
-    let pkey = (script * 8 + kind) * 4096 + font
+    let pkey = (script * 8 + (kind & 7)) * 4096 + font + ((kind >> 3) << 47)
     if not contains(x[0].planmap, pkey) {
         let tags: [i64] = []
         let values: [i64] = []
         if (kind & 2) != 0 { push(tags, sh_tag("liga"))  push(values, 0)  push(tags, sh_tag("clig"))  push(values, 0) }
         if (kind & 4) != 0 { push(tags, sh_tag("kern"))  push(values, 0) }
+        let wanted = kind >> 3
+        let mut k = 0
+        while k < len(x[0].varis[wanted]) { push(tags, x[0].varis[wanted][k])  push(values, x[0].varis[wanted][k + 1])  k = k + 2 }
         x[0].planmap[pkey] = len(x[0].plans)
         push(x[0].plans, shape_plan(fs[font], script, 0, tags, values, rtl))
     }
@@ -552,10 +562,52 @@ fn la_shape(x: [La], fs: [Font], font: i64, size: i64, kind: i64, cps: [i64], a:
 }
 
 fn la_spacing(y: [i64], s: i64, v: i64) -> i64 { return la_len(y, v, la_fontsize(y, s), 0) }
-fn la_shapekind(y: [i64], s: i64, level: i64) -> i64 {
+// The features of the font a style asks for: a place in varis, 0 for what every text has.
+fn la_features(y: [i64], x: [La], s: i64) -> i64 {
+    let known = la_facehit(x[0].featmap, s)
+    if known >= 0 { return known }
+    let l: [i64] = []
+    let v = y[s + SP_font_variant]
+    // bit, feature, value
+    let table: [i64] = [15, 1936548720, 1, 10, 1664250723, 1, 32, 1953068140, 1, 64, 1819178349, 1, 128, 1869509997, 1, 256, 1886287213, 1, 512, 1953396077, 1, 1024, 1718772067, 1, 2048, 1634103907, 1,
+        4096, 1869767790, 1, 8192, 2053468783, 1, 16384, 1818847073, 0, 16384, 1668049255, 0, 65536, 1684826471, 1, 131072, 1684826471, 0, 262144, 1751935335, 1, 2097152, 1667329140, 0, 4194304, 1937072755, 1, 8388608, 1937076339, 1]
+    let mut i = 0
+    while i < len(table) { if (v & table[i]) != 0 { la_setting(l, table[i + 1], table[i + 2]) }  i = i + 3 }
+    let list = y[s + SP_font_features]
+    if list != 0 { i = 0  while i < min(32, y[list]) { la_setting(l, y[list + 1 + i * 2], y[list + 2 + i * 2])  i = i + 1 } }
+    // what is on anyway needs no mention
+    let asked: [i64] = []
+    i = 0
+    while i < len(l) {
+        let on = l[i] == 1801810542 or l[i] == 1818847073 or l[i] == 1668049255 or l[i] == 1667329140
+        if not (on and l[i + 1] == 1) { push(asked, l[i])  push(asked, l[i + 1]) }
+        i = i + 2
+    }
+    let r = la_varis(x, asked)
+    x[0].featmap[s] = r
+    return r
+}
+// Has a font small capitals of its own?
+fn la_smallcaps(f: Font) -> bool {
+    return f.at[15] > 0 and sh_has_feature(f.b, f.at[15], sh_langsys(f.b, f.at[15], 1818326126, 0), 1936548720)
+}
+// The font whose capitals are the small ones of font f: the same one, drawn smaller. (Made after this layout, see la_makefaces.)
+fn la_smaller(x: [La], f: i64) -> i64 {
+    let mut k = 0
+    while k < len(x[0].made) { if x[0].made[k] == -1 - f { return x[0].made[k + 3] }  k = k + 4 }
+    k = 0
+    while k < len(x[0].asks) { if x[0].asks[k] == -1 - f { return f }  k = k + 3 }
+    if len(x[0].made) / 4 + len(x[0].asks) / 3 >= 60 { return f }
+    push(x[0].asks, -1 - f)
+    push(x[0].asks, 0)
+    push(x[0].asks, 0)
+    return f
+}
+fn la_shapekind(y: [i64], x: [La], s: i64, level: i64) -> i64 {
     let mut k = level & 1
     if la_spacing(y, s, y[s + SP_letter_spacing]) != 0 { k = k | 2 }
     if y[s + SP_font_kerning] == V_none { k = k | 4 }
+    if y[s + SP_font_features] != 0 or y[s + SP_font_variant] != 0 { k = k | (la_features(y, x, s) << 3) }
     return k
 }
 // The advance of letter c, or of c and d together (d 0: c alone), in
@@ -575,6 +627,13 @@ fn la_adv(x: [La], fs: [Font], font: i64, size: i64, c: i64, d: i64) -> i64 {
     la_advput(x[0].adv, at, key, v)
     return v
 }
+// The same where the style asks for features of the font (kind, see la_shapekind): small capitals kern otherwise.
+fn la_advof(x: [La], fs: [Font], font: i64, size: i64, kind: i64, c: i64, d: i64) -> i64 {
+    if kind == 0 { return la_adv(x, fs, font, size, c, d) }
+    let two: [i64] = [c]
+    if d != 0 { push(two, d) }
+    return x[0].wpool[la_shape(x, fs, font, size, kind, two, 0, len(two)) + 1]
+}
 fn la_spaceglyph(x: [La], fs: [Font], font: i64, size: i64) -> i64 {
     let key = ((font * 1048576 + size) * 2048 + 32) * 2048 + 2047
     if contains(x[0].pairs, key) { return x[0].pairs[key] }
@@ -585,17 +644,18 @@ fn la_spaceglyph(x: [La], fs: [Font], font: i64, size: i64) -> i64 {
 // What kerning with the letters beside them does to spaces starting at a.
 fn la_spacekern(y: [i64], x: [La], fs: [Font], cp: [i64], itl: [i64], s: i64, font: i64, level: i64, a: i64, z: i64) -> i64 {
     if cp[a] != 32 or y[s + SP_font_kerning] == V_none { return 0 }
-    if la_shapekind(y, s, level) != 0 { return 0 }
+    let kind = la_shapekind(y, x, s, level)
+    if (kind & 7) != 0 { return 0 }
     let size = la_fontsize(y, s)
     let space = la_adv(x, fs, font, size, 32, 0)
     let mut r = 0
     if a > 0 and cp[a - 1] > 32 and cp[a - 1] < 1024 and itl[a - 1] == itl[a] {
         let c = cp[a - 1]
-        r = r + la_adv(x, fs, font, size, c, 32) - la_adv(x, fs, font, size, c, 0) - space
+        r = r + la_advof(x, fs, font, size, kind, c, 32) - la_advof(x, fs, font, size, kind, c, 0) - space
     }
     if z < len(cp) and cp[z] > 32 and cp[z] < 1024 and itl[z] == itl[a] {
         let c = cp[z]
-        r = r + la_adv(x, fs, font, size, 32, c) - la_adv(x, fs, font, size, c, 0) - space
+        r = r + la_advof(x, fs, font, size, kind, 32, c) - la_advof(x, fs, font, size, kind, c, 0) - space
     }
     return r
 }
@@ -615,7 +675,7 @@ fn la_measure(y: [i64], x: [La], fs: [Font], cp: [i64], itl: [i64], s: i64, font
         let mut shy = false
         let mut i = a
         while i < z { if cp[i] == 173 { shy = true }  i = i + 1 }
-        let kind = la_shapekind(y, s, level)
+        let kind = la_shapekind(y, x, s, level)
         if shy {
             let c: [i64] = []
             i = a
@@ -644,6 +704,14 @@ fn la_pieces(h: [i64], y: [i64], b: [i64], x: [La], fs: [Font], cp: [i64], cf: [
         if kind == IT_TEXT {
             let s = b[box + BX_STYLE]
             let primary = la_font(h, y, x, fs, s)
+            if (y[s + SP_font_variant] & 15) != 0 and la_smallcaps(fs[primary]) {
+                // the font has small capitals of its own: they stand for the small letters
+                let mut q = a
+                while q < z {
+                    if (cf[q] & CF_SMALL) != 0 { cp[q] = la_lowercase(cp[q])  cf[q] = cf[q] & ~CF_SMALL }
+                    q = q + 1
+                }
+            }
             let mut p = a
             while p < z {
                 let kf = cf[p]
@@ -671,6 +739,7 @@ fn la_pieces(h: [i64], y: [i64], b: [i64], x: [La], fs: [Font], cp: [i64], cf: [
                         q = q + 1
                     }
                 }
+                if (kf & CF_SMALL) != 0 { font = la_smaller(x, font) }
                 let mut flags = 0
                 if brk[p] == 1 or pending { flags = PF_BREAK }
                 pending = false
