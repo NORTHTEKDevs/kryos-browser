@@ -483,6 +483,12 @@ for t in ["<table style=width:20px><td>unbelievably_long_words</table><span>x</s
           "<table style=width:20px;min-width:0;overflow:hidden><td>unbelievably_long_words</table><span>x</span>", "<table style=max-width:50px;width:auto><td>unbelievably_long_words</table><span>x</span>",
           "<table style=width:auto;flex:1><td>unbelievably_long_words</table><span style=flex:1>x</span>"]:
     add("found-flextable", f"<div class=f>{t}</div>", A)
+# boxes deep in each other: each is measured and then laid out, which must not double the work of the innermost every time
+def deep(kinds, n, leaf): return "".join(f"<div class={kinds[i % len(kinds)]}><i>{i}</i><u>x</u>" for i in range(n)) + leaf + "</div>" * n
+D = "<style>.r{display:flex}.c{display:flex;flex-direction:column}.g{display:grid}.r>div,.c>div{flex:1}i{width:5px}u{position:absolute;right:0}.a{position:absolute;left:40px}.p{position:relative}</style>"
+for kinds in ["rc", "r", "c", "g", "rg", "gc", "rcg"]:
+    add("found-deep", deep(kinds, 18, "<b class=a>leaf</b><b>end of it all</b>"), D)
+add("found-deep", "<div class=p>" + deep("rcg", 12, "<div class=p>" + deep("cr", 6, "<b class=a>leaf</b><div style='height:50%'>end</div>") + "</div>") + "</div>", D)
 
 # check.py repeats this page's cards to make the speed page.
 CASES["speed-001"] = big(3)
