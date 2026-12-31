@@ -3,7 +3,7 @@
 import concurrent.futures as cf, os, pathlib, random, subprocess, sys, time
 here = pathlib.Path(__file__).resolve().parent; root = here.parent.parent
 sys.path.insert(0, str(here))
-import build, make
+import build, make, draw
 files = root / "out/pdf/files"
 
 def run(exe, args, limit=60):
@@ -50,19 +50,25 @@ def main():
     todo = []
     for k in range(total):
         name, data, _, pw = seeds[k % len(seeds)]
-        p = files / f"mangled{k}.pdf"; p.write_bytes(mangle(rng, data)); todo.append((name, p, pw))
+        p = files / f"mangled{k}.pdf"; p.write_bytes(mangle(rng, data)); todo.append((name, p, pw, []))
+    # and as many of the pages that are drawn, drawn (small)
+    drawn = list(draw.cases().items())
+    for k in range(total):
+        name, data = drawn[k % len(drawn)]
+        p = files / f"mangled_d{k}.pdf"; p.write_bytes(mangle(rng, data)); todo.append((name, p, "", ["-draw", "0.5"]))
     def one(item):
-        name, p, pw = item
+        name, p, pw, more = item
         t = time.time()
-        got, code = run(exe, (["-pw", pw] if pw else []) + [str(p)], 20)
+        got, code = run(exe, (["-pw", pw] if pw else []) + more + [str(p)], 30)
+        for f in files.glob(p.name + ".*.bmp"): f.unlink()
         return name, p, code, got, time.time() - t
     died = []; slow = 0.0; opened = 0
     with cf.ThreadPoolExecutor(4) as ex:
         for name, p, code, got, sec in ex.map(one, todo):
             slow = max(slow, sec); opened += bool(got) and got[0].startswith("open 0")
             if code != 0 or not got or not got[-1].startswith("ms "): died.append(f"{p.name} ({name}): exit {code} {got[-3:]}")
-    said(not died, f"{total} damaged files", "".join("\n     " + d for d in died[:8]))
-    print(f"{total} damaged files: {len(died)} stopped or hung, {opened} still opened, slowest {slow:.1f} s")
+    said(not died, f"{len(todo)} damaged files", "".join("\n     " + d for d in died[:8]))
+    print(f"{len(todo)} damaged files: {len(died)} stopped or hung, {opened} still opened, slowest {slow:.1f} s")
     if not died and not os.environ.get("KEEP"):
         for f in files.glob("mangled*.pdf"): f.unlink()
     print("ALL GOOD" if not bad else f"{bad} FAILED")

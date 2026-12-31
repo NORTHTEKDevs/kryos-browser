@@ -1,0 +1,921 @@
+// Draws a page of a PDF: the content stream and its operators. Prefix pw_.
+use std::bits::{f64_to_bits, f64_from_bits}
+use path
+use pict
+use font
+use pdffilt
+use pdfobj
+use pdfcolor
+use pdfimage
+use pdffont
+use pdfshade
+
+// What is kept of a document between pages. sys: the stand-in fonts of the system (pw_sysfile),
+// want: those a page asked for and did not find.
+struct PwDoc { bk: [PqBook], names: [PvNames], fonts: [PvFont], fontids: map<i64, i64>, images: [Pict], imageids: map<i64, i64>, kept: [i64], sys: [Font], want: [i64] }
+
+// The drawing state. smask: how much of each pixel counts, empty for all.
+struct PwState {
+    ctm: [f64], base: [f64], fs: i64, ss: i64, fc: [f64], sc: [f64], fpat: i64, spat: i64,
+    lw: f64, cap: i64, join: i64, miter: f64, dash: [f64], phase: f64,
+    fa: f64, sa: f64, blend: i64, smask: i64,
+    font: i64, size: f64, tc: f64, tw: f64, th: f64, tl: f64, rise: f64, tr: i64, locked: bool
+}
+// A piece of text of a page: its start, how long, how high, the slant in radians; page points, y down.
+struct PwRun { x: f64, y: f64, w: f64, size: f64, angle: f64, text: str }
+// One page being drawn. left: [operators still allowed, groups still allowed, soft masks].
+struct PwPage { g: [Gfx], px: [i64], w: i64, h: i64, scale: f64, textonly: bool, missing: bool, runs: [PwRun], left: [i64], masks: [[i64]] }
+
+let PW_SYS = 15
+
+@capabilities(compute)
+fn pw_doc() -> [PwDoc] {
+    let fonts: [PvFont] = []
+    let fontids: map<i64, i64> = {}
+    let images: [Pict] = []
+    let imageids: map<i64, i64> = {}
+    let sys: [Font] = []
+    let want: [i64] = []
+    let nothing: [i64] = []
+    let dummy = font_read(nothing)
+    let mut i = 0
+    while i < PW_SYS { push(sys, dummy)  push(want, 0)  i = i + 1 }
+    return [PwDoc { bk: pq_new(), names: pv_names(), fonts: fonts, fontids: fontids, images: images, imageids: imageids, kept: [0], sys: sys, want: want }]
+}
+// the file of Windows that stands in for number k
+fn pw_sysfile(k: i64) -> str {
+    let all = split("arial.ttf arialbd.ttf ariali.ttf arialbi.ttf times.ttf timesbd.ttf timesi.ttf timesbi.ttf cour.ttf courbd.ttf couri.ttf courbi.ttf symbol.ttf seguisym.ttf msgothic.ttc", " ")
+    return if k >= 0 and k < len(all) { all[k] } else { "" }
+}
+@capabilities(compute)
+fn pw_sysfont(doc: [PwDoc], k: i64, bytes: [i64]) {
+    if k >= 0 and k < PW_SYS { doc[0].sys[k] = font_face(bytes, 0) }
+}
+
+fn pw_fresh() -> PwState {
+    let fc: [f64] = [0.0]
+    let sc: [f64] = [0.0]
+    let dash: [f64] = []
+    return PwState { ctm: pa_identity(), base: pa_identity(), fs: 0, ss: 0, fc: fc, sc: sc, fpat: 0, spat: 0, lw: 1.0, cap: 0, join: 0, miter: 10.0, dash: dash, phase: 0.0, fa: 1.0, sa: 1.0, blend: 0, smask: 0, font: -1, size: 0.0, tc: 0.0, tw: 0.0, th: 1.0, tl: 0.0, rise: 0.0, tr: 0, locked: false }
+}
+fn pw_copy(s: PwState) -> PwState {
+    return PwState { ctm: s.ctm, base: s.base, fs: s.fs, ss: s.ss, fc: s.fc, sc: s.sc, fpat: s.fpat, spat: s.spat, lw: s.lw, cap: s.cap, join: s.join, miter: s.miter, dash: s.dash, phase: s.phase, fa: s.fa, sa: s.sa, blend: s.blend, smask: s.smask, font: s.font, size: s.size, tc: s.tc, tw: s.tw, th: s.th, tl: s.tl, rise: s.rise, tr: s.tr, locked: s.locked }
+}
+
+// --- pages -------------------------------------------------------------------
+
+// The size of page i in points as it is shown, rotation counted in: [width, height].
+@capabilities(compute)
+fn pw_size(d: [Pd], i: i64, turn: i64) -> [f64] {
+    let w = f64_from_bits(pd_page(d, i, 5)) - f64_from_bits(pd_page(d, i, 3))
+    let h = f64_from_bits(pd_page(d, i, 6)) - f64_from_bits(pd_page(d, i, 4))
+    let r = pw_turn(d, i, turn)
+    return if r == 90 or r == 270 { [h, w] } else { [w, h] }
+}
+fn pw_turn(d: [Pd], i: i64, turn: i64) -> i64 {
+    let r = (pd_page(d, i, 7) + turn) % 360
+    return ((r + 360) % 360) / 90 * 90
+}
+// page space -> pixels
+fn pw_base(d: [Pd], i: i64, turn: i64, s: f64) -> [f64] {
+    let x0 = f64_from_bits(pd_page(d, i, 3))
+    let y0 = f64_from_bits(pd_page(d, i, 4))
+    let x1 = f64_from_bits(pd_page(d, i, 5))
+    let y1 = f64_from_bits(pd_page(d, i, 6))
+    let r = pw_turn(d, i, turn)
+    if r == 90 { return [0.0, s, s, 0.0, 0.0 - y0 * s, 0.0 - x0 * s] }
+    if r == 180 { return [0.0 - s, 0.0, 0.0, s, x1 * s, 0.0 - y0 * s] }
+    if r == 270 { return [0.0, 0.0 - s, 0.0 - s, 0.0, y1 * s, x1 * s] }
+    return [s, 0.0, 0.0, 0.0 - s, 0.0 - x0 * s, y1 * s]
+}
+
+fn pw_new(wide: i64, high: i64, fill: i64, scale: f64, textonly: bool) -> PwPage {
+    let w = max(1, min(8192, wide))
+    let mut h = max(1, min(8192, high))
+    if w * h > 16777216 { h = 16777216 / w }
+    let px: [i64] = []
+    if not textonly {
+        let n = w * h
+        let mut i = 0
+        while i < n { push(px, fill)  i = i + 1 }
+    }
+    let runs: [PwRun] = []
+    let masks: [[i64]] = []
+    return PwPage { g: pa_new(w, h, true), px: px, w: w, h: h, scale: scale, textonly: textonly, missing: false, runs: runs, left: [3000000, 200, 100], masks: masks }
+}
+
+// Draws page i at `scale` pixels a point, turned by `turn` degrees more than it says. textonly:
+// only collects the text. Pixels are 0xAARRGGBB, opaque on white.
+@capabilities(compute)
+fn pw_render(d: [Pd], doc: [PwDoc], i: i64, scale: f64, turn: i64, textonly: bool) -> [PwPage] {
+    let size = pw_size(d, i, turn)
+    let mut s = if scale > 0.01 and scale < 64.0 { scale } else { 1.0 }
+    if size[0] * s * size[1] * s > 16000000.0 { s = sqrt(16000000.0 / max(1.0, size[0] * size[1])) }
+    let pg = [pw_new((size[0] * s + 0.5) as i64, (size[1] * s + 0.5) as i64, 4294967295, s, textonly)]
+    d[0].st[PDS_BUDGET] = 402653184
+    let st = [pw_fresh()]
+    st[0].ctm = pw_base(d, i, turn, s)
+    st[0].base = st[0].ctm
+    let res = pd_page(d, i, 2)
+    let first = pw_copy(st[0])
+    let clip = pa_clip_save(pg[0].g)
+    pw_content(d, doc, pg, pd_content(d, i), res, st, 0)
+    pa_clip_back(pg[0].g, clip)
+    pw_annots(d, doc, pg, i, first)
+    return pg
+}
+
+// The appearances of the page's annotations: what stands in the fields of a form.
+fn pw_annots(d: [Pd], doc: [PwDoc], pg: [PwPage], i: i64, first: PwState) {
+    let list = pd_get(d, pd_page(d, i, 1), "Annots")
+    let n = min(pd_count(d, list), 4000)
+    let mut k = 0
+    while k < n {
+        let a = pd_res(d, pd_item(d, list, k))
+        k = k + 1
+        if (pd_geti(d, a, "F", 0) & 34) != 0 { continue }
+        let h1 = pd_get(d, a, "AP")
+        let mut look = pd_get(d, h1, "N")
+        let h2 = pd_get(d, a, "AS")
+        if pd_tag(look) == PD_DICT { look = pd_get(d, look, pd_nametext(d, h2)) }
+        if pd_tag(look) != PD_STREAM { continue }
+        let h3 = pd_get(d, a, "Rect")
+        let r = pq_numbers(d, h3, 4)
+        let h4 = pd_get(d, look, "BBox")
+        let box = pq_numbers(d, h4, 4)
+        if len(r) < 4 or len(box) < 4 { continue }
+        let h5 = pd_get(d, look, "Matrix")
+        let own = pq_numbers(d, h5, 6)
+        let m = if len(own) == 6 { own } else { pa_identity() }
+        let mut x0 = 1000000000.0
+        let mut y0 = 1000000000.0
+        let mut x1 = -1000000000.0
+        let mut y1 = -1000000000.0
+        let mut c = 0
+        while c < 4 {
+            let x = if (c & 1) == 0 { box[0] } else { box[2] }
+            let y = if (c & 2) == 0 { box[1] } else { box[3] }
+            let tx = m[0] * x + m[2] * y + m[4]
+            let ty = m[1] * x + m[3] * y + m[5]
+            x0 = min(x0, tx)
+            y0 = min(y0, ty)
+            x1 = max(x1, tx)
+            y1 = max(y1, ty)
+            c = c + 1
+        }
+        if not (x1 > x0 and y1 > y0) { continue }
+        let sx = abs(r[2] - r[0]) / (x1 - x0)
+        let sy = abs(r[3] - r[1]) / (y1 - y0)
+        let st = [pw_copy(first)]
+        st[0].ctm = pa_mul(first.ctm, [sx, 0.0, 0.0, sy, min(r[0], r[2]) - x0 * sx, min(r[1], r[3]) - y0 * sy])
+        pw_form(d, doc, pg, look, pd_page(d, i, 2), st, 1)
+    }
+}
+
+// --- painting ----------------------------------------------------------------
+
+fn pw_ink(bk: [PqBook], space: i64, parts: [f64]) -> i64 { return 4278190080 | pq_rgb(bk, space, parts) }
+fn pw_blend(name: str) -> i64 {
+    let all = split("Normal Multiply Screen Overlay Darken Lighten ColorDodge ColorBurn HardLight SoftLight Difference Exclusion Hue Saturation Color Luminosity", " ")
+    let ops = [0, PA_MULTIPLY, PA_SCREEN, PA_OVERLAY, PA_DARKEN, PA_LIGHTEN, PA_DODGE, PA_BURN, PA_HARD_LIGHT, PA_SOFT_LIGHT, PA_DIFFERENCE, PA_EXCLUSION, PA_HUE, PA_SATURATION, PA_COLOR, PA_LUMINOSITY]
+    let mut i = 0
+    while i < len(all) { if all[i] == name { return if i == 0 { PA_OVER } else { ops[i] } }  i = i + 1 }
+    return PA_OVER
+}
+fn pw_alpha(x: f64) -> i64 { return if not (x > 0.0) { 0 } elif x >= 1.0 { 255 } else { (x * 255.0 + 0.5) as i64 } }
+
+// Sets the state of compositing for one paint; pw_done takes it back.
+fn pw_ready(pg: [PwPage], st: [PwState], alpha: f64) -> Clip {
+    let clip = pa_clip_save(pg[0].g)
+    pg[0].g[0].op = st[0].blend
+    pg[0].g[0].alpha = pw_alpha(alpha)
+    if st[0].smask > 0 { pa_clip_map(pg[0].g, pg[0].masks[st[0].smask - 1], 0, 0, pg[0].w, pg[0].h) }
+    return clip
+}
+fn pw_done(pg: [PwPage], clip: Clip) {
+    pa_clip_back(pg[0].g, clip)
+    pg[0].g[0].op = PA_OVER
+    pg[0].g[0].alpha = 255
+}
+
+// Fills (or, with stroke, outlines) a path given in the space of m.
+fn pw_paint(d: [Pd], doc: [PwDoc], pg: [PwPage], st: [PwState], p: [f64], m: [f64], odd: bool, stroke: bool, res: i64, depth: i64) {
+    if pg[0].textonly or len(p) == 0 { return }
+    let space = if stroke { st[0].ss } else { st[0].fs }
+    let parts = if stroke { st[0].sc } else { st[0].fc }
+    let pattern = if stroke { st[0].spat } else { st[0].fpat }
+    let clip = pw_ready(pg, st, if stroke { st[0].sa } else { st[0].fa })
+    let pen = pa_pen(st[0].lw)
+    let mut drawn = pen
+    if stroke {
+        let grow = pa_grow(m)
+        let mut width = st[0].lw
+        // never thinner than most of a pixel
+        if grow > 0.0 and not (width * grow >= 0.7) { width = 0.7 / grow }
+        drawn = Pen { width: width, cap: st[0].cap, join: st[0].join, limit: st[0].miter, dash: st[0].dash, offset: st[0].phase, dots: true }
+    }
+    if pq_kind(doc[0].bk, space) == 6 and pattern != 0 {
+        pw_pattern(d, doc, pg, st, p, m, odd, stroke, drawn, pattern, parts, res, depth)
+    } else {
+        let paint = pa_solid(pw_ink(doc[0].bk, space, parts))
+        if stroke { pa_stroke(pg[0].g, pg[0].px, p, m, drawn, paint) }
+        else { pa_fill(pg[0].g, pg[0].px, p, m, paint, odd) }
+    }
+    pw_done(pg, clip)
+}
+
+fn pw_matrix(d: [Pd], v: i64) -> [f64] {
+    let h6 = pd_get(d, v, "Matrix")
+    let own = pq_numbers(d, h6, 6)
+    return if len(own) == 6 { own } else { pa_identity() }
+}
+
+fn pw_pattern(d: [Pd], doc: [PwDoc], pg: [PwPage], st: [PwState], p: [f64], m: [f64], odd: bool, stroke: bool, pen: Pen, v: i64, parts: [f64], res: i64, depth: i64) {
+    let kind = pd_geti(d, v, "PatternType", 0)
+    let pm = pa_mul(st[0].base, pw_matrix(d, v))
+    if kind == 2 {
+        let shading = pd_get(d, v, "Shading")
+        if stroke {
+            // an outline painted with a shading: in the middle colour
+            let layer = pw_shaded(d, doc, pg, shading, res, pm)
+            let c = layer[(pg[0].h / 2) * pg[0].w + pg[0].w / 2]
+            pa_stroke(pg[0].g, pg[0].px, p, m, pen, pa_solid(if (c >> 24) == 0 { 4286611584 } else { c }))
+            return
+        }
+        pa_clip_path(pg[0].g, p, m, odd)
+        let h7 = pd_get(d, shading, "Background")
+        let back = pq_numbers(d, h7, 32)
+        if len(back) > 0 {
+            let h8 = pd_get(d, shading, "ColorSpace")
+            let space = pq_space(d, doc[0].bk, h8, res, 0)
+            let r: [f64] = []
+            pa_rect(r, 0.0, 0.0, pg[0].w as f64, pg[0].h as f64)
+            pa_fill(pg[0].g, pg[0].px, r, pa_identity(), pa_solid(pw_ink(doc[0].bk, space, back)), false)
+        }
+        let layer = pw_shaded(d, doc, pg, shading, res, pm)
+        pa_composite(pg[0].g, pg[0].px, layer, pg[0].w, pg[0].h, 0, 0)
+        return
+    }
+    if kind != 1 or pd_tag(v) != PD_STREAM or depth >= 4 or pg[0].left[1] <= 0 { return }
+    pg[0].left[1] = pg[0].left[1] - 1
+    let h9 = pd_get(d, v, "BBox")
+    let box = pq_numbers(d, h9, 4)
+    if len(box) < 4 { return }
+    let mut xs = abs(pd_getn(d, v, "XStep", 0.0))
+    let mut ys = abs(pd_getn(d, v, "YStep", 0.0))
+    if not (xs > 0.0001 and xs < 1000000.0) { xs = abs(box[2] - box[0]) }
+    if not (ys > 0.0001 and ys < 1000000.0) { ys = abs(box[3] - box[1]) }
+    if not (xs > 0.0 and ys > 0.0) { return }
+    let fx = xs * sqrt(pm[0] * pm[0] + pm[1] * pm[1])
+    let fy = ys * sqrt(pm[2] * pm[2] + pm[3] * pm[3])
+    if not (fx < 100000.0 and fy < 100000.0) { return }
+    let tw = max(1, min(512, (fx + 0.5) as i64))
+    let th = max(1, min(512, (fy + 0.5) as i64))
+    let tile = [pw_new(tw, th, 0, pg[0].scale, false)]
+    tile[0].left[0] = min(pg[0].left[0], 200000)
+    let bx = min(box[0], box[2])
+    let by = min(box[1], box[3])
+    let inner = [pw_fresh()]
+    inner[0].ctm = [(tw as f64) / xs, 0.0, 0.0, (th as f64) / ys, 0.0 - bx * (tw as f64) / xs, 0.0 - by * (th as f64) / ys]
+    inner[0].base = inner[0].ctm
+    let under = pq_base(doc[0].bk, if stroke { st[0].ss } else { st[0].fs })
+    if pd_geti(d, v, "PaintType", 1) == 2 and under >= 0 {
+        // a stencil: the colour comes from outside
+        inner[0].fs = under
+        inner[0].ss = under
+        inner[0].fc = parts
+        inner[0].sc = parts
+        inner[0].locked = true
+    }
+    let mut own = pd_get(d, v, "Resources")
+    if pd_tag(own) != PD_DICT { own = res }
+    let data = pd_stream(d, v)
+    pw_content(d, doc, tile, data, own, inner, depth + 1)
+    pg[0].left[0] = pg[0].left[0] - (200000 - tile[0].left[0])
+    let pic = Pict { w: tw, h: th, px: tile[0].px, clear: true }
+    let paint = pa_pattern(pic, 0, true, pa_mul(pm, [xs / (tw as f64), 0.0, 0.0, ys / (th as f64), bx, by]))
+    if stroke { pa_stroke(pg[0].g, pg[0].px, p, m, pen, paint) }
+    else { pa_fill(pg[0].g, pg[0].px, p, m, paint, odd) }
+}
+
+// A shading painted on its own layer of the page's size, inside what the clip leaves to see.
+fn pw_shaded(d: [Pd], doc: [PwDoc], pg: [PwPage], v: i64, res: i64, m: [f64]) -> [i64] {
+    let layer = pc_zeros(pg[0].w * pg[0].h)
+    let box: [i64] = [pg[0].g[0].x0, pg[0].g[0].y0, pg[0].g[0].x1, pg[0].g[0].y1]
+    if pg[0].left[1] <= 0 { return layer }
+    pg[0].left[1] = pg[0].left[1] - 1
+    let h10 = pd_get(d, v, "BBox")
+    let own = pq_numbers(d, h10, 4)
+    if len(own) == 4 {
+        let r: [f64] = []
+        pa_rect(r, own[0], own[1], own[2] - own[0], own[3] - own[1])
+        pa_clip_path(pg[0].g, r, m, false)
+    }
+    ps_paint(d, doc[0].bk, v, res, m, layer, pg[0].w, pg[0].h, box)
+    return layer
+}
+
+// --- pictures ----------------------------------------------------------------
+
+// Draws a picture into the unit square of the space of the state.
+fn pw_picture(pg: [PwPage], st: [PwState], pic: Pict, interpolate: bool) {
+    if pic.w == 0 or pg[0].textonly { return }
+    let m = st[0].ctm
+    let wide = sqrt(m[0] * m[0] + m[1] * m[1])
+    // small pictures made very large stay crisp
+    let smooth = interpolate or wide < 4.0 * (pic.w as f64)
+    let place = pa_mul(m, [1.0 / (pic.w as f64), 0.0, 0.0, -1.0 / (pic.h as f64), 0.0, 1.0])
+    let clip = pw_ready(pg, st, st[0].fa)
+    let sw = pic.w as f64
+    let sh = pic.h as f64
+    pa_image(pg[0].g, pg[0].px, pic, 0.0, 0.0, sw, sh, 0.0, 0.0, sw, sh, place, smooth)
+    pw_done(pg, clip)
+}
+
+// The picture of image v. ref: how it is named in the resources, 0 for one that is not kept.
+fn pw_image(d: [Pd], doc: [PwDoc], pg: [PwPage], st: [PwState], v: i64, raw: [i64], ref: i64, res: i64) {
+    if pg[0].textonly { return }
+    let stencil = pu_true(pu_key(d, v, "ImageMask", "IM"))
+    let smooth = pu_true(pu_key(d, v, "Interpolate", "I"))
+    if not stencil and ref != 0 and contains(doc[0].imageids, ref) {
+        let k = doc[0].imageids[ref]
+        pw_picture(pg, st, doc[0].images[k], smooth)
+        return
+    }
+    let ink = if stencil { pq_rgb(doc[0].bk, st[0].fs, st[0].fc) } else { 0 }
+    let mut pic = pu_image(d, doc[0].bk, v, raw, res, ink)
+    if pic.w == 0 {
+        // a kind that cannot be read: a grey box says there is something
+        let px: [i64] = [4291611852]
+        pic = Pict { w: 1, h: 1, px: px, clear: false }
+    }
+    if not stencil and ref != 0 {
+        if doc[0].kept[0] + pic.w * pic.h > 24000000 or len(doc[0].images) > 500 {
+            let fresh: [Pict] = []
+            let ids: map<i64, i64> = {}
+            doc[0].images = fresh
+            doc[0].imageids = ids
+            doc[0].kept[0] = 0
+        }
+        push(doc[0].images, pic)
+        doc[0].imageids[ref] = len(doc[0].images) - 1
+        doc[0].kept[0] = doc[0].kept[0] + pic.w * pic.h
+    }
+    pw_picture(pg, st, pic, smooth)
+}
+
+// An image in the content itself: BI, its keys, ID, the bytes, EI.
+fn pw_inline(d: [Pd], doc: [PwDoc], pg: [PwPage], st: [PwState], data: [i64], p: [i64], res: i64) {
+    let n = len(data)
+    let items: [i64] = []
+    let mut pairs = 0
+    d[0].st[PDS_TEMP] = 1
+    while p[0] < n and pairs < 40 {
+        let k = pd_parse(d, data, p, 0, -1, 0)
+        if pd_tag(k) != PD_NAME { break }
+        let v = pd_parse(d, data, p, 0, -1, 0)
+        push(items, k)
+        push(items, v)
+        pairs = pairs + 1
+    }
+    let dict = pd_block(d, PD_DICT, pairs, items)
+    d[0].st[PDS_TEMP] = 0
+    // one blank after ID
+    if p[0] < n and pd_space(data[p[0]]) { p[0] = p[0] + 1 }
+    let from = p[0]
+    // where it ends: known from the size when there is no filter, else the next lone EI
+    let mut end = -1
+    let len0 = pd_whole(pu_key(d, dict, "Length", "L"))
+    let filtered = pd_tag(pu_key(d, dict, "Filter", "F")) != PD_NULL
+    if len0 > 0 and from + len0 <= n { end = from + len0 }
+    elif not filtered {
+        let w = pd_whole(pu_key(d, dict, "Width", "W"))
+        let h = pd_whole(pu_key(d, dict, "Height", "H"))
+        let stencil = pu_true(pu_key(d, dict, "ImageMask", "IM"))
+        let bpc = if stencil { 1 } else { pd_whole(pu_key(d, dict, "BitsPerComponent", "BPC")) }
+        let cs = pu_key(d, dict, "ColorSpace", "CS")
+        let comps = if stencil { 1 } else { pq_ncomp(doc[0].bk, pq_space(d, doc[0].bk, cs, res, 0)) }
+        if pc_fits(w, h) and bpc > 0 and bpc <= 16 {
+            let size = (w * comps * bpc + 7) / 8 * h
+            if from + size <= n { end = from + size }
+        }
+    }
+    if end < 0 {
+        let mut i = from
+        while i + 1 < n {
+            if data[i] == 69 and data[i + 1] == 73 and (i + 2 >= n or pd_space(data[i + 2]) or pd_delim(data[i + 2])) and (i == from or pd_space(data[i - 1])) { break }
+            i = i + 1
+        }
+        end = if i + 1 < n { i } else { n }
+        while end > from and pd_space(data[end - 1]) and not filtered { end = end - 1 }
+    }
+    let raw: [i64] = []
+    let mut i = from
+    while i < end { push(raw, data[i])  i = i + 1 }
+    p[0] = end
+    pd_skip(data, p)
+    if p[0] + 1 < n and data[p[0]] == 69 and data[p[0] + 1] == 73 { p[0] = p[0] + 2 }
+    pw_image(d, doc, pg, st, dict, raw, 0, res)
+}
+
+// --- forms, groups and soft masks ---------------------------------------------
+
+fn pw_form(d: [Pd], doc: [PwDoc], pg: [PwPage], v: i64, res: i64, st: [PwState], depth: i64) {
+    if depth >= 12 or pg[0].left[0] <= 0 { return }
+    let inner = [pw_copy(st[0])]
+    inner[0].ctm = pa_mul(st[0].ctm, pw_matrix(d, v))
+    inner[0].base = inner[0].ctm
+    let clip = pa_clip_save(pg[0].g)
+    let h11 = pd_get(d, v, "BBox")
+    let box = pq_numbers(d, h11, 4)
+    if len(box) == 4 and not pg[0].textonly {
+        let r: [f64] = []
+        pa_rect(r, min(box[0], box[2]), min(box[1], box[3]), abs(box[2] - box[0]), abs(box[3] - box[1]))
+        pa_clip_path(pg[0].g, r, inner[0].ctm, false)
+    }
+    let mut own = pd_get(d, v, "Resources")
+    if pd_tag(own) != PD_DICT { own = res }
+    let data = pd_stream(d, v)
+    // a group that is painted see-through or blended is drawn apart first
+    let group = pd_get(d, v, "Group")
+    let h12 = pd_get(d, group, "S")
+    let apart = not pg[0].textonly and pd_isname(d, h12, "Transparency") and (st[0].fa < 1.0 or st[0].blend != PA_OVER or st[0].smask > 0) and pg[0].left[1] > 0
+    if apart {
+        pg[0].left[1] = pg[0].left[1] - 1
+        let under = pg[0].px
+        pg[0].px = pc_zeros(pg[0].w * pg[0].h)
+        inner[0].fa = 1.0
+        inner[0].sa = 1.0
+        inner[0].blend = PA_OVER
+        inner[0].smask = 0
+        pw_content(d, doc, pg, data, own, inner, depth + 1)
+        let layer = pg[0].px
+        pg[0].px = under
+        let ready = pw_ready(pg, st, st[0].fa)
+        pa_composite(pg[0].g, pg[0].px, layer, pg[0].w, pg[0].h, 0, 0)
+        pw_done(pg, ready)
+    } else { pw_content(d, doc, pg, data, own, inner, depth + 1) }
+    pa_clip_back(pg[0].g, clip)
+}
+
+// The soft mask of an ExtGState: how much of each pixel of the page counts.
+fn pw_softmask(d: [Pd], doc: [PwDoc], pg: [PwPage], v: i64, res: i64, st: [PwState], depth: i64) -> [i64] {
+    let nothing: [i64] = []
+    let group = pd_get(d, v, "G")
+    if pd_tag(group) != PD_STREAM or pg[0].textonly or pg[0].left[2] <= 0 or depth >= 8 { return nothing }
+    pg[0].left[2] = pg[0].left[2] - 1
+    let h13 = pd_get(d, v, "S")
+    let lum = pd_isname(d, h13, "Luminosity")
+    let mut ground = 0
+    if lum {
+        ground = 4278190080
+        let h14 = pd_get(d, v, "BC")
+        let back = pq_numbers(d, h14, 32)
+        let h15 = pd_get(d, group, "Group")
+        let h16 = pd_get(d, h15, "CS")
+        let space = pq_space(d, doc[0].bk, h16, res, 0)
+        if len(back) > 0 { ground = pw_ink(doc[0].bk, space, back) }
+    }
+    let under = pg[0].px
+    let layer: [i64] = []
+    let n = pg[0].w * pg[0].h
+    let mut i = 0
+    while i < n { push(layer, ground)  i = i + 1 }
+    pg[0].px = layer
+    let inner = [pw_copy(st[0])]
+    inner[0].fa = 1.0
+    inner[0].sa = 1.0
+    inner[0].blend = PA_OVER
+    inner[0].smask = 0
+    pw_form(d, doc, pg, group, res, inner, depth + 1)
+    let drawn = pg[0].px
+    pg[0].px = under
+    // a transfer function changes the values
+    let tr = pd_get(d, v, "TR")
+    let map: [i64] = []
+    if pd_tag(tr) == PD_DICT or pd_tag(tr) == PD_STREAM {
+        let f = pq_fun(d, doc[0].bk, tr, 0)
+        let input: [f64] = [0.0]
+        i = 0
+        while i < 256 {
+            input[0] = (i as f64) / 255.0
+            let out: [f64] = []
+            pq_eval(doc[0].bk, f, input, out)
+            push(map, if len(out) > 0 { pw_alpha(out[0]) } else { i })
+            i = i + 1
+        }
+    }
+    let out: [i64] = []
+    i = 0
+    while i < n {
+        let c = drawn[i]
+        let mut a = if lum { (((c >> 16) & 255) * 77 + ((c >> 8) & 255) * 150 + (c & 255) * 29) >> 8 } else { c >> 24 }
+        if len(map) > 0 { a = map[a] }
+        push(out, a)
+        i = i + 1
+    }
+    return out
+}
+
+// --- text --------------------------------------------------------------------
+
+fn pw_font(d: [Pd], doc: [PwDoc], res: i64, name: str) -> i64 {
+    let dict = pd_get(d, res, "Font")
+    let ref = pd_raw(d, dict, name)
+    if pd_tag(ref) == PD_NULL { return -1 }
+    if contains(doc[0].fontids, ref) { return doc[0].fontids[ref] }
+    if len(doc[0].fonts) > 2000 { return -1 }
+    let h17 = pd_res(d, ref)
+    let f = pv_load(d, doc[0].names, h17, res)
+    push(doc[0].fonts, f)
+    doc[0].fontids[ref] = len(doc[0].fonts) - 1
+    return len(doc[0].fonts) - 1
+}
+
+// a path moved by a matrix, added to out
+fn pw_through(out: [f64], b: [f64], m: [f64]) {
+    let n = len(b)
+    let mut i = 0
+    while i + 2 < n {
+        let k = pa_word(b[i]) & 7
+        let ax = m[0] * b[i + 1] + m[2] * b[i + 2] + m[4]
+        let ay = m[1] * b[i + 1] + m[3] * b[i + 2] + m[5]
+        if k == 0 { pa_move(out, ax, ay)  i = i + 3 }
+        elif k == 1 { pa_line(out, ax, ay)  i = i + 3 }
+        elif k == 2 and i + 4 < n {
+            pa_quad(out, ax, ay, m[0] * b[i + 3] + m[2] * b[i + 4] + m[4], m[1] * b[i + 3] + m[3] * b[i + 4] + m[5])
+            i = i + 5
+        } elif k == 3 and i + 6 < n {
+            pa_cubic(out, ax, ay, m[0] * b[i + 3] + m[2] * b[i + 4] + m[4], m[1] * b[i + 3] + m[3] * b[i + 4] + m[5], m[0] * b[i + 5] + m[2] * b[i + 6] + m[4], m[1] * b[i + 5] + m[3] * b[i + 6] + m[5])
+            i = i + 7
+        } else { pa_close(out)  i = i + 3 }
+    }
+}
+
+// Notes what was written, joined to the piece before when it follows on. a, b: start and end in
+// pixels; size: the height in pixels.
+fn pw_note(pg: [PwPage], ax: f64, ay: f64, bx: f64, by: f64, size: f64, angle: f64, text: str) {
+    if text == "" or len(pg[0].runs) > 60000 { return }
+    let s = pg[0].scale
+    let x = ax / s
+    let y = ay / s
+    let h = size / s
+    let w = sqrt((bx - ax) * (bx - ax) + (by - ay) * (by - ay)) / s
+    let n = len(pg[0].runs)
+    if n > 0 {
+        let r = pg[0].runs[n - 1]
+        if abs(r.angle - angle) < 0.01 and abs(r.size - h) < h * 0.25 and len(r.text) < 400 {
+            let dx = x - r.x
+            let dy = y - r.y
+            let along = dx * cos(r.angle) + dy * sin(r.angle)
+            let across = dy * cos(r.angle) - dx * sin(r.angle)
+            let gap = along - r.w
+            if abs(across) < h * 0.2 and gap > 0.0 - h * 0.3 and gap < h * 1.0 {
+                let blank = gap > h * 0.17 and not ends_with(r.text, " ") and text != " "
+                pg[0].runs[n - 1] = PwRun { x: r.x, y: r.y, w: along + w, size: r.size, angle: r.angle, text: r.text + (if blank { " " } else { "" }) + text }
+                return
+            }
+        }
+    }
+    push(pg[0].runs, PwRun { x: x, y: y, w: w, size: h, angle: angle, text: text })
+}
+
+// Writes a string. tm: the text matrix, moved on; clips: outlines for the clipping modes.
+fn pw_show(d: [Pd], doc: [PwDoc], pg: [PwPage], st: [PwState], s: [i64], tm: [f64], clips: [f64], res: i64, depth: i64) {
+    let k = st[0].font
+    if k < 0 or k >= len(doc[0].fonts) { return }
+    pw_write(d, doc, pg, st, doc[0].fonts[k], s, tm, clips, res, depth)
+}
+fn pw_write(d: [Pd], doc: [PwDoc], pg: [PwPage], st: [PwState], f: PvFont, s: [i64], tm: [f64], clips: [f64], res: i64, depth: i64) {
+    if f.kind == 5 and not doc[0].sys[f.sys].ok {
+        doc[0].want[f.sys] = 1
+        pg[0].missing = true
+    }
+    let size = st[0].size
+    let th = st[0].th
+    let mode = st[0].tr
+    let gm = pv_matrix(f, doc[0].sys)
+    let p: [i64] = [0, 1]
+    let n = len(s)
+    while p[0] < n and pg[0].left[0] > 0 {
+        pg[0].left[0] = pg[0].left[0] - 1
+        let code = pv_code(f, s, p)
+        let gw = pv_advance(f, doc[0].names, doc[0].sys, code)
+        let mut trm = pa_mul(st[0].ctm, pa_mul([tm[0], tm[1], tm[2], tm[3], tm[4], tm[5]], [size * th, 0.0, 0.0, size, 0.0, st[0].rise]))
+        if f.vertical { trm = pa_mul(trm, [1.0, 0.0, 0.0, 1.0, -0.5, -0.88]) }
+        let space = if p[1] == 1 and code == 32 { st[0].tw } else { 0.0 }
+        // where it starts and ends, and how high the letters are, for selecting and searching
+        let high = sqrt(trm[2] * trm[2] + trm[3] * trm[3])
+        if high > 0.0 and pa_ok(high) {
+            let advance = if size != 0.0 { gw } else { 0.0 }
+            pw_note(pg, trm[4], trm[5], trm[0] * advance + trm[4], trm[1] * advance + trm[5], high, pa_atan2(trm[1], trm[0]), pv_text(f, doc[0].names, code))
+        }
+        if not pg[0].textonly {
+            if f.kind == 4 {
+                pw_glyph3(d, doc, pg, st, f, code, pa_mul(trm, f.mat), depth)
+            } elif mode != 3 {
+                let at = pv_path(f, doc[0].names, doc[0].sys, code)
+                if at >= 0 and len(f.paths[at]) > 0 {
+                    let m = pa_mul(trm, gm)
+                    let paint = mode % 4
+                    if paint == 0 or paint == 2 { pw_paint(d, doc, pg, st, f.paths[at], m, false, false, res, depth) }
+                    if paint == 1 or paint == 2 {
+                        // the pen is measured in user space, so the outline goes there first
+                        let back = pa_invert(st[0].ctm)
+                        let user: [f64] = []
+                        pw_through(user, f.paths[at], pa_mul(back, m))
+                        pw_paint(d, doc, pg, st, user, st[0].ctm, false, true, res, depth)
+                    }
+                    if mode >= 4 and len(clips) < 400000 { pw_through(clips, f.paths[at], m) }
+                }
+            }
+        }
+        let vertical = f.vertical
+        let step = if vertical { 0.0 - size - st[0].tc - space } else { (gw * size + st[0].tc + space) * th }
+        if vertical { tm[4] = tm[4] + tm[2] * step  tm[5] = tm[5] + tm[3] * step }
+        else { tm[4] = tm[4] + tm[0] * step  tm[5] = tm[5] + tm[1] * step }
+    }
+}
+
+// A glyph of a Type 3 font is a little content stream of its own.
+fn pw_glyph3(d: [Pd], doc: [PwDoc], pg: [PwPage], st: [PwState], f: PvFont, code: i64, m: [f64], depth: i64) {
+    if st[0].tr == 3 or depth >= 6 or not contains(f.names, code) { return }
+    let proc = pd_get(d, f.procs, f.names[code])
+    if pd_tag(proc) != PD_STREAM { return }
+    let inner = [pw_copy(st[0])]
+    inner[0].ctm = m
+    inner[0].base = m
+    inner[0].font = -1
+    let clip = pa_clip_save(pg[0].g)
+    let h18 = pd_stream(d, proc)
+    pw_content(d, doc, pg, h18, f.res, inner, depth + 1)
+    pa_clip_back(pg[0].g, clip)
+}
+
+// --- the operators -----------------------------------------------------------
+
+fn pw_word(v: i64) -> str {
+    let mut x = v >> 4
+    let mut s = ""
+    while x > 0 and len(s) < 7 { s = s + chr(x & 255)  x = x >> 8 }
+    return s
+}
+fn pw_arg(args: [i64], back: i64) -> f64 {
+    let n = len(args)
+    if back >= n { return 0.0 }
+    let x = pd_num(args[n - 1 - back])
+    return if x > -100000000.0 and x < 100000000.0 { x } else { 0.0 }
+}
+fn pw_last(args: [i64]) -> i64 { return if len(args) == 0 { PD_NULL } else { args[len(args) - 1] } }
+
+// The colour operators SC, SCN, sc, scn: numbers, and for a pattern its name.
+fn pw_colour(d: [Pd], doc: [PwDoc], st: [PwState], args: [i64], stroke: bool, res: i64) {
+    if st[0].locked { return }
+    let parts: [f64] = []
+    let mut pattern = 0
+    let mut i = 0
+    while i < len(args) and i < 40 {
+        if pd_isnum(args[i]) { push(parts, pd_num(args[i])) }
+        elif pd_tag(args[i]) == PD_NAME { let list = pd_get(d, res, "Pattern")  let name = pd_nametext(d, args[i])  pattern = pd_get(d, list, name) }
+        i = i + 1
+    }
+    if stroke { st[0].sc = parts  st[0].spat = pattern }
+    else { st[0].fc = parts  st[0].fpat = pattern }
+}
+fn pw_space(d: [Pd], doc: [PwDoc], st: [PwState], space: i64, stroke: bool) {
+    if st[0].locked { return }
+    let parts: [f64] = []
+    pq_start(doc[0].bk, space, parts)
+    if stroke { st[0].ss = space  st[0].sc = parts  st[0].spat = 0 }
+    else { st[0].fs = space  st[0].fc = parts  st[0].fpat = 0 }
+}
+fn pw_device(d: [Pd], doc: [PwDoc], st: [PwState], space: i64, args: [i64], stroke: bool) {
+    if st[0].locked { return }
+    pw_space(d, doc, st, space, stroke)
+    let parts: [f64] = []
+    let n = pq_ncomp(doc[0].bk, space)
+    let mut i = 0
+    while i < n { push(parts, pw_arg(args, n - 1 - i))  i = i + 1 }
+    if stroke { st[0].sc = parts } else { st[0].fc = parts }
+}
+
+fn pw_extstate(d: [Pd], doc: [PwDoc], pg: [PwPage], st: [PwState], v: i64, res: i64, depth: i64) {
+    if pd_tag(v) != PD_DICT { return }
+    let lw = pd_get(d, v, "LW")
+    if pd_isnum(lw) { st[0].lw = pd_num(lw) }
+    st[0].cap = pd_geti(d, v, "LC", st[0].cap)
+    st[0].join = pd_geti(d, v, "LJ", st[0].join)
+    st[0].miter = pd_getn(d, v, "ML", st[0].miter)
+    st[0].sa = pd_getn(d, v, "CA", st[0].sa)
+    st[0].fa = pd_getn(d, v, "ca", st[0].fa)
+    let mut bm = pd_get(d, v, "BM")
+    if pd_tag(bm) == PD_ARR { bm = pd_res(d, pd_item(d, bm, 0)) }
+    if pd_tag(bm) == PD_NAME { st[0].blend = pw_blend(pd_nametext(d, bm)) }
+    let sm = pd_get(d, v, "SMask")
+    if pd_tag(sm) == PD_DICT {
+        let mask = pw_softmask(d, doc, pg, sm, res, st, depth)
+        if len(mask) > 0 { push(pg[0].masks, mask)  st[0].smask = len(pg[0].masks) }
+    } elif pd_tag(sm) == PD_NAME { st[0].smask = 0 }
+}
+
+// Runs a content stream. st[0] is the state it starts in and is changed by it.
+fn pw_content(d: [Pd], doc: [PwDoc], pg: [PwPage], data: [i64], res: i64, st: [PwState], depth: i64) {
+    let n = len(data)
+    let p: [i64] = [0]
+    let mut args: [i64] = []
+    let stack: [PwState] = []
+    let clips: [Clip] = []
+    let mut path: [f64] = []
+    let tm: [f64] = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]
+    let line: [f64] = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]
+    let textclip: [f64] = []
+    let mut pending = 0
+    let mut cx = 0.0
+    let mut cy = 0.0
+    let outer = pa_clip_save(pg[0].g)
+    while p[0] < n and pg[0].left[0] > 0 {
+        d[0].st[PDS_TEMP] = 1
+        let v = pd_parse(d, data, p, 0, -1, 0)
+        d[0].st[PDS_TEMP] = 0
+        if pd_tag(v) != PD_WORD {
+            if len(args) < 64 { push(args, v) }
+            continue
+        }
+        pg[0].left[0] = pg[0].left[0] - 1
+        let op = pw_word(v)
+        if op == "m" {
+            cx = pw_arg(args, 1)  cy = pw_arg(args, 0)
+            if len(path) < 400000 { pa_move(path, cx, cy) }
+        } elif op == "l" {
+            cx = pw_arg(args, 1)  cy = pw_arg(args, 0)
+            if len(path) < 400000 { pa_line(path, cx, cy) }
+        } elif op == "c" {
+            cx = pw_arg(args, 1)  cy = pw_arg(args, 0)
+            if len(path) < 400000 { pa_cubic(path, pw_arg(args, 5), pw_arg(args, 4), pw_arg(args, 3), pw_arg(args, 2), cx, cy) }
+        } elif op == "v" {
+            let ax = cx
+            let ay = cy
+            cx = pw_arg(args, 1)  cy = pw_arg(args, 0)
+            if len(path) < 400000 { pa_cubic(path, ax, ay, pw_arg(args, 3), pw_arg(args, 2), cx, cy) }
+        } elif op == "y" {
+            cx = pw_arg(args, 1)  cy = pw_arg(args, 0)
+            if len(path) < 400000 { pa_cubic(path, pw_arg(args, 3), pw_arg(args, 2), cx, cy, cx, cy) }
+        } elif op == "h" { pa_close(path) }
+        elif op == "re" {
+            cx = pw_arg(args, 3)  cy = pw_arg(args, 2)
+            if len(path) < 400000 {
+                pa_move(path, cx, cy)
+                pa_line(path, cx + pw_arg(args, 1), cy)
+                pa_line(path, cx + pw_arg(args, 1), cy + pw_arg(args, 0))
+                pa_line(path, cx, cy + pw_arg(args, 0))
+                pa_close(path)
+            }
+        } elif op == "f" or op == "F" or op == "f*" or op == "S" or op == "s" or op == "B" or op == "B*" or op == "b" or op == "b*" or op == "n" {
+            if op == "s" or op == "b" or op == "b*" { pa_close(path) }
+            let odd = op == "f*" or op == "B*" or op == "b*"
+            if op != "S" and op != "s" and op != "n" { pw_paint(d, doc, pg, st, path, st[0].ctm, odd, false, res, depth) }
+            if op == "S" or op == "s" or op == "B" or op == "B*" or op == "b" or op == "b*" { pw_paint(d, doc, pg, st, path, st[0].ctm, false, true, res, depth) }
+            if pending != 0 and not pg[0].textonly {
+                if len(path) > 0 { pa_clip_path(pg[0].g, path, st[0].ctm, pending == 2) }
+            }
+            pending = 0
+            let fresh: [f64] = []
+            path = fresh
+        } elif op == "W" { pending = 1 }
+        elif op == "W*" { pending = 2 }
+        elif op == "q" {
+            if len(stack) < 200 {
+                push(stack, pw_copy(st[0]))
+                push(clips, pa_clip_save(pg[0].g))
+            }
+        } elif op == "Q" {
+            if len(stack) > 0 {
+                st[0] = pop(stack)
+                pa_clip_back(pg[0].g, pop(clips))
+            }
+        } elif op == "cm" {
+            if len(args) >= 6 {
+                st[0].ctm = pa_mul(st[0].ctm, [pw_arg(args, 5), pw_arg(args, 4), pw_arg(args, 3), pw_arg(args, 2), pw_arg(args, 1), pw_arg(args, 0)])
+            }
+        } elif op == "w" { st[0].lw = pw_arg(args, 0) }
+        elif op == "J" { st[0].cap = max(0, min(2, pw_arg(args, 0) as i64)) }
+        elif op == "j" { st[0].join = max(0, min(2, pw_arg(args, 0) as i64)) }
+        elif op == "M" { st[0].miter = pw_arg(args, 0) }
+        elif op == "d" {
+            if len(args) >= 2 {
+                let list = args[len(args) - 2]
+                let dash: [f64] = []
+                let mut i = 0
+                while i < pd_count(d, list) and i < 100 { push(dash, pd_num(pd_item(d, list, i)))  i = i + 1 }
+                st[0].dash = dash
+                st[0].phase = pw_arg(args, 0)
+            }
+        } elif op == "gs" {
+            let name = pd_nametext(d, pw_last(args))
+            let list = pd_get(d, res, "ExtGState")
+            let what = pd_get(d, list, name)
+            pw_extstate(d, doc, pg, st, what, res, depth)
+        } elif op == "g" { pw_device(d, doc, st, 0, args, false) }
+        elif op == "G" { pw_device(d, doc, st, 0, args, true) }
+        elif op == "rg" { pw_device(d, doc, st, 1, args, false) }
+        elif op == "RG" { pw_device(d, doc, st, 1, args, true) }
+        elif op == "k" { pw_device(d, doc, st, 2, args, false) }
+        elif op == "K" { pw_device(d, doc, st, 2, args, true) }
+        elif op == "cs" or op == "CS" {
+            let space = pq_space(d, doc[0].bk, pw_last(args), res, 0)
+            pw_space(d, doc, st, space, op == "CS")
+        }
+        elif op == "sc" or op == "scn" { pw_colour(d, doc, st, args, false, res) }
+        elif op == "SC" or op == "SCN" { pw_colour(d, doc, st, args, true, res) }
+        elif op == "sh" {
+            if not pg[0].textonly {
+                let h19 = pd_get(d, res, "Shading")
+                let shading = pd_get(d, h19, pd_nametext(d, pw_last(args)))
+                let ready = pw_ready(pg, st, st[0].fa)
+                let layer = pw_shaded(d, doc, pg, shading, res, st[0].ctm)
+                pa_composite(pg[0].g, pg[0].px, layer, pg[0].w, pg[0].h, 0, 0)
+                pw_done(pg, ready)
+            }
+        } elif op == "Do" {
+            let name = pd_nametext(d, pw_last(args))
+            let list = pd_get(d, res, "XObject")
+            let ref = pd_raw(d, list, name)
+            let x = pd_res(d, ref)
+            if pd_tag(x) == PD_STREAM {
+                let sub = pd_get(d, x, "Subtype")
+                if pd_isname(d, sub, "Image") { if not pg[0].textonly { pw_image(d, doc, pg, st, x, pw_stored(d, doc, x, ref), ref, res) } }
+                elif pd_isname(d, sub, "Form") { pw_form(d, doc, pg, x, res, st, depth) }
+            }
+        } elif op == "BI" { pw_inline(d, doc, pg, st, data, p, res) }
+        elif op == "BT" {
+            let one = pa_identity()
+            let mut i = 0
+            while i < 6 { tm[i] = one[i]  line[i] = one[i]  i = i + 1 }
+        } elif op == "ET" {
+            if len(textclip) > 0 {
+                pa_clip_path(pg[0].g, textclip, pa_identity(), false)
+                while len(textclip) > 0 { pop(textclip) }
+            }
+        } elif op == "Tf" {
+            if len(args) >= 2 {
+                st[0].font = pw_font(d, doc, res, pd_nametext(d, args[len(args) - 2]))
+                st[0].size = pw_arg(args, 0)
+            }
+        } elif op == "Tc" { st[0].tc = pw_arg(args, 0) }
+        elif op == "Tw" { st[0].tw = pw_arg(args, 0) }
+        elif op == "Tz" { st[0].th = pw_arg(args, 0) / 100.0 }
+        elif op == "TL" { st[0].tl = pw_arg(args, 0) }
+        elif op == "Ts" { st[0].rise = pw_arg(args, 0) }
+        elif op == "Tr" { st[0].tr = max(0, min(7, pw_arg(args, 0) as i64)) }
+        elif op == "Td" or op == "TD" or op == "T*" or op == "'" or op == "\"" {
+            let mut x = 0.0
+            let mut y = 0.0 - st[0].tl
+            if op == "Td" or op == "TD" {
+                x = pw_arg(args, 1)
+                y = pw_arg(args, 0)
+                if op == "TD" { st[0].tl = 0.0 - y }
+            }
+            if op == "\"" and len(args) >= 3 { st[0].tw = pw_arg(args, 2)  st[0].tc = pw_arg(args, 1) }
+            line[4] = line[4] + x * line[0] + y * line[2]
+            line[5] = line[5] + x * line[1] + y * line[3]
+            let mut i = 0
+            while i < 6 { tm[i] = line[i]  i = i + 1 }
+            if op == "'" or op == "\"" { pw_show(d, doc, pg, st, pd_bytes(d, pw_last(args)), tm, textclip, res, depth) }
+        } elif op == "Tm" {
+            if len(args) >= 6 {
+                let mut i = 0
+                while i < 6 { line[i] = pw_arg(args, 5 - i)  tm[i] = line[i]  i = i + 1 }
+            }
+        } elif op == "Tj" { pw_show(d, doc, pg, st, pd_bytes(d, pw_last(args)), tm, textclip, res, depth) }
+        elif op == "TJ" {
+            let list = pw_last(args)
+            let count = pd_count(d, list)
+            let mut i = 0
+            while i < count and i < 100000 and pg[0].left[0] > 0 {
+                let x = pd_item(d, list, i)
+                if pd_tag(x) == PD_STR { pw_show(d, doc, pg, st, pd_bytes(d, x), tm, textclip, res, depth) }
+                else {
+                    let step = 0.0 - pd_num(x) / 1000.0 * st[0].size * st[0].th
+                    if step > -1000000.0 and step < 1000000.0 { tm[4] = tm[4] + tm[0] * step  tm[5] = tm[5] + tm[1] * step }
+                }
+                i = i + 1
+            }
+        } elif op == "d1" {
+            // a Type 3 glyph in the colour of the text
+            st[0].locked = true
+        }
+        let nothing: [i64] = []
+        args = nothing
+        let empty: [i64] = []
+        d[0].t = empty
+    }
+    d[0].st[PDS_TEMP] = 0
+    pa_clip_back(pg[0].g, outer)
+}
+
+// The stored bytes of an image; nothing is read again when its picture is kept.
+fn pw_stored(d: [Pd], doc: [PwDoc], v: i64, ref: i64) -> [i64] {
+    let h20 = pd_get(d, v, "ImageMask")
+    if contains(doc[0].imageids, ref) and not pu_true(h20) { return [] }
+    return pd_stored(d, v)
+}

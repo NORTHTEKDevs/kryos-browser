@@ -1,0 +1,1069 @@
+// Fonts of PDF: TrueType, CFF, Type 1, Type 0 with its character maps, Type 3, and stand-ins
+// for those a file does not bring. Prefix pv_.
+use path
+use font
+use pdfenc
+use pdfobj
+
+// kind: 0 nothing to draw, 1 TrueType or OpenType, 2 bare CFF, 3 Type 1, 4 Type 3, 5 a font of the system
+struct PvFont {
+    kind: i64, two: bool, face: [Font], sys: i64,
+    widths: map<i64, i64>, dw: i64, mat: [f64],
+    encu: [i64], names: map<i64, str>, uni: map<i64, str>,
+    ranges: [i64], cids: map<i64, i64>, gids: map<i64, i64>, cached: map<i64, i64>, paths: [[f64]],
+    byname: map<str, i64>, chars: [[i64]], subrs: [[i64]],
+    togid: map<i64, i64>, symbolic: bool, procs: i64, res: i64, vertical: bool, ucs: bool
+}
+struct PvNames { ofname: map<str, i64>, ofcode: map<i64, str>, sids: [str], standard: [i64], winansi: [i64], macroman: [i64], symbol: [i64] }
+
+fn pv_names() -> [PvNames] {
+    let ofname: map<str, i64> = {}
+    let ofcode: map<i64, str> = {}
+    for part in split(pe_named(), ";") {
+        let p = index_of(part, " ")
+        if p > 0 {
+            let n = substr(part, 0, p)
+            let u = pv_atoi(part, p + 1)
+            ofname[n] = u
+            // the plain name of a code wins over its variants
+            if not contains(ofcode, u) or len(n) < len(ofcode[u]) { ofcode[u] = n }
+        }
+    }
+    return [PvNames { ofname: ofname, ofcode: ofcode, sids: split(pe_sids(), " "), standard: pe_standard(), winansi: pe_winansi(), macroman: pe_macroman(), symbol: pe_symbol() }]
+}
+
+// The language's parse_int stops the program on text that is no number; a file's text may be anything.
+fn pv_atoi(s: str, from: i64) -> i64 {
+    let mut i = from
+    let mut sign = 1
+    if byte_at(s, i) == 45 { sign = -1  i = i + 1 }
+    let mut v = 0
+    let mut any = false
+    while i < len(s) and byte_at(s, i) >= 48 and byte_at(s, i) <= 57 and v < 100000000 { v = v * 10 + byte_at(s, i) - 48  i = i + 1  any = true }
+    return if any { sign * v } else { -1 }
+}
+fn pv_atof(s: str) -> f64 {
+    let mut i = 0
+    let mut sign = 1.0
+    if byte_at(s, i) == 45 { sign = -1.0  i = i + 1 }
+    let mut v = 0.0
+    let mut scale = 0.0
+    while i < len(s) and i < 40 {
+        let c = byte_at(s, i)
+        if c >= 48 and c <= 57 {
+            if scale > 0.0 { v = v + ((c - 48) as f64) * scale  scale = scale / 10.0 }
+            else { v = v * 10.0 + ((c - 48) as f64) }
+        } elif c == 46 and scale == 0.0 { scale = 0.1 }
+        else { break }
+        i = i + 1
+    }
+    // an exponent, as in 1e-3
+    if byte_at(s, i) == 101 or byte_at(s, i) == 69 {
+        let e = pv_atoi(s, i + 1)
+        let mut k = 0
+        while k < abs(e) and k < 30 { v = if byte_at(s, i + 1) == 45 { v / 10.0 } else { v * 10.0 }  k = k + 1 }
+    }
+    return sign * v
+}
+fn pv_hexnum(s: str, from: i64) -> i64 {
+    let mut v = 0
+    let mut i = from
+    while i < len(s) and i < from + 6 {
+        let c = byte_at(s, i)
+        let d = if c >= 48 and c <= 57 { c - 48 } elif c >= 65 and c <= 70 { c - 55 } else { -1 }
+        if d < 0 { return -1 }
+        v = v * 16 + d
+        i = i + 1
+    }
+    return if i - from >= 4 { v } else { -1 }
+}
+// the code point a glyph name stands for, 0 unknown
+fn pv_unicode_of(t: [PvNames], name: str) -> i64 {
+    if contains(t[0].ofname, name) { return t[0].ofname[name] }
+    if starts_with(name, "uni") { let v = pv_hexnum(name, 3)  if v > 0 { return v } }
+    if starts_with(name, "u") { let v = pv_hexnum(name, 1)  if v > 0 and v < 1114112 { return v } }
+    let dot = index_of(name, ".")
+    if dot > 0 { return pv_unicode_of(t, substr(name, 0, dot)) }
+    return 0
+}
+
+fn pv_utf8(c: i64) -> str {
+    if c <= 0 or c > 1114111 or (c >= 55296 and c < 57344) { return "" }
+    return chr(c)
+}
+// UTF-16 big end first, as bytes
+fn pv_utf16(b: [i64]) -> str {
+    let mut out = ""
+    let mut i = 0
+    while i + 1 < len(b) and i < 64 {
+        let mut c = b[i] * 256 + b[i + 1]
+        i = i + 2
+        if c >= 55296 and c < 56320 and i + 1 < len(b) {
+            c = 65536 + (c - 55296) * 1024 + (b[i] * 256 + b[i + 1] - 56320)
+            i = i + 2
+        }
+        out = out + pv_utf8(c)
+    }
+    if len(b) == 1 { out = pv_utf8(b[0]) }
+    return out
+}
+fn pv_num(b: [i64]) -> i64 {
+    let mut v = 0
+    let mut i = 0
+    while i < len(b) and i < 4 { v = v * 256 + b[i]  i = i + 1 }
+    return v
+}
+
+// --- character maps ----------------------------------------------------------
+
+// Reads a CMap: which codes there are (ranges: bytes, low, high), their CIDs, their text.
+fn pv_cmap(d: [Pd], s: [i64], ranges: [i64], cids: map<i64, i64>, uni: map<i64, str>) {
+    let p: [i64] = [0]
+    let mut ops: [i64] = []
+    let mut steps = 0
+    let mut made = 0
+    let n = len(s)
+    while p[0] < n and steps < 400000 {
+        steps = steps + 1
+        let temp = d[0].st[PDS_TEMP]
+        d[0].st[PDS_TEMP] = 1
+        let v = pd_parse(d, s, p, 0, -1, 0)
+        d[0].st[PDS_TEMP] = temp
+        if pd_tag(v) != PD_WORD {
+            if len(ops) < 1000 { push(ops, v) }
+            continue
+        }
+        if v == pd_pack("endcodespacerange") {
+            let mut i = 0
+            while i + 1 < len(ops) and len(ranges) < 600 {
+                let lo = pd_bytes(d, ops[i])
+                push(ranges, len(lo))
+                push(ranges, pv_num(lo))
+                push(ranges, pv_num(pd_bytes(d, ops[i + 1])))
+                i = i + 2
+            }
+        } elif v == pd_pack("endcidrange") {
+            let mut i = 0
+            while i + 2 < len(ops) {
+                let lo = pv_num(pd_bytes(d, ops[i]))
+                let hi = pv_num(pd_bytes(d, ops[i + 1]))
+                let cid = pd_whole(ops[i + 2])
+                let mut c = lo
+                while c <= hi and made < 100000 { cids[c] = cid + c - lo  c = c + 1  made = made + 1 }
+                i = i + 3
+            }
+        } elif v == pd_pack("endcidchar") {
+            let mut i = 0
+            while i + 1 < len(ops) { cids[pv_num(pd_bytes(d, ops[i]))] = pd_whole(ops[i + 1])  i = i + 2 }
+        } elif v == pd_pack("endbfchar") {
+            let mut i = 0
+            while i + 1 < len(ops) and made < 100000 {
+                uni[pv_num(pd_bytes(d, ops[i]))] = if pd_tag(ops[i + 1]) == PD_STR { pv_utf16(pd_bytes(d, ops[i + 1])) } else { "" }
+                i = i + 2
+                made = made + 1
+            }
+        } elif v == pd_pack("endbfrange") {
+            let mut i = 0
+            while i + 2 < len(ops) {
+                let lo = pv_num(pd_bytes(d, ops[i]))
+                let hi = pv_num(pd_bytes(d, ops[i + 1]))
+                let dst = ops[i + 2]
+                if pd_tag(dst) == PD_ARR {
+                    let mut k = 0
+                    while k < pd_count(d, dst) and lo + k <= hi and made < 100000 {
+                        uni[lo + k] = pv_utf16(pd_bytes(d, pd_item(d, dst, k)))
+                        k = k + 1
+                        made = made + 1
+                    }
+                } else {
+                    let base = pd_bytes(d, dst)
+                    let mut c = lo
+                    while c <= hi and made < 100000 and len(base) > 0 {
+                        let at = len(base) - 1
+                        let last = base[at] + c - lo
+                        let one: [i64] = []
+                        let mut k = 0
+                        while k < at { push(one, base[k])  k = k + 1 }
+                        push(one, last & 255)
+                        if last > 255 and at > 0 { one[at - 1] = (one[at - 1] + (last >> 8)) & 255 }
+                        uni[c] = pv_utf16(one)
+                        c = c + 1
+                        made = made + 1
+                    }
+                }
+                i = i + 3
+            }
+        }
+        ops = []
+    }
+}
+
+// The next code of a string at p[0]: the code; p[1] gets how many bytes it took.
+fn pv_code(f: PvFont, s: [i64], p: [i64]) -> i64 {
+    let at = p[0]
+    let n = len(s)
+    if not f.two {
+        p[0] = at + 1
+        p[1] = 1
+        return s[at]
+    }
+    if len(f.ranges) > 0 {
+        let mut v = 0
+        let mut k = 1
+        while k <= 4 and at + k <= n {
+            v = v * 256 + s[at + k - 1]
+            let mut i = 0
+            while i + 2 < len(f.ranges) {
+                if f.ranges[i] == k and v >= f.ranges[i + 1] and v <= f.ranges[i + 2] {
+                    p[0] = at + k
+                    p[1] = k
+                    return v
+                }
+                i = i + 3
+            }
+            k = k + 1
+        }
+    }
+    let v = if at + 1 < n { s[at] * 256 + s[at + 1] } else { s[at] }
+    p[0] = at + 2
+    p[1] = 2
+    return v
+}
+
+// --- loading -----------------------------------------------------------------
+
+fn pv_blank() -> PvFont {
+    let face: [Font] = []
+    let widths: map<i64, i64> = {}
+    let mat: [f64] = [0.001, 0.0, 0.0, 0.001, 0.0, 0.0]
+    let encu: [i64] = []
+    let names: map<i64, str> = {}
+    let uni: map<i64, str> = {}
+    let ranges: [i64] = []
+    let cids: map<i64, i64> = {}
+    let gids: map<i64, i64> = {}
+    let cached: map<i64, i64> = {}
+    let paths: [[f64]] = []
+    let byname: map<str, i64> = {}
+    let chars: [[i64]] = []
+    let subrs: [[i64]] = []
+    let togid: map<i64, i64> = {}
+    return PvFont { kind: 0, two: false, face: face, sys: -1, widths: widths, dw: -1, mat: mat, encu: encu, names: names, uni: uni, ranges: ranges, cids: cids, gids: gids, cached: cached, paths: paths, byname: byname, chars: chars, subrs: subrs, togid: togid, symbolic: false, procs: 0, res: 0, vertical: false, ucs: false }
+}
+
+// Which stand-in: 0 to 3 sans (plain, bold, slanted, both), 4 serif, 8 fixed width, 12 symbols,
+// 13 dingbats, 14 the large East Asian sets.
+fn pv_stand(name0: str, flags: i64) -> i64 {
+    let name = to_lower(name0)
+    if contains(name, "dingbat") { return 13 }
+    if contains(name, "symbol") and not contains(name, "segoe") { return 12 }
+    let bold = contains(name, "bold") or contains(name, "black") or contains(name, "heavy") or (flags & 262144) != 0
+    let slant = contains(name, "italic") or contains(name, "oblique") or (flags & 64) != 0
+    let mut family = 0
+    if contains(name, "courier") or contains(name, "mono") or contains(name, "consol") or (flags & 1) != 0 { family = 8 }
+    elif contains(name, "arial") or contains(name, "helvetica") or contains(name, "verdana") or contains(name, "sans") or contains(name, "calibri") { family = 0 }
+    elif contains(name, "times") or contains(name, "roman") or contains(name, "serif") or contains(name, "georgia") or contains(name, "book") or (flags & 2) != 0 { family = 4 }
+    return family + (if bold { 1 } else { 0 }) + (if slant { 2 } else { 0 })
+}
+
+// The font a font dictionary describes.
+@capabilities(compute)
+fn pv_load(d: [Pd], t: [PvNames], v: i64, res: i64) -> PvFont {
+    let h1 = pd_get(d, v, "Subtype")
+    let sub = pd_nametext(d, h1)
+    let f0 = pv_blank()
+    let h2 = pd_get(d, v, "BaseFont")
+    let base = pd_nametext(d, h2)
+    let tu = pd_get(d, v, "ToUnicode")
+    if pd_tag(tu) == PD_STREAM {
+        let spare: [i64] = []
+        let spare2: map<i64, i64> = {}
+        let h3 = pd_stream(d, tu)
+        pv_cmap(d, h3, spare, spare2, f0.uni)
+    }
+    if sub == "Type0" { return pv_type0(d, t, v, f0, base) }
+    let desc = pd_get(d, v, "FontDescriptor")
+    let flags = pd_geti(d, desc, "Flags", 0)
+    let symbolic = (flags & 4) != 0 and (flags & 32) == 0
+    // the widths
+    let first = pd_geti(d, v, "FirstChar", 0)
+    let widths = pd_get(d, v, "Widths")
+    let mut i = 0
+    while i < pd_count(d, widths) and i < 65536 {
+        let w = pd_num(pd_res(d, pd_item(d, widths, i)))
+        if w > -100000.0 and w < 100000.0 { f0.widths[first + i] = (w * 1000.0) as i64 }
+        i = i + 1
+    }
+    let mut dw = -1
+    if len(f0.widths) > 0 { dw = (pd_getn(d, desc, "MissingWidth", 0.0) * 1000.0) as i64 }
+    // the program of the font
+    let mut kind = 0
+    let mut sys = -1
+    let mut mat: [f64] = [0.001, 0.0, 0.0, 0.001, 0.0, 0.0]
+    let encv = pd_get(d, v, "Encoding")
+    let mut builtin: [i64] = []
+    if sub == "Type3" {
+        kind = 4
+        let m = pd_get(d, v, "FontMatrix")
+        i = 0
+        while i < 6 and i < pd_count(d, m) { mat[i] = pd_num(pd_res(d, pd_item(d, m, i)))  i = i + 1 }
+    } else {
+        let f2 = pd_get(d, desc, "FontFile2")
+        let f3 = pd_get(d, desc, "FontFile3")
+        let f1 = pd_get(d, desc, "FontFile")
+        if pd_tag(f2) == PD_STREAM { kind = pv_sfnt(f0, pd_stream(d, f2), mat) }
+        elif pd_tag(f3) == PD_STREAM {
+            let data = pd_stream(d, f3)
+            let h4 = pd_get(d, f3, "Subtype")
+            if pd_isname(d, h4, "OpenType") { kind = pv_sfnt(f0, data, mat) }
+            else { kind = pv_cff(t, f0, data, mat, builtin) }
+            if kind == 0 { kind = pv_sfnt(f0, data, mat) }
+        }
+        elif pd_tag(f1) == PD_STREAM { kind = pv_type1(t, f0, pd_stream(d, f1), mat, builtin) }
+        if kind == 0 {
+            kind = 5
+            sys = pv_stand(base, flags)
+        }
+    }
+    // the encoding: a named base, then differences
+    let mut table: [i64] = []
+    let mut named = ""
+    if pd_tag(encv) == PD_NAME { named = pd_nametext(d, encv) }
+    elif pd_tag(encv) == PD_DICT { let be = pd_get(d, encv, "BaseEncoding")  named = pd_nametext(d, be) }
+    if named == "WinAnsiEncoding" { table = t[0].winansi }
+    elif named == "MacRomanEncoding" { table = t[0].macroman }
+    elif named == "StandardEncoding" { table = t[0].standard }
+    elif kind == 5 and sys == 12 { table = t[0].symbol }
+    elif kind == 5 and sys == 13 { table = pv_dingbats() }
+    elif len(builtin) == 256 { table = builtin }
+    elif kind == 5 or kind == 3 { table = t[0].standard }
+    elif kind == 1 and not symbolic { table = t[0].winansi }
+    let mut i2 = 0
+    while i2 < len(table) { push(f0.encu, table[i2])  i2 = i2 + 1 }
+    if pd_tag(encv) == PD_DICT {
+        let diff = pd_get(d, encv, "Differences")
+        let mut code = 0
+        i = 0
+        while i < pd_count(d, diff) and i < 2000 {
+            let x = pd_res(d, pd_item(d, diff, i))
+            if pd_isnum(x) { code = pd_whole(x) }
+            elif pd_tag(x) == PD_NAME {
+                if code >= 0 and code < 256 { f0.names[code] = pd_nametext(d, x) }
+                code = code + 1
+            }
+            i = i + 1
+        }
+    }
+    let mut procs = 0
+    let mut fres = 0
+    if kind == 4 {
+        procs = pd_get(d, v, "CharProcs")
+        fres = pd_get(d, v, "Resources")
+        if pd_tag(fres) != PD_DICT { fres = res }
+    }
+    return PvFont { kind: kind, two: false, face: f0.face, sys: sys, widths: f0.widths, dw: dw, mat: mat, encu: f0.encu, names: f0.names, uni: f0.uni, ranges: f0.ranges, cids: f0.cids, gids: f0.gids, cached: f0.cached, paths: f0.paths, byname: f0.byname, chars: f0.chars, subrs: f0.subrs, togid: f0.togid, symbolic: symbolic or named == "", procs: procs, res: fres, vertical: false, ucs: false }
+}
+
+fn pv_dingbats() -> [i64] {
+    let out: [i64] = []
+    let mut c = 0
+    while c < 256 {
+        push(out, if c == 32 { 32 } elif c > 32 and c < 127 { 9984 + c - 32 } elif c >= 161 and c < 240 { 10081 + c - 161 } else { 0 })
+        c = c + 1
+    }
+    return out
+}
+
+fn pv_type0(d: [Pd], t: [PvNames], v: i64, f0: PvFont, base: str) -> PvFont {
+    let kids = pd_get(d, v, "DescendantFonts")
+    let kid = pd_res(d, pd_item(d, kids, 0))
+    let desc = pd_get(d, kid, "FontDescriptor")
+    let enc = pd_get(d, v, "Encoding")
+    let mut vertical = false
+    let mut ucs = false
+    if pd_tag(enc) == PD_STREAM {
+        let h5 = pd_stream(d, enc)
+        pv_cmap(d, h5, f0.ranges, f0.cids, f0.uni)
+        vertical = pd_geti(d, enc, "WMode", 0) == 1
+    } else {
+        let n = pd_nametext(d, enc)
+        vertical = ends_with(n, "-V")
+        // the Unicode maps: a code is the character itself
+        ucs = starts_with(n, "Uni")
+    }
+    let dw = (pd_getn(d, kid, "DW", 1000.0) * 1000.0) as i64
+    let w = pd_get(d, kid, "W")
+    let count = pd_count(d, w)
+    let mut i = 0
+    let mut made = 0
+    while i + 1 < count and made < 200000 {
+        let a = pd_whole(pd_res(d, pd_item(d, w, i)))
+        let b = pd_res(d, pd_item(d, w, i + 1))
+        if pd_tag(b) == PD_ARR {
+            let mut k = 0
+            while k < pd_count(d, b) and made < 200000 {
+                f0.widths[a + k] = (pd_num(pd_res(d, pd_item(d, b, k))) * 1000.0) as i64
+                k = k + 1
+                made = made + 1
+            }
+            i = i + 2
+        } else {
+            let last = pd_whole(b)
+            let width = (pd_num(pd_res(d, pd_item(d, w, i + 2))) * 1000.0) as i64
+            let mut c = a
+            while c <= last and made < 200000 { f0.widths[c] = width  c = c + 1  made = made + 1 }
+            i = i + 3
+        }
+    }
+    let mat: [f64] = [0.001, 0.0, 0.0, 0.001, 0.0, 0.0]
+    let builtin: [i64] = []
+    let mut kind = 0
+    let mut sys = -1
+    let f2 = pd_get(d, desc, "FontFile2")
+    let f3 = pd_get(d, desc, "FontFile3")
+    if pd_tag(f2) == PD_STREAM { kind = pv_sfnt(f0, pd_stream(d, f2), mat) }
+    elif pd_tag(f3) == PD_STREAM {
+        let data = pd_stream(d, f3)
+        let h6 = pd_get(d, f3, "Subtype")
+        if pd_isname(d, h6, "OpenType") { kind = pv_sfnt(f0, data, mat) }
+        else { kind = pv_cff(t, f0, data, mat, builtin) }
+        if kind == 0 { kind = pv_sfnt(f0, data, mat) }
+    }
+    if kind == 1 or kind == 2 {
+        let map = pd_get(d, kid, "CIDToGIDMap")
+        if pd_tag(map) == PD_STREAM {
+            let data = pd_stream(d, map)
+            let mut c = 0
+            while c * 2 + 1 < len(data) and c < 65536 { f0.togid[c] = data[c * 2] * 256 + data[c * 2 + 1]  c = c + 1 }
+        }
+    }
+    if kind == 0 {
+        let info = pd_get(d, kid, "CIDSystemInfo")
+        let h7 = pd_get(d, info, "Ordering")
+        let order = to_lower(pv_string(pd_bytes(d, h7)))
+        kind = 5
+        sys = if order == "japan1" or order == "gb1" or order == "cns1" or order == "korea1" or ucs { 14 } else { pv_stand(base, pd_geti(d, desc, "Flags", 0)) }
+    }
+    return PvFont { kind: kind, two: true, face: f0.face, sys: sys, widths: f0.widths, dw: dw, mat: mat, encu: f0.encu, names: f0.names, uni: f0.uni, ranges: f0.ranges, cids: f0.cids, gids: f0.gids, cached: f0.cached, paths: f0.paths, byname: f0.byname, chars: f0.chars, subrs: f0.subrs, togid: f0.togid, symbolic: false, procs: 0, res: 0, vertical: vertical, ucs: ucs }
+}
+fn pv_string(b: [i64]) -> str {
+    let mut s = ""
+    let mut i = 0
+    while i < len(b) and i < 64 { if b[i] >= 32 and b[i] < 127 { s = s + chr(b[i]) }  i = i + 1 }
+    return s
+}
+
+// A TrueType or OpenType program. Gives the kind, 0 when it is not one.
+fn pv_sfnt(f: PvFont, data: [i64], mat: [f64]) -> i64 {
+    if len(data) < 12 or font_count(data) < 1 { return 0 }
+    let face = font_read(data)
+    if face.count < 1 or (face.glyf == 0 and len(face.cff) == 0) { return 0 }
+    push(f.face, face)
+    mat[0] = 1.0 / (face.upem as f64)
+    mat[3] = mat[0]
+    // a CFF inside with CIDs of its own: its charset says which glyph a CID is
+    if len(face.cff) > 0 and face.at[7] > 0 {
+        let b = face.b
+        let at = face.at[7]
+        let names = at + f_u8(b, at + 2)
+        let tops = f_index(b, names, false, -1)
+        let from = f_index(b, tops, false, 0)
+        let to = f_index(b, tops, false, 1)
+        if len(f_dict(b, from, to, 1230)) > 0 { let spare: [i64] = []  pv_charset(face, f.togid, spare) }
+    }
+    return 1
+}
+
+// glyph -> SID or CID by the charset of a CFF, put into out the other way round
+fn pv_charset(face: Font, out: map<i64, i64>, bygid: [i64]) {
+    let b = face.b
+    let o = face.cff[3]
+    let count = face.count
+    out[0] = 0
+    push(bygid, 0)
+    if o <= 2 {
+        let mut g = 1
+        while g < count and g < 229 { out[g] = g  push(bygid, g)  g = g + 1 }
+        return
+    }
+    let kind = f_u8(b, o)
+    let mut g = 1
+    let mut p = o + 1
+    while g < count and p < f_len(b) {
+        if kind == 0 {
+            let sid = f_u16(b, p)
+            out[sid] = g
+            push(bygid, sid)
+            p = p + 2
+            g = g + 1
+        } else {
+            let first = f_u16(b, p)
+            let left = if kind == 1 { f_u8(b, p + 2) } else { f_u16(b, p + 2) }
+            p = p + (if kind == 1 { 3 } else { 4 })
+            let mut k = 0
+            while k <= left and g < count { out[first + k] = g  push(bygid, first + k)  g = g + 1  k = k + 1 }
+        }
+    }
+}
+
+// A bare CFF program. builtin gets its own encoding as code points when it has one.
+fn pv_cff(t: [PvNames], f: PvFont, data: [i64], mat: [f64], builtin: [i64]) -> i64 {
+    if len(data) < 16 or data[0] != 1 { return 0 }
+    let b = font_pack(data)
+    let cff: [i64] = []
+    f_cff_read(b, 0, false, cff)
+    if len(cff) < 8 { return 0 }
+    let count = f_index(b, cff[0], false, -2)
+    if count < 1 or count > 65535 { return 0 }
+    let at: [i64] = []
+    let mut i = 0
+    while i < 64 { push(at, 0)  i = i + 1 }
+    let coords: [i64] = []
+    let wides: [i64] = []
+    let face = Font { b: b, upem: 1000, long: false, cmap: 0, kind: -1, glyf: 0, loca: 0, hmtx: 0, wide: 0, count: count, asc: 0.8, desc: 0.2, at: at, coords: coords, wides: wides, cff: cff, uvs: 0, symbol: false, ok: true }
+    push(f.face, face)
+    let names = f_u8(b, 2)
+    let tops = f_index(b, names, false, -1)
+    let from = f_index(b, tops, false, 0)
+    let to = f_index(b, tops, false, 1)
+    let strings = f_index(b, tops, false, -1)
+    let cid = len(f_dict(b, from, to, 1230)) > 0
+    let fm = f_dict(b, from, to, 1207)
+    if len(fm) >= 6 { i = 0  while i < 6 { mat[i] = fm[i]  i = i + 1 } }
+    if cid {
+        // the matrix may stand in the font dictionaries instead, or in both
+        let list = f_dict(b, from, to, 1236)
+        if len(list) > 0 {
+            let fa = f_int(list, 0)
+            let sub = f_dict(b, f_index(b, fa, false, 0), f_index(b, fa, false, 1), 1207)
+            if len(sub) >= 6 {
+                if len(fm) >= 6 {
+                    let both = pa_mul([fm[0], fm[1], fm[2], fm[3], fm[4], fm[5]], [sub[0], sub[1], sub[2], sub[3], sub[4], sub[5]])
+                    i = 0  while i < 6 { mat[i] = both[i]  i = i + 1 }
+                } else { i = 0  while i < 6 { mat[i] = sub[i]  i = i + 1 } }
+            }
+        }
+        let spare: [i64] = []
+        pv_charset(face, f.togid, spare)
+        return 2
+    }
+    // names of the glyphs
+    let sidgid: map<i64, i64> = {}
+    let bygid: [i64] = []
+    pv_charset(face, sidgid, bygid)
+    let nstrings = f_index(b, strings, false, -2)
+    let gidname: map<i64, str> = {}
+    let mut gi = 0
+    while gi + 1 < len(bygid) {
+        gi = gi + 1
+        let g = gi
+        let sid = bygid[gi]
+        let mut name = ""
+        if sid < len(t[0].sids) { name = t[0].sids[sid] }
+        elif sid >= 391 and sid - 391 < nstrings {
+            let a = f_index(b, strings, false, sid - 391)
+            let z = f_index(b, strings, false, sid - 390)
+            let mut k = a
+            while k < z and k - a < 64 { name = name + chr(f_u8(b, k))  k = k + 1 }
+        }
+        if name != "" { f.byname[name] = g  gidname[g] = name }
+    }
+    let enc = f_int(f_dict(b, from, to, 16), 0)
+    i = 0
+    while i < 256 { push(builtin, t[0].standard[i])  i = i + 1 }
+    if enc > 1 and enc < f_len(b) {
+        // its own encoding: which code each glyph has
+        i = 0
+        while i < 256 { builtin[i] = 0  i = i + 1 }
+        let kind = f_u8(b, enc) & 127
+        if kind == 0 {
+            let n = f_u8(b, enc + 1)
+            let mut k = 0
+            while k < n {
+                let code = f_u8(b, enc + 2 + k)
+                f.gids[code] = k + 1
+                if contains(gidname, k + 1) { builtin[code] = pv_unicode_of(t, gidname[k + 1]) }
+                k = k + 1
+            }
+        } elif kind == 1 {
+            let n = f_u8(b, enc + 1)
+            let mut g = 1
+            let mut k = 0
+            while k < n {
+                let first = f_u8(b, enc + 2 + k * 2)
+                let left = f_u8(b, enc + 3 + k * 2)
+                let mut c = 0
+                while c <= left and first + c < 256 {
+                    f.gids[first + c] = g
+                    if contains(gidname, g) { builtin[first + c] = pv_unicode_of(t, gidname[g]) }
+                    g = g + 1
+                    c = c + 1
+                }
+                k = k + 1
+            }
+        }
+    }
+    return 2
+}
+
+// --- Type 1 ------------------------------------------------------------------
+
+fn pv_decrypt(b: [i64], from: i64, to: i64, key: i64, skip: i64) -> [i64] {
+    let out: [i64] = []
+    let mut r = key
+    let mut i = from
+    while i < to {
+        let c = b[i]
+        if i - from >= skip { push(out, c ^ (r >> 8)) }
+        r = ((c + r) * 52845 + 22719) & 65535
+        i = i + 1
+    }
+    return out
+}
+fn pv_find(b: [i64], from: i64, t: str) -> i64 {
+    let m = len(t)
+    let first = byte_at(t, 0)
+    let mut i = max(0, from)
+    while i + m <= len(b) {
+        if b[i] == first {
+            let mut k = 1
+            while k < m and b[i + k] == byte_at(t, k) { k = k + 1 }
+            if k == m { return i }
+        }
+        i = i + 1
+    }
+    return -1
+}
+// the next word at p: its characters
+fn pv_token(b: [i64], p: [i64]) -> str {
+    pd_skip(b, p)
+    let n = len(b)
+    let mut s = ""
+    if p[0] < n and (b[p[0]] == 47 or b[p[0]] == 91 or b[p[0]] == 93 or b[p[0]] == 123 or b[p[0]] == 125) { s = chr(b[p[0]])  p[0] = p[0] + 1  if s != "/" { return s } }
+    while p[0] < n and len(s) < 64 {
+        let c = b[p[0]]
+        if pd_space(c) or pd_delim(c) { break }
+        s = s + chr(c)
+        p[0] = p[0] + 1
+    }
+    return s
+}
+
+fn pv_type1(t: [PvNames], f: PvFont, data: [i64], mat: [f64], builtin: [i64]) -> i64 {
+    let e = pv_find(data, 0, "eexec")
+    if e < 0 { return 0 }
+    let mut at = e + 5
+    while at < len(data) and pd_space(data[at]) { at = at + 1 }
+    let mut hex = at + 4 <= len(data)
+    let mut i = 0
+    while hex and i < 4 {
+        let c = data[at + i]
+        if not ((c >= 48 and c <= 57) or (c >= 65 and c <= 70) or (c >= 97 and c <= 102)) { hex = false }
+        i = i + 1
+    }
+    let mut body: [i64] = []
+    if hex {
+        let plain: [i64] = []
+        let mut half = -1
+        i = at
+        while i < len(data) {
+            let c = data[i]
+            let v = if c >= 48 and c <= 57 { c - 48 } elif c >= 65 and c <= 70 { c - 55 } elif c >= 97 and c <= 102 { c - 87 } else { -1 }
+            if v >= 0 {
+                if half < 0 { half = v } else { push(plain, half * 16 + v)  half = -1 }
+            }
+            i = i + 1
+        }
+        body = pv_decrypt(plain, 0, len(plain), 55665, 4)
+    } else { body = pv_decrypt(data, at, len(data), 55665, 4) }
+    // the clear part: matrix and encoding
+    let head: [i64] = []
+    i = 0
+    while i < e { push(head, data[i])  i = i + 1 }
+    let fm = pv_find(head, 0, "/FontMatrix")
+    if fm >= 0 {
+        let p: [i64] = [fm + 11]
+        let open = pv_token(head, p)
+        i = 0
+        while i < 6 {
+            let w = pv_token(head, p)
+            if w == "" or w == "]" or w == "}" { break }
+            mat[i] = pv_atof(w)
+            i = i + 1
+        }
+    }
+    let enc: [i64] = []
+    i = 0
+    while i < 256 { push(enc, t[0].standard[i])  i = i + 1 }
+    let en = pv_find(head, 0, "/Encoding")
+    let mut own = false
+    let custom: map<i64, str> = {}
+    if en >= 0 {
+        let p: [i64] = [en + 9]
+        if pv_token(head, p) != "StandardEncoding" {
+            own = true
+            let mut q = pv_find(head, p[0], "dup ")
+            let mut k = 0
+            while q >= 0 and k < 600 {
+                let r: [i64] = [q + 4]
+                let code = pv_atoi(pv_token(head, r), 0)
+                let name = pv_token(head, r)
+                if code >= 0 and code < 256 and starts_with(name, "/") { custom[code] = substr(name, 1, len(name)) }
+                q = pv_find(head, r[0], "dup ")
+                k = k + 1
+            }
+        }
+    }
+    let mut iv = 4
+    let li = pv_find(body, 0, "/lenIV")
+    if li >= 0 { let p: [i64] = [li + 6]  iv = max(0, min(16, pv_atoi(pv_token(body, p), 0))) }
+    let sr = pv_find(body, 0, "/Subrs")
+    let cs = pv_find(body, 0, "/CharStrings")
+    if cs < 0 { return 0 }
+    if sr >= 0 {
+        let p: [i64] = [sr + 6]
+        let count = max(0, min(20000, pv_atoi(pv_token(body, p), 0)))
+        i = 0
+        while i < count { let nothing: [i64] = []  push(f.subrs, nothing)  i = i + 1 }
+        let mut k = 0
+        let mut q = pv_find(body, p[0], "dup ")
+        while q >= 0 and k < count {
+            let r: [i64] = [q + 4]
+            let index = pv_atoi(pv_token(body, r), 0)
+            let size = pv_atoi(pv_token(body, r), 0)
+            let word = pv_token(body, r)
+            let from = r[0] + 1
+            if size < 0 or from + size > len(body) { break }
+            if index >= 0 and index < count { f.subrs[index] = pv_decrypt(body, from, from + size, 4330, iv) }
+            r[0] = from + size
+            let w1 = pv_token(body, r)
+            if w1 == "noaccess" { let w2 = pv_token(body, r) }
+            let next = pv_token(body, r)
+            if next != "dup" { break }
+            q = r[0] - 3
+            k = k + 1
+        }
+    }
+    let p: [i64] = [cs + 12]
+    let mut n = 0
+    while p[0] < len(body) and n < 5000 {
+        let w = pv_token(body, p)
+        if w == "end" { break }
+        if not starts_with(w, "/") {
+            if w == "" and p[0] < len(body) { p[0] = p[0] + 1 }
+            continue
+        }
+        let size = pv_atoi(pv_token(body, p), 0)
+        let word = pv_token(body, p)
+        let from = p[0] + 1
+        if size < 0 or from + size > len(body) { break }
+        f.byname[substr(w, 1, len(w))] = len(f.chars)
+        push(f.chars, pv_decrypt(body, from, from + size, 4330, iv))
+        p[0] = from + size
+        n = n + 1
+    }
+    if n == 0 { return 0 }
+    if own {
+        i = 0
+        while i < 256 { enc[i] = 0  i = i + 1 }
+        let mut code = 0
+        while code < 256 {
+            let name = if contains(custom, code) { custom[code] } else { "" }
+            enc[code] = if name == "" { 0 } else { pv_unicode_of(t, name) }
+            if contains(f.byname, name) { f.gids[code] = f.byname[name] }
+            code = code + 1
+        }
+    }
+    for x in enc { push(builtin, x) }
+    return 3
+}
+
+// st: [0 height, 1 pen x, 2 pen y, 3 steps left, 4 ended, 5 in flex]
+fn pv_t1run(f: PvFont, code: [i64], out: [f64], st: [f64], flex: [f64], ps: [f64], stack: [f64], depth: i64) {
+    let n = len(code)
+    let mut p = 0
+    while p < n and st[4] == 0.0 {
+        st[3] = st[3] - 1.0
+        if st[3] < 0.0 { st[4] = 1.0  return }
+        let v = code[p]
+        p = p + 1
+        if v >= 32 {
+            let mut x = 0
+            if v <= 246 { x = v - 139 }
+            elif v <= 250 { if p < n { x = (v - 247) * 256 + code[p] + 108  p = p + 1 } }
+            elif v <= 254 { if p < n { x = 0 - (v - 251) * 256 - code[p] - 108  p = p + 1 } }
+            elif p + 3 < n {
+                x = (code[p] << 24) | (code[p + 1] << 16) | (code[p + 2] << 8) | code[p + 3]
+                if x >= 2147483648 { x = x - 4294967296 }
+                p = p + 4
+            }
+            if len(stack) < 40 { push(stack, x as f64) }
+            continue
+        }
+        let m = len(stack)
+        let a = if m > 0 { stack[0] } else { 0.0 }
+        let b = if m > 1 { stack[1] } else { 0.0 }
+        let inflex = st[5] == 1.0
+        if v == 13 { st[1] = a }
+        elif v == 9 { pa_close(out) }
+        elif v == 21 or v == 22 or v == 4 {
+            st[1] = st[1] + (if v == 4 { 0.0 } else { a })
+            st[2] = st[2] + (if v == 21 { b } elif v == 4 { a } else { 0.0 })
+            if not inflex { pa_move(out, st[1], st[2]) }
+        } elif v == 5 or v == 6 or v == 7 {
+            st[1] = st[1] + (if v == 7 { 0.0 } else { a })
+            st[2] = st[2] + (if v == 5 { b } elif v == 7 { a } else { 0.0 })
+            pa_line(out, st[1], st[2])
+        } elif v == 8 or v == 30 or v == 31 {
+            let mut x1 = 0.0
+            let mut y1 = 0.0
+            let mut x2 = 0.0
+            let mut y2 = 0.0
+            let mut x3 = 0.0
+            let mut y3 = 0.0
+            if v == 8 and m >= 6 {
+                x1 = st[1] + stack[0]  y1 = st[2] + stack[1]
+                x2 = x1 + stack[2]  y2 = y1 + stack[3]
+                x3 = x2 + stack[4]  y3 = y2 + stack[5]
+            } elif v == 30 and m >= 4 {
+                x1 = st[1]  y1 = st[2] + stack[0]
+                x2 = x1 + stack[1]  y2 = y1 + stack[2]
+                x3 = x2 + stack[3]  y3 = y2
+            } elif m >= 4 {
+                x1 = st[1] + stack[0]  y1 = st[2]
+                x2 = x1 + stack[1]  y2 = y1 + stack[2]
+                x3 = x2  y3 = y2 + stack[3]
+            } else { x1 = st[1]  y1 = st[2]  x2 = st[1]  y2 = st[2]  x3 = st[1]  y3 = st[2] }
+            pa_cubic(out, x1, y1, x2, y2, x3, y3)
+            st[1] = x3
+            st[2] = y3
+        } elif v == 10 {
+            if m > 0 {
+                let k = pop(stack) as i64
+                if depth < 10 and k >= 0 and k < len(f.subrs) { pv_t1run(f, f.subrs[k], out, st, flex, ps, stack, depth + 1) }
+            }
+            continue
+        } elif v == 11 { return }
+        elif v == 14 { st[4] = 1.0  return }
+        elif v == 12 {
+            let op = if p < n { code[p] } else { 0 }
+            p = p + 1
+            if op == 7 { st[1] = a  st[2] = b }
+            elif op == 12 {
+                if m >= 2 {
+                    let y = pop(stack)
+                    let x = pop(stack)
+                    push(stack, if y != 0.0 { x / y } else { 0.0 })
+                }
+                continue
+            } elif op == 16 {
+                if m >= 2 {
+                    let which = pop(stack) as i64
+                    let mut count = pop(stack) as i64
+                    while len(ps) > 0 { pop(ps) }
+                    while count > 0 and len(stack) > 0 { push(ps, pop(stack))  count = count - 1 }
+                    if which == 1 { st[5] = 1.0  while len(flex) > 0 { pop(flex) } }
+                    elif which == 2 { if len(flex) < 14 { push(flex, st[1])  push(flex, st[2]) } }
+                    elif which == 0 {
+                        st[5] = 0.0
+                        if len(flex) >= 14 {
+                            pa_cubic(out, flex[2], flex[3], flex[4], flex[5], flex[6], flex[7])
+                            pa_cubic(out, flex[8], flex[9], flex[10], flex[11], flex[12], flex[13])
+                            st[1] = flex[12]
+                            st[2] = flex[13]
+                        }
+                        // the end point is handed back for setcurrentpoint
+                        while len(ps) > 0 { pop(ps) }
+                        push(ps, st[2])
+                        push(ps, st[1])
+                    }
+                }
+                continue
+            } elif op == 17 {
+                push(stack, if len(ps) > 0 { pop(ps) } else { 0.0 })
+                continue
+            } elif op == 33 { st[1] = a  st[2] = b }
+            elif op == 6 and m >= 5 and depth == 0 {
+                // an accented letter of two others, named by the standard encoding
+                let adx = stack[1] - stack[0]
+                let ady = stack[2]
+                let base = stack[3] as i64
+                let top = stack[4] as i64
+                let t = pe_standard()
+                let both: [i64] = [base, top]
+                let names = split(pe_named(), ";")
+                let mut k = 0
+                while k < 2 {
+                    let code2 = both[k]
+                    let u = if code2 >= 0 and code2 < 256 { t[code2] } else { 0 }
+                    for part in names {
+                        let sp = index_of(part, " ")
+                        let name = substr(part, 0, sp)
+                        if u > 0 and pv_atoi(part, sp + 1) == u and contains(f.byname, name) {
+                            let one: [f64] = [0.0, if k == 1 { adx } else { 0.0 }, if k == 1 { ady } else { 0.0 }, st[3], 0.0, 0.0]
+                            let fresh: [f64] = []
+                            let again: [f64] = []
+                            let other: [f64] = []
+                            let sub: [f64] = []
+                            pv_t1run(f, f.chars[f.byname[name]], sub, one, fresh, again, other, 1)
+                            pv_append(out, sub, if k == 1 { adx } else { 0.0 }, if k == 1 { ady } else { 0.0 })
+                            break
+                        }
+                    }
+                    k = k + 1
+                }
+                st[4] = 1.0
+                return
+            }
+        }
+        while len(stack) > 0 { pop(stack) }
+    }
+}
+
+// Adds path b, moved by (dx, dy), to path a.
+fn pv_append(a: [f64], b: [f64], dx: f64, dy: f64) {
+    let n = len(b)
+    let mut i = 0
+    while i + 2 < n {
+        let k = pa_word(b[i]) & 7
+        if k == 0 { pa_move(a, b[i + 1] + dx, b[i + 2] + dy)  i = i + 3 }
+        elif k == 1 { pa_line(a, b[i + 1] + dx, b[i + 2] + dy)  i = i + 3 }
+        elif k == 2 and i + 4 < n { pa_quad(a, b[i + 1] + dx, b[i + 2] + dy, b[i + 3] + dx, b[i + 4] + dy)  i = i + 5 }
+        elif k == 3 and i + 6 < n { pa_cubic(a, b[i + 1] + dx, b[i + 2] + dy, b[i + 3] + dx, b[i + 4] + dy, b[i + 5] + dx, b[i + 6] + dy)  i = i + 7 }
+        else { pa_close(a)  i = i + 3 }
+    }
+}
+
+// --- glyphs ------------------------------------------------------------------
+
+// The text a code stands for.
+fn pv_text(f: PvFont, t: [PvNames], code: i64) -> str {
+    if contains(f.uni, code) { return f.uni[code] }
+    if f.two { return if f.ucs { pv_utf8(code) } else { "" } }
+    if contains(f.names, code) { return pv_utf8(pv_unicode_of(t, f.names[code])) }
+    if code < len(f.encu) and f.encu[code] > 0 { return pv_utf8(f.encu[code]) }
+    return pv_utf8(code)
+}
+fn pv_point(f: PvFont, t: [PvNames], code: i64) -> i64 {
+    if contains(f.uni, code) { let s = f.uni[code]  if len(s) > 0 { return char_code(s) } }
+    if f.two { return if f.ucs { code } else { 0 } }
+    if contains(f.names, code) { let u = pv_unicode_of(t, f.names[code])  if u > 0 { return u } }
+    if code < len(f.encu) and f.encu[code] > 0 { return f.encu[code] }
+    return code
+}
+
+fn pv_cid(f: PvFont, code: i64) -> i64 {
+    if not f.two or f.ucs { return code }
+    return if contains(f.cids, code) { f.cids[code] } else { code }
+}
+
+// The glyph of a code in the font's own program.
+fn pv_gid(f: PvFont, t: [PvNames], code: i64) -> i64 {
+    if f.two {
+        let cid = pv_cid(f, code)
+        if len(f.togid) > 0 { return if contains(f.togid, cid) { f.togid[cid] } else { 0 } }
+        return cid
+    }
+    if f.kind == 3 {
+        let mut name = ""
+        if contains(f.names, code) { name = f.names[code] }
+        elif contains(f.gids, code) { return f.gids[code] }
+        elif code < len(f.encu) and contains(t[0].ofcode, f.encu[code]) { name = t[0].ofcode[f.encu[code]] }
+        if contains(f.byname, name) { return f.byname[name] }
+        return if contains(f.byname, ".notdef") { f.byname[".notdef"] } else { -1 }
+    }
+    if f.kind == 2 {
+        if contains(f.names, code) and contains(f.byname, f.names[code]) { return f.byname[f.names[code]] }
+        if contains(f.gids, code) { return f.gids[code] }
+        if code < len(f.encu) and contains(t[0].ofcode, f.encu[code]) {
+            let name = t[0].ofcode[f.encu[code]]
+            if contains(f.byname, name) { return f.byname[name] }
+        }
+        return 0
+    }
+    let mut g = 0
+    let named = contains(f.names, code)
+    if f.symbolic and not named { g = font_glyph(f.face[0], code) }
+    if g == 0 {
+        let u = pv_point(f, t, code)
+        if u > 0 { g = font_glyph(f.face[0], u) }
+    }
+    if g == 0 { g = font_glyph(f.face[0], code) }
+    if g == 0 and named {
+        let name = f.names[code]
+        if starts_with(name, "g") { g = max(0, pv_atoi(name, 1)) }
+        elif starts_with(name, "index") { g = max(0, pv_atoi(name, 5)) }
+    }
+    if g == 0 and code < f.face[0].count { g = code }
+    return g
+}
+
+// The outline of a font.kry glyph as a path, in font units.
+fn pv_outline(face: Font, g: i64) -> [f64] {
+    let out: [f64] = []
+    let rec = font_outline(face, g)
+    let n = len(rec)
+    let mut i = 0
+    while i < n {
+        let k = rec[i] as i64
+        if k == 1 and i + 2 < n { pa_move(out, rec[i + 1], rec[i + 2])  i = i + 3 }
+        elif k == 2 and i + 2 < n { pa_line(out, rec[i + 1], rec[i + 2])  i = i + 3 }
+        elif k == 3 and i + 4 < n { pa_quad(out, rec[i + 1], rec[i + 2], rec[i + 3], rec[i + 4])  i = i + 5 }
+        elif k == 4 and i + 6 < n { pa_cubic(out, rec[i + 1], rec[i + 2], rec[i + 3], rec[i + 4], rec[i + 5], rec[i + 6])  i = i + 7 }
+        else { break }
+    }
+    return out
+}
+
+// The number of the path of a code in f.paths, -1 nothing. sys: the fonts of the system, one for
+// each stand-in number. For a stand-in the path is in its units; pv_matrix says how large they are.
+fn pv_path(f: PvFont, t: [PvNames], sys: [Font], code: i64) -> i64 {
+    if contains(f.cached, code) { return f.cached[code] }
+    if len(f.paths) > 20000 { return -1 }
+    let mut path: [f64] = []
+    if f.kind == 5 {
+        if f.sys < 0 or f.sys >= len(sys) or not sys[f.sys].ok { return -1 }
+        // Windows' Symbol goes by the code itself
+        let g = font_glyph(sys[f.sys], if f.sys == 12 { code } else { pv_point(f, t, code) })
+        if g > 0 { path = pv_outline(sys[f.sys], g) }
+    } elif f.kind == 1 or f.kind == 2 {
+        path = pv_outline(f.face[0], pv_gid(f, t, code))
+    } elif f.kind == 3 {
+        let g = pv_gid(f, t, code)
+        if g >= 0 and g < len(f.chars) {
+            let out: [f64] = []
+            let st: [f64] = [0.0, 0.0, 0.0, 100000.0, 0.0, 0.0]
+            let flex: [f64] = []
+            let ps: [f64] = []
+            let stack: [f64] = []
+            pv_t1run(f, f.chars[g], out, st, flex, ps, stack, 0)
+            path = out
+        }
+    }
+    push(f.paths, path)
+    f.cached[code] = len(f.paths) - 1
+    return len(f.paths) - 1
+}
+
+// glyph units -> text space at size 1
+fn pv_matrix(f: PvFont, sys: [Font]) -> [f64] {
+    if f.kind == 5 and f.sys >= 0 and f.sys < len(sys) and sys[f.sys].ok {
+        let k = 1.0 / (sys[f.sys].upem as f64)
+        return [k, 0.0, 0.0, k, 0.0, 0.0]
+    }
+    return f.mat
+}
+
+// How far a code moves on, in text space at size 1.
+fn pv_advance(f: PvFont, t: [PvNames], sys: [Font], code: i64) -> f64 {
+    let key = if f.two { pv_cid(f, code) } else { code }
+    let per = if f.kind == 4 { f.mat[0] } else { 0.001 }
+    if contains(f.widths, key) { return (f.widths[key] as f64) * 0.001 * per }
+    if f.dw >= 0 { return (f.dw as f64) * 0.001 * per }
+    // no widths given: what the program itself says
+    if f.kind == 5 and f.sys >= 0 and f.sys < len(sys) and sys[f.sys].ok {
+        return font_advance(sys[f.sys], font_glyph(sys[f.sys], if f.sys == 12 { code } else { pv_point(f, t, code) }))
+    }
+    if f.kind == 1 and f.face[0].hmtx > 0 { return font_advance(f.face[0], pv_gid(f, t, code)) }
+    return 0.5
+}
