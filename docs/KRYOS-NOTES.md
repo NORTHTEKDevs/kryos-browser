@@ -26,7 +26,13 @@ Read this before writing any code here. Everything below was measured or hit in 
 - Number, text and struct FIELDS of a struct parameter are copied: writing `s.count = 1` inside a function is lost.
   So state that changes lives in slot 0 of a list: `v: [State]`, `v[0].count = 1`, `v[0].items[3] = 7` work.
 - `v[0].list = push(v[0].list, x)` and `push(v[0].list, x)` both work.
-- `a[f()]` reads `a` before `f` runs. If `f` grows `a`, call it first.
+- `a[f()]` reads `a` before `f` runs. If `f` grows `a`, call it first. The same goes for `f(h, g(h))` where `g` writes `h`, and for
+  `h[g(h) + k]`: the outer use can see the list as it was before. Put the inner result into a `let` first. `tools/copies.py` finds these.
+- `let n = NETS[i]` is a whole copy; what is written to `n` is lost. Write `NETS[i].x = 1`.
+- Never return a list you were given: `return w` copies all of it. With the page state (`w: [[i64]]`) that is the memory of the whole page;
+  one such line in the dates made DuckDuckGo stand still. Return nothing, the caller has the list already.
+- A list or map in a top-level `let` keeps its contents between calls: `let VX: [[La]] = []` with `push(VX, ..)` is how state that belongs
+  to a whole process is kept.
 - Top-level `let mut` globals cost 100 ns per access. Do not use them. Top-level `let NAME = 5` constants are free.
 
 ## Speed (release build)
@@ -39,8 +45,27 @@ Read this before writing any code here. Everything below was measured or hit in 
 | map lookup | 30, string key 35 and more |
 | `push` | 10 |
 - Every list element is 8 bytes, also `[u8]`. An empty small list costs about 350 bytes: never one list per small thing. Use one long list with offsets.
-- Text (`str`) is UTF-8, immutable. `byte_at(s, i)` walks from the start (slow for long text). Turn text into a list of numbers once and work on that.
+- Text (`str`) is UTF-8, immutable. `byte_at(s, i)` counts LETTERS and gives the code point (-1 past the end), while `len`, `substr` and
+  `index_of` count BYTES. The two agree for ASCII only, so a loop `while i < len(s)` with `byte_at` goes wrong with the first umlaut.
+  For text outside ASCII use `js_codes(s)` (code points) or `js_bytesof(s)` (bytes, at the places `substr` cuts), both in `src/js.kry`.
+  With our runtime a loop over a text is linear (it remembers the last place), jumping about in a long text is not. For real work turn
+  text into a list of numbers once.
+- Fast building of text under `compute`: `buf_new`, `buf_write_byte`, `buf_write_str`, `buf_str`, `buf_free` (8 ns per letter, joining
+  single letters 100).
+- Map keys that are numbers should differ in more than their top half with an old runtime: keys that were equal in the low bits all fell
+  into one place and made the map as slow as a list. Our runtime mixes the upper half in.
 - Never build long text by `out = out + x` in a loop over thousands: collect parts and `join`.
+
+## Our compiler and runtime
+`~/kryos-tools/kr` is built from a clone with changes that are not in Kryos itself yet: no exception check after calls that cannot throw,
+errors with file and line in imported modules, `KRYOS_CHECK=1` (stop after the analysis: 25 s instead of minutes), a fast analysis of large programs, fixed
+memory for top-level values, linear `byte_at`, the better map. `KRYOS_KEEP_LL=1` keeps the LLVM text of a build (`tools/lists.py` reads it).
+`sh ~/kryos-tools/work/rtlibs.sh` builds the runtime, runs its tests and puts it in place only when everything is there.
+
+## Rights
+`@capabilities(compute)` for everything that touches data from the web. The page process may use `ffi, crypto, compute` in the few files that talk
+to the browser process (`pgproc, prc, bwait, bview, jdateobj`), nothing more; functions of the browser process that call Windows say `@capabilities(all)`.
+A compile error "requires capabilities" is often only the echo of another one: read the first error that is not of this kind.
 
 ## Rules here
 - No outside code. Standards and test vectors yes, libraries no.

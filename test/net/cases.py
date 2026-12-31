@@ -35,7 +35,7 @@ def basics(d):
     k = len(names)
     e = x["R"].get(k + 1)
     body = e.body.decode("latin1") if e else ""
-    want = ["POST\n", "host: 127.0.0.1:%d" % s.port, "user-agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) Kryos/1.0", "accept-encoding: gzip, deflate, br", "accept-language: en-US,en;q=0.9",
+    want = ["POST\n", "host: 127.0.0.1:%d" % s.port, "user-agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Kryos/1.0", "accept-encoding: gzip, deflate, br", "accept-language: en-US,en;q=0.9",
             "sec-gpc: 1", "content-length: 7", "content-type: text/plain", "x-mine: yes", "upgrade-insecure-requests: 1", "sec-fetch-mode: navigate", "\n\nx=1&y=2"]
     out.append(("request headers and body", all(w in body for w in want) and "cookie" not in body and "evil" not in body and "bad:" not in body and e.url.endswith("#frag"), body))
     out.append(("HEAD has no body", x["R"].get(k + 2) is not None and x["R"][k + 2].status == 200 and x["R"][k + 2].size == 0, x["R"].get(k + 2)))
@@ -377,3 +377,5 @@ def urls(d):
 
 
 ALL = [basics, pool, redirects, cache, cookies, sites, download, damaged, urls]
+import streams
+ALL += streams.ALL

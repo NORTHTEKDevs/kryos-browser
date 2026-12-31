@@ -8,10 +8,17 @@ shots = "--shots" in args; args = [a for a in args if a != "--shots"]
 sites = []
 for l in (root / "spec/sites.txt").read_text(encoding="utf-8").splitlines():
     if l.strip() and l[0] != "#": c = [x.strip() for x in l.split(" | ")]; sites.append((*c[:3], c[3] if len(c) > 3 else ""))
+for a in args:
+    if a not in {s[0] for s in sites}: print(f"FAILED {a}: there is no such site"); sys.exit(1)
 if args: sites = [s for s in sites if s[0] in args]
 out = root / "out/sites"; out.mkdir(parents=True, exist_ok=True)
 work = pathlib.Path(tempfile.mkdtemp(prefix="kb-sites-")); prog = work / "browser.exe"; shutil.copy(exe, prog)
-SEEN = "eval (() => { const t = document.body ? document.body.innerText : ''; return 'SEE ' + JSON.stringify([document.title, t.length, t.trim().split(/\\s+/).length, %s, document.querySelectorAll('*').length]) })()"
+# The text a person can see: of all nodes with a place, also in shadow trees; f: of these, what stands in the window without scrolling.
+SEEN = ("eval (() => { let t = '', f = '', n = 0; const r = document.createRange(), go = p => { for (let c = p.firstChild; c; c = c.nextSibling) { "
+        "if (c.nodeType == 3) { if (n < 30000 && c.data.trim()) { n++; r.selectNodeContents(c); const b = r.getBoundingClientRect(); if (b.width > 1 && b.height > 1) { t += ' ' + c.data; "
+        "if (b.bottom > 0 && b.top < innerHeight && b.right > 0 && b.left < innerWidth) f += ' ' + c.data } } } "
+        "else if (c.nodeType == 1 && !/^(script|style|noscript|template)$/.test(c.localName)) { if (c.shadowRoot) go(c.shadowRoot); go(c) } } }; if (document.body) go(document.body); "
+        "const w = s => s.trim() ? s.trim().split(/\\s+/).length : 0; return 'SEE ' + JSON.stringify([document.title, w(f), w(t), %s, document.querySelectorAll('*').length]) })()")
 def one(s):
     name, url, text, act = s; steps, _, want = act.partition("=>"); want = want.strip()
     has = lambda t: "(document.title + ' ' + t + ' ' + location.href).toLowerCase().includes(" + repr(t.lower()) + ")"
@@ -26,11 +33,12 @@ def one(s):
     if not m: why.append("the page did not answer")
     else:
         import json
-        try: title, letters, words, there, nodes = json.loads(m[1])
-        except ValueError: title, letters, words, there, nodes = "?", 0, 0, False, 0
+        try: title, front, words, there, nodes = json.loads(m[1])
+        except ValueError: title, front, words, there, nodes = "?", 0, 0, False, 0
         if not there: why.append("its text is not there")
         if words < 40 and name not in ("example", "google", "ddg-lite", "badssl", "practice-login", "practice-form", "todo-app", "todo-vue"): why.append(f"only {words} words")
-        why = why and [*why, f"title {title!r}, {words} words, {nodes} nodes"]
+        elif front < 3 and name not in ("ddg-lite", "badssl"): why.append(f"only {front} words can be seen without scrolling")
+        why = why and [*why, f"title {title!r}, {words} words, {front} in sight, {nodes} nodes"]
     if steps.strip() and "ACT true" not in o: why.append("the action did not work")
     errors = len(re.findall(r"Uncaught", o))
     return name, why, int(idle[1]) / 1000 if idle else 0, "still busy" in o, errors
@@ -39,5 +47,5 @@ with cf.ThreadPoolExecutor(int(os.environ.get("JOBS", 2))) as ex:
     for name, why, idle, busy, errors in ex.map(one, sites):
         bad += bool(why); print(("FAIL " if why else "ok   ") + f"{name:16} {idle:5.1f} s{' busy' if busy else ''}{f', {errors} script errors' if errors else ''}" + ("  " + "; ".join(why) if why else ""), flush=True)
 if shots:
-    for f in out.glob("*.bmp"): subprocess.run([sys.executable, str(root / "tools/bmp2png.py"), str(f)])
+    for f in [f for f in out.glob("*.bmp") if f.stem in {s[0] for s in sites} or f.stem[:-2] in {s[0] for s in sites}]: subprocess.run([sys.executable, str(root / "tools/bmp2png.py"), str(f)], stdout=subprocess.DEVNULL)
 print("ALL GOOD" if not bad else f"{bad} of {len(sites)} FAILED"); shutil.rmtree(work, ignore_errors=True); sys.stdout.flush(); os._exit(bool(bad))

@@ -52,6 +52,7 @@ def build(work, main="main.kry", release=True):
         if f.exists(): shutil.copy(f, src)
     # the tests give finished styles, so a small stand-in takes the style system's place
     shutil.copy(HERE / "csstub.kry", src / "lacs.kry")
+    shutil.copy(HERE / "selstub.kry", src / "cssel.kry")
     shutil.copy(HERE / "fieldstub.kry", src / "lafield.kry")
     for f in src.glob("la*.kry"):
         t = f.read_text(encoding="utf8")

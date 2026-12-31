@@ -48,6 +48,7 @@ use js
 use jsk
 use ptgroup
 use ptfilm
+use lablock
 
 // items of the display list, PT_ITEM numbers each:
 //   kind, box, x, y of its border box in the page (1/64 px), bounds x0 y0 x1 y1,
@@ -258,8 +259,10 @@ fn pt_seal(it: [i64], at: i64) {
     }
 }
 
+// (an inline box is never turned)
+fn pt_turned(y: [i64], b: [i64], box: i64, s: i64) -> bool { return b[box + BX_KIND] != BK_INLINE and la_hastransform(y, s) }
 fn pt_groupflags(y: [i64], b: [i64], box: i64, s: i64) -> i64 {
-    let turned = la_hastransform(y, s)
+    let turned = pt_turned(y, b, box, s)
     let mut r = y[s + SP_opacity] + y[s + SP_filter] * 31 + y[s + SP_clip_path] * 961 + y[s + SP_mask] * 29791 + y[s + SP_mix_blend_mode] * 923521 + y[s + SP_backdrop_filter] * 1013
     if y[s + SP_mask] != 0 { r = r + PT_CAME[0] }
     if turned {
@@ -284,7 +287,7 @@ fn pt_reached(y: [i64], b: [i64], it: [i64], at: i64) {
     it[e + 5] = y0
     it[e + 6] = x1
     it[e + 7] = y1
-    if not la_hastransform(y, s) { return }
+    if not pt_turned(y, b, box, s) { return }
     let m: [f64] = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]
     la_matrix(y, s, b[box + BX_W], b[box + BX_H], m)
     let cx = (it[at + 2] + la_len(y, y[s + SP_transform_origin_x], b[box + BX_W], b[box + BX_W] / 2)) as f64
@@ -323,31 +326,16 @@ fn pt_unit(h: [i64], y: [i64], b: [i64], x: [La], p: [Pt], box: i64, flags0: i64
     let o: [i64] = [0, 0]
     pt_place(y, b, x, box, o, flags)
     if b[box + BX_KIND] == BK_INLINE {
-        // a positioned inline box: what is in it, in tree order
-        pt_atoms(h, y, b, x, p, box, flags, depth + 1)
+        pt_inlineunit(h, y, b, x, p, box, flags, depth)
         return
     }
     let group = if pt_grouped(y, s) and box != b[LA_ROOT] { pt_open(y, b, p, box, o, flags | pt_groupflags(y, b, box, s), PI_GROUP) } else { -1 }
     pt_self(h, y, b, x, p, box, o, flags)
     let clip = if pt_clips(y, b, box) { pt_open(y, b, p, box, o, flags | (s << 8), PI_CLIP) } else { -1 }
-    let layers: [i64] = []
-    let real = box == b[LA_ROOT] or la_stacking(y, b, box)
-    if real { pt_collect(y, b, box, layers, 0) }
-    // highest z last, the order of the tree among equals
     let order: [i64] = []
     let zs: [i64] = []
+    if box == b[LA_ROOT] or la_stacking(y, b, box) { pt_order(y, b, box, order, zs) }
     let mut i = 0
-    while i < len(layers) {
-        let z = la_zindex(y, b[layers[i] + BX_STYLE])
-        let mut j = len(order) - 1
-        push(order, layers[i])
-        push(zs, z)
-        while j >= 0 and zs[j] > z { order[j + 1] = order[j]  zs[j + 1] = zs[j]  j = j - 1 }
-        order[j + 1] = layers[i]
-        zs[j + 1] = z
-        i = i + 1
-    }
-    i = 0
     while i < len(order) and zs[i] < 0 { pt_layer(h, y, b, x, p, order[i], box, flags, depth)  i = i + 1 }
     if pf_control(h, b[box + BX_NODE]) != PW_LIST {
         pt_blocks(h, y, b, x, p, box, flags, depth + 1)
@@ -362,6 +350,73 @@ fn pt_unit(h: [i64], y: [i64], b: [i64], x: [La], p: [Pt], box: i64, flags0: i64
     pt_outline(y, b, p, box, o, flags)
     if group >= 0 { pt_close(p, group)  pt_reached(y, b, p[0].it, group) }
 }
+
+// The stacked boxes of a stacking context: highest z last, the order of the tree among equals.
+fn pt_order(y: [i64], b: [i64], box: i64, order: [i64], zs: [i64]) {
+    let layers: [i64] = []
+    pt_collect(y, b, box, layers, 0)
+    let mut i = 0
+    while i < len(layers) {
+        let z = la_zindex(y, b[layers[i] + BX_STYLE])
+        let mut j = len(order) - 1
+        push(order, layers[i])
+        push(zs, z)
+        while j >= 0 and zs[j] > z { order[j + 1] = order[j]  zs[j + 1] = zs[j]  j = j - 1 }
+        order[j + 1] = layers[i]
+        zs[j + 1] = z
+        i = i + 1
+    }
+}
+// A stacked inline box: its pieces of the lines around it, and what is in it.
+fn pt_inlineunit(h: [i64], y: [i64], b: [i64], x: [La], p: [Pt], box: i64, flags: i64, depth: i64) {
+    let s = b[box + BX_STYLE]
+    let mut group = -1
+    if y[s + SP_opacity] < 1000 or y[s + SP_filter] != 0 or y[s + SP_mix_blend_mode] != V_normal and y[s + SP_mix_blend_mode] != 0 {
+        // as large as what will be in it
+        group = len(p[0].it)
+        pt_item(p[0].it, PI_GROUP, box, 0, 0, PT_FAR, PT_FAR, 0 - PT_FAR, 0 - PT_FAR, flags | pt_groupflags(y, b, box, s), 0)
+    }
+    let order: [i64] = []
+    let zs: [i64] = []
+    if la_stacking(y, b, box) { pt_order(y, b, box, order, zs) }
+    let mut i = 0
+    while i < len(order) and zs[i] < 0 { pt_layer(h, y, b, x, p, order[i], box, flags, depth)  i = i + 1 }
+    let own: [i64] = []
+    if contains(PT_LATE, box) {
+        // noted when the lines were painted, the last one first
+        let mut k = PT_LATE[box]
+        let back: [i64] = []
+        while k >= 0 { push(back, PT_LATES[k])  k = PT_LATES[k + 1] }
+        while len(back) > 0 { push(own, pop(back)) }
+    } elif la_zindex(y, s) < 0 {
+        let mut line = b[la_lineblock(b, box) + BX_LINES]
+        while line != 0 {
+            let mut q = b[line + BX_FIRST]
+            while q != 0 { if la_inlayer(y, b, q, 0) == box { push(own, q) }  q = b[q + BX_NEXT] }
+            line = b[line + BX_NEXT]
+        }
+    }
+    if len(own) > 0 {
+        let block = la_lineblock(b, box)
+        let o: [i64] = [0, 0]
+        pt_place(y, b, x, block, o, flags)
+        let inl: [i64] = []
+        let deep: [i64] = []
+        pt_row(y, b, p, block, o[0] - la_scrollx(b, x, block), o[1] - la_scrolly(b, x, block), flags, own, inl, deep)
+    }
+    pt_floats(h, y, b, x, p, box, flags, depth + 1)
+    pt_atoms(h, y, b, x, p, box, flags, depth + 1)
+    while i < len(order) { pt_layer(h, y, b, x, p, order[i], box, flags, depth)  i = i + 1 }
+    if group >= 0 {
+        pt_close(p, group)
+        if pt_nothing(p[0].it, group) { pt_drop(p, group) } else { pt_reached(y, b, p[0].it, group) }
+    }
+}
+let PT_FAR = 1099511627776
+fn pt_nothing(it: [i64], at: i64) -> bool { return it[at + 4] > it[at + 6] }
+// The pieces of stacked inline boxes, met while the lines were painted: box -> place in PT_LATES of the last one; there: piece, place of the one before.
+let PT_LATE: map<i64, i64> = {}
+let PT_LATES: [i64] = []
 
 // Is a child stacked above its normal place (painted by the stacking context)?
 fn pt_above(y: [i64], b: [i64], box: i64, c: i64) -> bool {
@@ -472,53 +527,73 @@ fn pt_lines(h: [i64], y: [i64], b: [i64], x: [La], p: [Pt], box: i64, flags: i64
     let oy = o[1] - la_scrolly(b, x, box)
     let inl: [i64] = []
     let deep: [i64] = []
+    let row: [i64] = []
     let mut line = b[box + BX_LINES]
     let mut guard = 0
     while line != 0 and guard < 200000 {
-        // the boxes first, outer ones below inner ones, then the letters
-        while len(inl) > 0 { pop(inl)  pop(deep) }
+        while len(row) > 0 { pop(row) }
         let mut q = b[line + BX_FIRST]
         while q != 0 {
-            if b[q + BX_KIND] == BK_INLINE_PIECE {
-                let mut d = 0
-                let mut a = b[q + BX_PARENT]
-                while a != 0 and a != box and d < 500 { a = b[a + BX_PARENT]  d = d + 1 }
-                let mut j = len(inl) - 1
-                push(inl, q)
-                push(deep, d)
-                while j >= 0 and deep[j] > d { inl[j + 1] = inl[j]  deep[j + 1] = deep[j]  j = j - 1 }
-                inl[j + 1] = q
-                deep[j + 1] = d
+            let u = if b[q + BX_PARENT] == box { 0 } else { la_inlayer(y, b, q, box) }
+            if u == 0 { push(row, q) } else {
+                // its box paints it, in its turn
+                let k = len(PT_LATES)
+                push(PT_LATES, q)
+                push(PT_LATES, if contains(PT_LATE, u) { PT_LATE[u] } else { -1 })
+                PT_LATE[u] = k
             }
             q = b[q + BX_NEXT]
         }
-        let mut i = 0
-        while i < len(inl) {
-            let r = inl[i]
-            let s = b[r + BX_STYLE]
-            if y[s + SP_visibility] != V_hidden and (pt_decorated_piece(y, s)) {
-                let x0 = ox + b[r + BX_X]
-                let y0 = oy + b[r + BX_Y]
-                let m = pt_reach(y, s)
-                pt_item(p[0].it, PI_INLINE, r, x0, y0, x0 - m, y0 - m, x0 + b[r + BX_W] + m, y0 + b[r + BX_H] + m, flags, s * 31 + b[r + BX_W] + pt_look(y, b, r, s) + fq_mark(p, s))
-            }
-            i = i + 1
-        }
-        q = b[line + BX_FIRST]
-        while q != 0 {
-            if b[q + BX_KIND] == BK_TEXT_PIECE {
-                let s = b[q + BX_STYLE]
-                if y[s + SP_visibility] != V_hidden {
-                    let x0 = ox + b[q + BX_X]
-                    let y0 = oy + b[q + BX_Y]
-                    let m = b[q + BX_SIZE] * 3 / 4 + (if y[s + SP_text_shadow] != 0 { 2048 } else { 0 })
-                    pt_item(p[0].it, PI_TEXT, q, x0, y0, x0 - m, y0 - m, x0 + b[q + BX_W] + m, y0 + b[q + BX_H] + m, flags, (pt_sig(b, q) * 31 + b[q + BX_FONT]) * 31 + s + pt_lined(y, b, q))
-                }
-            }
-            q = b[q + BX_NEXT]
-        }
+        pt_row(y, b, p, box, ox, oy, flags, row, inl, deep)
         line = b[line + BX_NEXT]
         guard = guard + 1
+    }
+}
+// Pieces of one line, or those of one inline box: the boxes first, outer ones below inner ones, then the letters.
+fn pt_row(y: [i64], b: [i64], p: [Pt], box: i64, ox: i64, oy: i64, flags: i64, row: [i64], inl: [i64], deep: [i64]) {
+    while len(inl) > 0 { pop(inl)  pop(deep) }
+    let n = len(row)
+    let mut i = 0
+    while i < n {
+        let q = row[i]
+        i = i + 1
+        if b[q + BX_KIND] == BK_INLINE_PIECE {
+            let mut d = 0
+            let mut a = b[q + BX_PARENT]
+            while a != 0 and a != box and d < 500 { a = b[a + BX_PARENT]  d = d + 1 }
+            let mut j = len(inl) - 1
+            push(inl, q)
+            push(deep, d)
+            while j >= 0 and deep[j] > d { inl[j + 1] = inl[j]  deep[j + 1] = deep[j]  j = j - 1 }
+            inl[j + 1] = q
+            deep[j + 1] = d
+        }
+    }
+    i = 0
+    while i < len(inl) {
+        let r = inl[i]
+        let s = b[r + BX_STYLE]
+        if y[s + SP_visibility] != V_hidden and (pt_decorated_piece(y, s)) {
+            let x0 = ox + b[r + BX_X]
+            let y0 = oy + b[r + BX_Y]
+            let m = pt_reach(y, s)
+            pt_item(p[0].it, PI_INLINE, r, x0, y0, x0 - m, y0 - m, x0 + b[r + BX_W] + m, y0 + b[r + BX_H] + m, flags, s * 31 + b[r + BX_W] + pt_look(y, b, r, s) + fq_mark(p, s))
+        }
+        i = i + 1
+    }
+    i = 0
+    while i < n {
+        let q = row[i]
+        i = i + 1
+        if b[q + BX_KIND] == BK_TEXT_PIECE {
+            let s = b[q + BX_STYLE]
+            if y[s + SP_visibility] != V_hidden {
+                let x0 = ox + b[q + BX_X]
+                let y0 = oy + b[q + BX_Y]
+                let m = b[q + BX_SIZE] * 3 / 4 + (if y[s + SP_text_shadow] != 0 { 2048 } else { 0 })
+                pt_item(p[0].it, PI_TEXT, q, x0, y0, x0 - m, y0 - m, x0 + b[q + BX_W] + m, y0 + b[q + BX_H] + m, flags, (pt_sig(b, q) * 31 + b[q + BX_FONT]) * 31 + s + pt_lined(y, b, q))
+            }
+        }
     }
 }
 fn pt_decorated_piece(y: [i64], s: i64) -> bool {
@@ -592,6 +667,11 @@ fn pt_canvas(h: [i64], y: [i64], b: [i64], p: [Pt]) {
 }
 
 // Makes the display list again from the boxes.
+fn pt_nolate() {
+    while len(PT_LATES) > 0 { pop(PT_LATES) }
+    if len(PT_LATE) == 0 { return }
+    for k in keys(PT_LATE) { map_delete(PT_LATE, k) }
+}
 fn pt_build(h: [i64], w: [[i64]], y: [i64], b: [i64], x: [La], p: [Pt], doc: i64) {
     let before = p[0].it
     p[0].old = before
@@ -601,8 +681,10 @@ fn pt_build(h: [i64], w: [[i64]], y: [i64], b: [i64], x: [La], p: [Pt], doc: i64
     if len(b) <= LB_SIZE or b[LA_ROOT] == 0 { return }
     let root = b[LA_ROOT]
     p[0].v[3] = root
+    pt_nolate()
     pt_canvas(h, y, b, p)
     pt_unit(h, y, b, x, p, root, 0, 0)
+    pt_nolate()
 }
 
 // --- what changed ----------------------------------------------------------------

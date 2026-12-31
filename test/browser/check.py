@@ -49,6 +49,8 @@ def one(name, parts):
 
 cases = {}
 for f in sorted((here / "cases").glob("*.txt")): cases.setdefault(f.name.split(".")[0], []).append(f)
+for a in args:
+    if a not in cases: print(f"FAILED {a}: there is no such case"); sys.stdout.flush(); os._exit(1)
 if args: cases = {k: v for k, v in cases.items() if k in args}
 wrong = 0
 with cf.ThreadPoolExecutor(int(os.environ.get("JOBS", 3))) as ex:

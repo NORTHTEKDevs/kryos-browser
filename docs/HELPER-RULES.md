@@ -21,3 +21,10 @@ Kryos Browser is a web browser written entirely in Kryos, no libraries. Read fir
 - Work until it is finished and green, not until it is plausible. If something cannot be done, say so plainly.
 - Final report (short): files, public functions with one line each, what the last test run printed (copied), measured speeds,
   what is NOT covered, changes needed in other files.
+
+## Tools for finding what is wrong
+- `sh tools/trywhere.sh NAME exe map`: runs `test/browser/NAME.txt` and names the functions on the stack when a page process stops.
+- `python -X utf8 tools/stacks.py map times ... exe ...`: looks several times at what a running page is doing (slow pages).
+- `python -X utf8 tools/pair.py FILE.html`, `tools/edgeshot.py NAME`: the same page in this browser and in Edge.
+- `python -X utf8 tools/slots.py`: places in the lists of the page state given away twice. `tools/copies.py`, `tools/lists.py`: hidden copies.
+- `"Kryos Browser.exe" --log 60`: every job of a page that took longer than 60 ms, with what it was.

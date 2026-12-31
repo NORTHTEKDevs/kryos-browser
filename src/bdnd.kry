@@ -1,0 +1,290 @@
+// Dragging things of the page, and files that are dropped on it from outside. Prefix dn_.
+// Pressed on something that can be dragged, the mouse first waits for a few px (DR_WAIT); then only the
+// drag events happen until the button is up (DR_DND).
+use js
+use jsk
+use jval
+use jworld
+use jrealm
+use dom
+use bweb
+use btab
+use bevent
+use bload
+use bwin
+use bform
+use field
+use bedit
+use bxfer
+use bmouse
+use bcmd
+use bhtml
+use bframe
+use bwatch
+
+let QM_DROPPED = 48     // 1: the page takes the files let go over it, 0: not
+
+fn dn_names() -> [str] { return ["none", "copy", "link", "move"] }
+
+// What is dragged when the mouse is pressed on e: something that says so, a link or a picture.
+fn dn_find(h: [i64], e: i64) -> i64 {
+    let mut p = e
+    while p != 0 {
+        let a = dm_attr(h, p, h[K_draggable])
+        let s = if a == 0 { "" } else { to_lower(js_str(h, a)) }
+        if s == "true" { return p }
+        if s != "false" {
+            if dm_is(h, p, h[K_img]) and dm_attr(h, p, h[K_src]) != 0 { return p }
+            if dm_is(h, p, h[K_a]) and dm_attr(h, p, h[K_href]) != 0 { return p }
+        }
+        p = mo_up(h, p)
+    }
+    return 0
+}
+// True when the press waits for a drag and picks no text.
+fn dn_press(h: [i64], w: World, e: i64) -> bool {
+    let m = mo_state(h)
+    let d = dn_find(h, e)
+    if d == 0 or bm_editable(h, e) { return false }
+    h[m + MO_DRAG] = DR_WAIT * 8
+    h[m + MO_ON] = d * 8 + 1
+    h[m + MO_DX] = h[m + MO_X]
+    h[m + MO_DY] = h[m + MO_Y]
+    return true
+}
+// An event about the drag at e, in the window of e. False: a script took it.
+fn dn_tell(h: [i64], w: World, kind: i64, e: i64, other: i64) -> bool {
+    let m = mo_state(h)
+    let was = h[H_HERE]
+    let at = [h[m + MO_X] >> 3, h[m + MO_Y] >> 3]
+    let b = mo_ref(h, e)
+    jw_to(h, w, 0)
+    mo_inwin(h, w, b, at)
+    let mut fine = true
+    if h[e + DN_DOC] == h[H_DOC] and be_wanted(h, kind) {
+        let near = if other == 0 { 0 } elif mo_ref(h, other) == b { other } else { 0 }
+        let v = mo_make(h, w, IF_DragEvent, kind, at[0], at[1], 0, 0, near)
+        h[v + EF_DragEvent_dataTransfer] = h[m + MO_DT]
+        fine = be_send(h, w, v, e)
+    }
+    jw_to(h, w, was)
+    return fine
+}
+fn dn_mode(h: [i64], o: i64, mode: i64) { h[o + DT_MODE] = mode * 8  dt_changed(h, o) }
+
+// The mouse moved with the button down: is it a drag now? The window of the thing runs.
+fn dn_pull(h: [i64], w: World) {
+    let m = mo_state(h)
+    let dx = (h[m + MO_X] - h[m + MO_DX]) >> 3
+    let dy = (h[m + MO_Y] - h[m + MO_DY]) >> 3
+    if dx * dx + dy * dy < 65536 { return }
+    let e = h[m + MO_ON] >> 3
+    let sp = h[H_SP]
+    h[m + MO_DRAG] = 0
+    h[m + MO_ON] = 0
+    if not mo_alive(h, e) { return }
+    j_hold(h, e * 8 + 1)
+    let o = dt_new(h, 1)
+    h[m + MO_DT] = o * 8 + 1
+    h[o + DT_ALLOWED] = js_text(h, "uninitialized")
+    let link = if dm_is(h, e, h[K_a]) { mo_href(h, e) } elif dm_is(h, e, h[K_img]) { bx_url(h, e, dm_attr(h, e, h[K_src])) } else { 0 }
+    if link != 0 {
+        dt_put(h, o, js_text(h, "text/uri-list"), link)
+        dt_put(h, o, js_text(h, "text/plain"), link)
+    }
+    // the event tells where the button went down
+    let x = h[m + MO_X]
+    let y = h[m + MO_Y]
+    h[m + MO_X] = h[m + MO_DX]
+    h[m + MO_Y] = h[m + MO_DY]
+    let go = dn_tell(h, w, h[K_dragstart], e, 0)
+    h[m + MO_X] = x
+    h[m + MO_Y] = y
+    if go and mo_alive(h, e) {
+        dn_mode(h, o, 3)
+        mo_tell(h, w, IF_PointerEvent, h[K_pointercancel], e, x >> 3, y >> 3, 0, 0, 0)
+        let a = h[m + MO_ACTIVE] >> 3
+        h[m + MO_ACTIVE] = 0
+        if a != 0 { if mo_alive(h, a) and mo_ref(h, a) == mo_ref(h, e) { mo_mark(h, w, a, 0, DB_ACTIVE, false) } }
+        h[m + MO_CAP] = 0
+        h[m + MO_CAPNEXT] = 0
+        h[m + MO_DRAG] = DR_DND * 8
+        h[m + MO_DSRC] = e * 8 + 1
+        h[m + MO_DOVER] = 0
+        h[m + MO_DOP] = 0
+    } else { dt_lock(h, o)  h[m + MO_DT] = 0 }
+    h[H_SP] = sp
+}
+// What dropEffect stands at before the page has been asked.
+fn dn_first(h: [i64], o: i64) -> str {
+    let a = js_str(h, h[o + DT_ALLOWED])
+    if a == "uninitialized" { return if dt_find(h, o, "text/uri-list") != 0 { "link" } else { "copy" } }
+    if a == "none" or a == "move" { return a }
+    return if starts_with(a, "link") { "link" } else { "copy" }
+}
+// 0 nothing, 1 copy, 2 link, 3 move: what both sides want.
+fn dn_agreed(h: [i64], o: i64) -> i64 {
+    let a = to_lower(js_str(h, h[o + DT_ALLOWED]))
+    let e = js_str(h, h[o + DT_EFFECT])
+    if e == "none" { return 0 }
+    if a != "all" and a != "uninitialized" and not contains(a, e) { return 0 }
+    return if e == "copy" { 1 } elif e == "link" { 2 } else { 3 }
+}
+// Can text be dropped here without the page's help?
+fn dn_takestext(h: [i64], e: i64) -> bool { return bf_istext(h, e) and not bf_isoff(h, e) or bm_editable(h, e) }
+
+// Asks what is under the mouse; the outermost window runs before and after.
+fn dn_over(h: [i64], w: World) {
+    let m = mo_state(h)
+    let o = h[m + MO_DT] >> 3
+    let sp = h[H_SP]
+    let box: [i64] = []
+    let way = mo_way(h, w, h[m + MO_X] >> 3, h[m + MO_Y] >> 3, box)
+    jw_to(h, w, 0)
+    let e = way[len(way) - 3]
+    let old = h[m + MO_DOVER] >> 3
+    if e != 0 { j_hold(h, e * 8 + 1) }
+    if old != 0 { j_hold(h, old * 8 + 1) }
+    if e != old {
+        h[m + MO_DOVER] = if e == 0 { 0 } else { e * 8 + 1 }
+        if e != 0 { h[o + DT_EFFECT] = js_text(h, dn_first(h, o))  let r = dn_tell(h, w, h[K_dragenter], e, old) }
+        if old != 0 { if mo_alive(h, old) { let r = dn_tell(h, w, h[K_dragleave], old, e) } }
+    }
+    let mut op = 0
+    if e != 0 {
+        if mo_alive(h, e) {
+            h[o + DT_EFFECT] = js_text(h, dn_first(h, o))
+            if not dn_tell(h, w, h[K_dragover], e, 0) { op = dn_agreed(h, o) }
+            elif dn_takestext(h, e) and dt_find(h, o, "text/plain") != 0 { op = 1 }
+        }
+    }
+    h[m + MO_DOP] = op * 8
+    h[H_SP] = sp
+}
+// The mouse, while something is dragged. kind as in mo_mouse; the outermost window runs.
+fn dn_mouse(h: [i64], w: World, kind: i64, buttons: i64) {
+    let m = mo_state(h)
+    let sp = h[H_SP]
+    j_hold(h, h[m + MO_DSRC])
+    j_hold(h, h[m + MO_DT])
+    let e = h[m + MO_DSRC] >> 3
+    if kind == 0 {
+        let mut go = true
+        if mo_alive(h, e) { go = dn_tell(h, w, h[K_drag], e, 0) }
+        if not go { dn_end(h, w, false)  h[H_SP] = sp  return }
+        dn_over(h, w)
+        let op = h[m + MO_DOP] >> 3
+        let c = if op == 0 { 8 } elif op == 1 { 18 } elif op == 2 { 19 } else { 10 }
+        if h[m + MO_CURSOR] != c * 8 {
+            h[m + MO_CURSOR] = c * 8
+            mo_unsaid(h)
+            bq_say(h, w, QM_POINT, [c], js_text(h, "\n"))
+        }
+    } elif kind == 2 and buttons == 0 { dn_end(h, w, true) }
+    h[H_SP] = sp
+}
+// The button is up (or the drag is given up).
+fn dn_end(h: [i64], w: World, drop: bool) {
+    let m = mo_state(h)
+    let o = h[m + MO_DT] >> 3
+    let from = h[m + MO_DSRC] >> 3
+    let over = h[m + MO_DOVER] >> 3
+    let sp = h[H_SP]
+    j_hold(h, h[m + MO_DT])
+    j_hold(h, h[m + MO_DSRC])
+    j_hold(h, h[m + MO_DOVER])
+    let mut op = if drop { h[m + MO_DOP] >> 3 } else { 0 }
+    h[m + MO_DRAG] = 0
+    h[m + MO_ON] = 0
+    h[m + MO_DOWN] = 0
+    h[m + MO_QUIET] = 0
+    h[m + MO_DSRC] = 0
+    h[m + MO_DOVER] = 0
+    h[m + MO_DOP] = 0
+    mo_unsaid(h)
+    if over != 0 {
+        if not mo_alive(h, over) { op = 0 }
+        elif op == 0 { let r = dn_tell(h, w, h[K_dragleave], over, 0) }
+        else {
+            dn_mode(h, o, 0)
+            h[o + DT_EFFECT] = js_text(h, dn_names()[op])
+            if not dn_tell(h, w, h[K_drop], over, 0) { op = dn_agreed(h, o) }
+            elif mo_alive(h, over) and dn_takestext(h, over) { dn_text(h, w, over, o) }
+            else { op = 0 }
+        }
+    } else { op = 0 }
+    dn_mode(h, o, 3)
+    h[o + DT_EFFECT] = js_text(h, dn_names()[op])
+    if from != 0 { if mo_alive(h, from) { let r = dn_tell(h, w, h[K_dragend], from, 0) } }
+    dt_lock(h, o)
+    h[m + MO_DT] = 0
+    h[H_SP] = sp
+}
+// Text dropped on a place where one can write.
+fn dn_text(h: [i64], w: World, e: i64, o: i64) {
+    let m = mo_state(h)
+    let b = mo_ref(h, e)
+    let at = [h[m + MO_X] >> 3, h[m + MO_Y] >> 3]
+    jw_to(h, w, 0)
+    mo_inwin(h, w, b, at)
+    let mut p = e
+    while p != 0 { if bm_canfocus(h, w, p) { break }  p = mo_up(h, p) }
+    if p != 0 { bm_setfocus(h, w, p) }
+    if mo_alive(h, e) {
+        if bf_istext(h, e) { let k = mo_fieldat(h, w, e, at[0], at[1])  bf_select(h, w, e, k, k, 0) }
+        else {
+            let q: [i64] = []
+            if mo_textat(h, w, at[0], at[1], q) { bz_set(h, w, bz_of(h, h[H_DOC] >> 3), q[0], q[1], q[0], q[1]) }
+        }
+        ed_insertfrom(h, w, o, "insertFromDrop", false)
+    }
+    jw_to(h, w, 0)
+}
+
+// Files are let go over the page. First it is only asked, with their names and types; when it wants them,
+// the browser reads them and dn_files brings what is in them.
+fn dn_ask(h: [i64], w: World, x: i64, y: i64, names: [str], types: [str]) {
+    if h[H_DOC] == 0 or len(names) == 0 { bq_say(h, w, QM_DROPPED, [0], 0)  return }
+    let m = mo_state(h)
+    let sp = h[H_SP]
+    if (h[m + MO_DRAG] >> 3) == DR_DND { dn_end(h, w, false) }
+    h[m + MO_X] = x * 8
+    h[m + MO_Y] = y * 8
+    let o = dt_new(h, 1)
+    h[m + MO_DT] = o * 8 + 1
+    h[o + DT_ALLOWED] = h[K_all]
+    let none_: [i64] = []
+    let nums: [i64] = []
+    while len(nums) < len(names) * 2 { push(nums, 0) }
+    dn_put(h, w, o, mo_filelist(h, w, names, types, nums, none_))
+    dn_mode(h, o, 3)
+    h[m + MO_DSRC] = 0
+    h[m + MO_DOVER] = 0
+    dn_over(h, w)
+    let e = h[m + MO_DOVER] >> 3
+    // a field for files takes them by itself
+    if e != 0 and (h[m + MO_DOP] >> 3) == 0 {
+        let c = if dm_is(h, e, h[K_label]) { bf_labelled(h, e) } else { e }
+        if c != 0 { if fd_kind(h, c) == FT_FILE and not bf_isoff(h, c) { h[m + MO_PICK] = c * 8 + 1  h[m + MO_DOP] = 32 } }
+    }
+    let wants = h[m + MO_DOP] != 0
+    if not wants { dn_end(h, w, false) }
+    bq_say(h, w, QM_DROPPED, [if wants { 1 } else { 0 }], 0)
+    h[H_SP] = sp
+}
+fn dn_put(h: [i64], w: World, o: i64, l: i64) {
+    let sp = h[H_SP]
+    j_hold(h, j_ref(l))
+    dt_empty(h, o)
+    let mut i = 0
+    while i < jl_len(h, l) { dt_putfile(h, o, h[l + 2 + i] >> 3)  i = i + 1 }
+    h[H_SP] = sp
+}
+fn dn_files(h: [i64], w: World, names: [str], types: [str], nums: [i64], b: [i64]) {
+    let m = mo_state(h)
+    if h[m + MO_DT] == 0 { return }
+    mo_acted(w)
+    if h[m + MO_DOP] == 32 { h[m + MO_DOP] = 0  dn_end(h, w, false)  mo_files(h, w, names, types, nums, b)  return }
+    dn_put(h, w, h[m + MO_DT] >> 3, mo_filelist(h, w, names, types, nums, b))
+    dn_end(h, w, true)
+}

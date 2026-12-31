@@ -18,12 +18,14 @@ use hstore
 use hui
 use hpages
 use hblock
+use sock
+use bsock
 use hframe
 use csp
 use bwin
 
 // A request on its way. what: 1 a page for a tab, 2 a load of a page, 3 fetch() of a page, 4 a download, 5 a picture for a tab
-struct Wish { no: i64, what: i64, net: i64, id: i64, page: i64, pno: i64, tab: i64, tno: i64, key: i64, kind: i64, ld: i64, method: str, url: str, first: str, origin: str, from: str, top: str, mode: i64, cred: i64, redir: i64, cache: i64, heads: [str], body: [i64], hops: i64, crossed: bool, asking: bool, listens: bool, down: i64, box: i64, name: str }
+struct Wish { no: i64, what: i64, net: i64, id: i64, page: i64, pno: i64, tab: i64, tno: i64, key: i64, kind: i64, ld: i64, method: str, url: str, first: str, origin: str, from: str, top: str, mode: i64, cred: i64, redir: i64, cache: i64, heads: [str], body: [i64], hops: i64, crossed: bool, asking: bool, listens: bool, pieces: bool, events: bool, all: bool, worker: i64, down: i64, box: i64, name: str, policy: i64, ref: str }
 // A file that is or was fetched. state: 0 on its way, 1 done, 2 failed, 3 stopped by the person
 struct Down { no: i64, url: str, name: str, path: str, state: i64, got: i64, total: i64, wish: i64, began: i64, why: str, private: i64, size: i64 }
 
@@ -44,6 +46,7 @@ fn hn_begin(folder: str) {
     let none_: [Net] = []
     push(NETS, none_)
     hb_begin()
+    sk_begin()
 }
 @capabilities(all)
 fn hn_net(private: i64) -> i64 {
@@ -68,6 +71,7 @@ fn hn_forget() {
 }
 @capabilities(all)
 fn hn_end() {
+    sk_end()
     if len(NETS) == 0 { return }
     if len(NETS[0]) > 0 { net_end(NETS[0])  let none_: [Net] = []  NETS[0] = none_ }
     if len(NETS[1]) > 0 { net_end(NETS[1])  let none_: [Net] = []  NETS[1] = none_ }
@@ -77,12 +81,13 @@ fn hn_events(wake: i64) -> [i64] {
     let l = [wake]
     if len(NETS[0]) > 0 { push(l, net_event(NETS[0])) }
     if len(NETS[1]) > 0 { push(l, net_event(NETS[1])) }
+    if sk_event() != 0 { push(l, sk_event()) }
     return l
 }
 
 // --- requests ----------------------------------------------------------------
 
-fn hn_blank() -> Wish { let a: [str] = []  let b: [i64] = []  return Wish { no: 0, what: 0, net: 0, id: 0, page: -1, pno: 0, tab: -1, tno: 0, key: 0, kind: 0, ld: 0, method: "GET", url: "", first: "", origin: "", from: "", top: "", mode: 0, cred: 2, redir: 0, cache: 0, heads: a, body: b, hops: 0, crossed: false, asking: false, listens: false, down: -1, box: 0, name: "" } }
+fn hn_blank() -> Wish { let a: [str] = []  let b: [i64] = []  return Wish { no: 0, what: 0, net: 0, id: 0, page: -1, pno: 0, tab: -1, tno: 0, key: 0, kind: 0, ld: 0, method: "GET", url: "", first: "", origin: "", from: "", top: "", mode: 0, cred: 2, redir: 0, cache: 0, heads: a, body: b, hops: 0, crossed: false, asking: false, listens: false, pieces: false, events: false, all: false, worker: -1, down: -1, box: 0, name: "", policy: 0, ref: "" } }
 fn hn_new(what: i64) -> i64 {
     let mut i = 0
     while i < len(NW) { if NW[i].no == 0 { break }  i = i + 1 }
@@ -101,6 +106,7 @@ fn hn_stop(no: i64) { let i = hn_find(no)  if i >= 0 { hn_drop(i) } }
 // A page is gone: nobody waits for its loads any more. What a page sent as its last word still goes out.
 @capabilities(all)
 fn hn_gone(p: i64) {
+    hn_wsgone(p)
     let mut i = 0
     while i < len(NW) {
         if NW[i].no != 0 and NW[i].page == p and (NW[i].what == 2 or NW[i].what == 3) {
@@ -136,8 +142,11 @@ fn hn_send(i: i64) {
     let creds = NW[i].cred == 2 or NW[i].cred == 1 and not cross
     let net = NW[i].net
     if len(NETS[net]) == 0 { hn_failed(i, "")  return }
+    // for the site panel: with which servers this page talks. While the next page is on its way the old one still asks: not counted
+    if NW[i].what == 1 { hb_asked(NW[i].tab, NW[i].url, NW[i].hops == 0) }
+    elif NW[i].page >= 0 and HP[NW[i].page].tab >= 0 and HT[HP[NW[i].page].tab].going == "" { hb_reach(HP[NW[i].page].tab, NW[i].url) }
     let mut id = 0
-    if NW[i].mode == NM_CORS and cross and not NW[i].asking {
+    if NW[i].mode == NM_CORS and cross and not NW[i].asking and not NW[i].events {
         let odd = hn_odd(NW[i].heads)
         let simple = NW[i].method == "GET" or NW[i].method == "HEAD" or NW[i].method == "POST"
         if (len(odd) > 0 or not simple or NW[i].listens and len(NW[i].body) > 0) and not hn_allowed(i, odd, creds) {
@@ -145,13 +154,13 @@ fn hn_send(i: i64) {
             let q: [str] = ["access-control-request-method", NW[i].method]
             if len(odd) > 0 { push(q, "access-control-request-headers")  push(q, join(odd, ",")) }
             let none_: [i64] = []
-            id = net_ask(NETS[net], Ask { method: "OPTIONS", url: NW[i].url, headers: q, body: none_, kind: NET_FETCH, top: NW[i].top, from: NW[i].from, creds: false, redirect: 2, cache: 3, file: "", cors: if NW[i].crossed { 3 } else { 2 } })
+            id = net_ask(NETS[net], Ask { method: "OPTIONS", url: NW[i].url, headers: q, body: none_, kind: NET_FETCH, top: NW[i].top, from: NW[i].from, creds: false, redirect: 2, cache: 3, file: "", cors: if NW[i].crossed { 3 } else { 2 }, pieces: false, policy: NW[i].policy, ref: NW[i].ref })
             NW[i].id = id
             NWAT[id * 2 + NW[i].net] = i
             return
         }
     }
-    id = net_ask(NETS[net], Ask { method: NW[i].method, url: NW[i].url, headers: NW[i].heads, body: NW[i].body, kind: NW[i].kind, top: NW[i].top, from: NW[i].from, creds: creds, redirect: if NW[i].what == 3 or NW[i].mode == NM_CORS { 2 } else { 0 }, cache: NW[i].cache, file: "", cors: if not cors { -1 } elif NW[i].crossed { 3 } else { 1 } })
+    id = net_ask(NETS[net], Ask { method: NW[i].method, url: NW[i].url, headers: NW[i].heads, body: NW[i].body, kind: NW[i].kind, top: NW[i].top, from: NW[i].from, creds: creds, redirect: if NW[i].what == 3 or NW[i].mode == NM_CORS { 2 } else { 0 }, cache: NW[i].cache, file: "", cors: if not cors { -1 } elif NW[i].crossed { 3 } else { 1 }, pieces: NW[i].pieces, policy: NW[i].policy, ref: NW[i].ref })
     NW[i].id = id
     NWAT[id * 2 + NW[i].net] = i
 }
@@ -166,17 +175,43 @@ fn hn_answers() {
                 let key = r.id * 2 + w
                 if contains(NWAT, key) {
                     let i = NWAT[key]
-                    map_delete(NWAT, key)
-                    if NW[i].page >= 0 { told[NW[i].page] = 1 }
-                    hn_came(i, r)
-                }
+                    if r.part >= 2 { hn_part(i, r) } else {
+                        if r.part == 1 { NW[i].worker = r.worker } else { map_delete(NWAT, key) }
+                        if NW[i].page >= 0 { told[NW[i].page] = 1 }
+                        hn_came(i, r)
+                        // a head nobody wants: the rest is not wanted either
+                        if r.part == 1 { if not contains(NWAT, key) { net_stop(NETS[w], r.id) } }
+                    }
+                } elif r.part == 1 { net_stop(NETS[w], r.id) }
                 net_free(r)
             }
         }
         w = w + 1
     }
+    hn_wsnews()
     // answers may have brought cookies the page can see
     for p in keys(told) { if HP[p].no != 0 { hn_tellcookies(p) } }
+}
+// A piece of a body that comes in parts, or its end.
+@capabilities(all)
+fn hn_part(i: i64, r: Reply) {
+    let p = NW[i].page
+    if p < 0 { hn_drop(i)  return }
+    if r.part == 2 { wr_send(HR[p], ms_new(PM_DATA, [NW[i].key, 0], r.body, r.size))  return }
+    ho_say(p, PM_DATA, [NW[i].key, if r.part == 3 { 1 } else { 2 }])
+    hn_free(i)
+}
+// The page has used so many bytes of load `key` (-1: it takes all there is).
+@capabilities(all)
+fn hn_took(p: i64, key: i64, bytes: i64) {
+    let mut i = 0
+    while i < len(NW) {
+        if NW[i].no != 0 and NW[i].page == p and NW[i].key == key and NW[i].what == 3 {
+            if NW[i].worker >= 0 and len(NETS[NW[i].net]) > 0 { net_ack(NETS[NW[i].net], NW[i].worker, NW[i].id, bytes) } else { if bytes < 0 { NW[i].all = true } }
+            return
+        }
+        i = i + 1
+    }
 }
 @capabilities(all)
 fn hn_came(i: i64, r: Reply) {
@@ -200,6 +235,116 @@ fn hn_failed(i: i64, why: str) {
     }
     hn_free(i)
 }
+// --- WebSockets --------------------------------------------------------------
+
+struct Sock { no: i64, id: i64, slot: i64, page: i64, key: i64, net: i64, url: str, top: str, origin: str }
+let SKW: [Sock] = []
+
+fn hn_wsfree() -> Sock { return Sock { no: 0, id: 0, slot: -1, page: -1, key: 0, net: 0, url: "", top: "", origin: "" } }
+@capabilities(all)
+fn hn_wsat(p: i64, key: i64) -> i64 {
+    let mut i = 0
+    while i < len(SKW) { if SKW[i].no != 0 and SKW[i].page == p and SKW[i].key == key { return i }  i = i + 1 }
+    return -1
+}
+@capabilities(all)
+fn hn_wsno(p: i64, key: i64) { ho_text(p, PM_WSCLOSED, [key, 1006, 0, 1], [""]) }
+fn hn_loopback(host: str) -> bool { return host == "localhost" or ends_with(host, ".localhost") or host == "[::1]" or starts_with(host, "127.") and hp_is_ip(host) }
+// What the page asks: number; lines: the address, the protocols. Who may connect where is decided
+// here, from what the host knows about the page.
+@capabilities(all)
+fn hn_wsopen(p: i64, m: i64, at: i64, n: i64) {
+    let key = ms_at(m, at)
+    let l = split(ho_units(m, at + 2, ms_at(m, at + 1)) + "\n", "\n")
+    if len(l) < 2 or hn_wsat(p, key) >= 0 { return }
+    let mut u = url_parse(l[0], "")
+    if HP[p].inside or not u.ok or u.scheme != "ws" and u.scheme != "wss" { hn_wsno(p, key)  return }
+    let origin = HP[p].origin
+    let top = hf_topurl(p)
+    let net = hn_net(HP[p].private)
+    if len(NETS[net]) == 0 { hn_wsno(p, key)  return }
+    let web = (if u.scheme == "wss" { "https:" } else { "http:" }) + substr(url_href(u), len(u.scheme) + 1, len(url_href(u)))
+    if hn_blocked(p, web) { hn_wsno(p, key)  return }
+    let ask = net_socket_ask(NETS[net], web, top, HP[p].url)
+    if len(ask) < 3 { hn_wsno(p, key)  return }
+    // a site that wants to be spoken to in secret only
+    if ask[1] == "1" and not hn_loopback(u.host) { u = url_set(u, "protocol", "wss") }
+    // nothing in the open from a page that came in secret
+    if u.scheme == "ws" and not hn_loopback(u.host) and (starts_with(HP[p].url, "https:") or starts_with(top, "https:") or starts_with(origin, "https:")) { hn_wsno(p, key)  return }
+    let t = url_parse(top, "")
+    let reach = not t.ok or t.scheme != "http" and t.scheme != "https" or hn_loopback(t.host)
+    let mut there = 0
+    for k in SKW { if k.no != 0 and k.origin == origin { there = there + 1 } }
+    if there >= SK_PER_SITE { hn_wsno(p, key)  return }
+    let id = ho_no()
+    let slot = sk_open(id, url_href(u), origin, l[1], ask[0], ask[2], reach)
+    if slot < 0 { hn_wsno(p, key)  return }
+    let k = Sock { no: id, id: id, slot: slot, page: p, key: key, net: net, url: web, top: top, origin: origin }
+    let mut i = 0
+    while i < len(SKW) { if SKW[i].no == 0 { break }  i = i + 1 }
+    if i == len(SKW) { push(SKW, k) } else { SKW[i] = k }
+}
+// Words: number, opcode, size, the bytes eight to a word.
+@capabilities(all)
+fn hn_wssend(p: i64, m: i64, at: i64, n: i64) {
+    let i = hn_wsat(p, ms_at(m, at))
+    if i < 0 or n < 3 { return }
+    let op = ms_at(m, at + 1)
+    let size = ms_at(m, at + 2)
+    if op != 1 and op != 2 or size < 0 or size > SK_MESSAGE or (size + 7) / 8 > n - 3 or at + n > ms_count(m) { return }
+    let q = st_alloc(size)
+    let mut k = 0
+    while k + 8 <= size { write_i64(q + k, ms_at(m, at + 3 + k / 8))  k = k + 8 }
+    let x = if k < size { ms_at(m, at + 3 + k / 8) } else { 0 }
+    let mut j = 0
+    while k + j < size { ptr_set_byte(q + k, j, x >> (j * 8) & 255)  j = j + 1 }
+    sk_send(SKW[i].slot, SKW[i].id, op, q, size)
+}
+// Words: number, code (-1: more waits than may, the connection ends); the reason.
+@capabilities(all)
+fn hn_wsclose(p: i64, m: i64, at: i64, n: i64) {
+    let i = hn_wsat(p, ms_at(m, at))
+    if i < 0 { return }
+    let code = ms_at(m, at + 1)
+    let reason = if n > 2 { ho_units(m, at + 3, ms_at(m, at + 2)) } else { "" }
+    if code != 0 and code != -1 and (code < 1000 or code > 4999) or len(reason) > 123 { return }
+    sk_close(SKW[i].slot, SKW[i].id, max(0, code), reason, code == -1)
+}
+@capabilities(all)
+fn hn_wstook(p: i64, key: i64, bytes: i64) {
+    let i = hn_wsat(p, key)
+    if i >= 0 and bytes > 0 { sk_ack(SKW[i].slot, bytes) }
+}
+// The page is gone: its connections say goodbye.
+@capabilities(all)
+fn hn_wsgone(p: i64) {
+    let mut i = 0
+    while i < len(SKW) {
+        if SKW[i].no != 0 and SKW[i].page == p { sk_close(SKW[i].slot, SKW[i].id, 1001, "", true)  SKW[i].page = -1 }
+        i = i + 1
+    }
+}
+@capabilities(all)
+fn hn_wsnews() {
+    for e in sk_news() {
+        let mut i = 0
+        while i < len(SKW) { if SKW[i].no != 0 and SKW[i].id == e.id { break }  i = i + 1 }
+        let p = if i < len(SKW) { SKW[i].page } else { -1 }
+        if p >= 0 {
+            if e.kind == 1 {
+                let mut n = 0
+                for c in e.list { if n < 100 and len(NETS[SKW[i].net]) > 0 { net_socket_cookie(NETS[SKW[i].net], SKW[i].url, SKW[i].top, c) }  n = n + 1 }
+                ho_text(p, PM_WSOPEN, [SKW[i].key], [e.one, e.two])
+                if n > 0 { hn_tellcookies(p) }
+            } elif e.kind == 2 { wr_send(HR[p], ms_new(PM_WSDATA, [SKW[i].key, e.a], e.ptr, e.size)) }
+            elif e.kind == 3 { ho_say(p, PM_WSSENT, [SKW[i].key, e.a]) }
+            elif e.kind == 4 { ho_text(p, PM_WSCLOSED, [SKW[i].key, e.a, e.b, e.c], [e.one]) }
+        }
+        if e.kind == 2 { st_free(e.ptr, e.size) }
+        if e.kind == 4 and i < len(SKW) { SKW[i] = hn_wsfree() }
+    }
+}
+
 // The next step of a redirect.
 @capabilities(all)
 fn hn_hop(i: i64, r: Reply, there: str) {
@@ -341,6 +486,7 @@ fn hn_load(p: i64, key: i64, ld: i64, bits: i64, url: str) {
     NW[i].first = url
     NW[i].origin = HP[p].origin
     NW[i].from = HP[p].url
+    NW[i].policy = hn_policy()
     NW[i].top = hf_topurl(p)
     NW[i].mode = if cors { NM_CORS } else { NM_NOCORS }
     NW[i].cred = if cors { 1 } else { 2 }
@@ -436,7 +582,13 @@ fn hn_fetch(p: i64, m: i64, at: i64, n: i64) {
     NW[i].url = l[1]
     NW[i].first = l[1]
     NW[i].origin = HP[p].origin
-    NW[i].from = if l[2] == "" or l[3] == "no-referrer" { "" } else { HP[p].url }
+    NW[i].from = HP[p].url
+    // the script may name another address of its own origin, none at all, and a policy of its own
+    NW[i].policy = hn_policy()
+    let named = url_refindex(l[3], false)
+    if named > 0 { NW[i].policy = named }
+    if l[2] == "" or l[2] == "no-referrer" { NW[i].ref = "about:none" }
+    elif l[2] != "client" and l[2] != "about:client" { let own = url_parse(l[2], "")  if own.ok and url_origin(own) == HP[p].origin { NW[i].ref = l[2] } }
     NW[i].top = hf_topurl(p)
     NW[i].mode = mode
     NW[i].cred = if (bits & 8) != 0 { 2 } elif (bits & 4) != 0 { 1 } else { 0 }
@@ -444,6 +596,10 @@ fn hn_fetch(p: i64, m: i64, at: i64, n: i64) {
     NW[i].cache = match cache { 1 => 3, 2 => 1, 4 => 4, 5 => 2, _ => 0 }
     NW[i].heads = heads
     NW[i].listens = (bits & 512) != 0 or (bits & 4096) != 0
+    // 2048 XMLHttpRequest, which keeps everything anyway; 16384 EventSource; 32768 a script stands and waits
+    NW[i].all = (bits & 2048) != 0
+    NW[i].events = (bits & 16384) != 0
+    NW[i].pieces = (bits & 32768) == 0
     if (bits & 1024) != 0 { NW[i].body = ho_packed(m, at + 4, words, size) }
     hn_send(i)
 }
@@ -468,8 +624,12 @@ fn hn_fetchcame(i: i64, r: Reply) {
         if all or contains(" cache-control content-language content-length content-type expires last-modified pragma ", " " + n + " ") or contains(shown, "," + n + ",") { push(lines, n + ": " + replace(r.headers[j + 1], "\n", " ")) }
         j = j + 2
     }
-    let empty = NW[i].method == "HEAD" or r.size == 0
+    let empty = r.part == 0 and (NW[i].method == "HEAD" or r.size == 0)
     ho_text(p, PM_HEAD, [key, r.status, (if cross { 2 } else { 1 }) | more | (if empty { 16 } else { 0 })], [hn_reason(r.status), r.url, join(lines, "\n")])
+    if r.part == 1 {
+        if NW[i].all { net_ack(NETS[NW[i].net], r.worker, r.id, -1) }
+        return
+    }
     if not empty { wr_send(HR[p], ms_new(PM_DATA, [key, 1], r.body, r.size)) }
     hn_free(i)
 }
@@ -515,6 +675,7 @@ fn hn_page(t: i64, url: str, body: [i64], type_: str, from: str) {
     NW[i].url = if NW[i].ld == 100 { substr(url, 12, len(url)) } else { url }
     NW[i].first = url
     NW[i].from = from
+    if from != "" { NW[i].policy = hn_policy() }
     NW[i].origin = ""
     if type_ != "" { NW[i].method = "POST"  NW[i].body = body  NW[i].heads = ["content-type", type_] }
     elif way == 2 { if HT[t].goal == 1 { NW[i].cache = 1 } else { NW[i].heads = ["cache-control", "max-age=0"] } }
@@ -534,6 +695,7 @@ fn hn_pagecame(i: i64, r: Reply) {
     let first = NW[i].first
     let tno = NW[i].tno
     let source = NW[i].ld == 100
+    let policy = NW[i].policy
     hn_free(i)
     if HT[t].no != tno or HT[t].wish != no { return }
     HT[t].wish = 0
@@ -551,7 +713,9 @@ fn hn_pagecame(i: i64, r: Reply) {
         if HT[t].page < 0 and len(HT[t].steps) == 0 { if len(HW[HT[t].win].order) > 1 { ho_closetab(t) } else { ho_go(t, hs_newtab(), 0) } }
         return
     }
-    let ref = hn_referrer(from, r.url)
+    // document.referrer and, on a line of its own, the policy of the page that comes
+    let own = url_refheader(net_header(r, "referrer-policy"))
+    let ref = url_referrer(from, r.url, policy) + "\n" + "{own}"
     hf_coop(t, r.url, net_header(r, "cross-origin-opener-policy"))
     if starts_with(type_, "image/") and type_ != "image/svg+xml" {
         let b = wn_utf(hi_picture(r.url))
@@ -562,14 +726,34 @@ fn hn_pagecame(i: i64, r: Reply) {
     let rules = replace(net_header(r, "content-security-policy"), "\n", " ")
     ho_arrived(t, 0, r.url, type_, hn_charset(r) + (if rules == "" { "" } else { "\n" + rules }), r.body, r.size, ref)
 }
-// What the next page may know about where the person came from.
-fn hn_referrer(from: str, to: str) -> str {
-    if from == "" { return "" }
-    let f = url_parse(from, "")
-    let t = url_parse(to, "")
-    if not f.ok or f.scheme != "http" and f.scheme != "https" or f.scheme == "https" and t.scheme == "http" { return "" }
-    return if url_origin(f) == url_origin(t) { url_href_no_frag(url_set(url_set(f, "username", ""), "password", "")) } else { url_origin(f) + "/" }
+// What each page says of its referrers: the policy of its document, and one for the next request only.
+struct Rf { no: i64, doc: i64, once: i64 }
+let RFS: [Rf] = []
+let RFNOW = [0]       // the policy of the request the message at hand asks for
+@capabilities(all)
+fn hn_rfat(p: i64) {
+    while len(RFS) <= p { push(RFS, Rf { no: 0, doc: 0, once: 0 }) }
+    if RFS[p].no != HP[p].no { RFS[p] = Rf { no: HP[p].no, doc: 0, once: 0 } }
 }
+// QM_REFER. what 0: of the document, 1: of the next request.
+@capabilities(all)
+fn hn_refer(p: i64, what: i64, policy: i64) {
+    if policy < 0 or policy > 8 { return }
+    hn_rfat(p)
+    if what == 0 { RFS[p].doc = policy } else { RFS[p].once = policy }
+}
+// A message of page p is about to be done (QM_REFER itself apart).
+@capabilities(all)
+fn hn_speaks(p: i64, kind: i64) {
+    if kind == 55 { return }
+    hn_rfat(p)
+    RFNOW[0] = if RFS[p].once != 0 { RFS[p].once } else { RFS[p].doc }
+    RFS[p].once = 0
+}
+fn hn_hush() { RFNOW[0] = 0 }
+fn hn_policy() -> i64 { return RFNOW[0] }
+@capabilities(all)
+fn hn_docpolicy(p: i64) -> i64 { hn_rfat(p)  return RFS[p].doc }
 // The type of bytes nobody named.
 @capabilities(all)
 fn hn_guess(p: i64, n: i64, url: str) -> str {
@@ -718,7 +902,7 @@ fn hn_downloadto(url: str, path: str, from: str, private: i64) {
     NW[i].down = ND[k].no
     NW[i].url = url
     let none_: [i64] = []
-    let id = net_ask(NETS[NW[i].net], Ask { method: "GET", url: url, headers: [], body: none_, kind: NET_DOWNLOAD, top: from, from: from, creds: true, redirect: 0, cache: 0, file: path, cors: 0 })
+    let id = net_ask(NETS[NW[i].net], Ask { method: "GET", url: url, headers: [], body: none_, kind: NET_DOWNLOAD, top: from, from: from, creds: true, redirect: 0, cache: 0, file: path, cors: 0, pieces: false, policy: 0, ref: "" })
     NW[i].id = id
     NWAT[id * 2 + NW[i].net] = i
     hu_downs()
