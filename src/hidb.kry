@@ -1,0 +1,1323 @@
+// indexedDB, the side of the browser process. Prefix hd_.
+// All databases of all origins are one ordered map from byte keys to values. A key begins with two words:
+// origin and database, store and index; then the key bytes the page made (their order is the order of the
+// keys of the web). What an origin keeps goes into a log of its own, one sealed piece for each commit.
+// Also here: who may write what and when (transactions), opening, versionchange, deleting.
+// Nothing a page says is taken as true: every number and length is looked at, and a page only reaches
+// the databases of the origin the browser process knows it by.
+use std::ffi::{read_i64, write_i64}
+use raw
+use stash
+use net
+
+// --- messages ----------------------------------------------------------------
+// From a page: QM_IDB, then one of these and its numbers.
+let HD_OPEN = 1       // serial, version (0 none given), name
+let HD_DELETE = 2     // serial, name
+let HD_LIST = 3       // serial
+let HD_CLOSE = 4      // connection
+let HD_VCDONE = 5     // connection, number of the request the versionchange was for
+let HD_START = 6      // connection, transaction, mode (0 readonly 1 readwrite), how many stores, they
+let HD_REQUEST = 7    // transaction, serial, what, ...
+let HD_COMMIT = 8     // transaction
+let HD_ABORT = 9      // transaction
+// what a request does
+let HDR_PUT = 1       // store, no overwrite, 1 with generator, generator, key, indexes: n, (index, unique, ik bytes, ik+pk)*, words n, value
+let HDR_QUERY = 2     // store, index, from, to, bits (1 backwards, 2 one per index key, 4 values), limit (-1 all), skip
+let HDR_COUNT = 3     // store, index, from, to
+let HDR_DELETE = 4    // store, from, to
+let HDR_ADDIDX = 5    // store, index, unique, key, n, (ik bytes, ik+pk)*
+let HDR_DROPIDX = 6   // store, index
+let HDR_DROPSTORE = 7 // store
+let HDR_META = 8      // words n, what the page keeps about its stores
+// To a page: PM_IDB
+let HDA_SUCCESS = 1   // serial, connection, version, words n, meta
+let HDA_UPGRADE = 2   // serial, connection, old version, new version, words n, meta
+let HDA_BLOCKED = 3   // serial, old version, new version (-1 none)
+let HDA_VCHANGE = 4   // connection, old version, new version (-1), number of the request
+let HDA_FAIL = 5      // serial, error
+let HDA_DELETED = 6   // serial, old version
+let HDA_LIST = 7      // serial, n, (version, name)*
+let HDA_GRANT = 8     // transaction, n, (store, generator)*
+let HDA_RESULT = 9    // transaction, serial, error or 0, ...
+let HDA_DONE = 10     // transaction, error or 0
+let HDA_CLOSE = 11    // connection: the browser closed it
+// errors
+let HDE_CONSTRAINT = 1
+let HDE_QUOTA = 2
+let HDE_UNKNOWN = 3
+let HDE_VERSION = 4
+let HDE_ABORT = 5
+let HDE_DATA = 6
+let HDE_SECURITY = 7
+
+let HD_QUOTA = 1073741824    // bytes one origin may keep
+let HD_CAP = 256             // records in a block of the map
+let HD_BLOCK = 257
+let HD_SIGN = 1 << 63
+let HD_GEN = 4294967295      // the index number under which the key generator of a store stands
+let HD_MAXKEY = 4194304
+let HD_MAXVAL = 16777216     // words of a value
+let HD_MAXOUT = 16777216     // words of an answer
+let HD_MAGIC = 0x3130424449424b     // "KBIDB01"
+let HD_COMMIT_MARK = 0x54494d4d4f43  // "COMMIT"
+
+// s: the blocks, o: blocks in order, f: blocks not in use, a: the records [key bytes, key words.., n, value..]
+struct Hdm { s: [i64], o: [i64], f: [i64], a: [i64], dead: i64 }
+struct Hor { name: str, private: bool, size: i64, disk: i64, quota: i64, sealed: bool }
+struct Hco { live: bool, id: i64, client: i64, oid: i64, dbno: i64, name: [i64], version: i64 }
+struct Hrq { live: bool, seq: i64, client: i64, serial: i64, oid: i64, name: [i64], want: i64, phase: i64, asked: i64, told: bool, txn: i64, conn: i64 }
+struct Htx { live: bool, seq: i64, client: i64, no: i64, conn: i64, oid: i64, dbno: i64, mode: i64, stores: [i64], running: bool, undo: [i64], marks: [i64] }
+
+let HDM: [Hdm] = []
+let HDOR: [Hor] = []
+let HDORAT: map<str, i64> = {}
+let HDCO: [Hco] = []
+let HDRQ: [Hrq] = []
+let HDTX: [Htx] = []
+let HDOUT: [i64] = []      // answers that wait: client, n, words ...
+let HDFOLDER: [str] = [""]
+let HDNO: [i64] = [0, 0]   // next number of a request or transaction in order, of a connection
+
+let PM_IDB = 50        // what the store answers, to the page
+
+fn hd_start() {
+    if len(HDM) > 0 { return }
+    let s: [i64] = []
+    let o: [i64] = []
+    let f: [i64] = []
+    let a: [i64] = [0]
+    push(HDM, Hdm { s: s, o: o, f: f, a: a, dead: 0 })
+}
+// folder: where the logs go, "" nowhere.
+fn hd_begin(folder: str) { hd_start()  HDFOLDER[0] = folder }
+
+// --- the ordered map ---------------------------------------------------------
+// A key is [bytes, words...], the first byte the highest of its word, what is over filled with 0.
+
+fn hd_cmp(a: [i64], r: i64, q: [i64]) -> i64 {
+    let na = a[r]
+    let nb = q[0]
+    let n = min((na + 7) >> 3, (nb + 7) >> 3)
+    let mut i = 0
+    while i < n {
+        let x = a[r + 1 + i] ^ HD_SIGN
+        let y = q[1 + i] ^ HD_SIGN
+        if x != y { return if x < y { -1 } else { 1 } }
+        i = i + 1
+    }
+    return if na < nb { -1 } elif na > nb { 1 } else { 0 }
+}
+fn hd_recsize(a: [i64], r: i64) -> i64 { let w = (a[r] + 7) >> 3  return 2 + w + a[r + 1 + w] }
+fn hd_valat(a: [i64], r: i64) -> i64 { return r + 2 + ((a[r] + 7) >> 3) }
+// A position is block place * 65536 + slot. The first record at or behind q.
+fn hd_lower(s: [i64], o: [i64], a: [i64], q: [i64]) -> i64 {
+    let mut lo = 0
+    let mut hi = len(o)
+    while lo < hi {
+        let m = (lo + hi) >> 1
+        if hd_cmp(a, s[o[m] * HD_BLOCK + 1], q) <= 0 { lo = m + 1 } else { hi = m }
+    }
+    if lo == 0 { return 0 }
+    let at = lo - 1
+    let base = o[at] * HD_BLOCK
+    let mut x = 0
+    let mut y = s[base]
+    while x < y {
+        let m = (x + y) >> 1
+        if hd_cmp(a, s[base + 1 + m], q) < 0 { x = m + 1 } else { y = m }
+    }
+    return if x == s[base] { (at + 1) << 16 } else { (at << 16) | x }
+}
+fn hd_find(q: [i64]) -> i64 { return hd_lower(HDM[0].s, HDM[0].o, HDM[0].a, q) }
+// The record at a position, -1 none.
+fn hd_rec(p: i64) -> i64 {
+    if p < 0 or (p >> 16) >= len(HDM[0].o) { return -1 }
+    let base = HDM[0].o[p >> 16] * HD_BLOCK
+    return HDM[0].s[base + 1 + (p & 65535)]
+}
+fn hd_next(p: i64) -> i64 {
+    let base = HDM[0].o[p >> 16] * HD_BLOCK
+    return if (p & 65535) + 1 < HDM[0].s[base] { p + 1 } else { ((p >> 16) + 1) << 16 }
+}
+// -1: there is nothing before.
+fn hd_prev(p: i64) -> i64 {
+    if (p & 65535) > 0 { return p - 1 }
+    let at = (p >> 16) - 1
+    if at < 0 { return -1 }
+    return (at << 16) | (HDM[0].s[HDM[0].o[at] * HD_BLOCK] - 1)
+}
+// The record with this key, -1 none.
+fn hd_get(q: [i64]) -> i64 {
+    let r = hd_rec(hd_find(q))
+    return if r >= 0 and hd_cmp(HDM[0].a, r, q) == 0 { r } else { -1 }
+}
+fn hd_slice(r: i64) -> [i64] {
+    let v = hd_valat(HDM[0].a, r)
+    let n = HDM[0].a[v - 1]
+    let out: [i64] = []
+    let mut i = 0
+    while i < n { push(out, HDM[0].a[v + i])  i = i + 1 }
+    return out
+}
+fn hd_keyof(r: i64) -> [i64] {
+    let n = 1 + ((HDM[0].a[r] + 7) >> 3)
+    let out: [i64] = []
+    let mut i = 0
+    while i < n { push(out, HDM[0].a[r + i])  i = i + 1 }
+    return out
+}
+fn hd_append(q: [i64], val: [i64]) -> i64 {
+    let r = len(HDM[0].a)
+    for x in q { push(HDM[0].a, x) }
+    push(HDM[0].a, len(val))
+    for x in val { push(HDM[0].a, x) }
+    return r
+}
+fn hd_newblock() -> i64 {
+    if len(HDM[0].f) > 0 { return pop(HDM[0].f) }
+    let b = len(HDM[0].s) / HD_BLOCK
+    let mut i = 0
+    while i < HD_BLOCK { push(HDM[0].s, 0)  i = i + 1 }
+    return b
+}
+fn hd_orderin(at: i64, b: i64) {
+    push(HDM[0].o, 0)
+    let mut i = len(HDM[0].o) - 1
+    while i > at { HDM[0].o[i] = HDM[0].o[i - 1]  i = i - 1 }
+    HDM[0].o[at] = b
+}
+// Puts, replacing what was there.
+fn hd_mapput(q: [i64], val: [i64]) {
+    let mut p = hd_find(q)
+    let old = hd_rec(p)
+    if old >= 0 and hd_cmp(HDM[0].a, old, q) == 0 {
+        HDM[0].dead = HDM[0].dead + hd_recsize(HDM[0].a, old)
+        let r = hd_append(q, val)
+        let base = HDM[0].o[p >> 16] * HD_BLOCK
+        HDM[0].s[base + 1 + (p & 65535)] = r
+        return
+    }
+    let r = hd_append(q, val)
+    if len(HDM[0].o) == 0 { let b = hd_newblock()  HDM[0].s[b * HD_BLOCK] = 0  hd_orderin(0, b) }
+    let mut at = p >> 16
+    let mut i = p & 65535
+    // behind the block before is as good as in front of the next one
+    if i == 0 and at > 0 { at = at - 1  i = HDM[0].s[HDM[0].o[at] * HD_BLOCK] }
+    if at >= len(HDM[0].o) { at = len(HDM[0].o) - 1  i = HDM[0].s[HDM[0].o[at] * HD_BLOCK] }
+    let mut base = HDM[0].o[at] * HD_BLOCK
+    if HDM[0].s[base] == HD_CAP {
+        let b = hd_newblock()
+        let to = b * HD_BLOCK
+        let half = HD_CAP / 2
+        let mut k = 0
+        while k < HD_CAP - half { HDM[0].s[to + 1 + k] = HDM[0].s[base + 1 + half + k]  k = k + 1 }
+        HDM[0].s[to] = HD_CAP - half
+        HDM[0].s[base] = half
+        hd_orderin(at + 1, b)
+        if i > half { i = i - half  base = to }
+    }
+    let n = HDM[0].s[base]
+    let mut k = n
+    while k > i { HDM[0].s[base + 1 + k] = HDM[0].s[base + k]  k = k - 1 }
+    HDM[0].s[base + 1 + i] = r
+    HDM[0].s[base] = n + 1
+}
+fn hd_mapdel(q: [i64]) {
+    let p = hd_find(q)
+    let old = hd_rec(p)
+    if old < 0 or hd_cmp(HDM[0].a, old, q) != 0 { return }
+    HDM[0].dead = HDM[0].dead + hd_recsize(HDM[0].a, old)
+    let at = p >> 16
+    let b = HDM[0].o[at]
+    let base = b * HD_BLOCK
+    let n = HDM[0].s[base]
+    let mut k = p & 65535
+    while k + 1 < n { HDM[0].s[base + 1 + k] = HDM[0].s[base + 2 + k]  k = k + 1 }
+    HDM[0].s[base] = n - 1
+    if n == 1 {
+        let mut i = at
+        while i + 1 < len(HDM[0].o) { HDM[0].o[i] = HDM[0].o[i + 1]  i = i + 1 }
+        pop(HDM[0].o)
+        push(HDM[0].f, b)
+    }
+}
+// Gives up the room of records that are gone. Only when no position is held.
+fn hd_tidy() {
+    if HDM[0].dead < 1048576 or HDM[0].dead * 2 < len(HDM[0].a) { return }
+    let na: [i64] = [0]
+    let mut i = 0
+    while i < len(HDM[0].o) {
+        let base = HDM[0].o[i] * HD_BLOCK
+        let n = HDM[0].s[base]
+        let mut k = 0
+        while k < n {
+            let r = HDM[0].s[base + 1 + k]
+            let size = hd_recsize(HDM[0].a, r)
+            HDM[0].s[base + 1 + k] = len(na)
+            let mut j = 0
+            while j < size { push(na, HDM[0].a[r + j])  j = j + 1 }
+            k = k + 1
+        }
+        i = i + 1
+    }
+    HDM[0].a = na
+    HDM[0].dead = 0
+}
+
+// --- keys --------------------------------------------------------------------
+
+// The whole key: the two words in front of the bytes of the page (user: [bytes, words..]).
+fn hd_key(oid: i64, dbno: i64, store: i64, index: i64, user: [i64]) -> [i64] {
+    let q: [i64] = [16 + user[0], (oid << 32) | dbno, (store << 32) | index]
+    let mut i = 1
+    while i < len(user) { push(q, user[i])  i = i + 1 }
+    return q
+}
+fn hd_bare(oid: i64, dbno: i64, store: i64, index: i64) -> [i64] { return [16, (oid << 32) | dbno, (store << 32) | index] }
+fn hd_byte(k: [i64], i: i64) -> i64 { return (k[1 + (i >> 3)] >> (56 - (i & 7) * 8)) & 255 }
+// The first n bytes of a key, then one byte FF when `ff`.
+fn hd_cut(k: [i64], n: i64, ff: bool) -> [i64] {
+    let total = if ff { n + 1 } else { n }
+    let out: [i64] = [total]
+    let mut w = 0
+    let mut i = 0
+    while i < total {
+        let b = if i < n { hd_byte(k, i) } else { 255 }
+        w = w | (b << (56 - (i & 7) * 8))
+        i = i + 1
+        if (i & 7) == 0 or i == total { push(out, w)  w = 0 }
+    }
+    return out
+}
+// The bytes from place n on (n >= 16), as a key of the page.
+fn hd_tail(k: [i64]) -> [i64] {
+    let out: [i64] = [k[0] - 16]
+    let mut i = 3
+    while i < len(k) { push(out, k[i])  i = i + 1 }
+    return out
+}
+// A name, as letters of 16 bits, packed high byte first.
+fn hd_pack16(units: [i64]) -> [i64] {
+    let out: [i64] = [len(units) * 2]
+    let mut w = 0
+    let mut i = 0
+    while i < len(units) {
+        w = w | ((units[i] & 65535) << (48 - (i & 3) * 16))
+        i = i + 1
+        if (i & 3) == 0 or i == len(units) { push(out, w)  w = 0 }
+    }
+    return out
+}
+fn hd_same(a: [i64], b: [i64]) -> bool {
+    if len(a) != len(b) { return false }
+    let mut i = 0
+    while i < len(a) { if a[i] != b[i] { return false }  i = i + 1 }
+    return true
+}
+
+// --- reading what a page sent --------------------------------------------------
+
+fn hd_n(u: [i64], at: [i64]) -> i64 {
+    if at[0] >= len(u) { throw "damaged" }
+    at[0] = at[0] + 1
+    return u[at[0] - 1]
+}
+fn hd_within(u: [i64], at: [i64], most: i64) -> i64 {
+    let n = hd_n(u, at)
+    if n < 0 or n > most { throw "damaged" }
+    return n
+}
+fn hd_words(u: [i64], at: [i64], n: i64) -> [i64] {
+    if n < 0 or n > len(u) - at[0] { throw "damaged" }
+    let out: [i64] = []
+    let mut i = 0
+    while i < n { push(out, u[at[0] + i])  i = i + 1 }
+    at[0] = at[0] + n
+    return out
+}
+// Key bytes: how many, then the words. Bytes behind the end must be 0.
+fn hd_bytes(u: [i64], at: [i64]) -> [i64] {
+    let n = hd_within(u, at, HD_MAXKEY)
+    let w = (n + 7) >> 3
+    if w > len(u) - at[0] { throw "damaged" }
+    let out: [i64] = [n]
+    let mut i = 0
+    while i < w { push(out, u[at[0] + i])  i = i + 1 }
+    at[0] = at[0] + w
+    if (n & 7) != 0 and (out[w] & ((1 << (64 - (n & 7) * 8)) - 1)) != 0 { throw "damaged" }
+    return out
+}
+fn hd_name(u: [i64], at: [i64]) -> [i64] {
+    let n = hd_within(u, at, 4096)
+    return hd_pack16(hd_words(u, at, n))
+}
+fn hd_number(u: [i64], at: [i64]) -> i64 { let v = hd_n(u, at)  if v < 0 or v >= 4294967295 { throw "damaged" }  return v }
+
+fn hd_reply(client: i64, words: [i64]) {
+    push(HDOUT, client)
+    push(HDOUT, len(words))
+    for x in words { push(HDOUT, x) }
+}
+
+// --- origins and their logs ----------------------------------------------------
+
+fn hd_hash(s: str) -> str {
+    let mut a = 7
+    let mut b = 11
+    for c in raw_codes(s) { a = (a * 131 + c) % 1000000007  b = (b * 137 + c) % 998244353 }
+    return "{a}-{b}"
+}
+fn hd_file(oid: i64) -> str { return HDFOLDER[0] + "/idb-" + hd_hash(HDOR[oid - 1].name) + ".log" }
+fn hd_ondisk(oid: i64) -> bool { return HDFOLDER[0] != "" and not HDOR[oid - 1].private }
+// The number of an origin; its log is read the first time.
+@capabilities(all)
+fn hd_origin(name: str, private: bool) -> i64 {
+    hd_start()
+    let k = (if private { "p " } else { "n " }) + name
+    if contains(HDORAT, k) { return HDORAT[k] }
+    push(HDOR, Hor { name: name, private: private, size: 0, disk: 0, quota: HD_QUOTA, sealed: true })
+    let oid = len(HDOR)
+    HDORAT[k] = oid
+    if hd_ondisk(oid) { hd_load(oid) }
+    return oid
+}
+// A change of the map with the size of the origin kept right. val is used when `there`.
+fn hd_apply(oid: i64, q: [i64], there: bool, val: [i64]) {
+    let r = hd_get(q)
+    if r >= 0 { HDOR[oid - 1].size = HDOR[oid - 1].size - hd_recsize(HDM[0].a, r) * 8 }
+    if there {
+        hd_mapput(q, val)
+        HDOR[oid - 1].size = HDOR[oid - 1].size + (2 + len(q) - 1 + len(val)) * 8
+    } else { hd_mapdel(q) }
+}
+// One piece of a log: [ops], each 1 key value or 2 key. The key without its origin.
+fn hd_opput(u: [i64], q: [i64], r: i64) {
+    push(u, if r < 0 { 2 } else { 1 })
+    push(u, q[0])
+    push(u, q[1] & 4294967295)
+    let mut i = 2
+    while i < len(q) { push(u, q[i])  i = i + 1 }
+    if r >= 0 {
+        let v = hd_valat(HDM[0].a, r)
+        let n = HDM[0].a[v - 1]
+        push(u, n)
+        i = 0
+        while i < n { push(u, HDM[0].a[v + i])  i = i + 1 }
+    }
+}
+// false: the piece is not right.
+fn hd_replay(oid: i64, u: [i64]) -> bool {
+    let at: [i64] = [0]
+    try {
+        while at[0] < len(u) {
+            let op = hd_n(u, at)
+            if op != 1 and op != 2 { return false }
+            let n = hd_within(u, at, HD_MAXKEY + 16)
+            if n < 16 { return false }
+            let q = hd_words(u, at, (n + 7) >> 3)
+            let k: [i64] = [n, (oid << 32) | (q[0] & 4294967295)]
+            let mut i = 1
+            while i < len(q) { push(k, q[i])  i = i + 1 }
+            let mut val: [i64] = []
+            if op == 1 { let c = hd_within(u, at, HD_MAXVAL)  val = hd_words(u, at, c) }
+            hd_apply(oid, k, op == 1, val)
+        }
+    } catch e { return false }
+    return true
+}
+// A piece of the log as bytes in memory, sealed so that only this person's account reads it: [block, size].
+@capabilities(all)
+fn hd_seal(oid: i64, u: [i64]) -> [i64] {
+    let n = len(u) * 8
+    let p = st_alloc(n)
+    let mut i = 0
+    while i < len(u) { write_i64(p + i * 8, u[i])  i = i + 1 }
+    let d = if HDOR[oid - 1].sealed { nx_dpapi("CryptProtectData", p, n) } else { [p, n] }
+    if HDOR[oid - 1].sealed { st_free(p, n) }
+    if d[1] < 0 { return d }
+    let out = st_alloc(d[1] + 24)
+    write_i64(out, HD_COMMIT_MARK)
+    write_i64(out + 8, d[1])
+    write_i64(out + 16, HD_COMMIT_MARK ^ d[1])
+    st_copy(out + 24, d[0], d[1])
+    st_free(d[0], d[1])
+    return [out, d[1] + 24]
+}
+@capabilities(all)
+fn hd_header(oid: i64, path: str) -> i64 {
+    let name = raw_codes(HDOR[oid - 1].name)
+    let u: [i64] = [HD_MAGIC, len(name)]
+    for c in name { push(u, c) }
+    let n = len(u) * 8
+    let p = st_alloc(n)
+    let mut i = 0
+    while i < len(u) { write_i64(p + i * 8, u[i])  i = i + 1 }
+    let ok = st_put_file(path, 1, p, n)
+    st_free(p, n)
+    return if ok { n } else { -1 }
+}
+@capabilities(all)
+fn hd_append_log(oid: i64, u: [i64]) -> bool {
+    if not hd_ondisk(oid) or len(u) == 0 { return true }
+    let path = hd_file(oid)
+    if HDOR[oid - 1].disk == 0 {
+        st_mkdir(HDFOLDER[0])
+        let n = hd_header(oid, path)
+        if n < 0 { return false }
+        HDOR[oid - 1].disk = n
+    }
+    let d = hd_seal(oid, u)
+    if d[1] < 0 { return false }
+    let ok = st_put_file(path, 2, d[0], d[1])
+    st_free(d[0], d[1])
+    if ok { HDOR[oid - 1].disk = HDOR[oid - 1].disk + d[1] }
+    else { HDOR[oid - 1].disk = 0  hd_compact(oid) }
+    return ok
+}
+// The log written anew from what is there.
+@capabilities(all)
+fn hd_compact(oid: i64) {
+    if not hd_ondisk(oid) { return }
+    let path = hd_file(oid)
+    let tmp = path + ".new"
+    let mut total = hd_header(oid, tmp)
+    if total < 0 { return }
+    let first: [i64] = [0, oid << 32, 0]
+    let mut p = hd_find(first)
+    let u: [i64] = []
+    while true {
+        let r = hd_rec(p)
+        let mine = r >= 0 and (HDM[0].a[r + 1] >> 32) == oid
+        if mine { hd_opput(u, hd_keyof(r), r)  p = hd_next(p) }
+        if len(u) > 0 and (not mine or len(u) > 500000) {
+            let d = hd_seal(oid, u)
+            if d[1] < 0 { return }
+            let ok = st_put_file(tmp, 2, d[0], d[1])
+            total = total + d[1]
+            st_free(d[0], d[1])
+            if not ok { return }
+            while len(u) > 0 { pop(u) }
+        }
+        if not mine { break }
+    }
+    if st_rename(tmp, path) { HDOR[oid - 1].disk = total }
+}
+// Reads the log. What is cut off or damaged ends it: the good part stays and is written anew.
+@capabilities(all)
+fn hd_load(oid: i64) {
+    let path = hd_file(oid)
+    let f = st_get_file(path, 3221225472)
+    if f[1] < 0 { return }
+    let p = f[0]
+    let size = f[1]
+    let name = raw_codes(HDOR[oid - 1].name)
+    let mut good = size >= 16 + len(name) * 8
+    if good { good = read_i64(p) == HD_MAGIC and read_i64(p + 8) == len(name) }
+    if good { let mut i = 0  while i < len(name) { if read_i64(p + 16 + i * 8) != name[i] { good = false }  i = i + 1 } }
+    let mut at = 16 + len(name) * 8
+    while good and at < size {
+        if size - at < 24 { good = false  break }
+        let n = read_i64(p + at + 8)
+        if read_i64(p + at) != HD_COMMIT_MARK or read_i64(p + at + 16) != (HD_COMMIT_MARK ^ n) or n <= 0 or n > size - at - 24 { good = false  break }
+        let c = st_alloc(n)
+        st_copy(c, p + at + 24, n)
+        let d = if HDOR[oid - 1].sealed { nx_dpapi("CryptUnprotectData", c, n) } else { [c, n] }
+        if HDOR[oid - 1].sealed { st_free(c, n) }
+        if d[1] < 0 { good = false  break }
+        let u: [i64] = []
+        let mut i = 0
+        while i + 8 <= d[1] { push(u, read_i64(d[0] + i))  i = i + 8 }
+        st_free(d[0], d[1])
+        good = (d[1] & 7) == 0 and hd_replay(oid, u)
+        at = at + 24 + n
+    }
+    st_free(p, size)
+    HDOR[oid - 1].disk = size
+    if not good { HDOR[oid - 1].disk = 0  hd_compact(oid)  if HDOR[oid - 1].disk == 0 { st_remove(path) } }
+}
+
+// --- writing in a transaction ----------------------------------------------------
+
+// What was there before goes to the undo list of transaction t.
+fn hd_note(t: i64, q: [i64]) {
+    let r = hd_get(q)
+    push(HDTX[t].marks, len(HDTX[t].undo))
+    for x in q { push(HDTX[t].undo, x) }
+    if r < 0 { push(HDTX[t].undo, -1)  return }
+    let v = hd_valat(HDM[0].a, r)
+    let n = HDM[0].a[v - 1]
+    push(HDTX[t].undo, n)
+    let mut i = 0
+    while i < n { push(HDTX[t].undo, HDM[0].a[v + i])  i = i + 1 }
+}
+fn hd_put(t: i64, q: [i64], val: [i64]) { hd_note(t, q)  hd_apply(HDTX[t].oid, q, true, val) }
+fn hd_del(t: i64, q: [i64]) { if hd_get(q) < 0 { return }  hd_note(t, q)  let none_: [i64] = []  hd_apply(HDTX[t].oid, q, false, none_) }
+// The key of undo entry at place m.
+fn hd_undokey(t: i64, m: i64) -> [i64] {
+    let n = HDTX[t].undo[m]
+    let q: [i64] = [n]
+    let mut i = 0
+    while i < (n + 7) >> 3 { push(q, HDTX[t].undo[m + 1 + i])  i = i + 1 }
+    return q
+}
+fn hd_rollback(t: i64) {
+    let mut k = len(HDTX[t].marks) - 1
+    while k >= 0 {
+        let m = HDTX[t].marks[k]
+        let q = hd_undokey(t, m)
+        let n = HDTX[t].undo[m + len(q)]
+        let val: [i64] = []
+        let mut i = 0
+        while i < n { push(val, HDTX[t].undo[m + len(q) + 1 + i])  i = i + 1 }
+        hd_apply(HDTX[t].oid, q, n >= 0, val)
+        k = k - 1
+    }
+}
+// Everything whose key is at or behind `from` and before `to` goes.
+fn hd_delrange(t: i64, from: [i64], to: [i64]) {
+    while true {
+        let r = hd_rec(hd_find(from))
+        if r < 0 or hd_cmp(HDM[0].a, r, to) >= 0 { return }
+        hd_del(t, hd_keyof(r))
+    }
+}
+
+// --- transactions ----------------------------------------------------------------
+
+fn hd_txof(client: i64, no: i64) -> i64 {
+    let mut i = 0
+    while i < len(HDTX) { if HDTX[i].live and HDTX[i].client == client and HDTX[i].no == no { return i }  i = i + 1 }
+    return -1
+}
+fn hd_connof(client: i64, id: i64) -> i64 {
+    let mut i = 0
+    while i < len(HDCO) { if HDCO[i].live and HDCO[i].id == id and HDCO[i].client == client { return i }  i = i + 1 }
+    return -1
+}
+fn hd_slot(client: i64, no: i64, conn: i64, oid: i64, dbno: i64, mode: i64, stores: [i64]) -> i64 {
+    let mut i = 0
+    while i < len(HDTX) and HDTX[i].live { i = i + 1 }
+    HDNO[0] = HDNO[0] + 1
+    let undo: [i64] = []
+    let marks: [i64] = []
+    let t = Htx { live: true, seq: HDNO[0], client: client, no: no, conn: conn, oid: oid, dbno: dbno, mode: mode, stores: stores, running: false, undo: undo, marks: marks }
+    if i == len(HDTX) { push(HDTX, t) } else { HDTX[i] = t }
+    return i
+}
+fn hd_overlap(a: i64, b: i64) -> bool {
+    let mut i = 0
+    while i < len(HDTX[a].stores) {
+        let mut k = 0
+        while k < len(HDTX[b].stores) { if HDTX[a].stores[i] == HDTX[b].stores[k] { return true }  k = k + 1 }
+        i = i + 1
+    }
+    return false
+}
+// Who has waited for nobody else starts: in the order they asked.
+fn hd_schedule(oid: i64, dbno: i64) {
+    let mine: [i64] = []
+    let mut i = 0
+    while i < len(HDTX) {
+        if HDTX[i].live and HDTX[i].oid == oid and HDTX[i].dbno == dbno {
+            push(mine, i)
+            // in order of asking
+            let mut k = len(mine) - 1
+            while k > 0 { if HDTX[mine[k - 1]].seq < HDTX[i].seq { break }  mine[k] = mine[k - 1]  k = k - 1 }
+            mine[k] = i
+        }
+        i = i + 1
+    }
+    let mut a = 0
+    while a < len(mine) {
+        let t = mine[a]
+        if not HDTX[t].running {
+            let mut free_ = true
+            let mut b = 0
+            while b < a and free_ {
+                let e = mine[b]
+                if HDTX[e].mode == 2 or HDTX[t].mode == 2 or (HDTX[e].mode == 1 or HDTX[t].mode == 1) and hd_overlap(e, t) { free_ = false }
+                b = b + 1
+            }
+            if free_ { HDTX[t].running = true  hd_grant(t) }
+        }
+        a = a + 1
+    }
+}
+// The transaction may go: the generators of its stores go with the word.
+fn hd_grant(t: i64) {
+    let out: [i64] = [HDA_GRANT, HDTX[t].no, 0]
+    let oid = HDTX[t].oid
+    let dbno = HDTX[t].dbno
+    let mut p = hd_find(hd_bare(oid, dbno, 0, 0))
+    let mut n = 0
+    while true {
+        let r = hd_rec(p)
+        if r < 0 or HDM[0].a[r + 1] != ((oid << 32) | dbno) { break }
+        let at = HDM[0].a[r + 2]
+        let store = at >> 32
+        if (at & 4294967295) == HD_GEN {
+            let v = hd_valat(HDM[0].a, r)
+            push(out, store)
+            push(out, HDM[0].a[v])
+            n = n + 1
+            p = hd_find(hd_bare(oid, dbno, store + 1, 0))
+        } else {
+            // on to the generator of this store
+            let q = hd_bare(oid, dbno, store, HD_GEN)
+            let p2 = hd_find(q)
+            p = if hd_rec(p2) >= 0 and hd_cmp(HDM[0].a, hd_rec(p2), q) == 0 { p2 } else { hd_find(hd_bare(oid, dbno, store + 1, 0)) }
+        }
+    }
+    out[2] = n
+    hd_reply(HDTX[t].client, out)
+}
+// Ends a transaction. error 0: it commits.
+@capabilities(all)
+fn hd_finish(t: i64, error: i64, tell: bool) {
+    let oid = HDTX[t].oid
+    let dbno = HDTX[t].dbno
+    let mode = HDTX[t].mode
+    let conn = HDTX[t].conn
+    let client = HDTX[t].client
+    let no = HDTX[t].no
+    let mut code = error
+    if code == 0 and len(HDTX[t].marks) > 0 and hd_ondisk(oid) {
+        let u: [i64] = []
+        for m in HDTX[t].marks { let q = hd_undokey(t, m)  hd_opput(u, q, hd_get(q)) }
+        if not hd_append_log(oid, u) { code = HDE_UNKNOWN }
+    }
+    if code != 0 { hd_rollback(t) }
+    let none_: [i64] = []
+    let undo: [i64] = []
+    let marks: [i64] = []
+    HDTX[t].live = false
+    HDTX[t].undo = undo
+    HDTX[t].marks = marks
+    HDTX[t].stores = none_
+    if tell { hd_reply(client, [HDA_DONE, no, code]) }
+    if code == 0 and HDOR[oid - 1].disk > HDOR[oid - 1].size * 3 + 1048576 and not hd_writing(oid) { hd_compact(oid) }
+    hd_tidy()
+    if mode == 2 {
+        // the request that opened it is answered by the page itself; the next one may go on
+        let mut i = 0
+        while i < len(HDRQ) {
+            if HDRQ[i].live and HDRQ[i].phase == 2 and HDRQ[i].client == client and HDRQ[i].txn == no {
+                HDRQ[i].live = false
+                let c = hd_connof(client, HDRQ[i].conn)
+                if c >= 0 and code != 0 { HDCO[c].live = false }
+                hd_opens(oid, HDRQ[i].name)
+            }
+            i = i + 1
+        }
+    }
+    hd_schedule(oid, dbno)
+}
+fn hd_writing(oid: i64) -> bool {
+    let mut i = 0
+    while i < len(HDTX) { if HDTX[i].live and HDTX[i].oid == oid and HDTX[i].mode != 0 and len(HDTX[i].marks) > 0 { return true }  i = i + 1 }
+    return false
+}
+
+// --- the databases -------------------------------------------------------------
+
+// Where the list of databases of an origin has this name. Value: number, version, meta.
+fn hd_dbkey(oid: i64, name: [i64]) -> [i64] { return hd_key(oid, 0, 0, 0, name) }
+// Changes outside of a transaction of a page go to the log at once.
+@capabilities(all)
+fn hd_direct(oid: i64, q: [i64], there: bool, val: [i64], u: [i64]) {
+    hd_apply(oid, q, there, val)
+    hd_opput(u, q, if there { hd_get(q) } else { -1 })
+}
+@capabilities(all)
+fn hd_dropdb(oid: i64, name: [i64]) {
+    let r = hd_get(hd_dbkey(oid, name))
+    if r < 0 { return }
+    let v = hd_valat(HDM[0].a, r)
+    let dbno = HDM[0].a[v]
+    let u: [i64] = []
+    let none_: [i64] = []
+    while true {
+        let x = hd_rec(hd_find(hd_bare(oid, dbno, 0, 0)))
+        if x < 0 or HDM[0].a[x + 1] != ((oid << 32) | dbno) { break }
+        hd_direct(oid, hd_keyof(x), false, none_, u)
+    }
+    hd_direct(oid, hd_dbkey(oid, name), false, none_, u)
+    hd_append_log(oid, u)
+    if HDOR[oid - 1].disk > HDOR[oid - 1].size * 3 + 1048576 and not hd_writing(oid) { hd_compact(oid) }
+    hd_tidy()
+}
+fn hd_conn(client: i64, oid: i64, dbno: i64, name: [i64], version: i64) -> i64 {
+    let mut i = 0
+    while i < len(HDCO) and HDCO[i].live { i = i + 1 }
+    HDNO[1] = HDNO[1] + 1
+    let c = Hco { live: true, id: HDNO[1], client: client, oid: oid, dbno: dbno, name: name, version: version }
+    if i == len(HDCO) { push(HDCO, c) } else { HDCO[i] = c }
+    return HDNO[1]
+}
+fn hd_openconns(oid: i64, name: [i64]) -> [i64] {
+    let out: [i64] = []
+    let mut i = 0
+    while i < len(HDCO) { if HDCO[i].live and HDCO[i].oid == oid and hd_same(HDCO[i].name, name) { push(out, i) }  i = i + 1 }
+    return out
+}
+// The requests to open and delete this database, one after the other.
+@capabilities(all)
+fn hd_opens(oid: i64, name: [i64]) {
+    while true {
+        let mut r = -1
+        let mut i = 0
+        while i < len(HDRQ) {
+            if HDRQ[i].live and HDRQ[i].oid == oid and hd_same(HDRQ[i].name, name) and (r < 0 or HDRQ[i].seq < HDRQ[r].seq) { r = i }
+            i = i + 1
+        }
+        if r < 0 or HDRQ[r].phase == 2 { return }
+        if not hd_opening(r) { return }
+    }
+}
+// false: it waits.
+@capabilities(all)
+fn hd_opening(r: i64) -> bool {
+    let oid = HDRQ[r].oid
+    let name = HDRQ[r].name
+    let client = HDRQ[r].client
+    let serial = HDRQ[r].serial
+    let found = hd_get(hd_dbkey(oid, name))
+    let mut dbno = 0
+    let mut old = 0
+    let mut meta: [i64] = []
+    if found >= 0 {
+        let val = hd_slice(found)
+        dbno = val[0]
+        old = val[1]
+        let mut i = 2
+        while i < len(val) { push(meta, val[i])  i = i + 1 }
+    }
+    let del = HDRQ[r].want < 0
+    let want = if del { -1 } elif HDRQ[r].want > 0 { HDRQ[r].want } elif found >= 0 { old } else { 1 }
+    if HDRQ[r].phase == 0 {
+        if not del and want < old { hd_reply(client, [HDA_FAIL, serial, HDE_VERSION])  HDRQ[r].live = false  return true }
+        if not del and found >= 0 and want == old {
+            let id = hd_conn(client, oid, dbno, name, old)
+            let out: [i64] = [HDA_SUCCESS, serial, id, old, len(meta)]
+            for x in meta { push(out, x) }
+            hd_reply(client, out)
+            HDRQ[r].live = false
+            return true
+        }
+        // the others hear of it first (deleting what is not there disturbs nobody)
+        if found >= 0 {
+            let l = hd_openconns(oid, name)
+            for c in l { hd_reply(HDCO[c].client, [HDA_VCHANGE, HDCO[c].id, old, want, HDRQ[r].seq]) }
+            HDRQ[r].asked = len(l)
+        }
+        HDRQ[r].phase = 1
+    }
+    if len(hd_openconns(oid, name)) > 0 {
+        if HDRQ[r].asked <= 0 and not HDRQ[r].told {
+            HDRQ[r].told = true
+            hd_reply(client, [HDA_BLOCKED, serial, old, want])
+        }
+        return false
+    }
+    if del {
+        hd_dropdb(oid, name)
+        hd_reply(client, [HDA_DELETED, serial, old])
+        HDRQ[r].live = false
+        return true
+    }
+    let mut count = 0
+    if found < 0 {
+        // a new number for a new database
+        let nk: [i64] = hd_bare(oid, 0, 1, 0)
+        let x = hd_get(nk)
+        dbno = if x < 0 { 1 } else { HDM[0].a[hd_valat(HDM[0].a, x)] }
+        let u: [i64] = []
+        hd_direct(oid, nk, true, [dbno + 1], u)
+        hd_append_log(oid, u)
+        let mut p = hd_find(hd_dbkey(oid, [0]))
+        while true {
+            let y = hd_rec(p)
+            if y < 0 or HDM[0].a[y + 1] != (oid << 32) or HDM[0].a[y + 2] != 0 { break }
+            count = count + 1
+            p = hd_next(p)
+        }
+        if count >= 1000 or dbno >= 4294967295 { hd_reply(client, [HDA_FAIL, serial, HDE_QUOTA])  HDRQ[r].live = false  return true }
+    }
+    let id = hd_conn(client, oid, dbno, name, want)
+    let none_: [i64] = []
+    let t = hd_slot(client, HDRQ[r].txn, id, oid, dbno, 2, none_)
+    let val: [i64] = [dbno, want]
+    for x in meta { push(val, x) }
+    hd_put(t, hd_dbkey(oid, name), val)
+    let out: [i64] = [HDA_UPGRADE, serial, id, old, want, len(meta)]
+    for x in meta { push(out, x) }
+    hd_reply(client, out)
+    HDRQ[r].phase = 2
+    HDRQ[r].conn = id
+    // its transactions of before are all over: the others have closed
+    hd_schedule(oid, dbno)
+    return false
+}
+fn hd_request(client: i64, serial: i64, oid: i64, name: [i64], want: i64, txn: i64) {
+    let mut i = 0
+    let mut mine = 0
+    while i < len(HDRQ) { if HDRQ[i].live and HDRQ[i].client == client { mine = mine + 1 }  i = i + 1 }
+    if mine >= 1000 { hd_reply(client, [HDA_FAIL, serial, HDE_UNKNOWN])  return }
+    i = 0
+    while i < len(HDRQ) and HDRQ[i].live { i = i + 1 }
+    HDNO[0] = HDNO[0] + 1
+    let q = Hrq { live: true, seq: HDNO[0], client: client, serial: serial, oid: oid, name: name, want: want, phase: 0, asked: 0, told: false, txn: txn, conn: 0 }
+    if i == len(HDRQ) { push(HDRQ, q) } else { HDRQ[i] = q }
+}
+@capabilities(all)
+fn hd_closeconn(c: i64) {
+    let id = HDCO[c].id
+    let client = HDCO[c].client
+    let oid = HDCO[c].oid
+    let name = HDCO[c].name
+    let mut i = 0
+    while i < len(HDTX) { if HDTX[i].live and HDTX[i].client == client and HDTX[i].conn == id { hd_finish(i, HDE_ABORT, false) }  i = i + 1 }
+    HDCO[c].live = false
+    hd_opens(oid, name)
+}
+
+// --- the requests of a transaction ----------------------------------------------
+
+fn hd_inscope(t: i64, store: i64) -> bool {
+    if HDTX[t].mode == 2 { return true }
+    for s in HDTX[t].stores { if s == store { return true } }
+    return false
+}
+// Has index range a record of another primary key than pk at index key bytes comp[0..ik]?
+fn hd_taken(oid: i64, dbno: i64, store: i64, index: i64, comp: [i64], ik: i64, pk: [i64]) -> bool {
+    let head = hd_cut(comp, ik, false)
+    let end_ = hd_cut(comp, ik, true)
+    let from = hd_key(oid, dbno, store, index, head)
+    let to = hd_key(oid, dbno, store, index, end_)
+    let mut p = hd_find(from)
+    while true {
+        let r = hd_rec(p)
+        if r < 0 or hd_cmp(HDM[0].a, r, to) >= 0 { return false }
+        let val = hd_slice(r)
+        let other: [i64] = []
+        let mut i = 1
+        while i < len(val) { push(other, val[i])  i = i + 1 }
+        if not hd_same(other, pk) { return true }
+        p = hd_next(p)
+    }
+    return false
+}
+// The data record with key q: its index entries go. Gives nothing.
+fn hd_unindex(t: i64, q: [i64]) {
+    let r = hd_get(q)
+    if r < 0 { return }
+    let val = hd_slice(r)
+    let at: [i64] = [0]
+    let n = hd_n(val, at)
+    let mut i = 0
+    while i < n {
+        let index = hd_n(val, at)
+        let ik = hd_n(val, at)
+        let comp = hd_bytes(val, at)
+        hd_del(t, hd_key(HDTX[t].oid, HDTX[t].dbno, q[2] >> 32, index, comp))
+        i = i + 1
+    }
+}
+// Where the value of the page begins in a data record value.
+fn hd_skip(val: [i64]) -> i64 {
+    let at: [i64] = [0]
+    let n = hd_n(val, at)
+    let mut i = 0
+    while i < n {
+        let index = hd_n(val, at)
+        let ik = hd_n(val, at)
+        let comp = hd_bytes(val, at)
+        i = i + 1
+    }
+    return at[0]
+}
+fn hd_outkey(out: [i64], k: [i64]) { for x in k { push(out, x) } }
+// One record into an answer: key bytes of the page, length of the index key or -1, the value.
+fn hd_outrec(t: i64, out: [i64], r: i64, store: i64, index: i64, values: bool) {
+    let tail = hd_tail(hd_keyof(r))
+    hd_outkey(out, tail)
+    let mut pk = tail
+    if index == 0 { push(out, -1) } else {
+        let val = hd_slice(r)
+        push(out, val[0])
+        if values {
+            let k: [i64] = []
+            let mut i = 1
+            while i < len(val) { push(k, val[i])  i = i + 1 }
+            pk = k
+        }
+    }
+    if not values { return }
+    let d = hd_get(hd_key(HDTX[t].oid, HDTX[t].dbno, store, 0, pk))
+    if d < 0 { push(out, 0)  return }
+    let val = hd_slice(d)
+    let mut i = hd_skip(val)
+    push(out, len(val) - i)
+    while i < len(val) { push(out, val[i])  i = i + 1 }
+}
+fn hd_query(t: i64, out: [i64], store: i64, index: i64, from: [i64], to: [i64], bits: i64, limit: i64, skip: i64) {
+    let back = (bits & 1) != 0
+    let unique = (bits & 2) != 0 and index != 0
+    let values = (bits & 4) != 0
+    let oid = HDTX[t].oid
+    let dbno = HDTX[t].dbno
+    let mut lo = hd_key(oid, dbno, store, index, from)
+    let mut hi = hd_key(oid, dbno, store, index, to)
+    let count_at = len(out)
+    push(out, 0)
+    let mut n = 0
+    let mut skipped = 0
+    let mut p = if back { let x = hd_find(hi)  hd_before(x) } else { hd_find(lo) }
+    while limit < 0 or n < limit {
+        let mut r = if p < 0 { -1 } else { hd_rec(p) }
+        if r < 0 { break }
+        if hd_cmp(HDM[0].a, r, lo) < 0 or hd_cmp(HDM[0].a, r, hi) >= 0 { break }
+        if unique {
+            let val = hd_slice(r)
+            let tail = hd_tail(hd_keyof(r))
+            let head = hd_cut(tail, val[0], false)
+            let next = hd_cut(tail, val[0], true)
+            if back {
+                // the lowest primary key of this index key
+                hi = hd_key(oid, dbno, store, index, head)
+                r = hd_rec(hd_find(hi))
+            }
+            if skipped < skip { skipped = skipped + 1 } else { hd_outrec(t, out, r, store, index, values)  n = n + 1 }
+            p = if back { hd_before(hd_find(hi)) } else { hd_find(hd_key(oid, dbno, store, index, next)) }
+        } else {
+            if skipped < skip { skipped = skipped + 1 } else { hd_outrec(t, out, r, store, index, values)  n = n + 1 }
+            p = if back { hd_prev(p) } else { hd_next(p) }
+        }
+        if len(out) > HD_MAXOUT { throw "toobig" }
+    }
+    out[count_at] = n
+}
+// The position before x (x may be behind the last record).
+fn hd_before(x: i64) -> i64 {
+    if len(HDM[0].o) == 0 { return -1 }
+    return hd_prev(x)
+}
+// One request. out: the answer so far [HDA_RESULT, txn, serial, 0]; out[3] takes the error.
+@capabilities(all)
+fn hd_do(t: i64, what: i64, u: [i64], at: [i64], out: [i64]) {
+    let oid = HDTX[t].oid
+    let dbno = HDTX[t].dbno
+    if what == HDR_META {
+        if HDTX[t].mode != 2 { throw "damaged" }
+        let n = hd_within(u, at, 1048576)
+        let meta = hd_words(u, at, n)
+        let c = hd_connof(HDTX[t].client, HDTX[t].conn)
+        if c < 0 { throw "damaged" }
+        let q = hd_dbkey(oid, HDCO[c].name)
+        let val: [i64] = [dbno, HDCO[c].version]
+        for x in meta { push(val, x) }
+        hd_put(t, q, val)
+        return
+    }
+    let store = hd_number(u, at)
+    if store == 0 or not hd_inscope(t, store) { throw "damaged" }
+    if what == HDR_PUT {
+        if HDTX[t].mode == 0 { throw "damaged" }
+        let nooverwrite = hd_n(u, at)
+        let hasgen = hd_n(u, at)
+        let gen = hd_n(u, at)
+        let pk = hd_bytes(u, at)
+        let n = hd_within(u, at, 100000)
+        let indexes: [i64] = []
+        let ucomp: [i64] = [n]
+        let writes: [[i64]] = []
+        let mut i = 0
+        while i < n {
+            let index = hd_number(u, at)
+            let unique = hd_n(u, at)
+            let ik = hd_n(u, at)
+            let comp = hd_bytes(u, at)
+            if index == 0 or ik < 0 or ik > comp[0] { throw "damaged" }
+            if unique == 1 and hd_taken(oid, dbno, store, index, comp, ik, pk) { out[3] = HDE_CONSTRAINT }
+            push(indexes, index)
+            push(indexes, ik)
+            push(ucomp, index)
+            push(ucomp, ik)
+            for x in comp { push(ucomp, x) }
+            push(writes, comp)
+            i = i + 1
+        }
+        let c = hd_within(u, at, HD_MAXVAL)
+        let val = hd_words(u, at, c)
+        let q = hd_key(oid, dbno, store, 0, pk)
+        if nooverwrite == 1 and hd_get(q) >= 0 { out[3] = HDE_CONSTRAINT }
+        if out[3] != 0 { return }
+        if HDOR[oid - 1].size + (len(val) + len(ucomp) + len(q)) * 8 > HDOR[oid - 1].quota { out[3] = HDE_QUOTA  return }
+        // a number is used up only by a record that goes in
+        if hasgen == 1 { hd_put(t, hd_bare(oid, dbno, store, HD_GEN), [gen]) }
+        hd_unindex(t, q)
+        i = 0
+        while i < n {
+            let v: [i64] = [indexes[i * 2 + 1]]
+            for x in pk { push(v, x) }
+            hd_put(t, hd_key(oid, dbno, store, indexes[i * 2], writes[i]), v)
+            i = i + 1
+        }
+        for x in val { push(ucomp, x) }
+        hd_put(t, q, ucomp)
+    } elif what == HDR_QUERY {
+        let index = hd_number(u, at)
+        let from = hd_bytes(u, at)
+        let to = hd_bytes(u, at)
+        let bits = hd_n(u, at)
+        let limit = hd_n(u, at)
+        let skip = hd_n(u, at)
+        hd_query(t, out, store, index, from, to, bits, limit, skip)
+    } elif what == HDR_COUNT {
+        let index = hd_number(u, at)
+        let from = hd_bytes(u, at)
+        let to = hd_bytes(u, at)
+        let lo = hd_key(oid, dbno, store, index, from)
+        let hi = hd_key(oid, dbno, store, index, to)
+        let mut p = hd_find(lo)
+        let mut n = 0
+        while true {
+            let r = hd_rec(p)
+            if r < 0 or hd_cmp(HDM[0].a, r, hi) >= 0 { break }
+            n = n + 1
+            p = hd_next(p)
+        }
+        push(out, n)
+    } elif what == HDR_DELETE {
+        if HDTX[t].mode == 0 { throw "damaged" }
+        let from = hd_bytes(u, at)
+        let to = hd_bytes(u, at)
+        let lo = hd_key(oid, dbno, store, 0, from)
+        let hi = hd_key(oid, dbno, store, 0, to)
+        while true {
+            let r = hd_rec(hd_find(lo))
+            if r < 0 or hd_cmp(HDM[0].a, r, hi) >= 0 { break }
+            let q = hd_keyof(r)
+            hd_unindex(t, q)
+            hd_del(t, q)
+        }
+    } elif what == HDR_ADDIDX {
+        if HDTX[t].mode != 2 { throw "damaged" }
+        let index = hd_number(u, at)
+        let unique = hd_n(u, at)
+        let pk = hd_bytes(u, at)
+        let n = hd_within(u, at, 100000)
+        let q = hd_key(oid, dbno, store, 0, pk)
+        let r = hd_get(q)
+        if r < 0 or index == 0 { return }
+        let old = hd_slice(r)
+        let end_ = hd_skip(old)
+        let val: [i64] = [old[0] + n]
+        let mut i = 1
+        while i < end_ { push(val, old[i])  i = i + 1 }
+        i = 0
+        while i < n {
+            let ik = hd_n(u, at)
+            let comp = hd_bytes(u, at)
+            if ik < 0 or ik > comp[0] { throw "damaged" }
+            if unique == 1 and hd_taken(oid, dbno, store, index, comp, ik, pk) { out[3] = HDE_CONSTRAINT  return }
+            let v: [i64] = [ik]
+            for x in pk { push(v, x) }
+            hd_put(t, hd_key(oid, dbno, store, index, comp), v)
+            push(val, index)
+            push(val, ik)
+            for x in comp { push(val, x) }
+            i = i + 1
+        }
+        i = end_
+        while i < len(old) { push(val, old[i])  i = i + 1 }
+        hd_put(t, q, val)
+    } elif what == HDR_DROPIDX {
+        if HDTX[t].mode != 2 { throw "damaged" }
+        let index = hd_number(u, at)
+        if index == 0 { throw "damaged" }
+        hd_delrange(t, hd_bare(oid, dbno, store, index), hd_bare(oid, dbno, store, index + 1))
+    } elif what == HDR_DROPSTORE {
+        if HDTX[t].mode != 2 { throw "damaged" }
+        hd_delrange(t, hd_bare(oid, dbno, store, 0), hd_bare(oid, dbno, store + 1, 0))
+    } else { throw "damaged" }
+}
+
+// --- what comes in --------------------------------------------------------------
+
+// client: who speaks, a number the browser process gave it; origin and private: what it knows about it.
+// u: the words of the message. Answers go to HDOUT.
+@capabilities(all)
+fn hd_message(client: i64, origin: str, private: bool, u: [i64]) {
+    hd_start()
+    try { hd_handle(client, origin, private, u) } catch e { if e != "damaged" { throw e } }
+}
+@capabilities(all)
+fn hd_handle(client: i64, origin: str, private: bool, u: [i64]) {
+    let at: [i64] = [0]
+    let op = hd_n(u, at)
+    if op == HD_OPEN or op == HD_DELETE or op == HD_LIST {
+        let serial = hd_n(u, at)
+        if origin == "null" or origin == "" { hd_reply(client, [HDA_FAIL, serial, HDE_SECURITY])  return }
+        let oid = hd_origin(origin, private)
+        if op == HD_LIST {
+            let out: [i64] = [HDA_LIST, serial, 0]
+            let mut p = hd_find(hd_dbkey(oid, [0]))
+            let mut n = 0
+            while true {
+                let r = hd_rec(p)
+                if r < 0 or HDM[0].a[r + 1] != (oid << 32) or HDM[0].a[r + 2] != 0 { break }
+                let name = hd_tail(hd_keyof(r))
+                let version = HDM[0].a[hd_valat(HDM[0].a, r) + 1]
+                // one that is still being made has no version yet
+                let mut made = version
+                for t in HDTX { if t.live and t.mode == 2 and t.oid == oid and t.dbno == HDM[0].a[hd_valat(HDM[0].a, r)] { made = hd_oldversion(t.seq) } }
+                if made > 0 {
+                    push(out, made)
+                    push(out, name[0] / 2)
+                    let mut i = 0
+                    while i < name[0] / 2 { push(out, (name[1 + (i >> 2)] >> (48 - (i & 3) * 16)) & 65535)  i = i + 1 }
+                    n = n + 1
+                }
+                p = hd_next(p)
+            }
+            out[2] = n
+            hd_reply(client, out)
+            return
+        }
+        let mut want = -1
+        let mut txn = 0
+        if op == HD_OPEN { want = hd_n(u, at)  txn = hd_n(u, at)  if want < 0 { throw "damaged" } }
+        let name = hd_name(u, at)
+        hd_request(client, serial, oid, name, want, txn)
+        hd_opens(oid, name)
+    } elif op == HD_CLOSE {
+        let c = hd_connof(client, hd_n(u, at))
+        if c >= 0 { hd_closeconn(c) }
+    } elif op == HD_VCDONE {
+        let c = hd_connof(client, hd_n(u, at))
+        let seq = hd_n(u, at)
+        let mut i = 0
+        while i < len(HDRQ) {
+            if HDRQ[i].live and HDRQ[i].seq == seq and HDRQ[i].phase == 1 and c >= 0 and HDCO[c].oid == HDRQ[i].oid {
+                HDRQ[i].asked = HDRQ[i].asked - 1
+                hd_opens(HDRQ[i].oid, HDRQ[i].name)
+            }
+            i = i + 1
+        }
+    } elif op == HD_START {
+        let id = hd_n(u, at)
+        let no = hd_n(u, at)
+        let mode = hd_n(u, at)
+        let n = hd_within(u, at, 10000)
+        let stores = hd_words(u, at, n)
+        let c = hd_connof(client, id)
+        let mut mine = 0
+        for t in HDTX { if t.live and t.client == client { mine = mine + 1 } }
+        if c < 0 or (mode != 0 and mode != 1) or hd_txof(client, no) >= 0 or mine >= 2000 { hd_reply(client, [HDA_DONE, no, HDE_ABORT])  return }
+        let t = hd_slot(client, no, id, HDCO[c].oid, HDCO[c].dbno, mode, stores)
+        hd_schedule(HDTX[t].oid, HDTX[t].dbno)
+    } elif op == HD_REQUEST {
+        let no = hd_n(u, at)
+        let serial = hd_n(u, at)
+        let t = hd_txof(client, no)
+        if t < 0 or not HDTX[t].running { hd_reply(client, [HDA_RESULT, no, serial, HDE_ABORT])  return }
+        let mut out: [i64] = [HDA_RESULT, no, serial, 0]
+        // a request is done whole or not at all
+        let mark = len(HDTX[t].marks)
+        try { hd_do(t, hd_n(u, at), u, at, out) } catch e {
+            if e != "damaged" and e != "toobig" { throw e }
+            hd_back(t, mark)
+            out = [HDA_RESULT, no, serial, if e == "toobig" { HDE_UNKNOWN } else { HDE_DATA }]
+        }
+        if out[3] != 0 { while len(out) > 4 { pop(out) } }
+        hd_reply(client, out)
+        hd_tidy()
+    } elif op == HD_COMMIT {
+        let t = hd_txof(client, hd_n(u, at))
+        if t >= 0 and HDTX[t].running { hd_finish(t, 0, true) }
+    } elif op == HD_ABORT {
+        let t = hd_txof(client, hd_n(u, at))
+        if t >= 0 { hd_finish(t, HDE_ABORT, false) }
+    }
+}
+// Undoes what was written after `mark` entries.
+fn hd_back(t: i64, mark: i64) {
+    while len(HDTX[t].marks) > mark {
+        let m = pop(HDTX[t].marks)
+        let q = hd_undokey(t, m)
+        let n = HDTX[t].undo[m + len(q)]
+        let val: [i64] = []
+        let mut i = 0
+        while i < n { push(val, HDTX[t].undo[m + len(q) + 1 + i])  i = i + 1 }
+        hd_apply(HDTX[t].oid, q, n >= 0, val)
+        while len(HDTX[t].undo) > m { pop(HDTX[t].undo) }
+    }
+}
+// The version a database had before the upgrade that runs: the first undo entry of that transaction.
+fn hd_oldversion(seq: i64) -> i64 {
+    let mut t = 0
+    while t < len(HDTX) {
+        if HDTX[t].live and HDTX[t].seq == seq and len(HDTX[t].marks) > 0 {
+            let q = hd_undokey(t, 0)
+            return if HDTX[t].undo[len(q)] < 2 { 0 } else { HDTX[t].undo[len(q) + 2] }
+        }
+        t = t + 1
+    }
+    return 0
+}
+// A page process is gone.
+@capabilities(all)
+fn hd_gone(client: i64) {
+    if len(HDM) == 0 { return }
+    let mut i = 0
+    while i < len(HDRQ) {
+        if HDRQ[i].live and HDRQ[i].client == client and HDRQ[i].phase != 2 {
+            HDRQ[i].live = false
+            hd_opens(HDRQ[i].oid, HDRQ[i].name)
+        }
+        i = i + 1
+    }
+    i = 0
+    while i < len(HDTX) { if HDTX[i].live and HDTX[i].client == client { hd_finish(i, HDE_ABORT, false) }  i = i + 1 }
+    i = 0
+    while i < len(HDCO) { if HDCO[i].live and HDCO[i].client == client { hd_closeconn(i) }  i = i + 1 }
+    i = 0
+    while i < len(HDRQ) { if HDRQ[i].live and HDRQ[i].client == client { HDRQ[i].live = false  hd_opens(HDRQ[i].oid, HDRQ[i].name) }  i = i + 1 }
+}
+// Everything sites keep goes (private: only what private windows kept). Open connections are closed.
+@capabilities(all)
+fn hd_clear(private: bool) {
+    if len(HDM) == 0 { return }
+    let mut i = 0
+    while i < len(HDRQ) {
+        if HDRQ[i].live and HDOR[HDRQ[i].oid - 1].private == private {
+            if HDRQ[i].phase != 2 { hd_reply(HDRQ[i].client, [HDA_FAIL, HDRQ[i].serial, HDE_ABORT]) }
+            HDRQ[i].live = false
+        }
+        i = i + 1
+    }
+    i = 0
+    while i < len(HDTX) { if HDTX[i].live and HDOR[HDTX[i].oid - 1].private == private { hd_finish(i, HDE_ABORT, false) }  i = i + 1 }
+    i = 0
+    while i < len(HDCO) {
+        if HDCO[i].live and HDOR[HDCO[i].oid - 1].private == private { hd_reply(HDCO[i].client, [HDA_CLOSE, HDCO[i].id])  HDCO[i].live = false }
+        i = i + 1
+    }
+    let none_: [i64] = []
+    let mut oid = 1
+    while oid <= len(HDOR) {
+        if HDOR[oid - 1].private == private {
+            while true {
+                let r = hd_rec(hd_find([0, oid << 32, 0]))
+                if r < 0 or (HDM[0].a[r + 1] >> 32) != oid { break }
+                hd_apply(oid, hd_keyof(r), false, none_)
+            }
+            if hd_ondisk(oid) { st_remove(hd_file(oid)) }
+            HDOR[oid - 1].disk = 0
+        }
+        oid = oid + 1
+    }
+    hd_tidy()
+}

@@ -186,6 +186,7 @@ Made by `python tools/modules.py` from the first comment of each file in `src/`.
 - `bform`: The web platform for scripts, part 12
 - `bframe`: The web platform for scripts, part 25
 - `bhtml`: The web platform for scripts, part 11
+- `bidb`: indexedDB as scripts see it.
 - `big`: Large numbers: RSA and ECDSA signature checks, and ECDH on P-256 and P-384.
 - `bkey`: The web platform for scripts
 - `blater`: Pictures and frames with loading=lazy
@@ -221,8 +222,14 @@ Made by `python tools/modules.py` from the first comment of each file in `src/`.
 ## Other
 
 - `encode`: Character encodings of the WHATWG Encoding Standard
+- `hidb`: indexedDB, the side of the browser process.
 - `jintldat1`: en-GB, de, fr, es, it, pt, pt-PT, nl.
 - `jintldat2`: sv, da, nb, fi, pl, cs, sk, hu.
 - `jintldat3`: ro, el, tr, ru, uk, bg, hr, sr, sl, et, lv, lt.
 - `jintldat4`: he, ar, fa, hi, bn, th, vi, id, ms, ja, ko, zh, zh-Hant.
 - `jintldat5`: Catalan, Basque and Galician
+- `kpc`: Kryos programs in pages, part 3
+- `kpfacts`: Kryos programs in pages, part 2
+- `kpread`: Kryos programs in pages (docs/KRYOS-PAGES.md), part 1
+- `kprun`: Kryos programs in pages, part 4
+- `kpweb`: Kryos programs in pages, part 5
