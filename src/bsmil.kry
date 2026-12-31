@@ -1,0 +1,715 @@
+// Animations written into SVG: <animate>, <set>, <animateTransform>, <animateMotion>.
+// Prefix si_. For each picture si_picture works out what every animated attribute is now and
+// hangs it on the element as EX_SMIL (name, value, name, value ...); dm_shown reads those first,
+// and the cascade takes them above the page's rules (ch_moved). The attributes stay as they are.
+use js
+use jsk
+use jval
+use jprop
+use jbase
+use jworld
+use dom
+use bnode
+use bload
+use bevent
+use bweb
+use btab
+use bwin
+use banim
+use bsvg
+use bcanvas
+use csanim
+use cstext
+use svg
+use svgfile
+use std::math::{floor, sqrt, atan2}
+
+let PG_SMIL = 6          // list block: the animation elements in the document
+let PG_SMILON = 7        // list block: the elements that show something animated
+let PG_SMILGO = 30       // 8: something moves, or will
+let H_SMIL = 383         // 8 once there was one
+let EX_SMILSTATE = 78    // of an animation element, list block of SM_ words
+let EX_SMILCLOCK = 79    // of an outermost svg: list block, when it started (s of the page), when it was stopped or 0
+
+let SM_BEGIN = 2         // start of the present run in seconds of the svg, 0 (no number): none
+let SM_END = 3           // its end, 0: none known
+let SM_LAST = 4          // the end of the run before
+let SM_TOLD = 5          // what the page was told: 0 nothing, 8 begun, 16 over
+let SM_ROUND = 6         // the round it was told of * 8
+let SM_BEGINS = 7        // list block of starts that came from events and calls
+let SM_ENDS = 8
+let SM_WORDS = 7
+
+let SI_NEVER = 1000000000000.0
+let SI_NONE = -1000000000000.0
+
+fn si_is(h: [i64], e: i64) -> bool { let k = (h[e + 1] >> 19) & 65535  return k >= IF_SVGAnimationElement and k <= IT_SVGAnimationElement }
+fn si_go(h: [i64]) { bl_put(h, PG_SMILGO, 8) }
+fn si_busy(h: [i64], p: i64) -> i64 { return if h[p + PG_SMILGO] == 8 { 1 } else { 0 } }
+fn si_text(h: [i64], e: i64, name: i64) -> str { let v = dm_attr(h, e, name)  return if v == 0 { "" } else { trim(js_str(h, v)) } }
+
+fn si_state(h: [i64], e: i64) -> i64 {
+    let v = bn_extra(h, e, EX_SMILSTATE)
+    if v != 0 { return v >> 3 }
+    let mut l = jl_new(h, SM_WORDS)
+    let mut i = 0
+    while i < SM_WORDS { l = jl_push(h, l, 0)  i = i + 1 }
+    bn_setextra(h, e, EX_SMILSTATE, j_ref(l))
+    return l
+}
+fn si_num(h: [i64], v: i64, other: f64) -> f64 { return if v == 0 { other } else { j_f64(v) } }
+
+// The outermost svg around e.
+fn si_root(h: [i64], e: i64) -> i64 {
+    let mut n = e
+    let mut found = 0
+    while n != 0 { if dm_iselement(h, n) { if h[n + DN_NAME] == h[K_svg] and h[n + DN_SPACE] == DS_SVG * 8 { found = n } }  n = dm_parent(h, n) }
+    return found
+}
+// Seconds since the svg around e began.
+fn si_clock(h: [i64], w: World, root: i64) -> f64 {
+    let now = am_now(h, w) / 1000.0
+    if root == 0 { return 0.0 }
+    let v = bn_extra(h, root, EX_SMILCLOCK)
+    if v == 0 {
+        let l = jl_push(h, jl_push(h, jl_new(h, 2), j_num(now)), 0)
+        bn_setextra(h, root, EX_SMILCLOCK, j_ref(l))
+        return 0.0
+    }
+    let l = v >> 3
+    return if h[l + 3] != 0 { j_f64(h[l + 3]) } else { now - j_f64(h[l + 2]) }
+}
+
+fn si_stopped(h: [i64], e: i64) -> bool { let r = si_root(h, e)  if r == 0 { return true }  let v = bn_extra(h, r, EX_SMILCLOCK)  if v == 0 { return false }  return h[(v >> 3) + 3] != 0 }
+
+// An animation element is in the document now.
+fn si_in(h: [i64], w: World, e: i64) {
+    let mut l = bl_list(h, PG_SMIL)
+    let n = jl_len(h, l)
+    let mut i = 0
+    while i < n { if h[l + 2 + i] == e * 8 + 1 { return }  i = i + 1 }
+    l = jl_push(h, l, e * 8 + 1)
+    bl_put(h, PG_SMIL, j_ref(l))
+    h[H_SMIL] = 8
+    si_clock(h, w, si_root(h, e))
+    // events nobody else waits for have to be made
+    for x in split(si_text(h, e, h[K_begin]) + ";" + si_text(h, e, h[K_end]), ";") {
+        let r = si_when(trim(x))
+        if r.kind == 3 { let name = js_atomof(h, r.name)  be_want(h, name) }
+    }
+    si_go(h)
+}
+
+// --- times ---------------------------------------------------------------------
+
+struct When { kind: i64, id: str, name: str, plus: f64 }     // 0 nothing, 1 a time, 2 begin or end of another one, 3 an event
+
+// "2s", "500ms", "1:30", "0.5"; SI_NONE when it is none of them.
+fn si_seconds(s: str) -> f64 {
+    let u: [i64] = []
+    js_units(s, u)
+    let p = [0, 1]
+    let v = sv_num(u, p)
+    if p[1] == 0 { return SI_NONE }
+    let rest = trim(substr(s, p[0], len(s)))
+    if rest == "" or rest == "s" { return v }
+    if rest == "ms" { return v / 1000.0 }
+    if rest == "min" { return v * 60.0 }
+    if rest == "h" { return v * 3600.0 }
+    if contains(rest, ":") {
+        let mut sum = 0.0
+        for x in split(s, ":") {
+            let part: [i64] = []
+            js_units(x, part)
+            let q = [0, 1]
+            let f = sv_num(part, q)
+            if q[1] == 0 { return SI_NONE }
+            sum = sum * 60.0 + f
+        }
+        return sum
+    }
+    return SI_NONE
+}
+fn si_when(s: str) -> When {
+    let none_ = When { kind: 0, id: "", name: "", plus: 0.0 }
+    if s == "" or s == "indefinite" { return none_ }
+    let c = byte_at(s, 0)
+    if (c >= 48 and c <= 57) or c == 43 or c == 45 or c == 46 {
+        let v = si_seconds(replace(s, " ", ""))
+        return if v == SI_NONE { none_ } else { When { kind: 1, id: "", name: "", plus: v } }
+    }
+    // name, id.name, with + or - and a time behind
+    let mut head = s
+    let mut plus = 0.0
+    let mut i = 1
+    while i < len(s) {
+        let d = byte_at(s, i)
+        // an id may have a - of its own: a time follows only after a blank or a digit
+        if d == 43 or d == 45 {
+            let t = si_seconds(replace(substr(s, i, len(s)), " ", ""))
+            if t != SI_NONE { head = trim(substr(s, 0, i))  plus = t  break }
+        }
+        i = i + 1
+    }
+    let dot = index_of(head, ".")
+    let id = if dot < 0 { "" } else { substr(head, 0, dot) }
+    let name = if dot < 0 { head } else { substr(head, dot + 1, len(head)) }
+    if id != "" and (name == "begin" or name == "end") { return When { kind: 2, id: id, name: name, plus: plus } }
+    if contains(name, "(") { return none_ }
+    return When { kind: 3, id: id, name: name, plus: plus }
+}
+// Starts (or ends) of e: the latest that is not after t, else the first to come; SI_NONE when there is none.
+fn si_moment(h: [i64], e: i64, text: str, more: i64, t: f64, latest: bool, after: f64) -> f64 {
+    let mut best = SI_NONE
+    let mut next = SI_NEVER
+    let all: [f64] = []
+    for x in split(text, ";") {
+        let r = si_when(trim(x))
+        if r.kind == 1 { push(all, r.plus) }
+        elif r.kind == 2 {
+            let root = bn_root(h, e, false)
+            let name = js_atomof(h, r.id)
+            let o = bn_byid(h, root, name)
+            if o == 0 { continue }
+            if not si_is(h, o) { continue }
+            let st = si_state(h, o)
+            if r.name == "begin" { if h[st + SM_BEGIN] != 0 { push(all, j_f64(h[st + SM_BEGIN]) + r.plus) } }
+            else {
+                if h[st + SM_LAST] != 0 { push(all, j_f64(h[st + SM_LAST]) + r.plus) }
+                if h[st + SM_END] != 0 { push(all, j_f64(h[st + SM_END]) + r.plus) }
+            }
+        }
+    }
+    if more != 0 {
+        let l = more >> 3
+        let n = jl_len(h, l)
+        let mut i = 0
+        while i < n { push(all, j_f64(h[l + 2 + i]))  i = i + 1 }
+    }
+    for v in all {
+        if v <= after { continue }
+        if v <= t { if best == SI_NONE or (v > best) == latest { best = v } } elif v < next { next = v }
+    }
+    return if best != SI_NONE { best } elif next != SI_NEVER { next } else { SI_NONE }
+}
+
+// --- values --------------------------------------------------------------------
+
+struct Parts { nums: [f64], gaps: [str] }
+
+// A value as numbers and what stands between them.
+fn si_parts(s: str) -> Parts {
+    let u: [i64] = []
+    js_units(s, u)
+    let nums: [f64] = []
+    let gaps: [str] = []
+    let mut gap = ""
+    let p = [0, 1]
+    let n = len(u)
+    while p[0] < n {
+        let c = u[p[0]]
+        let d = if p[0] + 1 < n { u[p[0] + 1] } else { 0 }
+        let digit = c >= 48 and c <= 57
+        if digit or ((c == 46 or c == 45 or c == 43) and ((d >= 48 and d <= 57) or d == 46)) {
+            let at = p[0]
+            let v = sv_num(u, p)
+            if p[1] != 0 and p[0] > at { push(gaps, trim(gap))  push(nums, v)  gap = ""  continue }
+            p[0] = at
+        }
+        if c == 44 or c <= 32 { if gap != "" and not ends_with(gap, " ") { gap = gap + " " } } else { gap = gap + chr(c) }
+        p[0] = p[0] + 1
+    }
+    push(gaps, trim(gap))
+    return Parts { nums: nums, gaps: gaps }
+}
+fn si_alike(a: Parts, b: Parts) -> bool {
+    if len(a.nums) == 0 or len(a.nums) != len(b.nums) { return false }
+    let mut i = 0
+    while i < len(a.gaps) {
+        // a zero needs no unit
+        if a.gaps[i] != b.gaps[i] {
+            let za = i > 0 and a.gaps[i] == "" and a.nums[i - 1] == 0.0
+            let zb = i > 0 and b.gaps[i] == "" and b.nums[i - 1] == 0.0
+            if not za and not zb { return false }
+        }
+        i = i + 1
+    }
+    return true
+}
+fn si_say(h: [i64], w: World, v: f64) -> str {
+    let r = floor(v * 100000.0 + 0.5) / 100000.0
+    return sb_say(h, w, r)
+}
+fn si_join(h: [i64], w: World, nums: [f64], gaps: [str], other: [str]) -> str {
+    let mut s = ""
+    let mut i = 0
+    while i < len(gaps) {
+        let g = if gaps[i] == "" { other[i] } else { gaps[i] }
+        s = s + (if g == "" and i > 0 and i < len(nums) { " " } elif i > 0 and i < len(nums) and not ends_with(g, "(") { g + " " } else { g })
+        if i < len(nums) { s = s + si_say(h, w, nums[i]) }
+        i = i + 1
+    }
+    return s
+}
+fn si_colour(h: [i64], w: World, name: i64, s: str) -> i64 {
+    if name != h[K_fill] and name != h[K_stroke] and name != h[K_color] and name != h[K_stop_color] and name != h[K_flood_color] and name != h[K_lighting_color] { return -1 }
+    let v = js_text(h, s)
+    return cg_colour(h, w, v, 4278190080)
+}
+// Between two values; "" when there is nothing between them.
+fn si_mix(h: [i64], w: World, name: i64, a: str, b: str, p: f64) -> str {
+    if a == b { return a }
+    let ca = si_colour(h, w, name, a)
+    let cb = si_colour(h, w, name, b)
+    if ca >= 0 and cb >= 0 { return cv_color(ca_colour(ca, cb, (p * 1000000.0) as i64)) }
+    let x = si_parts(a)
+    let y = si_parts(b)
+    if not si_alike(x, y) { return "" }
+    let out: [f64] = []
+    let mut i = 0
+    while i < len(x.nums) { push(out, x.nums[i] + (y.nums[i] - x.nums[i]) * p)  i = i + 1 }
+    return si_join(h, w, out, x.gaps, y.gaps)
+}
+// a and k times b
+fn si_add(h: [i64], w: World, a: str, b: str, k: f64) -> str {
+    let x = si_parts(a)
+    let y = si_parts(b)
+    if not si_alike(x, y) { return if k == 0.0 { a } else { b } }
+    let out: [f64] = []
+    let mut i = 0
+    while i < len(x.nums) { push(out, x.nums[i] + y.nums[i] * k)  i = i + 1 }
+    return si_join(h, w, out, x.gaps, y.gaps)
+}
+fn si_far(a: str, b: str) -> f64 {
+    let x = si_parts(a)
+    let y = si_parts(b)
+    if not si_alike(x, y) { return 0.0 }
+    let mut sum = 0.0
+    let mut i = 0
+    while i < len(x.nums) { let d = x.nums[i] - y.nums[i]  sum = sum + d * d  i = i + 1 }
+    return sqrt(sum)
+}
+fn si_list(s: str) -> [str] {
+    let out: [str] = []
+    for x in split(s, ";") { push(out, trim(x)) }
+    while len(out) > 0 and out[len(out) - 1] == "" { pop(out) }
+    return out
+}
+// What the splines of keySplines make of p.
+fn si_spline(s: str, p: f64) -> f64 {
+    let q = si_parts(s).nums
+    if len(q) != 4 or p <= 0.0 or p >= 1.0 { return p }
+    let mut lo = 0.0
+    let mut hi = 1.0
+    let mut i = 0
+    while i < 30 { let mid = (lo + hi) / 2.0  if ca_bez(q[0], q[2], mid) < p { lo = mid } else { hi = mid }  i = i + 1 }
+    return ca_bez(q[1], q[3], lo)
+}
+fn si_href(h: [i64], e: i64) -> i64 {
+    let u = sv_href(h, e)
+    if len(u) < 2 { return 0 }
+    if u[0] != 35 { return 0 }
+    let mut s = ""
+    let mut i = 1
+    while i < len(u) { s = s + chr(u[i])  i = i + 1 }
+    let name = js_atomof(h, s)
+    let root = bn_root(h, e, false)
+    return bn_byid(h, root, name)
+}
+fn si_target(h: [i64], e: i64) -> i64 {
+    if dm_attr(h, e, h[K_href]) != 0 or len(sv_href(h, e)) > 0 { return si_href(h, e) }
+    let p = dm_parent(h, e)
+    return if p != 0 and dm_iselement(h, p) { p } else { 0 }
+}
+// The values it runs through. base: what is there without it.
+fn si_values(h: [i64], w: World, e: i64, base: str, sums: [bool]) -> [str] {
+    let vals = si_text(h, e, h[K_values])
+    if vals != "" { return si_list(vals) }
+    let from = si_text(h, e, h[K_from])
+    let to = si_text(h, e, h[K_to])
+    let by = si_text(h, e, h[K_by])
+    let out: [str] = []
+    if to != "" { push(out, if from != "" { from } else { base })  push(out, to)  if from == "" { sums[0] = false } }
+    elif by != "" {
+        if from != "" { push(out, from)  push(out, si_add(h, w, from, by, 1.0)) }
+        else { push(out, si_add(h, w, by, by, -1.0))  push(out, by)  sums[0] = true }
+    }
+    return out
+}
+// The value at p of the way (0..1).
+fn si_value(h: [i64], w: World, e: i64, name: i64, vals: [str], p: f64, paced: bool) -> str {
+    let n = len(vals)
+    if n == 0 { return "" }
+    if n == 1 { return vals[0] }
+    let mode = si_text(h, e, h[K_calcMode])
+    let mut steps = mode == "discrete"
+    if not steps {
+        let mut i = 0
+        while i + 1 < n { if si_mix(h, w, name, vals[i], vals[i + 1], 0.5) == "" { steps = true  break }  i = i + 1 }
+    }
+    let mut times: [f64] = []
+    if mode == "paced" or (paced and mode == "") {
+        let mut sum = 0.0
+        push(times, 0.0)
+        let mut i = 0
+        while i + 1 < n { sum = sum + si_far(vals[i], vals[i + 1])  push(times, sum)  i = i + 1 }
+        if sum > 0.0 { i = 0  while i < n { times[i] = times[i] / sum  i = i + 1 } } else { let none_: [f64] = []  times = none_ }
+    } else {
+        for x in si_list(si_text(h, e, h[K_keyTimes])) { let u: [i64] = []  js_units(x, u)  let q = [0, 1]  push(times, sv_num(u, q)) }
+    }
+    if len(times) != n {
+        let even: [f64] = []
+        let mut i = 0
+        while i < n { push(even, (i as f64) / ((if steps { n } else { n - 1 }) as f64))  i = i + 1 }
+        times = even
+    }
+    let mut k = 0
+    while k + 1 < n and times[k + 1] <= p { k = k + 1 }
+    if steps or k + 1 >= n { return vals[k] }
+    let room = times[k + 1] - times[k]
+    let mut q = if room > 0.0 { max(0.0, (p - times[k]) / room) } else { 0.0 }
+    if mode == "spline" { let sp = si_list(si_text(h, e, h[K_keySplines]))  if k < len(sp) { q = si_spline(sp[k], q) } }
+    return si_mix(h, w, name, vals[k], vals[k + 1], q)
+}
+// Where animateMotion puts the element: a transform.
+fn si_motion(h: [i64], w: World, e: i64, p: f64) -> str {
+    let mut d: [i64] = []
+    let mut c = dm_firstel(h, e)
+    while c != 0 {
+        if h[c + DN_NAME] == h[K_mpath] { let o = si_href(h, c)  if o != 0 { d = sv_av(h, o, h[K_d]) }  break }
+        c = dm_nextel(h, c)
+    }
+    if len(d) == 0 { d = sv_av(h, e, h[K_path]) }
+    if len(d) == 0 {
+        let sums = [false]
+        let vals = si_values(h, w, e, "0 0", sums)
+        let mut s = ""
+        for v in vals { let q = si_parts(v).nums  if len(q) == 2 { s = s + (if s == "" { "M" } else { "L" }) + si_say(h, w, q[0]) + " " + si_say(h, w, q[1]) } }
+        let u: [i64] = []
+        js_units(s, u)
+        d = u
+    }
+    let path: [f64] = []
+    sv_d(d, path)
+    let whole = sv_total(path)
+    let mut q = p
+    // keyPoints: how far along at each of keyTimes
+    let kp = si_list(si_text(h, e, h[K_keyPoints]))
+    let kt = si_list(si_text(h, e, h[K_keyTimes]))
+    if len(kp) > 1 and len(kp) == len(kt) {
+        let v = si_value(h, w, e, h[K_x], kp, p, false)
+        let u = si_parts(v).nums
+        if len(u) == 1 { q = u[0] }
+    }
+    let at = sv_pointat(path, whole * q)
+    if len(at) < 2 { return "" }
+    let mut s = "translate(" + si_say(h, w, at[0]) + " " + si_say(h, w, at[1]) + ")"
+    let turn = si_text(h, e, h[K_rotate])
+    if turn == "auto" or turn == "auto-reverse" {
+        let step = max(0.01, whole / 1000.0)
+        let far = whole * q
+        let a = sv_pointat(path, max(0.0, far - step))
+        let b = sv_pointat(path, min(whole, far + step))
+        if len(a) >= 2 and len(b) >= 2 {
+            let g = atan2(b[1] - a[1], b[0] - a[0]) * 57.29577951308232
+            s = s + " rotate(" + si_say(h, w, if turn == "auto" { g } else { g + 180.0 }) + ")"
+        }
+    } elif turn != "" { let r = si_parts(turn).nums  if len(r) == 1 { s = s + " rotate(" + si_say(h, w, r[0]) + ")" } }
+    return s
+}
+// The value of an attribute nobody wrote.
+fn si_missing(h: [i64], name: i64) -> str {
+    if name == h[K_opacity] or name == h[K_fill_opacity] or name == h[K_stroke_opacity] or name == h[K_stop_opacity] or name == h[K_stroke_width] { return "1" }
+    if name == h[K_fill] { return "black" }
+    if name == h[K_visibility] { return "visible" }
+    if name == h[K_display] { return "inline" }
+    return "0"
+}
+
+// --- one picture ---------------------------------------------------------------
+
+// Works on what e does now. The lists: elements, attributes, values; what to tell the page about.
+fn si_one(h: [i64], w: World, e: i64, mtargets: [i64], mnames: [i64], mvals: [str], mtold: [i64], mkinds: [i64]) -> bool {
+    let root = si_root(h, e)
+    if root == 0 { return false }
+    let t = si_clock(h, w, root)
+    let st = si_state(h, e)
+    let text = if dm_attr(h, e, h[K_begin]) == 0 { "0s" } else { si_text(h, e, h[K_begin]) }
+    let restart = si_text(h, e, h[K_restart])
+    let mut busy = false
+    // which run is it?
+    let have = h[st + SM_BEGIN] != 0
+    let old = si_num(h, h[st + SM_BEGIN], SI_NONE)
+    let over = h[st + SM_END] != 0 and t >= si_num(h, h[st + SM_END], SI_NEVER)
+    if not have or (restart != "never" and (over or restart != "whenNotActive")) {
+        // a start while the last run went on does not count later when it had to wait for the end
+        let after = if have and restart == "whenNotActive" { max(old, si_num(h, h[st + SM_END], old) - 0.0000001) } else { old }
+        let b = si_moment(h, e, text, h[st + SM_BEGINS], t, true, after)
+        if b != SI_NONE and b <= t {
+            h[st + SM_LAST] = h[st + SM_END]
+            h[st + SM_BEGIN] = j_num(b)
+            h[st + SM_END] = 0
+            h[st + SM_TOLD] = 0
+            h[st + SM_ROUND] = 0
+        } elif b != SI_NONE { busy = true }
+    }
+    if h[st + SM_BEGIN] == 0 { return busy }
+    let begin = j_f64(h[st + SM_BEGIN])
+    // how long
+    let isset = h[e + DN_NAME] == h[K_set]
+    let mut dur = si_seconds(si_text(h, e, h[K_dur]))
+    if dur == SI_NONE or not (dur > 0.0) { dur = SI_NEVER }
+    let rc = si_text(h, e, h[K_repeatCount])
+    let rd = si_seconds(si_text(h, e, h[K_repeatDur]))
+    let mut active = dur
+    let forever = rc == "indefinite" or si_text(h, e, h[K_repeatDur]) == "indefinite"
+    if dur != SI_NEVER {
+        let times = si_parts(rc).nums
+        if len(times) == 1 and times[0] > 0.0 { active = dur * times[0] } elif forever { active = SI_NEVER }
+        if rd != SI_NONE and rd > 0.0 { active = if rc == "" or rc == "indefinite" { rd } else { min(active, rd) } }
+    } elif rd != SI_NONE and rd > 0.0 { active = rd }
+    let endtext = si_text(h, e, h[K_end])
+    if endtext != "" or h[st + SM_ENDS] != 0 {
+        let x = si_moment(h, e, endtext, h[st + SM_ENDS], t, false, begin - 0.0000001)
+        if x != SI_NONE { active = min(active, max(0.0, x - begin)) }
+    }
+    let end = if active >= SI_NEVER { SI_NEVER } else { begin + active }
+    h[st + SM_END] = if end == SI_NEVER { 0 } else { j_num(end) }
+    let done = t >= end
+    if not done and not (isset and end == SI_NEVER) and dur != SI_NEVER { busy = true }
+    if not done and end != SI_NEVER { busy = true }
+    if h[st + SM_TOLD] == 0 { h[st + SM_TOLD] = 8  push(mtold, e)  push(mkinds, 0) }
+    if done and h[st + SM_TOLD] == 8 { h[st + SM_TOLD] = 16  push(mtold, e)  push(mkinds, 1)  busy = true }
+    if done and si_text(h, e, h[K_fill]) != "freeze" { return busy }
+    // where in it
+    let run = if done { active } else { t - begin }
+    let mut round = 0.0
+    let mut p = 0.0
+    if dur != SI_NEVER {
+        round = floor(run / dur)
+        p = run / dur - round
+        if done and p < 0.0000001 and round > 0.0 { round = round - 1.0  p = 1.0 }
+        if not done and round as i64 > (h[st + SM_ROUND] >> 3) { h[st + SM_ROUND] = (round as i64) * 8  push(mtold, e)  push(mkinds, 2) }
+    }
+    let to = si_target(h, e)
+    if to == 0 { return busy }
+    let kind = h[e + DN_NAME]
+    let mut name = h[K_transform]
+    if kind == h[K_animate] or kind == h[K_set] {
+        let v = dm_attr(h, e, h[K_attributeName])
+        if v == 0 { return busy }
+        name = js_atom(h, v)
+        if name == js_atomof(h, "xlink:href") { name = h[K_href] }
+    } elif kind == h[K_animateTransform] {
+        let v = si_text(h, e, h[K_attributeName])
+        if v != "" { name = js_atomof(h, v) }
+    }
+    // what the ones before it made of the attribute
+    let mut at = 0 - 1
+    let mut i = 0
+    while i < len(mtargets) { if mtargets[i] == to and mnames[i] == name { at = i  break }  i = i + 1 }
+    let own = dm_attr(h, to, name)
+    let base = if at >= 0 { mvals[at] } elif own != 0 { js_str(h, own) } elif name == h[K_transform] { "" } else { si_missing(h, name) }
+    let mut v = ""
+    if kind == h[K_animateMotion] {
+        let s = si_motion(h, w, e, p)
+        if s == "" { return busy }
+        v = if base == "" { s } else { s + " " + base }
+    } elif kind == h[K_set] { v = si_text(h, e, h[K_to]) }
+    else {
+        let sums = [si_text(h, e, h[K_additive]) == "sum"]
+        let turned = kind == h[K_animateTransform]
+        let vals = si_values(h, w, e, if turned { "0" } else { base }, sums)
+        if len(vals) == 0 { return busy }
+        v = si_value(h, w, e, name, vals, p, false)
+        if round > 0.0 and si_text(h, e, h[K_accumulate]) == "sum" { v = si_add(h, w, v, vals[len(vals) - 1], round) }
+        if turned {
+            let how = si_text(h, e, h[K_type])
+            v = (if how == "" { "translate" } else { how }) + "(" + v + ")"
+            if sums[0] and base != "" { v = base + " " + v }
+        } elif sums[0] { v = si_add(h, w, base, v, 1.0) }
+    }
+    if at >= 0 { mvals[at] = v } else { push(mtargets, to)  push(mnames, name)  push(mvals, v) }
+    return busy
+}
+
+fn si_picture(h: [i64], w: World) {
+    if bl_pg(h, PG_SMILGO) == 0 { return }
+    let l = bl_pg(h, PG_SMIL) >> 3
+    if l == 0 { return }
+    am_moved(h)
+    let mtargets: [i64] = []
+    let mnames: [i64] = []
+    let mvals: [str] = []
+    let mtold: [i64] = []
+    let mkinds: [i64] = []
+    let mut busy = false
+    let mut i = 0
+    while i < jl_len(h, l) {
+        let e = h[l + 2 + i] >> 3
+        if not dm_bit(h, e, DB_IN) or h[e + DN_DOC] != h[H_DOC] { bl_cut(h, l, i, 1)  busy = true  continue }
+        if si_one(h, w, e, mtargets, mnames, mvals, mtold, mkinds) and not si_stopped(h, e) { busy = true }
+        i = i + 1
+    }
+    bl_put(h, PG_SMILGO, if busy { 8 } else { 0 })
+    // hang the values on their elements
+    let mut on = jl_new(h, 4)
+    let sp = h[H_SP]
+    j_hold(h, j_ref(on))
+    i = 0
+    while i < len(mtargets) {
+        let e = mtargets[i]
+        let mut first = true
+        let mut k = 0
+        while k < i { if mtargets[k] == e { first = false  break }  k = k + 1 }
+        if first {
+            let mut mine = jl_new(h, 4)
+            j_hold(h, j_ref(mine))
+            k = i
+            while k < len(mtargets) {
+                if mtargets[k] == e { let v = js_text(h, mvals[k])  mine = jl_push(h, mine, mnames[k])  mine = jl_push(h, mine, v) }
+                k = k + 1
+            }
+            si_hang(h, e, mine)
+            on = jl_push(h, on, e * 8 + 1)
+        }
+        i = i + 1
+    }
+    // and take them from those that show nothing any more
+    let was = bl_pg(h, PG_SMILON) >> 3
+    if was != 0 {
+        i = 0
+        while i < jl_len(h, was) {
+            let e = h[was + 2 + i] >> 3
+            i = i + 1
+            let mut still = false
+            let mut k = 0
+            while k < len(mtargets) { if mtargets[k] == e { still = true  break }  k = k + 1 }
+            if not still { si_hang(h, e, 0) }
+        }
+    }
+    bl_put(h, PG_SMILON, j_ref(on))
+    i = 0
+    while i < len(mtold) {
+        let e = mtold[i]
+        let name = js_atomof(h, if mkinds[i] == 0 { "beginEvent" } elif mkinds[i] == 1 { "endEvent" } else { "repeatEvent" })
+        if be_wanted(h, name) { be_fire(h, w, e, name, false, false)  be_rest(h, w) }
+        i = i + 1
+    }
+    h[H_SP] = sp
+}
+fn si_hang(h: [i64], e: i64, l: i64) {
+    let old = bn_extra(h, e, EX_SMIL) >> 3
+    if l == 0 and old == 0 { return }
+    if l != 0 and old != 0 {
+        let n = jl_len(h, l)
+        if jl_len(h, old) == n {
+            let mut same = true
+            let mut i = 0
+            while i < n and same { if (i & 1) == 0 { same = h[l + 2 + i] == h[old + 2 + i] } else { same = js_same(h, h[l + 2 + i], h[old + 2 + i]) }  i = i + 1 }
+            if same { return }
+        }
+    }
+    bn_setextra(h, e, EX_SMIL, if l == 0 { 0 } else { j_ref(l) })
+    if l == 0 { dm_clearbit(h, e, DB_MOVED) } else { dm_setbit(h, e, DB_MOVED) }
+    if dm_bit(h, e, DB_IN) { dm_restyle(h, e)  dm_touch(h, e) }
+}
+
+// --- events, and what scripts ask ----------------------------------------------
+
+// An event went out: does one of them begin or end with it?
+fn si_event(h: [i64], w: World, ev: i64, target: i64) {
+    let l = bl_pg(h, PG_SMIL) >> 3
+    if l == 0 { return }
+    let kind = js_str(h, h[ev + EV_TYPE])
+    let n = jl_len(h, l)
+    let mut i = 0
+    while i < n {
+        let e = h[l + 2 + i] >> 3
+        i = i + 1
+        let mut which = 0
+        while which < 2 {
+            let text = si_text(h, e, if which == 0 { h[K_begin] } else { h[K_end] })
+            which = which + 1
+            if not contains(text, kind) { continue }
+            for x in split(text, ";") {
+                let r = si_when(trim(x))
+                if r.kind != 3 or r.name != kind { continue }
+                let mut from = si_target(h, e)
+                if r.id != "" { let name = js_atomof(h, r.id)  let root = bn_root(h, e, false)  from = bn_byid(h, root, name) }
+                let mut a = target
+                while a != 0 and a != from { a = dm_parent(h, a) }
+                if a != 0 and from != 0 { si_add_moment(h, w, e, if which == 1 { SM_BEGINS } else { SM_ENDS }, r.plus) }
+            }
+        }
+    }
+}
+fn si_add_moment(h: [i64], w: World, e: i64, place: i64, plus: f64) {
+    let st = si_state(h, e)
+    let t = si_clock(h, w, si_root(h, e)) + plus
+    let mut l = if h[st + place] == 0 { jl_new(h, 2) } else { h[st + place] >> 3 }
+    if jl_len(h, l) > 20 { bl_cut(h, l, 0, 10) }
+    l = jl_push(h, l, j_num(t))
+    h[st + place] = j_ref(l)
+    si_go(h)
+}
+//web SVGAnimationElement.beginElement #0
+//web SVGAnimationElement.beginElementAt #1
+//web SVGAnimationElement.endElement #2
+//web SVGAnimationElement.endElementAt #3
+fn b_si_begin(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let k = bx_k(h, at)
+    let plus = if (k & 1) == 1 { j_f64(h[at]) } else { 0.0 }
+    si_add_moment(h, w, h[at - 5] >> 3, if k < 2 { SM_BEGINS } else { SM_ENDS }, plus)
+    return UNDEF
+}
+//web get SVGAnimationElement.targetElement
+fn b_si_target(h: [i64], w: World, at: i64, n: i64) -> i64 { let e = si_target(h, h[at - 5] >> 3)  return if e == 0 { NULL } else { e * 8 + 1 } }
+//web SVGAnimationElement.getCurrentTime
+//web SVGSVGElement.getCurrentTime
+fn b_si_time(h: [i64], w: World, at: i64, n: i64) -> i64 { let r = si_root(h, h[at - 5] >> 3)  return j_num(si_clock(h, w, r)) }
+//web SVGAnimationElement.getStartTime
+fn b_si_start(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let st = si_state(h, h[at - 5] >> 3)
+    if h[st + SM_BEGIN] == 0 { return bx_error(h, at, "InvalidStateError", "No current interval.") }
+    return h[st + SM_BEGIN]
+}
+//web SVGAnimationElement.getSimpleDuration
+fn b_si_simple(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let v = si_seconds(si_text(h, h[at - 5] >> 3, h[K_dur]))
+    if v == SI_NONE { return bx_error(h, at, "NotSupportedError", "No simple duration defined.") }
+    return j_num(v)
+}
+//web SVGSVGElement.pauseAnimations #0
+//web SVGSVGElement.unpauseAnimations #1
+//web SVGSVGElement.setCurrentTime #2
+//web SVGSVGElement.animationsPaused #3
+fn b_si_pause(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let r = si_root(h, h[at - 5] >> 3)
+    let k = bx_k(h, at)
+    if r == 0 { return if k == 3 { FALSE } else { UNDEF } }
+    let t = si_clock(h, w, r)
+    let l = bn_extra(h, r, EX_SMILCLOCK) >> 3
+    if k == 3 { return j_bool(h[l + 3] != 0) }
+    let now = am_now(h, w) / 1000.0
+    if k == 0 and h[l + 3] == 0 { h[l + 3] = j_num(t) }
+    elif k == 1 and h[l + 3] != 0 { h[l + 2] = j_num(now - t)  h[l + 3] = 0 }
+    elif k == 2 {
+        let to = max(0.0, j_f64(h[at]))
+        if h[l + 3] != 0 { h[l + 3] = j_num(to) } else { h[l + 2] = j_num(now - to) }
+        // everything is worked out anew from the start
+        let all = bl_pg(h, PG_SMIL) >> 3
+        let mut i = 0
+        while all != 0 and i < jl_len(h, all) {
+            let st = si_state(h, h[all + 2 + i] >> 3)
+            h[st + SM_BEGIN] = 0
+            h[st + SM_END] = 0
+            h[st + SM_LAST] = 0
+            i = i + 1
+        }
+    }
+    si_go(h)
+    // a stopped picture shows this moment
+    if k == 2 { si_picture(h, w) }
+    return UNDEF
+}
