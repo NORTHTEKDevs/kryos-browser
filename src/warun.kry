@@ -18,6 +18,7 @@ use jbig
 use jtyped
 use wabin
 use wacomp
+use wasimd
 use std::bits::{f64_to_bits, f64_from_bits}
 
 // --- the script objects (class WA_CLASS; own field 0 says which) --------------
@@ -79,6 +80,7 @@ let WA_FREE = 57       // numbers of lists to use again
 let WA_REG = 58        // for each module and instance: place of its object, its number, its kind
 let WA_RS = 59         // the numbered places
 let WA_FS = 60         // the state and the frames
+let WA_RSH = 61        // the high halves of places that hold vectors
 
 // fs: 0 where to go on, 1 first place of the frame, 2 function, 3 script stack at its
 // start, 4 end of the frames, 5..9 what the loop ended for, 10 how many runs are
@@ -106,6 +108,8 @@ fn wa_world(w: World) {
     if len(w[WA_RS]) > 0 { return }
     let mut i = 0
     while i < WA_PLACES { push(w[WA_RS], 0)  i = i + 1 }
+    i = 0
+    while i < WA_PLACES { push(w[WA_RSH], 0)  i = i + 1 }
     i = 0
     while i < WF_FIRST + WA_FRAMES * 4 { push(w[WA_FS], 0)  i = i + 1 }
     w[WA_FS][WF_TOP] = WF_FIRST
@@ -141,7 +145,7 @@ fn wa_tof32(x: f64) -> i64 {
     let sign = (b >> 32) & 2147483648
     let a = b & 9223372036854775807
     if a > 9218868437227405312 { return 2143289344 }
-    if a >= 5183643170566569984 { return sign | 2139095040 }
+    if a >= 5183643170835005440 { return sign | 2139095040 }
     let e = (a >> 52) - 1023
     if e >= -126 {
         let mut q = a >> 29
@@ -376,7 +380,7 @@ fn wa_tgrow(h: [i64], t: i64, delta: i64, v: i64) -> i64 {
 // 5 a trap, 6 a throw.
 
 @capabilities(compute)
-fn wa_loop(h: [i64], rs: [i64], c: [i64], m: [i64], x: [i64], fs: [i64]) -> i64 {
+fn wa_loop(h: [i64], rs: [i64], rh: [i64], c: [i64], m: [i64], x: [i64], fs: [i64]) -> i64 {
     let mut pc = fs[WF_PC]
     let mut base = fs[WF_BASE]
     let mut cur = fs[WF_FUNC]
@@ -428,7 +432,8 @@ fn wa_loop(h: [i64], rs: [i64], c: [i64], m: [i64], x: [i64], fs: [i64]) -> i64 
                 if to < pc { fuel = fuel - 1  if fuel < 0 { fs[WF_PC] = to  fs[WF_BASE] = base  fs[WF_FUNC] = cur  return 4 } }
                 pc = to
             }
-            7 => {
+            7 | 402 => {
+                if (i & 65535) != 7 { let mut k = 0  while k < bi { rh[base + k] = rh[a + k]  k = k + 1 } }
                 if bi == 1 { rs[base] = rs[a] }
                 else { let mut k = 0  while k < bi { rs[base + k] = rs[a + k]  k = k + 1 } }
                 let top = fs[WF_TOP] - 4
@@ -461,7 +466,7 @@ fn wa_loop(h: [i64], rs: [i64], c: [i64], m: [i64], x: [i64], fs: [i64]) -> i64 
                 if tail {
                     let n = m[rec + 5]
                     let mut k = 0
-                    while k < n { rs[base + k] = rs[a + k]  k = k + 1 }
+                    while k < n { rs[base + k] = rs[a + k]  rh[base + k] = rh[a + k]  k = k + 1 }
                 } else {
                     let top = fs[WF_TOP]
                     if top + 4 > nframes { fs[WF_A] = 9  return 5 }
@@ -509,7 +514,7 @@ fn wa_loop(h: [i64], rs: [i64], c: [i64], m: [i64], x: [i64], fs: [i64]) -> i64 
                 if tail {
                     let n = m[rec + 5]
                     let mut j = 0
-                    while j < n { rs[base + j] = rs[a + j]  j = j + 1 }
+                    while j < n { rs[base + j] = rs[a + j]  rh[base + j] = rh[a + j]  j = j + 1 }
                 } else {
                     let top = fs[WF_TOP]
                     if top + 4 > nframes { fs[WF_A] = 9  return 5 }
@@ -526,6 +531,31 @@ fn wa_loop(h: [i64], rs: [i64], c: [i64], m: [i64], x: [i64], fs: [i64]) -> i64 
                 cur = f
             }
             11 => { fs[WF_A] = 1  return 5 }
+            400 => {
+                let next = wa_simd(h, rs, rh, c, pc, base, i, d, ms)
+                if next < 0 { fs[WF_A] = 2  return 5 }
+                pc = next
+            }
+            401 => { rs[a] = rs[base + bi]  rh[a] = rh[base + bi] }
+            403 => {
+                let from = if rs[base + c[pc]] != 0 { base + bi } else { base + ci }
+                pc = pc + 1
+                rs[a] = rs[from]
+                rh[a] = rh[from]
+            }
+            404 => {
+                let cell = x[x[WX_GLOBALS] + c[pc]]
+                pc = pc + 1
+                rs[a] = h[cell + 1]
+                rh[a] = h[cell + 2]
+            }
+            405 => {
+                let cell = x[x[WX_GLOBALS] + c[pc]]
+                pc = pc + 1
+                h[cell + 1] = rs[base + bi]
+                h[cell + 2] = rh[base + bi]
+            }
+            406 => { let mut k = 0  while k < bi { rs[a + k] = 0  rh[a + k] = 0  k = k + 1 } }
             12 => { let cond = rs[base + c[pc]]  pc = pc + 1  rs[a] = if cond != 0 { rs[base + bi] } else { rs[base + ci] } }
             13 => { rs[a] = h[x[x[WX_GLOBALS] + c[pc]] + 1]  pc = pc + 1 }
             14 => { h[x[x[WX_GLOBALS] + c[pc]] + 1] = rs[base + bi]  pc = pc + 1 }
@@ -905,11 +935,12 @@ fn wa_fromjs(h: [i64], w: World, v: i64, t: i64) -> i64 {
 fn wa_newexn(h: [i64], w: World, tag: i64, at: i64) -> i64 {
     let pt = h[tag + WTG_PARAMS] >> 3
     let n = h[pt + 1]
-    let raw = j_alloc(h, n + 2, T_RAW)
+    let raw = j_alloc(h, n * 2 + 2, T_RAW)
     let refs = j_alloc(h, n + 2, T_VALS)
     let mut i = 0
     while i < n {
         if wa_isref(h[pt + 2 + i]) { h[refs + 1 + i] = w[WA_RS][at + i] } else { h[raw + 1 + i] = w[WA_RS][at + i] }
+        if h[pt + 2 + i] == WA_V128 { h[raw + 1 + n + i] = w[WA_RSH][at + i] }
         i = i + 1
     }
     let o = jo_make(h, WA_CLASS, sh_root(h, h[P_ExceptionPrototype]), 5, 2)
@@ -933,16 +964,23 @@ fn wa_catches(h: [i64], w: World, xs: i64, pc: i64, base: i64, func: i64) -> boo
     if wa_kind(h, v) == WA_OEXN { tag = h[(v >> 3) + WE_TAG] >> 3 }
     let jst = w[WA_REG][0]
     let mut i = 0
+    // a delegate leaves out the handlers of blocks deeper than the one it names
+    let mut depth = 1000000000
     while i < n {
         let e = table + 1 + i * 6
         i = i + 1
         if at < w[s + 2][e] or at >= w[s + 2][e + 1] { continue }
-        let kind = w[s + 2][e + 2]
+        let kd = w[s + 2][e + 2]
+        if (kd >> 8) > depth { continue }
+        let kind = kd & 255
+        if kind == 8 { depth = w[s + 2][e + 3]  continue }
+        // the older form holds the exception under the values it catches
+        let older = if kind >= 4 { 1 } else { 0 }
         let ti = w[s + 2][e + 3]
         let to = w[s + 2][e + 4]
         let dst = base + w[s + 2][e + 5]
         let mut count = 0
-        if kind < 2 {
+        if (kind & 3) < 2 {
             let want = w[xs][w[xs][WX_TAGS] + ti]
             if tag != 0 and want == tag {
                 let pt = h[want + WTG_PARAMS] >> 3
@@ -951,15 +989,18 @@ fn wa_catches(h: [i64], w: World, xs: i64, pc: i64, base: i64, func: i64) -> boo
                 let refs = h[(v >> 3) + WE_REFS] >> 3
                 let mut k = 0
                 while k < count {
-                    w[WA_RS][dst + k] = if wa_isref(h[pt + 2 + k]) { h[refs + 1 + k] } else { h[raw + 1 + k] }
+                    w[WA_RS][dst + older + k] = if wa_isref(h[pt + 2 + k]) { h[refs + 1 + k] } else { h[raw + 1 + k] }
+                    if h[pt + 2 + k] == WA_V128 { w[WA_RSH][dst + older + k] = h[raw + 1 + count + k] }
                     k = k + 1
                 }
             } elif want == jst and tag == 0 {
                 count = 1
-                w[WA_RS][dst] = v
+                w[WA_RS][dst + older] = v
             } else { continue }
         }
-        if (kind & 1) != 0 {
+        if older == 1 {
+            w[WA_RS][dst] = if v == NULL { wa_wrapped(h, w, v) } else { v }
+        } elif (kind & 1) != 0 {
             // the reference keeps a value of a script as it is; throwing it again gives the same
             w[WA_RS][dst + count] = if v == NULL { wa_wrapped(h, w, v) } else { v }
         }
@@ -1067,6 +1108,8 @@ fn wa_leave(w: World, from: i64, n: i64) -> bool {
     let base = w[WA_FS][WF_BASE]
     let mut i = 0
     while i < n { w[WA_RS][base + i] = w[WA_RS][from + i]  i = i + 1 }
+    i = 0
+    while i < n { w[WA_RSH][base + i] = w[WA_RSH][from + i]  i = i + 1 }
     let top = w[WA_FS][WF_TOP] - 4
     w[WA_FS][WF_TOP] = top
     if w[WA_FS][top] < 0 { return false }
@@ -1080,7 +1123,7 @@ fn wa_leave(w: World, from: i64, n: i64) -> bool {
 // One turn: the loop and what it ended for. false: the function has returned.
 fn wa_step(h: [i64], w: World, xs: i64) -> bool {
     let s = w[xs][WX_MOD]
-    let why = wa_loop(h, w[WA_RS], w[s + 2], w[s + 1], w[xs], w[WA_FS])
+    let why = wa_loop(h, w[WA_RS], w[WA_RSH], w[s + 2], w[s + 1], w[xs], w[WA_FS])
     match why {
         0 => { return false }
         1 => {

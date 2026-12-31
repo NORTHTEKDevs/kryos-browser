@@ -6,7 +6,7 @@ wpt = pathlib.Path(os.environ.get("WPT", str(pathlib.Path.home() / "kryos-tools/
 exe = pathlib.Path(os.environ.get("RUN", str(root / "out/wasm/run.exe")))
 # proposals that are not wanted: garbage collection, memory64, several memories, typed function references, threads
 LEFT = ("gc/", "memory64/", "multi-memory/", "relaxed-simd/", "br_on_non_null", "br_on_null", "call_ref", "ref_as_non_null",
-        "return_call_ref", "type-canon", "type-equivalence", "type-rec", "local_init", "simd/", "js-string", "jspi",
+        "return_call_ref", "type-canon", "type-equivalence", "type-rec", "local_init", "js-string", "jspi",
         "esm-integration", "custom-descriptors")
 def files(args):
     out = []

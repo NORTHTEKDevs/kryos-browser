@@ -112,6 +112,11 @@ for f, v in [("SourceSansVariable-Roman.otf", {"wght": 650}), ("SourceSerifVaria
     if have(AD / f): checks.append((f"CFF2 {f}", AD / f, 0, v))
 with ThreadPoolExecutor(8) as ex:
     list(ex.map(lambda c: outline_job(c[0], c[1], c[2], c[3], tol=1.3 if c[3] else 0.6), checks))
+# Without its table of widths (HVAR) a font must still give the widths it has with it.
+for f, v in [("bahnschrift.ttf", {"wght": 355, "wdth": 80}), ("SegUIVar.ttf", {"wght": 700})]:
+    if not have(W / f): continue
+    t = TTFont(W / f); del t["HVAR"]; t.save(tmp / f)
+    outline_job(f"variable without HVAR {f}", tmp / f, 0, v, tol=1.3, keep=TTFont(W / f))
 
 # ---- fonts made here: cmap kinds, variation selectors, seac, colour, bitmaps ----
 def box(x0, y0, x1, y1, pen=None):

@@ -30,16 +30,20 @@ Read `docs/ENGINE.md` first. Finished code does not belong into the script heap 
   if that can be asked for, and with our own script engine. Goal: more than 150 million simple steps in a second, and at least 3 times our scripts.
 
 ## State
-Parts 1 to 4, tail calls, exceptions with `Tag` and extended constants are there. Checks:
+Parts 1 to 4, tail calls, exceptions with `Tag`, extended constants, the 128 bit vectors (`src/wasimd.kry`) and the older
+`try`/`catch`/`rethrow`/`delegate` are there. Checks:
 
     sh test/wasm/build.sh <full path of out/wasm/run.exe>     the script engine with WebAssembly, no page
-    python -X utf8 test/wasm/wpt.py            wasm/core 73335/74132, wasm/jsapi 910/927 (STRESS=1: cleaning all the time)
-    python -X utf8 test/wasm/check.py          own programs and llhttp.wasm against node, 1000 damaged modules
-    python -X utf8 test/wasm/speed.py          360 to 880 million steps a second; 1.1 to 3.4 times our scripts
+    python -X utf8 test/wasm/wpt.py            wasm/core 174347/174959, wasm/jsapi 912/927 (STRESS=1: cleaning all the time)
+    python -X utf8 test/wasm/wpt.py simd/      the vector files alone
+    python -X utf8 test/wasm/check.py          own programs (with the older exceptions, vectors) and llhttp.wasm against node
+    python -X utf8 test/wasm/speed.py          510 to 1040 million steps a second; 1.2 to 3.4 times our scripts
     sh tools/browser.sh ; python -X utf8 test/wasm/browser.py      llhttp.wasm in the browser, a Module sent to a worker
     PAGE=<page.exe> python -X utf8 test/page/check.py own/wasm wasm/webapi wasm/jsapi wasm/serialization
 
-Not there: SIMD (`validate` says no), the old `try`/`catch` instructions, typed function references and the other types of the
-garbage collection proposal (most of what `wasm/core` still fails), resizable buffers of a memory, `Tag.prototype.type`, shared memory.
+A vector has one numbered place like any value: its low half in `rs`, its high half in `rh` (world list 61) at the same number.
+
+Not there: relaxed SIMD, typed function references and the other types of the garbage collection proposal (most of what
+`wasm/core` still fails), resizable buffers of a memory, `Tag.prototype.type`, shared memory.
 `anyref` and `eqref` are taken as `externref` in signatures, and a table or memory descriptor with `address: "i64"` and BigInts makes
 an ordinary one: the harness of `wasm/core` needs both before its first test.

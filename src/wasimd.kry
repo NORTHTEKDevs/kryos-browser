@@ -1,0 +1,648 @@
+// WebAssembly: the 128 bit vector instructions, checked, translated and run.
+//
+// A vector has one numbered place like any value: its low half in rs, its high half
+// in rh at the same number. Only moves of vectors copy both.
+//
+// Code: WA_SIMD | a << 16 | b << 32 | c << 48, then sub-operation | x << 16, then
+// the offset of a memory access or the two halves of a constant.
+use wabin
+use wacomp
+use warun
+use jnum
+use jval
+use std::bits::{f64_to_bits, f64_from_bits}
+
+let WA_SIMD = 400
+let WA_MOVV = 401    // a = b, both halves
+let WA_RETV = 402    // as WA_RET, both halves
+let WA_SELECTV = 403
+let WA_GGETV = 404
+let WA_GSETV = 405
+let WA_ZEROV = 406
+
+// --- checking and translating -------------------------------------------------
+
+// How an operation is shaped: 1 v v -> v, 2 v -> v, 3 v -> i32, 4 v i32 -> v (shifts),
+// 0 no such operation or one with immediates.
+fn wa_vshape(s: i64) -> i64 {
+    if s == 14 or (s >= 35 and s <= 76) or (s >= 78 and s <= 81) or s == 101 or s == 102 or (s >= 110 and s <= 115) { return 1 }
+    if (s >= 118 and s <= 121) or s == 123 or s == 130 or s == 133 or s == 134 or (s >= 142 and s <= 147) { return 1 }
+    if (s >= 149 and s <= 153) or (s >= 155 and s <= 159) or s == 174 or s == 177 or (s >= 181 and s <= 186) or (s >= 188 and s <= 191) { return 1 }
+    if s == 206 or s == 209 or (s >= 213 and s <= 223) or (s >= 228 and s <= 235) or (s >= 240 and s <= 247) { return 1 }
+    if s == 77 or s == 94 or s == 95 or s == 96 or s == 97 or s == 98 or (s >= 103 and s <= 106) or s == 116 or s == 117 or s == 122 { return 2 }
+    if (s >= 124 and s <= 129) or (s >= 135 and s <= 138) or s == 148 or s == 160 or s == 161 or (s >= 167 and s <= 170) { return 2 }
+    if s == 192 or s == 193 or (s >= 199 and s <= 202) or s == 224 or s == 225 or s == 227 or s == 236 or s == 237 or s == 239 { return 2 }
+    if s >= 248 and s <= 255 { return 2 }
+    if s == 83 or s == 99 or s == 100 or s == 131 or s == 132 or s == 163 or s == 164 or s == 195 or s == 196 { return 3 }
+    if (s >= 107 and s <= 109) or (s >= 139 and s <= 141) or (s >= 171 and s <= 173) or (s >= 203 and s <= 205) { return 4 }
+    return 0
+}
+fn wa_vword(c: [i64], vs: [i64], st: [i64], sub: i64, x: i64, a: i64, b: i64, d: i64) {
+    wa_op(c, st, WA_SIMD, a, b, d)
+    wa_emit(c, st, sub | (x << 16))
+}
+fn wa_vlane(b: [i64], st: [i64], lanes: i64) -> i64 {
+    let l = wa_byte(b, st)
+    if l >= lanes { wa_fail("invalid lane index") }
+    return l
+}
+// One instruction behind the prefix 0xFD.
+fn wa_vector(b: [i64], m: [i64], c: [i64], vs: [i64], cs: [i64], st: [i64]) {
+    let sub = wa_u32(b, st)
+    let nl = st[WA_NLOC]
+    let shape = wa_vshape(sub)
+    if shape != 0 {
+        let mut y = 0
+        if shape == 1 { y = wa_take(c, vs, cs, st, WA_V128) }
+        elif shape == 4 { y = wa_take(c, vs, cs, st, WA_I32) }
+        let x = wa_take(c, vs, cs, st, WA_V128)
+        wa_vword(c, vs, st, sub, 0, nl + wa_height(vs), x, y)
+        wa_push(vs, st, if shape == 3 { WA_I32 } else { WA_V128 })
+        return
+    }
+    if sub <= 10 or sub == 92 or sub == 93 {
+        // loads
+        let size = if sub == 0 { 4 } elif sub <= 6 { 3 } elif sub <= 10 { sub - 7 } else { sub - 90 }
+        let off = wa_memarg(b, m, st, size)
+        let addr = wa_take(c, vs, cs, st, WA_I32)
+        wa_vword(c, vs, st, sub, 0, nl + wa_height(vs), addr, 0)
+        wa_emit(c, st, off)
+        wa_push(vs, st, WA_V128)
+        return
+    }
+    if sub == 11 {
+        let off = wa_memarg(b, m, st, 4)
+        let v = wa_take(c, vs, cs, st, WA_V128)
+        let addr = wa_take(c, vs, cs, st, WA_I32)
+        wa_vword(c, vs, st, sub, 0, addr, v, 0)
+        wa_emit(c, st, off)
+        return
+    }
+    if sub == 12 {
+        let low = wa_fixed(b, st, 8)
+        let high = wa_fixed(b, st, 8)
+        wa_vword(c, vs, st, sub, 0, nl + wa_height(vs), 0, 0)
+        wa_emit(c, st, low)
+        wa_emit(c, st, high)
+        wa_push(vs, st, WA_V128)
+        return
+    }
+    if sub == 13 {
+        let low = wa_fixed(b, st, 8)
+        let high = wa_fixed(b, st, 8)
+        let mut k = 0
+        while k < 8 {
+            if ((low >> (k * 8)) & 255) >= 32 or ((high >> (k * 8)) & 255) >= 32 { wa_fail("invalid lane index") }
+            k = k + 1
+        }
+        let y = wa_take(c, vs, cs, st, WA_V128)
+        let x = wa_take(c, vs, cs, st, WA_V128)
+        wa_vword(c, vs, st, sub, 0, nl + wa_height(vs), x, y)
+        wa_emit(c, st, low)
+        wa_emit(c, st, high)
+        wa_push(vs, st, WA_V128)
+        return
+    }
+    if sub >= 15 and sub <= 20 {
+        let t = match sub { 18 => WA_I64, 19 => WA_F32, 20 => WA_F64, _ => WA_I32 }
+        let x = wa_take(c, vs, cs, st, t)
+        wa_vword(c, vs, st, sub, 0, nl + wa_height(vs), x, 0)
+        wa_push(vs, st, WA_V128)
+        return
+    }
+    if sub >= 21 and sub <= 34 {
+        let lanes = if sub <= 23 { 16 } elif sub <= 26 { 8 } elif sub <= 28 { 4 } elif sub <= 30 { 2 } elif sub <= 32 { 4 } else { 2 }
+        let lane = wa_vlane(b, st, lanes)
+        let t = if sub <= 28 { WA_I32 } elif sub <= 30 { WA_I64 } elif sub <= 32 { WA_F32 } else { WA_F64 }
+        if sub == 23 or sub == 26 or sub == 28 or sub == 30 or sub == 32 or sub == 34 {
+            let y = wa_take(c, vs, cs, st, t)
+            let x = wa_take(c, vs, cs, st, WA_V128)
+            wa_vword(c, vs, st, sub, lane, nl + wa_height(vs), x, y)
+            wa_push(vs, st, WA_V128)
+        } else {
+            let x = wa_take(c, vs, cs, st, WA_V128)
+            wa_vword(c, vs, st, sub, lane, nl + wa_height(vs), x, 0)
+            wa_push(vs, st, t)
+        }
+        return
+    }
+    if sub == 82 {
+        let mask = wa_take(c, vs, cs, st, WA_V128)
+        let y = wa_take(c, vs, cs, st, WA_V128)
+        let x = wa_take(c, vs, cs, st, WA_V128)
+        wa_vword(c, vs, st, sub, mask, nl + wa_height(vs), x, y)
+        wa_push(vs, st, WA_V128)
+        return
+    }
+    if sub >= 84 and sub <= 91 {
+        let size = (sub - 84) & 3
+        let off = wa_memarg(b, m, st, size)
+        let lane = wa_vlane(b, st, 16 >> size)
+        let v = wa_take(c, vs, cs, st, WA_V128)
+        let addr = wa_take(c, vs, cs, st, WA_I32)
+        if sub <= 87 {
+            wa_vword(c, vs, st, sub, lane, nl + wa_height(vs), addr, v)
+            wa_emit(c, st, off)
+            wa_push(vs, st, WA_V128)
+        } else {
+            wa_vword(c, vs, st, sub, lane, addr, v, 0)
+            wa_emit(c, st, off)
+        }
+        return
+    }
+    wa_fail("illegal opcode")
+}
+
+// --- lanes --------------------------------------------------------------------
+
+// lane width w bits, the value with its sign
+fn wa_sx(v: i64, w: i64) -> i64 { return (v << (64 - w)) >> (64 - w) }
+fn wa_ux(v: i64, w: i64) -> i64 { return if w >= 64 { v } else { v & ((1 << w) - 1) } }
+fn wa_sat(v: i64, lo: i64, hi: i64) -> i64 { return if v < lo { lo } elif v > hi { hi } else { v } }
+// the top bit of every lane
+fn wa_tops(w: i64) -> i64 {
+    if w == 8 { return -9187201950435737472 }
+    if w == 16 { return -9223231297218904064 }
+    if w == 32 { return -9223372034707292160 }
+    return -9223372036854775807 - 1
+}
+fn wa_vadd(x: i64, y: i64, w: i64) -> i64 {
+    let t = wa_tops(w)
+    return wrapping_add(x & ~t, y & ~t) ^ ((x ^ y) & t)
+}
+fn wa_vsub(x: i64, y: i64, w: i64) -> i64 {
+    let t = wa_tops(w)
+    return wrapping_sub(x | t, y & ~t) ^ ((x ^ ~y) & t)
+}
+// One half of an operation on two vectors of whole numbers. k: 2 mul, 3 min_s, 4 max_s,
+// 5 min_u, 6 max_u, 7 add_sat_s, 8 add_sat_u, 9 sub_sat_s, 10 sub_sat_u, 11 avgr_u,
+// 12 eq, 13 ne, 14 lt_s, 15 lt_u, 16 gt_s, 17 gt_u, 18 le_s, 19 le_u, 20 ge_s, 21 ge_u, 22 q15mulr
+fn wa_vint(k: i64, x: i64, y: i64, w: i64) -> i64 {
+    if w == 64 {
+        // only multiplying and comparing with sign exist
+        return match k { 2 => wrapping_mul(x, y), 12 => if x == y { -1 } else { 0 }, 13 => if x != y { -1 } else { 0 }, 14 => if x < y { -1 } else { 0 }, 16 => if x > y { -1 } else { 0 }, 18 => if x <= y { -1 } else { 0 }, _ => if x >= y { -1 } else { 0 } }
+    }
+    let mut r = 0
+    let mut s = 0
+    let low = 0 - (1 << (w - 1))
+    let high = (1 << (w - 1)) - 1
+    let most = (1 << w) - 1
+    while s < 64 {
+        let p = wa_sx(x >> s, w)
+        let q = wa_sx(y >> s, w)
+        let pu = p & most
+        let qu = q & most
+        let v = match k {
+            2 => wrapping_mul(p, q), 3 => min(p, q), 4 => max(p, q), 5 => min(pu, qu), 6 => max(pu, qu),
+            7 => wa_sat(p + q, low, high), 8 => wa_sat(pu + qu, 0, most), 9 => wa_sat(p - q, low, high), 10 => wa_sat(pu - qu, 0, most),
+            11 => (pu + qu + 1) >> 1,
+            12 => if p == q { -1 } else { 0 }, 13 => if p != q { -1 } else { 0 }, 14 => if p < q { -1 } else { 0 }, 15 => if pu < qu { -1 } else { 0 },
+            16 => if p > q { -1 } else { 0 }, 17 => if pu > qu { -1 } else { 0 }, 18 => if p <= q { -1 } else { 0 }, 19 => if pu <= qu { -1 } else { 0 },
+            20 => if p >= q { -1 } else { 0 }, 21 => if pu >= qu { -1 } else { 0 },
+            _ => wa_sat((p * q + 16384) >> 15, low, high),
+        }
+        r = r | ((v & most) << s)
+        s = s + w
+    }
+    return r
+}
+// abs, popcnt and the like of one half. k: 0 abs, 1 popcnt
+fn wa_vone(k: i64, x: i64, w: i64) -> i64 {
+    if w == 64 { return if x < 0 { wrapping_sub(0, x) } else { x } }
+    let mut r = 0
+    let mut s = 0
+    let most = (1 << w) - 1
+    while s < 64 {
+        let p = wa_sx(x >> s, w)
+        let v = if k == 1 { wa_popcnt(p & most) } elif p < 0 { 0 - p } else { p }
+        r = r | ((v & most) << s)
+        s = s + w
+    }
+    return r
+}
+// k: 0 shl, 1 shr_s, 2 shr_u
+fn wa_vshift(k: i64, x: i64, by: i64, w: i64) -> i64 {
+    let n = by & (w - 1)
+    if w == 64 { return match k { 0 => x << n, 1 => x >> n, _ => if n == 0 { x } else { (x >> n) & (9223372036854775807 >> (n - 1)) } } }
+    let mut r = 0
+    let mut s = 0
+    let most = (1 << w) - 1
+    while s < 64 {
+        let p = x >> s
+        let v = match k { 0 => p << n, 1 => wa_sx(p, w) >> n, _ => (p & most) >> n }
+        r = r | ((v & most) << s)
+        s = s + w
+    }
+    return r
+}
+// lane i of the two halves, w bits, with its sign
+fn wa_vget(lo: i64, hi: i64, i: i64, w: i64) -> i64 {
+    let per = 64 / w
+    let v = if i < per { lo >> (i * w) } else { hi >> ((i - per) * w) }
+    return if w == 64 { v } else { wa_sx(v, w) }
+}
+fn wa_vset(half: i64, i: i64, w: i64, v: i64) -> i64 {
+    if w == 64 { return v }
+    let m = ((1 << w) - 1) << (i * w)
+    return (half & ~m) | ((v << (i * w)) & m)
+}
+
+// --- floats -------------------------------------------------------------------
+
+// k: 0 add, 1 sub, 2 mul, 3 div, 4 min, 5 max, 6 pmin, 7 pmax, 8 eq, 9 ne, 10 lt, 11 gt, 12 le, 13 ge
+fn wa_vf(k: i64, x: i64, y: i64, a: f64, b: f64, single: bool) -> i64 {
+    if k == 6 { return if b < a { y } else { x } }
+    if k == 7 { return if a < b { y } else { x } }
+    if k >= 8 {
+        let yes = match k { 8 => a == b, 9 => a != b, 10 => a < b, 11 => a > b, 12 => a <= b, _ => a >= b }
+        return if yes { -1 } else { 0 }
+    }
+    let r = match k { 0 => a + b, 1 => a - b, 2 => a * b, 3 => a / b, 4 => wa_fmin(a, b), _ => wa_fmax(a, b) }
+    return if single { wa_tof32(r) } else { wa_d(r) }
+}
+fn wa_vf32(k: i64, x: i64, y: i64) -> i64 {
+    let xl = x & 4294967295
+    let yl = y & 4294967295
+    let xh = (x >> 32) & 4294967295
+    let yh = (y >> 32) & 4294967295
+    let l = wa_vf(k, xl, yl, wa_f32(xl), wa_f32(yl), true)
+    let u = wa_vf(k, xh, yh, wa_f32(xh), wa_f32(yh), true)
+    return (l & 4294967295) | (u << 32)
+}
+fn wa_vf64(k: i64, x: i64, y: i64) -> i64 { return wa_vf(k, x, y, f64_from_bits(x), f64_from_bits(y), false) }
+// ceil 0, floor 1, trunc 2, nearest 3, sqrt 4
+fn wa_vfun32(k: i64, x: i64) -> i64 {
+    let l = wa_tof32(wa_funop(k, wa_f32(x & 4294967295)))
+    let u = wa_tof32(wa_funop(k, wa_f32((x >> 32) & 4294967295)))
+    return (l & 4294967295) | (u << 32)
+}
+fn wa_two(a: i64, b: i64) -> i64 { return (a & 4294967295) | (b << 32) }
+// whole numbers to floats and back, lane by lane: s 248..251
+fn wa_vconv(s: i64, x: i64) -> i64 {
+    let l = x & 4294967295
+    let u = (x >> 32) & 4294967295
+    if s == 248 { return wa_two(wa_trunc(wa_f32(l), 0), wa_trunc(wa_f32(u), 0)) }
+    if s == 249 { return wa_two(wa_trunc(wa_f32(l), 1), wa_trunc(wa_f32(u), 1)) }
+    if s == 250 { return wa_two(wa_tof32(wa_sx(l, 32) as f64), wa_tof32(wa_sx(u, 32) as f64)) }
+    return wa_two(wa_tof32(l as f64), wa_tof32(u as f64))
+}
+
+// --- running ------------------------------------------------------------------
+
+// One vector instruction, the word i at pc - 1. Gives where to go on, or -1 when memory
+// is out of bounds. d, ms: the memory's first data word and length in bytes.
+@capabilities(compute)
+fn wa_simd(h: [i64], rs: [i64], rh: [i64], c: [i64], pc: i64, base: i64, i: i64, d: i64, ms: i64) -> i64 {
+    let a = base + ((i >> 16) & 65535)
+    let b = base + ((i >> 32) & 65535)
+    let cc = base + ((i >> 48) & 65535)
+    let w1 = c[pc]
+    let s = w1 & 65535
+    let x = w1 >> 16
+    let mut next = pc + 1
+
+    if s <= 11 or (s >= 84 and s <= 93) {
+        let off = c[next]
+        next = next + 1
+        if s == 11 {
+            let e = (rs[a] & 4294967295) + off
+            if e + 16 > ms { return -1 }
+            wa_put(h, d, e, 8, rs[b])
+            wa_put(h, d, e + 8, 8, rh[b])
+            return next
+        }
+        if s >= 88 and s <= 91 {
+            let e = (rs[a] & 4294967295) + off
+            let n = 1 << (s - 88)
+            if e + n > ms { return -1 }
+            wa_put(h, d, e, n, wa_vget(rs[b], rh[b], x, n * 8))
+            return next
+        }
+        let e = (rs[b] & 4294967295) + off
+        let n = if s == 0 { 16 } elif s <= 6 { 8 } elif s <= 10 { 1 << (s - 7) } elif s <= 87 { 1 << (s - 84) } else { if s == 92 { 4 } else { 8 } }
+        if e + n > ms { return -1 }
+        if s == 0 {
+            let lo = wa_get(h, d, e, 8)
+            let hi = wa_get(h, d, e + 8, 8)
+            rs[a] = lo
+            rh[a] = hi
+            return next
+        }
+        let v = wa_get(h, d, e, n)
+        if s <= 6 {
+            // eight bytes, each lane twice as wide
+            let w = if s <= 2 { 8 } elif s <= 4 { 16 } else { 32 }
+            let signed = (s & 1) == 1
+            let mut lo = 0
+            let mut hi = 0
+            let per = 64 / w
+            let half = per / 2
+            let mut k = 0
+            while k < per {
+                let p = wa_sx(v >> (k * w), w)
+                let q = if signed { p } else { wa_ux(p, w) }
+                if k < half { lo = wa_vset(lo, k, w * 2, q) } else { hi = wa_vset(hi, k - half, w * 2, q) }
+                k = k + 1
+            }
+            rs[a] = lo
+            rh[a] = hi
+            return next
+        }
+        if s <= 10 {
+            let all = wa_splat(v, n * 8)
+            rs[a] = all
+            rh[a] = all
+            return next
+        }
+        if s >= 92 {
+            rs[a] = v
+            rh[a] = 0
+            return next
+        }
+        // load into one lane
+        let per = 8 / n
+        let lo = rs[cc]
+        let hi = rh[cc]
+        rs[a] = if x < per { wa_vset(lo, x, n * 8, v) } else { lo }
+        rh[a] = if x >= per { wa_vset(hi, x - per, n * 8, v) } else { hi }
+        return next
+    }
+    if s == 12 {
+        rs[a] = c[next]
+        rh[a] = c[next + 1]
+        return next + 2
+    }
+    if s >= 15 and s <= 20 {
+        let w = match s { 15 => 8, 16 => 16, 17 => 32, 19 => 32, _ => 64 }
+        let all = wa_splat(rs[b], w)
+        rs[a] = all
+        rh[a] = all
+        return next
+    }
+    if s >= 21 and s <= 34 {
+        let w = if s <= 23 { 8 } elif s <= 26 { 16 } elif s <= 28 { 32 } elif s <= 30 { 64 } elif s <= 32 { 32 } else { 64 }
+        let lo = rs[b]
+        let hi = rh[b]
+        if s == 23 or s == 26 or s == 28 or s == 30 or s == 32 or s == 34 {
+            let v = rs[cc]
+            let per = 64 / w
+            rs[a] = if x < per { wa_vset(lo, x, w, v) } else { lo }
+            rh[a] = if x >= per { wa_vset(hi, x - per, w, v) } else { hi }
+            return next
+        }
+        let v = wa_vget(lo, hi, x, w)
+        // 32 bit floats and i32 are kept differently: a float as its bits without sign
+        rs[a] = if s == 22 { v & 255 } elif s == 25 { v & 65535 } elif s == 31 { v & 4294967295 } else { v }
+        return next
+    }
+
+    let xl = rs[b]
+    let xh = rh[b]
+    if s == 13 or s == 14 {
+        let yl = rs[cc]
+        let yh = rh[cc]
+        let pl = if s == 13 { c[next] } else { yl }
+        let ph = if s == 13 { c[next + 1] } else { yh }
+        let mut lo = 0
+        let mut hi = 0
+        let mut k = 0
+        while k < 16 {
+            let j = wa_vget(pl, ph, k, 8) & 255
+            let mut v = 0
+            if j < 16 { v = wa_vget(xl, xh, j, 8) }
+            elif s == 13 { v = wa_vget(yl, yh, j - 16, 8) }
+            if k < 8 { lo = wa_vset(lo, k, 8, v) } else { hi = wa_vset(hi, k - 8, 8, v) }
+            k = k + 1
+        }
+        rs[a] = lo
+        rh[a] = hi
+        return if s == 13 { next + 2 } else { next }
+    }
+    // results that are one number
+    if s == 83 { rs[a] = if (xl | xh) != 0 { 1 } else { 0 }  return next }
+    if s == 99 or s == 131 or s == 163 or s == 195 {
+        let w = if s == 99 { 8 } elif s == 131 { 16 } elif s == 163 { 32 } else { 64 }
+        let mut all = 1
+        let mut k = 0
+        while k < 128 / w { if wa_vget(xl, xh, k, w) == 0 { all = 0 }  k = k + 1 }
+        rs[a] = all
+        return next
+    }
+    if s == 100 or s == 132 or s == 164 or s == 196 {
+        let w = if s == 100 { 8 } elif s == 132 { 16 } elif s == 164 { 32 } else { 64 }
+        let mut bits = 0
+        let mut k = 0
+        while k < 128 / w { if wa_vget(xl, xh, k, w) < 0 { bits = bits | (1 << k) }  k = k + 1 }
+        rs[a] = bits
+        return next
+    }
+    // shifts
+    if wa_vshape(s) == 4 {
+        let by = rs[cc]
+        let w = if s <= 109 { 8 } elif s <= 141 { 16 } elif s <= 173 { 32 } else { 64 }
+        let k = if s <= 109 { s - 107 } elif s <= 141 { s - 139 } elif s <= 173 { s - 171 } else { s - 203 }
+        rs[a] = wa_vshift(k, xl, by, w)
+        rh[a] = wa_vshift(k, xh, by, w)
+        return next
+    }
+    if wa_vshape(s) == 2 {
+        wa_vunary(rs, rh, a, s, xl, xh)
+        return next
+    }
+    let yl = rs[cc]
+    let yh = rh[cc]
+    if s == 82 {
+        let ml = rs[base + x]
+        let mh = rh[base + x]
+        rs[a] = (xl & ml) | (yl & ~ml)
+        rh[a] = (xh & mh) | (yh & ~mh)
+        return next
+    }
+    wa_vbinary(rs, rh, a, s, xl, xh, yl, yh)
+    return next
+}
+fn wa_splat(v: i64, w: i64) -> i64 {
+    if w == 8 { return wrapping_mul(v & 255, 72340172838076673) }
+    if w == 16 { return wrapping_mul(v & 65535, 281479271743489) }
+    if w == 32 { return (v & 4294967295) | (v << 32) }
+    return v
+}
+// each lane of a half of w bits twice as wide, from the low or high lanes of v
+fn wa_widen(v: i64, w: i64, signed: bool, upper: bool) -> i64 {
+    let mut r = 0
+    let mut k = 0
+    let count = 32 / w
+    let first = if upper { count } else { 0 }
+    while k < count {
+        let p = wa_sx(v >> ((first + k) * w), w)
+        r = wa_vset(r, k, w * 2, if signed { p } else { wa_ux(p, w) })
+        k = k + 1
+    }
+    return r
+}
+// pairs of neighbours added, twice as wide
+fn wa_extadd(v: i64, w: i64, signed: bool) -> i64 {
+    let mut r = 0
+    let mut k = 0
+    while k < 32 / w {
+        let p = wa_sx(v >> (2 * k * w), w)
+        let q = wa_sx(v >> ((2 * k + 1) * w), w)
+        let sum = if signed { p + q } else { wa_ux(p, w) + wa_ux(q, w) }
+        r = wa_vset(r, k, w * 2, sum)
+        k = k + 1
+    }
+    return r
+}
+// two vectors of 2w bit lanes into one of w bit lanes, saturating: one half from one vector
+fn wa_narrow(lo: i64, hi: i64, w: i64, signed: bool) -> i64 {
+    let mut r = 0
+    let mut k = 0
+    let count = 64 / w
+    let low = if signed { 0 - (1 << (w - 1)) } else { 0 }
+    let high = if signed { (1 << (w - 1)) - 1 } else { (1 << w) - 1 }
+    while k < count {
+        let p = wa_vget(lo, hi, k, w * 2)
+        r = wa_vset(r, k, w, wa_sat(p, low, high))
+        k = k + 1
+    }
+    return r
+}
+fn wa_vunary(rs: [i64], rh: [i64], a: i64, s: i64, xl: i64, xh: i64) {
+    let mut lo = 0
+    let mut hi = 0
+    let sign32 = -9223372034707292160
+    let sign64 = -9223372036854775807 - 1
+    match s {
+        77 => { lo = ~xl  hi = ~xh }
+        94 => {
+            lo = wa_two(wa_tof32(f64_from_bits(xl)), wa_tof32(f64_from_bits(xh)))
+            hi = 0
+        }
+        95 => { lo = wa_d(wa_f32(xl & 4294967295))  hi = wa_d(wa_f32((xl >> 32) & 4294967295)) }
+        96 => { lo = wa_vone(0, xl, 8)  hi = wa_vone(0, xh, 8) }
+        97 => { lo = wa_vsub(0, xl, 8)  hi = wa_vsub(0, xh, 8) }
+        98 => { lo = wa_vone(1, xl, 8)  hi = wa_vone(1, xh, 8) }
+        103 | 104 | 105 | 106 => { lo = wa_vfun32(s - 103, xl)  hi = wa_vfun32(s - 103, xh) }
+        116 | 117 | 122 | 148 => {
+            let k = if s == 116 { 0 } elif s == 117 { 1 } elif s == 122 { 2 } else { 3 }
+            lo = wa_d(wa_funop(k, f64_from_bits(xl)))
+            hi = wa_d(wa_funop(k, f64_from_bits(xh)))
+        }
+        124 | 125 => { lo = wa_extadd(xl, 8, s == 124)  hi = wa_extadd(xh, 8, s == 124) }
+        126 | 127 => { lo = wa_extadd(xl, 16, s == 126)  hi = wa_extadd(xh, 16, s == 126) }
+        128 => { lo = wa_vone(0, xl, 16)  hi = wa_vone(0, xh, 16) }
+        129 => { lo = wa_vsub(0, xl, 16)  hi = wa_vsub(0, xh, 16) }
+        135 | 136 | 137 | 138 => {
+            let v = if s == 136 or s == 138 { xh } else { xl }
+            lo = wa_widen(v, 8, s <= 136, false)
+            hi = wa_widen(v, 8, s <= 136, true)
+        }
+        160 => { lo = wa_vone(0, xl, 32)  hi = wa_vone(0, xh, 32) }
+        161 => { lo = wa_vsub(0, xl, 32)  hi = wa_vsub(0, xh, 32) }
+        167 | 168 | 169 | 170 => {
+            let v = if s == 168 or s == 170 { xh } else { xl }
+            lo = wa_widen(v, 16, s <= 168, false)
+            hi = wa_widen(v, 16, s <= 168, true)
+        }
+        192 => { lo = wa_vone(0, xl, 64)  hi = wa_vone(0, xh, 64) }
+        193 => { lo = wrapping_sub(0, xl)  hi = wrapping_sub(0, xh) }
+        199 | 200 | 201 | 202 => {
+            let v = if s == 200 or s == 202 { xh } else { xl }
+            lo = wa_widen(v, 32, s <= 200, false)
+            hi = wa_widen(v, 32, s <= 200, true)
+        }
+        224 => { lo = xl & ~sign32  hi = xh & ~sign32 }
+        225 => { lo = xl ^ sign32  hi = xh ^ sign32 }
+        227 => { lo = wa_vfun32(4, xl)  hi = wa_vfun32(4, xh) }
+        236 => { lo = xl & ~sign64  hi = xh & ~sign64 }
+        237 => { lo = xl ^ sign64  hi = xh ^ sign64 }
+        239 => { lo = wa_d(jn_sqrt(f64_from_bits(xl)))  hi = wa_d(jn_sqrt(f64_from_bits(xh))) }
+        248 | 249 | 250 | 251 => { lo = wa_vconv(s, xl)  hi = wa_vconv(s, xh) }
+        252 => { lo = wa_two(wa_trunc(f64_from_bits(xl), 0), wa_trunc(f64_from_bits(xh), 0))  hi = 0 }
+        253 => { lo = wa_two(wa_trunc(f64_from_bits(xl), 1), wa_trunc(f64_from_bits(xh), 1))  hi = 0 }
+        254 => { lo = f64_to_bits(wa_sx(xl, 32) as f64)  hi = f64_to_bits((xl >> 32) as f64) }
+        _ => { lo = f64_to_bits((xl & 4294967295) as f64)  hi = f64_to_bits(((xl >> 32) & 4294967295) as f64) }
+    }
+    rs[a] = lo
+    rh[a] = hi
+}
+// the comparisons of whole numbers are in the order eq ne lt_s lt_u gt_s gt_u le_s le_u ge_s ge_u
+fn wa_vbinary(rs: [i64], rh: [i64], a: i64, s: i64, xl: i64, xh: i64, yl: i64, yh: i64) {
+    let mut lo = 0
+    let mut hi = 0
+    if s >= 35 and s <= 64 {
+        let w = if s <= 44 { 8 } elif s <= 54 { 16 } else { 32 }
+        let k = 12 + (s - 35) % 10
+        lo = wa_vint(k, xl, yl, w)
+        hi = wa_vint(k, xh, yh, w)
+    } elif s >= 65 and s <= 70 {
+        lo = wa_vf32(8 + s - 65, xl, yl)
+        hi = wa_vf32(8 + s - 65, xh, yh)
+    } elif s >= 71 and s <= 76 {
+        lo = wa_vf64(8 + s - 71, xl, yl)
+        hi = wa_vf64(8 + s - 71, xh, yh)
+    } elif s >= 214 and s <= 219 {
+        let k = match s { 214 => 12, 215 => 13, 216 => 14, 217 => 16, 218 => 18, _ => 20 }
+        lo = wa_vint(k, xl, yl, 64)
+        hi = wa_vint(k, xh, yh, 64)
+    } elif s >= 228 and s <= 235 {
+        lo = wa_vf32(s - 228, xl, yl)
+        hi = wa_vf32(s - 228, xh, yh)
+    } elif s >= 240 and s <= 247 {
+        lo = wa_vf64(s - 240, xl, yl)
+        hi = wa_vf64(s - 240, xh, yh)
+    } else {
+        match s {
+            78 => { lo = xl & yl  hi = xh & yh }
+            79 => { lo = xl & ~yl  hi = xh & ~yh }
+            80 => { lo = xl | yl  hi = xh | yh }
+            81 => { lo = xl ^ yl  hi = xh ^ yh }
+            101 | 102 => { lo = wa_narrow(xl, xh, 8, s == 101)  hi = wa_narrow(yl, yh, 8, s == 101) }
+            133 | 134 => { lo = wa_narrow(xl, xh, 16, s == 133)  hi = wa_narrow(yl, yh, 16, s == 133) }
+            110 => { lo = wa_vadd(xl, yl, 8)  hi = wa_vadd(xh, yh, 8) }
+            113 => { lo = wa_vsub(xl, yl, 8)  hi = wa_vsub(xh, yh, 8) }
+            142 => { lo = wa_vadd(xl, yl, 16)  hi = wa_vadd(xh, yh, 16) }
+            145 => { lo = wa_vsub(xl, yl, 16)  hi = wa_vsub(xh, yh, 16) }
+            174 => { lo = wa_vadd(xl, yl, 32)  hi = wa_vadd(xh, yh, 32) }
+            177 => { lo = wa_vsub(xl, yl, 32)  hi = wa_vsub(xh, yh, 32) }
+            206 => { lo = wrapping_add(xl, yl)  hi = wrapping_add(xh, yh) }
+            209 => { lo = wrapping_sub(xl, yl)  hi = wrapping_sub(xh, yh) }
+            186 => {
+                // i32x4.dot_i16x8_s
+                let mut k = 0
+                while k < 4 {
+                    let p = wa_vget(xl, xh, 2 * k, 16) * wa_vget(yl, yh, 2 * k, 16) + wa_vget(xl, xh, 2 * k + 1, 16) * wa_vget(yl, yh, 2 * k + 1, 16)
+                    if k < 2 { lo = wa_vset(lo, k, 32, p) } else { hi = wa_vset(hi, k - 2, 32, p) }
+                    k = k + 1
+                }
+            }
+            156 | 157 | 158 | 159 | 188 | 189 | 190 | 191 | 220 | 221 | 222 | 223 => {
+                // extmul: widen the low or high lanes of both, then multiply
+                let w = if s <= 159 { 8 } elif s <= 191 { 16 } else { 32 }
+                let k = if s <= 159 { s - 156 } elif s <= 191 { s - 188 } else { s - 220 }
+                let p = if (k & 1) != 0 { xh } else { xl }
+                let q = if (k & 1) != 0 { yh } else { yl }
+                let signed = k < 2
+                if w == 32 {
+                    lo = wrapping_mul(wa_widen(p, 32, signed, false), wa_widen(q, 32, signed, false))
+                    hi = wrapping_mul(wa_widen(p, 32, signed, true), wa_widen(q, 32, signed, true))
+                } else {
+                    lo = wa_vint(2, wa_widen(p, w, signed, false), wa_widen(q, w, signed, false), w * 2)
+                    hi = wa_vint(2, wa_widen(p, w, signed, true), wa_widen(q, w, signed, true), w * 2)
+                }
+            }
+            _ => {
+                let w = if s <= 123 { 8 } elif s <= 155 { 16 } elif s <= 185 { 32 } else { 64 }
+                let k = match s {
+                    111 => 7, 112 => 8, 114 => 9, 115 => 10, 118 => 3, 119 => 5, 120 => 4, 121 => 6, 123 => 11,
+                    130 => 22, 143 => 7, 144 => 8, 146 => 9, 147 => 10, 149 => 2, 150 => 3, 151 => 5, 152 => 4, 153 => 6, 155 => 11,
+                    181 => 2, 182 => 3, 183 => 5, 184 => 4, 185 => 6, _ => 2,
+                }
+                lo = wa_vint(k, xl, yl, w)
+                hi = wa_vint(k, xh, yh, w)
+            }
+        }
+    }
+    rs[a] = lo
+    rh[a] = hi
+}

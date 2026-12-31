@@ -89,9 +89,52 @@ for (var k of [0,1,2,3,-1]) t(()=>e.apply(k, 30, 12));
 t(()=>e.g(5)); t(()=>e.g(-7)); t(()=>e.back(10)); t(()=>e.back(-1)); t(()=>e.add('3', {valueOf: () => 4})); t(()=>e.add(1n, 1)); t(()=>e.other(1));
 t(()=>e.rec(1)); t(()=>e.other(12345678901234567890n)); t(()=>e.add.length + ' ' + e.apply.name);
 """
+# the older exception instructions; tags: 0 (i32), 1 (), 2 (i32 i64)
+def thrown(k): return f"local.get 0 i32.const {k} i32.eq if "
+THROWER = ("", "i32", "i32", "", thrown(1) + "i32.const 100 throw 0 end " + thrown(2) + "throw 1 end " + thrown(3) + "i32.const 7 i64.const 9 throw 2 end " + thrown(4) + "unreachable end local.get 0")
+EH = [
+    THROWER,
+    ("one", "i32", "i32", "", "try :i32 local.get 0 call 0 catch 0 i32.const 1 i32.add catch 2 i32.wrap_i64 i32.add catch_all i32.const -1 end"),
+    ("again", "i32", "i32", "", "try :i32 try :i32 local.get 0 call 0 catch 0 drop rethrow 0 catch_all rethrow 0 end catch 0 i32.const 1000 i32.add catch_all i32.const 55 end"),
+    ("over", "i32", "i32", "", "try :i32 try :i32 try :i32 local.get 0 call 0 delegate 1 catch_all i32.const 111 end catch 0 i32.const 2000 i32.add catch_all i32.const 222 end"),
+    ("out", "i32", "i32", "", "try :i32 try :i32 try :i32 local.get 0 call 0 delegate 2 catch_all i32.const 111 end catch_all i32.const 222 end"),
+    ("under", "i32", "i32", "", "i32.const 10 try :i32 i32.const 20 local.get 0 call 0 i32.add catch 0 catch 2 i32.wrap_i64 i32.add catch_all i32.const 3 end i32.add"),
+    ("leave", "i32", "i32", "", "block :i32 try local.get 0 call 0 drop catch 0 br 1 catch_all end i32.const 5 end"),
+    ("carry", "i32", "i32", "", "try :i32 local.get 0 call 0 catch 0 local.get 0 br_if 0 drop i32.const 3 catch_all i32.const 4 end"),
+    ("inside", "i32", "i32", "", "try :i32 try :i32 i32.const 1 throw 0 catch 0 drop try :i32 local.get 0 call 0 catch_all rethrow 1 end end catch 0 i32.const 500 i32.add catch_all i32.const 600 end"),
+    ("ret", "i32", "i32", "", "try local.get 0 call 0 drop catch 0 return catch_all end i32.const 8"),
+    ("none", "i32", "i32", "", "try :i32 local.get 0 call 0 end"),
+    ("loops", "i32", "i32", "i32 i32", "block loop local.get 1 local.get 0 i32.ge_s br_if 1 try i32.const 1 call 0 drop catch 0 local.get 2 i32.add local.set 2 end local.get 1 i32.const 1 i32.add local.set 1 br 0 end end local.get 2"),
+]
+EH_JS = """var e = make(B);
+for (var n of ['one','again','over','out','under','leave','carry','inside','ret','none'])
+  for (var k = 0; k < 5; k++) t(()=>n + ' ' + k + ' ' + e[n](k));
+t(()=>e.loops(1000));
+"""
+# vectors through locals, globals, calls, blocks, select and exceptions; the results are read from memory
+def i4(a): return f"{a} v:17 "   # i32x4.splat
+def at(k): return f"i32.const {k * 16} "
+VEC = [
+    ("", "v128 v128", "v128", "", "local.get 0 local.get 1 v:174"),   # i32x4.add
+    ("", "i32 v128 v128", "v128", "", "local.get 0 i32.eqz if local.get 1 return end local.get 0 i32.const 1 i32.sub local.get 1 local.get 2 call 0 local.get 2 return_call 1"),
+    ("", "v128", "i32", "", "local.get 0 throw 0"),
+    ("run", "i32", "", "v128 v128", at(0) + "local.get 1 vm:11 " + i4("local.get 0") + "local.set 1 " + i4("i32.const 5") + "local.set 2 "
+        + at(1) + "local.get 1 local.get 2 call 0 vm:11 "
+        + at(2) + "i32.const 100 local.get 1 local.get 2 call 1 vm:11 "
+        + at(3) + "local.get 1 local.get 2 local.get 0 i32.const 1 i32.and select vm:11 "
+        + "local.get 1 global.set 0 " + at(4) + "global.get 0 vm:11 "
+        + at(5) + "block :v128 local.get 2 local.get 0 br_if 0 drop local.get 1 end vm:11 "
+        + at(6) + "try :v128 local.get 1 call 2 drop local.get 2 catch 0 end vm:11 "
+        ),
+]
+VEC_JS = """var e = make(B); var u = () => new Int32Array(e.mem.buffer);
+for (var k of [0,1,7,-2]) { t(()=>e.run(k)); t(()=>Array.from(u().slice(0,28))); }
+"""
 def programs():
     yield "ints", module(INTS), INT_JS
     yield "floats", module(FLOATS), FLOAT_JS
+    yield "exceptions", module(EH, tags=("i32", "", "i32 i64")), EH_JS
+    yield "vectors", module(VEC, memory=1, globals=[("v128", True, "v128.zero")], tags=("v128",)), VEC_JS
     yield "memory", module(MEMS, memory=1), MEM_JS
     yield "calls", module(CALLS, imports=[("m", "js", "i32", "i32")], table=3, globals=[("i32", True, "i32.const 2")], elems=[1, 2, 3]), CALL_JS
 def real():
