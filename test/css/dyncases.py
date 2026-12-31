@@ -76,6 +76,18 @@ def cases():
     out.append(("has-changes", page(has, body), [*looks, ["attr", "i2", "class", "item on"], *looks, ["add", "w", "n1", "p", ""], *looks, ["add", "w", "n2", "p", "deep"], *looks,
         ["attr", "s", "class", "flag"], *looks, ["rm", "n2"], *looks, ["unattr", "i2", "class"], *looks, ["txt", "n1", "t"], *looks]))
 
+    # changes that :has() does not ask about, and those it does
+    has = """.b { max-width: 100px } .x { padding-top: 1px } #w:has(.a) { color: rgb(1,0,0) } #w:has(.a + .c) { max-width: 7px } .b:has(:nth-child(2 of .x)) { max-height: 3px } .b:has(i:not(.k)) { margin-left: 2px }
+  .b:has(+ .b .c) { margin-top: 4px } body:has(#i3[title]) p { padding-left: 1px } #w:has(> i:last-child) { margin-right: 6px }"""
+    body = '<p id="q">q</p><div id="v" class="b"><i id="i0" class="k">0</i></div><div id="w" class="b"><i id="i1" class="k">1</i><i id="i2" class="k">2</i><i id="i3" class="k">3</i></div>'
+    looks = [dump("w", "color max-width max-height margin-left margin-right"), dump("v", "margin-top margin-left"), dump("q", "padding-left"), dump("i2", "padding-top")]
+    steps = [*looks]
+    for st in [["attr", "i1", "lang", "en"], ["attr", "i1", "class", "k a"], ["attr", "i2", "class", "k c"], ["attr", "i2", "class", "k c x"], ["attr", "i3", "class", "k x"], ["attr", "i3", "title", "t"], ["attr", "i3", "title", "u"],
+               ["attr", "i3", "class", "x"], ["add", "i2", "n1", "u", "z"], ["add", "w", "n2", "b", ""], ["rm", "n2"], ["rm", "n1"], ["ins", 0, 0, "#w:has(.late) { min-width: 9px }"], ["attr", "i1", "class", "late"], ["unattr", "i1", "class"],
+               ["add", "w", "n3", "i", "k c"], ["rm", "i1"], ["unattr", "i3", "title"], ["unattr", "i3", "class"], ["attr", "i0", "class", ""]]:
+        steps += [st, *looks, dump("w", "min-width")]
+    out.append(("has-narrow", page(has, body), steps))
+
     empty = "#e:empty { max-width: 5px } #e:empty + p { color: rgb(1,0,0) } #f:empty { max-height: 6px } .x #g:empty { max-width: 8px }"
     body = '<div id="e"></div><p id="q">q</p><div id="f"></div><div class="x"><div id="g"></div></div>'
     looks = [dump("e", "max-width"), dump("q", "color"), dump("f", "max-height"), dump("g", "max-width")]

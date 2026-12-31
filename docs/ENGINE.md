@@ -35,7 +35,7 @@ Files you need besides your own: js, jsk (made), dom, style, raw (host functions
 All functions, constants and structs of all files share one name space. Prefixes: js_ jk_ jl_ jo_ je_ sh_ j_ (js.kry), px_ p_ g_ jr_ (scripts),
 dm_ DN_ DB_ DS_ (dom), sp_ SP_ LK_ CO_ V_ (style), hr_ HR_ en_ xr_ (HTML reader), cs_ CS_ (styles), la_ LA_ LB_ (layout), pt_ PT_ (paint),
 pa_ PA_ (path.kry). Struct names in use: Reply Ask Net Pipe Box Font Fonts Glyph Face Plan Run Pict Film Canvas.
-No `let mut` at module level, no module-level lists.
+No `let mut` at module level. A module-level `let NAME: [i64] = []` keeps its contents and is right for caches of a whole process.
 
 ## Units
 Layout counts in whole numbers of 1/64 CSS pixel like Chrome does, so results can be compared with Edge to the fraction.
@@ -69,6 +69,46 @@ Text widths depend on fonts: use `fonts/text.ttf` through @font-face and Windows
 - `cs_moving` counts what wants another picture. What rests at its last picture (`fill: both`) or is paused does not count, else the page would draw for ever.
 - Every picture of a moving element makes a new style record. `cu_sweep` frees those nobody has; boxes tell theirs before that (`la_styles` into `CU_BOXES`).
 - Case `fade` checks all this with pixels. A computed style that is right proves nothing about what is seen.
+
+## What is kept between two layouts
+- A box is kept when what went into it is the same as last time (`BX_CK*`: mode, width and height it may use, forced sizes) and nothing below it is
+  marked. `BF_NOREUSE` stands on boxes that must be laid out again each time (floats that reach in, last baseline, pieces of columns); it spreads to
+  all ancestors, so set it only where the place of the box really changes what is inside.
+- `BX_MEMO` keeps one measured result (`la_ask`), so a shrink-to-fit parent does not lay out its child twice.
+- Mode 0 fills the width, 1 shrinks to fit, 3 is shrink where a forced height is no measure for percentages.
+- Positioned boxes wait (`la_wait`) until the box they are measured from is finished. Without `left`/`right` they stand where they would have stood.
+- Faces, axis settings and font features found for a style stay between layouts (`facemap`, `varmap`, `featmap`).
+- `--log 1000000` compares every layout and picture that kept something with one made from nothing and says what differs. `--log 999` names every box
+  that was laid out again and why. Use the first after any change to what is kept, the second when a page is slow.
+
+## Scrollbars of the page
+`la_pagebars` decides about both bars together and lays the root out again when one takes room from the other (at most 4 passes).
+`LV_LOWBAR` is the height of the bar along the bottom. `la_page` gives the view without the bars; `bv_seen` the same after a flush.
+Sticky boxes are measured from inside the scroller's padding, as Edge does.
+
+## Fonts letter by letter
+`la_fontof` picks the font for a letter: the named fonts in order (each only for its `unicode-range`), then `la_fallback` by script, then
+emoji. Marks stay with the letter before them (`la_clings`). A variable font at one setting is a `Font` with a number `no`; widths that come from
+its outlines are kept in the module list `FW` under that number.
+
+## Which elements a changed element touches
+- Each element remembers which watched parts of selectors it matches: `ER_SIGA` those that stand above another in a selector, `ER_SIGS` those beside
+  another, `ER_SIGH` those inside `:has()`. A change that leaves these the same cannot change anybody else, so only the element itself is done again.
+- `cu_hasmarks` does the same upwards for `:has()`: it skips an element whose `ER_SIGH`, children and place among its siblings are unchanged.
+- Declaration values are remembered per declaration only when they do not depend on the element or the page (`ce_static`): no `em`, no variables, no
+  system colours, because those change with dark mode.
+- System colours are stored as light and dark together: value - 1 at or above 2^32, light in the low half, dark above it WITHOUT its alpha. With alpha the
+  number would overflow into the negative ones.
+
+## Controls the page draws itself
+`appearance: auto` check boxes, radio buttons and sliders do not paint the background or border of the page. With `appearance: none` nothing of ours is
+drawn for check boxes and radio buttons, and only the thumb for sliders.
+
+## Tools for layout and paint
+- `python -X utf8 tools/lay.py build | fails PREFIX | show NAME | try FILE`: single layout pages without the whole suite. Pages found by hand stand in
+  `test/layout/probes.txt`, one per line.
+- `tools/stacks.py` samples the running browser and says where the time goes (`-under F`, `-of F`, `-spots F`).
+- `tools/trywhere.sh` gives the function names of a stop in a page process, which cannot write a log itself.
 
 ## Layers of painting
 - `la_stacking`: does a box hold its layers together? `la_layered`: is it painted by the stacking context above? Children of flex and grid

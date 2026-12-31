@@ -31,6 +31,8 @@ Read this before writing any code here. Everything below was measured or hit in 
 - `let n = NETS[i]` is a whole copy; what is written to `n` is lost. Write `NETS[i].x = 1`.
 - Never return a list you were given: `return w` copies all of it. With the page state (`w: [[i64]]`) that is the memory of the whole page;
   one such line in the dates made DuckDuckGo stand still. Return nothing, the caller has the list already.
+- A function that writes to a list INSIDE a struct parameter gets a deep copy of the whole struct at every call, and what it wrote is lost. This cost
+  a factor of ten once and looked like a slow algorithm. Give the list as a parameter of its own, or keep it in a module-level list.
 - A list or map in a top-level `let` keeps its contents between calls: `let VX: [[La]] = []` with `push(VX, ..)` is how state that belongs
   to a whole process is kept.
 - Top-level `let mut` globals cost 100 ns per access. Do not use them. Top-level `let NAME = 5` constants are free.
