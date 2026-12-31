@@ -470,7 +470,15 @@ for b in ["<div class=x><div class=s><i></i></div><div class=o>x</div></div>", "
           "<div class=g><div class=s>some words<i></i></div><div class=o>x</div></div>", '<div class=g style="grid-template-columns:max-content 1fr"><div class=s>some words<i></i></div><div>x</div></div>', "<div class=ib><div class=s>some words<i></i></div></div>",
           '<div class="s ib" style="width:80px"><i></i></div><div class="s ib" style="max-width:40px"><i></i></div>', '<div style="position:relative"><div class=s style="position:absolute">some words<i></i></div><div class=y style="position:absolute;left:200px">some words<i></i></div></div>',
           '<div style="position:relative"><div class=s style="position:absolute;width:max-content">some words<i></i></div><div class=s style="position:absolute;left:200px;min-width:90px">some words<i></i></div></div>']:
-    add("found-bar", b, S)
+    add("found-bar", b + "<div style='height:1000px'></div>", S)
+# in the tracks of a grid and the columns of a table the bar does not count. (On a page so short that it has no bar itself
+# Edge lays everything out twice, and then it does.)
+Z = "<div class=s>some words<i></i></div>"
+for b in [f"<div class=g><div>{Z}</div><div class=o>x</div></div>", f"<div class='g m'><div>{Z}</div><div>x</div></div>", f"<div class='g m'><div><div>{Z}</div></div><div>x</div></div>", f"<table><td><div>{Z}</div><td>x</table>",
+          f"<div class='g m'><div><table><td>{Z}</table></div><div>x</div></div>", f"<div class='g m'><div class=g style='grid-template-columns:none'>{Z}</div><div>x</div></div>", f"<div class='g m'><div class=x>{Z}</div><div>x</div></div>",
+          "<div class=g style='grid-template-columns:1fr 1fr;width:100px'><div class=s>somewords<i></i></div><div style='width:200px'>x</div></div>", f"<div class=g style='grid-template-columns:min-content 1fr;width:300px'>{Z}<div>x</div></div>",
+          f"<div class=g style='grid-template-columns:min-content 1fr;width:300px'><div>{Z}</div><div>x</div></div>", f"<div class=g style='grid-template-columns:auto auto;width:80px'><div>{Z}</div><div>some more words</div></div>"]:
+    add("found-gridbar", b + "<div style='height:1000px'></div>", S + ".m{grid-template-columns:max-content 1fr}td{padding:0}")
 add("found-clear", "<div>text <b>and</b><br><div class=f></div><div class='f c'></div><div class=f></div> more <div class='f' style='clear:left;float:right'></div> text <div class=f style='clear:right'></div></div>", F)
 add("found-empty", "<div style='overflow:hidden'><div class=f></div><span></span></div><div style='overflow:hidden'><span><div class=f></div></span></div>", F)
 add("found-collapsed", "<div style='display:table;border-collapse:collapse;border:10px solid;width:100px'></div><div style='display:table;border-collapse:collapse;border:10px solid;min-width:100px'><div style='display:table-caption'>x</div></div><table style='border-collapse:collapse;border:10px solid;width:100px'><tr></table>")
@@ -489,6 +497,28 @@ D = "<style>.r{display:flex}.c{display:flex;flex-direction:column}.g{display:gri
 for kinds in ["rc", "r", "c", "g", "rg", "gc", "rcg"]:
     add("found-deep", deep(kinds, 18, "<b class=a>leaf</b><b>end of it all</b>"), D)
 add("found-deep", "<div class=p>" + deep("rcg", 12, "<div class=p>" + deep("cr", 6, "<b class=a>leaf</b><div style='height:50%'>end</div>") + "</div>") + "</div>", D)
+
+# scrollbars the page gives a look of its own: how thick they are, and that none is there without a width
+B = ["<div class=b><p>a</p><p style=height:200px>b</p></div>", "<div class=b><p style=width:300px>a</p></div>", "<div class=b style=overflow:scroll><p>a</p></div>", "<div class='b f'><p style=width:300px;flex:none>a</p></div>"]
+for css in ["::-webkit-scrollbar{width:6px;height:4px}", "::-webkit-scrollbar{display:none}", "::-webkit-scrollbar{width:0;height:0}", "::-webkit-scrollbar{background:red}", ".b::-webkit-scrollbar{width:8px}", ".b::-webkit-scrollbar{height:8px}",
+            "::-webkit-scrollbar-thumb{background:red}", "::-webkit-scrollbar{width:6px}.b{scrollbar-width:thin}", ".b{scrollbar-width:none}", "::-webkit-scrollbar{width:.5em;height:1rem}"]:
+    add("ownbar", "".join(B) + "<div style='height:1000px'></div>", css + ".b{width:100px;height:60px;overflow:auto;margin:0 0 5px}.f{display:flex}p{margin:0}")
+for css in ["html::-webkit-scrollbar{width:6px}", "body::-webkit-scrollbar{width:6px}", "body::-webkit-scrollbar{display:none}", "html{scrollbar-width:none}", "html{scrollbar-width:thin}", "body{scrollbar-width:none}", "html::-webkit-scrollbar{width:6px}body::-webkit-scrollbar{width:9px}",
+            "html::-webkit-scrollbar{width:0}", "::-webkit-scrollbar{width:7px}html{overflow-y:scroll}"]:
+    add("ownbar", "<p>a</p><div style='height:1000px'></div>", css)
+
+# overflow of html, or of body when html says nothing, is that of the window
+for css in ["html{overflow-y:scroll}", "body{overflow-y:scroll}", "body{overflow-x:hidden}", "body{overflow:hidden}", "html{overflow:hidden}", "html{overflow-x:hidden}body{overflow-x:hidden}", "html{overflow-y:scroll}body{overflow-y:scroll}", "body{overflow:auto;contain:paint}",
+            "html{overflow:clip}body{overflow:auto}", "body{overflow:auto;display:flow-root}", "body{overflow:auto;height:100px}", "html{height:100%}body{height:100%;overflow:auto}", "body{overflow:hidden;position:relative}", "body{overflow:hidden;float:left}"]:
+    for tall in ["1000px", "50px"]:
+        add("window", f"<p>a</p><div style='float:left;width:50%'>f</div><div style='height:{tall}'>x</div><p>b</p>", css)
+
+# a scrollbar along the bottom stays when the box is only asked again
+Z = "<div class=b><p class=w>a</p><p style=height:100%>b</p></div>"
+for t in ["<div style='display:grid;grid-template-columns:120px'>%s</div>", "<div style='display:grid;grid-template-columns:120px 1fr'>%s%s</div>", "<div style='display:flex'>%s%s</div>", "<div style='display:flex;flex-direction:column'>%s</div>", "<table><td>%s<td>x</table>",
+          "<div style='position:relative;height:90px'><div style='position:absolute'>%s</div></div>", "<div style='display:grid;grid-template-columns:120px'><div style='display:flex'>%s</div></div>", "<div style='float:left'>%s</div>"]:
+    for css in ["", ".b{height:auto}", ".b{height:auto;max-height:50px}", ".b{width:auto;max-width:90px}"]:
+        add("found-lowbar", t.replace("%s", Z) + "<div style='height:1000px;clear:both'></div>", ".b{width:100px;height:60px;overflow:auto}p{margin:0}.w{width:300px;height:20px}td{padding:0}" + css)
 
 # check.py repeats this page's cards to make the speed page.
 CASES["speed-001"] = big(3)
@@ -536,3 +566,24 @@ for d in ["display:flex", "display:grid", "display:flex;flex-direction:column", 
         add("found-flexbr", "<div style='%s;width:200px;border:1px solid'>%s</div><div>end</div>" % (d, inner), B)
 for d in ["flex", "grid", "inline-flex"]:
     add("found-narrow", "<div style='display:%s;max-width:30px;text-align:center'>jumps nobody</div><p><div style='display:%s;width:30px;text-align:center'><span>jumps nobody</span></div><p><button style='display:%s;max-width:30px'><span>jumps nobody</span></button><p><button style='display:%s;width:30px'>jumps nobody</button>" % ((d,) * 4), B)
+# where a positioned box waits that has no place of its own: in the line, or under it when it would have been a block
+_W = ".r{position:relative;margin-bottom:10px;width:300px}i{font-style:normal}.a{position:absolute;width:30px;height:5px}.b{display:block}.n{display:inline}.q::after{content:'';display:block;position:absolute;height:3px;width:100%}.m::after{margin:3px auto 0}.k::after{content:'x';position:absolute}"
+for st in ["", "text-align:center", "text-align:right", "direction:rtl", "direction:rtl;text-align:center", "padding-left:20px;text-indent:15px", "width:80px", "column-count:2", "text-align:justify"]:
+    for k in ["a b", "a", "a n"]:
+        A = "<i class='%s'></i>" % k
+        add("waits", "".join("<div class=r style='%s'>%s</div>" % (st, x.replace("@", A)) for x in ["Words@", "@Words", "@", "Words @ and more", "Words that go on @to the next lines", "Words<br>@", "Words<br>@more", " @ @ "]), _W)
+        add("waits", "".join("<div class=r style='%s'>%s</div>" % (st, x.replace("@", A)) for x in ["Words <b>in bold@</b> and more", "<b style='padding-left:12px'>@</b>", "<b>@</b>text", "<p>one</p>@<p>two</p>", "<b style='float:left;width:50px;height:20px'></b>@Text@<br>x", "<b style='float:right;width:50px;height:20px'></b>@Text@", "<b style='display:inline-block;width:20px;height:30px'></b>@", "<div class='a n'></div>x<div class=a></div>"]), _W)
+for c in ["q", "q m", "k"]:
+    add("waits", "<div class='r %s'><b style='display:inline-block;padding:0 8px;line-height:30px'>All</b></div><div class='r %s'>All</div><div class='r %s' style='width:auto;display:inline-block'>All</div><ul><li class='r %s'>one<li class='r %s'>two</ul><p>a <b class='r %s'>bold</b> b" % (c, c, c, c, c, c), _W)
+for n in range(1, 8):
+    L = "\n".join("line %d" % i for i in range(n))   # (Edge tells the wrong place of a <br> in a second column)
+    for c in ["column-count:2", "column-count:3", "column-count:2;height:45px"]:
+        add("found-orphans", "<div style='width:300px;%s'>%s</div><div>end</div><div style='width:300px;%s'><p style='margin:0'>%s</p><p style='margin:0'>one</p></div><div>end</div><ul style='width:300px;margin:0;%s'><li>%s<li>%s</ul><div>end</div>" % (c, L, c, L, c, L, L), "p{background:#eef}div,ul{white-space:pre}")
+_C = ".r{width:320px;margin-bottom:10px;column-gap:10px;column-count:3}.k{break-inside:avoid;margin-bottom:8px;border:1px solid}p{margin:0}.m p,.m h3{margin:12px 0}h3{margin:5px 0;font-size:16px}.s{column-span:all}"
+for st in ["", "direction:rtl", "column-count:2", "column-count:auto;column-width:90px", "height:60px", "height:60px;column-fill:auto", "height:200px;column-fill:auto", "padding:7px;border:3px solid"]:
+    for body in ["<div class=k>one<br>two<br>three</div><div class=k>one<br>two</div><div class=k>one<br>two<br>three<br>four</div><div class=k>one</div><div class=k>one<br>two</div>",
+                 "<p>" + words(14) + "</p><h3 class=s>Across</h3><p>" + words(20, 3) + "</p>",
+                 "<h3 class=s>Across</h3><p>" + words(20, 3) + "</p><h3>In it</h3><p>" + words(9, 5) + "</p><h3 class=s>Across</h3>",
+                 "<p>one two</p><p style='break-before:column'>three</p><p>four</p><p style='break-after:column'>five</p><p>six</p>",
+                 "<p>" + words(25) + "</p><p class=k>" + words(12, 2) + "</p><p>" + words(8, 4) + "</p>"]:
+        add("found-columns", "<div class=r style='%s'>%s</div><div>end</div><div class='r m' style='%s'>%s</div><div>end</div>" % (st, body, st, body), _C)

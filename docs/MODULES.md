@@ -61,6 +61,7 @@ Made by `python tools/modules.py` from the first comment of each file in `src/`.
 - `csprop`: Longhand values: from tokens to what a style holds.
 - `csquery`: querySelector and matches, with compiled selectors kept for the next time.
 - `cssel`: Selectors: reading them into y and matching them against elements.
+- `csser`: Declared values and declaration blocks as CSSOM writes them.
 - `cssheet`: Sheets and rules: reading them, the environment's questions (media, supports) and the index the cascade looks rules up in.
 - `csshort`: Shorthands: split into longhands.
 - `cstab`: The properties: names, kinds, keywords and initial values.
@@ -213,6 +214,7 @@ Made by `python tools/modules.py` from the first comment of each file in `src/`.
 - `btab`: Made by tools/webgen.py from res/webidl.json and the //web lines.
 - `burl`: The web platform for scripts, part 14
 - `bview`: The page as it is seen, for scripts and for the host
+- `bwasm`: WebAssembly: what scripts see (the JS API).
 - `bwatch`: The web platform for scripts, part 4
 - `bweb`: The web platform for scripts, part 1
 - `bwin`: The web platform for scripts, part 8
@@ -246,3 +248,7 @@ Made by `python tools/modules.py` from the first comment of each file in `src/`.
 - `mmdemux`: Sound and film containers, part 5
 - `mmmp4`: Sound and film containers, part 2
 - `mmwebm`: Sound and film containers, part 3
+- `wabin`: WebAssembly: the binary form of a module, read and checked into one list of numbers.
+- `wacomp`: WebAssembly: checks a function body and translates it into the code warun.kry runs.
+- `warun`: WebAssembly: runs the code wacomp.kry makes.
+- `wasimd`: WebAssembly: the 128 bit vector instructions, checked, translated and run.

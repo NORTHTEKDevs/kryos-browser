@@ -49,6 +49,7 @@ use jsk
 use ptgroup
 use ptfilm
 use lablock
+use cshost
 
 // items of the display list, PT_ITEM numbers each:
 //   kind, box, x, y of its border box in the page (1/64 px), bounds x0 y0 x1 y1,
@@ -64,10 +65,13 @@ let PI_CLIP = 7      // extra: the item after the matching PI_END
 let PI_GROUP = 8     // drawn apart: opacity, blend, filter, transform, mask
 let PI_END = 9
 let PI_BARS = 10     // scrollbars
+let PI_PART = 12     // the box of a box that goes on in other columns, as if in one piece
+let PI_RULES = 13    // the lines between columns
 let PI_CUT = 11      // like PI_CLIP, to its own bounds: the old clip of CSS
 let PF_FIXED = 1     // does not move with the page
 let PF_APART = 2     // of a group: turned or filtered, what is in it shows somewhere else
 let PF_BACK = 4      // of a group: filters what lies under it; the bits from 256 on: a number for its looks
+let PF_ALONE = 8     // of a group: something in it blends, and only with what is in it too
 
 struct Pt {
     it: [i64], old: [i64], gfx: [Gfx], pics: [Pict], keys: map<i64, i64>,
@@ -209,16 +213,42 @@ fn pt_self(h: [i64], y: [i64], b: [i64], x: [La], p: [Pt], box: i64, o: [i64], f
     let hh = b[box + BX_H]
     let r = pt_reach(y, s)
     if box != p[0].v[4] and pt_decorated(y, b, box) {
-        pt_item(p[0].it, PI_BOX, box, o[0], o[1], o[0] - r, o[1] - r, o[0] + w + r, o[1] + hh + r, flags, s * 31 + w * 7 + hh + pt_look(y, b, box, s) + fq_mark(p, s))
+        let look = s * 31 + w * 7 + hh + pt_look(y, b, box, s) + fq_mark(p, s)
+        if contains(x[0].fragat, box) { pt_parts(x[0].fpool, x[0].fragat[box], p, box, o, flags, r, look) }
+        else { pt_item(p[0].it, PI_BOX, box, o[0], o[1], o[0] - r, o[1] - r, o[0] + w + r, o[1] + hh + r, flags, look) }
+    }
+    if contains(x[0].rules, box) {
+        let at = x[0].rules[box]
+        let mut look = s
+        let mut i = 0
+        while i < 4 + x[0].fpool[at] * 3 { look = (look * 31 + x[0].fpool[at + i]) & 1152921504606846975  i = i + 1 }
+        pt_item(p[0].it, PI_RULES, box, o[0], o[1], o[0], o[1], o[0] + w, o[1] + hh, flags, look)
     }
     if pt_replaced(h, y, b, box) {
-        pt_item(p[0].it, PI_CONTENT, box, o[0], o[1], o[0] - 512, o[1] - 512, o[0] + w + 512, o[1] + hh + 512, flags, pt_shows(h, b, x, box) * 31 + s + fq_mark(p, 0 - b[box + BX_NODE]))
+        pt_item(p[0].it, PI_CONTENT, box, o[0], o[1], o[0] - 512, o[1] - 512, o[0] + w + 512, o[1] + hh + 512, flags, pt_shows(h, b, x, box) * 31 + s + (if y[s + SP_content] != 0 or b[box + BX_COLSPAN] == -6 { PT_CAME[0] * 1009 } else { 0 }) + fq_mark(p, if b[box + BX_NODE] == 0 { s } else { 0 - b[box + BX_NODE] }))
     }
     if b[box + BX_MARKLEN] > 0 {
         pt_item(p[0].it, PI_MARKER, box, o[0], o[1], o[0] - 16384, o[1], o[0] + w, o[1] + max(hh, 4096), flags, b[box + BX_MARK] * 31 + s + pt_look(y, b, box, s) + fq_mark(p, s))
     }
 }
 
+// The box of what is cut over columns: each column shows a slice of it.
+fn pt_parts(pool: [i64], at: i64, p: [Pt], box: i64, o: [i64], flags: i64, r: i64, look: i64) {
+    let n = pool[at]
+    let mut before = 0
+    let mut k = 0
+    while k < n {
+        let q = at + 1 + k * 4
+        let fx = o[0] + pool[q]
+        let fy = o[1] + pool[q + 1]
+        let c = len(p[0].it)
+        pt_item(p[0].it, PI_CUT, box, fx, fy, fx - r, if k == 0 { fy - r } else { fy }, fx + pool[q + 2] + r, fy + pool[q + 3] + (if k == n - 1 { r } else { 0 }), flags, 0)
+        pt_item(p[0].it, PI_PART, box, fx, fy - before, fx - r, fy - r, fx + pool[q + 2] + r, fy + pool[q + 3] + r, flags, look)
+        pt_close(p, c)
+        before = before + pool[q + 3]
+        k = k + 1
+    }
+}
 fn pt_outline(y: [i64], b: [i64], p: [Pt], box: i64, o: [i64], flags: i64) {
     let s = b[box + BX_STYLE]
     let st = y[s + SP_outline_style]
@@ -235,6 +265,16 @@ fn pt_open(y: [i64], b: [i64], p: [Pt], box: i64, o: [i64], flags: i64, kind: i6
     let at = len(p[0].it)
     pt_item(p[0].it, kind, box, o[0], o[1], o[0], o[1], o[0] + b[box + BX_W], o[1] + b[box + BX_H], flags, 0)
     return at
+}
+// The scrollbars of a box, over what is in it.
+fn pt_scrollbars(h: [i64], y: [i64], b: [i64], x: [La], p: [Pt], box: i64, o: [i64], flags: i64) {
+    if (b[box + BX_FLAGS] & BF_SCROLL) == 0 or box == b[LA_ROOT] or b[box + BX_SBW] + b[box + BX_SBH] <= 0 or y[b[box + BX_STYLE] + SP_visibility] == V_hidden { return }
+    let mut look = b[box + BX_SCW] * 31 + b[box + BX_SCH] + la_scrolly(b, x, box) * 7 + la_scrollx(b, x, box) * 13
+    if b[box + BX_BARS] != 0 {
+        let n = b[box + BX_NODE]
+        look = look + cs_pseudo(h, y, n, PE_SCROLLBAR) * 101 + cs_pseudo(h, y, n, PE_SCROLLBAR_THUMB) * 10007 + cs_pseudo(h, y, n, PE_SCROLLBAR_TRACK) * 1000003
+    }
+    pt_item(p[0].it, PI_BARS, box, o[0], o[1], o[0], o[1], o[0] + b[box + BX_W], o[1] + b[box + BX_H], flags, look)
 }
 // The old clip of CSS around a box. -1: it has none, -2: nothing of it is left.
 fn pt_cut(y: [i64], b: [i64], p: [Pt], box: i64, o: [i64], flags: i64) -> i64 {
@@ -275,7 +315,7 @@ fn pt_turned(y: [i64], b: [i64], box: i64, s: i64) -> bool { return b[box + BX_K
 fn pt_groupflags(y: [i64], b: [i64], box: i64, s: i64) -> i64 {
     let turned = pt_turned(y, b, box, s)
     let mut r = y[s + SP_opacity] + y[s + SP_filter] * 31 + y[s + SP_clip_path] * 961 + y[s + SP_mask] * 29791 + y[s + SP_mix_blend_mode] * 923521 + y[s + SP_backdrop_filter] * 1013
-    if y[s + SP_mask] != 0 { r = r + PT_CAME[0] }
+    if sp_maskof(y, s) != 0 { r = r + PT_CAME[0] }
     if turned {
         let m: [f64] = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]
         la_matrix(y, s, b[box + BX_W], b[box + BX_H], m)
@@ -320,7 +360,7 @@ fn pt_reached(y: [i64], b: [i64], it: [i64], at: i64) {
 }
 
 fn pt_grouped(y: [i64], s: i64) -> bool {
-    return y[s + SP_opacity] < 1000 or y[s + SP_transform] != 0 or y[s + SP_translate] != 0 or y[s + SP_rotate] != 0 or y[s + SP_scale] != 0 or y[s + SP_filter] != 0 or y[s + SP_mix_blend_mode] != V_normal and y[s + SP_mix_blend_mode] != 0 or y[s + SP_clip_path] != 0 or y[s + SP_mask] != 0 or y[s + SP_backdrop_filter] != 0 or y[s + SP_isolation] == V_isolate
+    return y[s + SP_opacity] < 1000 or y[s + SP_transform] != 0 or y[s + SP_translate] != 0 or y[s + SP_rotate] != 0 or y[s + SP_scale] != 0 or y[s + SP_filter] != 0 or y[s + SP_mix_blend_mode] != V_normal and y[s + SP_mix_blend_mode] != 0 or y[s + SP_clip_path] != 0 or sp_maskof(y, s) != 0 or y[s + SP_backdrop_filter] != 0 or y[s + SP_isolation] == V_isolate
 }
 
 fn pt_fixedness(y: [i64], b: [i64], box: i64, flags: i64) -> i64 {
@@ -341,13 +381,14 @@ fn pt_unit(h: [i64], y: [i64], b: [i64], x: [La], p: [Pt], box: i64, flags0: i64
         return
     }
     if y[s + SP_clip] != 0 { let r: [i64] = []  if la_clipcut(y, b, box, r) { if r[2] <= r[0] or r[3] <= r[1] { return } } }
-    let group = if pt_grouped(y, s) and box != b[LA_ROOT] { pt_open(y, b, p, box, o, flags | pt_groupflags(y, b, box, s), PI_GROUP) } else { -1 }
-    let cut = pt_cut(y, b, p, box, o, flags)
-    pt_self(h, y, b, x, p, box, o, flags)
-    let clip = if pt_clips(y, b, box) { pt_open(y, b, p, box, o, flags | (s << 8), PI_CLIP) } else { -1 }
     let order: [i64] = []
     let zs: [i64] = []
     if box == b[LA_ROOT] or la_stacking(y, b, box) { pt_order(y, b, box, order, zs) }
+    let alone = if pt_mixes(y, b, order) { PF_ALONE } else { 0 }
+    let group = if (alone != 0 or pt_grouped(y, s)) and box != b[LA_ROOT] { pt_open(y, b, p, box, o, flags | pt_groupflags(y, b, box, s) | alone, PI_GROUP) } else { -1 }
+    let cut = pt_cut(y, b, p, box, o, flags)
+    pt_self(h, y, b, x, p, box, o, flags)
+    let clip = if pt_clips(y, b, box) { pt_open(y, b, p, box, o, flags | (s << 8), PI_CLIP) } else { -1 }
     let mut i = 0
     while i < len(order) and zs[i] < 0 { pt_layer(h, y, b, x, p, order[i], box, flags, depth)  i = i + 1 }
     if pf_control(h, b[box + BX_NODE]) != PW_LIST {
@@ -357,14 +398,17 @@ fn pt_unit(h: [i64], y: [i64], b: [i64], x: [La], p: [Pt], box: i64, flags0: i64
     }
     while i < len(order) { pt_layer(h, y, b, x, p, order[i], box, flags, depth)  i = i + 1 }
     if clip >= 0 { pt_close(p, clip) }
-    if (b[box + BX_FLAGS] & BF_SCROLL) != 0 and box != b[LA_ROOT] and b[box + BX_SBW] + b[box + BX_SBH] > 0 {
-        pt_item(p[0].it, PI_BARS, box, o[0], o[1], o[0], o[1], o[0] + b[box + BX_W], o[1] + b[box + BX_H], flags, b[box + BX_SCW] * 31 + b[box + BX_SCH] + la_scrolly(b, x, box) * 7 + la_scrollx(b, x, box) * 13)
-    }
+    pt_scrollbars(h, y, b, x, p, box, o, flags)
     pt_outline(y, b, p, box, o, flags)
     if cut >= 0 { pt_close(p, cut) }
     if group >= 0 { pt_close(p, group)  pt_reached(y, b, p[0].it, group) }
 }
 
+// Does one of these boxes blend with what lies under it?
+fn pt_mixes(y: [i64], b: [i64], order: [i64]) -> bool {
+    for c in order { let m = y[b[c + BX_STYLE] + SP_mix_blend_mode]  if m != 0 and m != V_normal { return true } }
+    return false
+}
 // The stacked boxes of a stacking context: highest z last, the order of the tree among equals.
 fn pt_order(y: [i64], b: [i64], box: i64, order: [i64], zs: [i64]) {
     let layers: [i64] = []
@@ -385,14 +429,15 @@ fn pt_order(y: [i64], b: [i64], box: i64, order: [i64], zs: [i64]) {
 fn pt_inlineunit(h: [i64], y: [i64], b: [i64], x: [La], p: [Pt], box: i64, flags: i64, depth: i64) {
     let s = b[box + BX_STYLE]
     let mut group = -1
-    if y[s + SP_opacity] < 1000 or y[s + SP_filter] != 0 or y[s + SP_mix_blend_mode] != V_normal and y[s + SP_mix_blend_mode] != 0 {
-        // as large as what will be in it
-        group = len(p[0].it)
-        pt_item(p[0].it, PI_GROUP, box, 0, 0, PT_FAR, PT_FAR, 0 - PT_FAR, 0 - PT_FAR, flags | pt_groupflags(y, b, box, s), 0)
-    }
     let order: [i64] = []
     let zs: [i64] = []
     if la_stacking(y, b, box) { pt_order(y, b, box, order, zs) }
+    let alone = if pt_mixes(y, b, order) { PF_ALONE } else { 0 }
+    if alone != 0 or y[s + SP_opacity] < 1000 or y[s + SP_filter] != 0 or y[s + SP_mix_blend_mode] != V_normal and y[s + SP_mix_blend_mode] != 0 {
+        // as large as what will be in it
+        group = len(p[0].it)
+        pt_item(p[0].it, PI_GROUP, box, 0, 0, PT_FAR, PT_FAR, 0 - PT_FAR, 0 - PT_FAR, flags | pt_groupflags(y, b, box, s) | alone, 0)
+    }
     let mut i = 0
     while i < len(order) and zs[i] < 0 { pt_layer(h, y, b, x, p, order[i], box, flags, depth)  i = i + 1 }
     let own: [i64] = []
@@ -500,6 +545,7 @@ fn pt_blocks(h: [i64], y: [i64], b: [i64], x: [La], p: [Pt], box: i64, flags: i6
             let clip = if pt_clips(y, b, c) { pt_open(y, b, p, c, o, f, PI_CLIP) } else { -1 }
             pt_blocks(h, y, b, x, p, c, f, depth + 1)
             if clip >= 0 { pt_close(p, clip) }
+            pt_scrollbars(h, y, b, x, p, c, o, f)
         }
         c = b[c + BX_NEXT]
     }
@@ -611,6 +657,8 @@ fn pt_row(y: [i64], b: [i64], p: [Pt], box: i64, ox: i64, oy: i64, flags: i64, r
             }
         }
     }
+    i = 0
+    while i < len(inl) { let o: [i64] = [ox + b[inl[i] + BX_X], oy + b[inl[i] + BX_Y]]  pt_outline(y, b, p, inl[i], o, flags)  i = i + 1 }
 }
 fn pt_decorated_piece(y: [i64], s: i64) -> bool {
     if (y[s + SP_background_color] >> 24) != 0 or y[s + SP_background] != 0 or y[s + SP_box_shadow] != 0 { return true }

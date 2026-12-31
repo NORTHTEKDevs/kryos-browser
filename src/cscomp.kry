@@ -736,6 +736,13 @@ fn ce_copy(y: [i64], st: [i64], from: i64, id: i64) {
     let flag = if id == SP_caret_color { 1 } elif id == SP_text_fill_color { 2 } elif id == SP_text_stroke_color { 4 } elif id == SP_text_emphasis_color { 8 } else { 0 }
     if flag != 0 { st[0] = (st[0] & ~flag) | (y[from] & flag) }
     st[id] = y[from + id]
+    // these are initially the element's own text colour, and one that is so in the parent is so here too
+    // (nobody notes whether it was given the same colour by name)
+    if ce_iscurrent(id) and y[from + id] == y[from + SP_color] or flag != 0 and (y[from] & flag) != 0 { st[id] = st[SP_color] }
+}
+// Border, outline, column rule and text line: without a colour they have that of the text.
+fn ce_iscurrent(id: i64) -> bool {
+    return id >= SP_border_top_color and id < SP_border_top_color + 4 or id == SP_outline_color or id == SP_column_rule_color or id == SP_text_decoration_color
 }
 fn ce_part(id: i64) -> bool { return id >= 300 and id < 360 }
 
@@ -1086,7 +1093,12 @@ fn ce_fixup(y: [i64], cx: [i64], st: [i64], ps: i64, par: i64) {
         if s == V_none or s == V_hidden { st[SP_border_top_width + i] = 0 }
         i = i + 1
     }
-    if st[SP_position] == V_absolute or st[SP_position] == V_fixed { st[SP_float] = V_none  ce_blockify(st) }
+    if st[SP_position] == V_absolute or st[SP_position] == V_fixed {
+        // the layout asks where the box would have been without its position
+        if st[SP_display] == V_inline { st[SP_flags] = st[SP_flags] | 8 }
+        st[SP_float] = V_none
+        ce_blockify(st)
+    }
     elif st[SP_float] != V_none { ce_blockify(st) }
     if ps == 0 {
         ce_blockify(st)
@@ -1314,7 +1326,7 @@ fn ce_element(h: [i64], y: [i64], w: [Cw], e: i64, ps: i64, store: bool) -> i64 
         key = cm_mix(cm_mix(cm_mix(key, w[0].mm[i + 2]), w[0].mm[i]), w[0].mm[i + 1] >> 32)
         i = i + 4
     }
-    let cacheable = inline == 0 and frame == 0 and moved == 0 and len(w[0].pm) == 0 and not isroot
+    let cacheable = inline == 0 and frame == 0 and moved == 0 and not isroot
     let mut s = 0
     if cacheable and contains(w[0].cache, key) { s = w[0].cache[key] }
     if s == 0 {
@@ -1325,10 +1337,36 @@ fn ce_element(h: [i64], y: [i64], w: [Cw], e: i64, ps: i64, store: bool) -> i64 
     if store { ce_pseudos(h, y, w, e, s, quirks) }
     return s
 }
+// does the declaration block of a match say content
+fn ce_hascontent(y: [i64], d: i64) -> bool {
+    let blk = if d < 0 { 0 - d } else { d }
+    let n = y[blk]
+    let mut k = 0
+    while k < n {
+        if y[blk + 1 + k * 4] == SP_content { return true }
+        k = k + 1
+    }
+    return false
+}
 fn ce_pseudos(h: [i64], y: [i64], w: [Cw], e: i64, s: i64, quirks: bool) {
     let rec0 = ce_rec(h, y, e)
     if rec0 != 0 { let mut k = 0  while k < 13 { y[rec0 + ER_PSEUDO + k] = 0  k = k + 1 } }
-    if len(w[0].pm) == 0 { return }
+    // which pseudo elements have a match at all, and which of ::before and ::after say
+    // a content: "*, ::before { box-sizing }" matches every element, and without a
+    // content there is no box and nothing to work out
+    let z = len(w[0].pm)
+    let both = (1 << PE_BEFORE) | (1 << PE_AFTER)
+    let mut there = 0
+    let mut said = 0
+    let mut j = 0
+    while j < z {
+        let bit = 1 << w[0].pm[j + 3]
+        there = there | bit
+        if (bit & both) != 0 and (said & bit) == 0 and ce_hascontent(y, w[0].pm[j + 2]) { said = said | bit }
+        j = j + 4
+    }
+    let want = there - (there & both) + said
+    if want == 0 { return }
     ce_sort(w[0].pm)
     let all: [i64] = []
     let mut i = 0
@@ -1336,13 +1374,25 @@ fn ce_pseudos(h: [i64], y: [i64], w: [Cw], e: i64, s: i64, quirks: bool) {
     let mut pe = 1
     while pe <= 12 {
         while len(w[0].mm) > 0 { pop(w[0].mm) }
-        i = 0
+        i = if (want & (1 << pe)) != 0 { 0 } else { len(all) }
         while i < len(all) {
             if all[i + 3] == pe { push(w[0].mm, all[i])  push(w[0].mm, all[i + 1])  push(w[0].mm, all[i + 2])  push(w[0].mm, pe) }
             i = i + 4
         }
         if len(w[0].mm) > 0 {
-            let q = ce_compute(h, y, w, e, s, pe, quirks)
+            // the same declarations over the same style give the same one
+            let mut key = cm_mix(cm_mix(84696351 + pe, s), if quirks { 3 } else { 5 })
+            i = 0
+            while i < len(w[0].mm) {
+                key = cm_mix(cm_mix(cm_mix(key, w[0].mm[i + 2]), w[0].mm[i]), w[0].mm[i + 1] >> 32)
+                i = i + 4
+            }
+            let mut q = 0
+            if contains(w[0].cache, key) { q = w[0].cache[key] }
+            if q == 0 {
+                q = ce_compute(h, y, w, e, s, pe, quirks)
+                if (y[q + SP_flags] & 4) == 0 and y[y[cs_root(y) + R_ENV] + EV_SIZE - 1] == 0 { ce_pendput(w[0].cache, key, q) }
+            }
             let empty = (pe == PE_BEFORE or pe == PE_AFTER) and (y[q + SP_content] == 0 or y[y[q + SP_content]] == 0 or y[q + SP_display] == V_none)
             if not empty {
                 let rec = ce_record(h, y, e)
