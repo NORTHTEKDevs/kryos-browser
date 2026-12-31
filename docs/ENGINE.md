@@ -81,6 +81,15 @@ Text widths depend on fonts: use `fonts/text.ttf` through @font-face and Windows
 - `--log 1000000` compares every layout and picture that kept something with one made from nothing and says what differs. `--log 999` names every box
   that was laid out again and why. Use the first after any change to what is kept, the second when a page is slow.
 
+- **`::first-letter`** (lagen.kry `la_firstletter`): after a block is filled, the first text in it is looked for, through inline elements and the
+  first blocks inside, and stops at what has no line of the block (table, flex box, picture, button). `la_cutletter` shortens that text box in
+  place and puts a box with the letter (and the punctuation around it, as Edge counts it) before it. A text box that was cut is no longer
+  the whole text, so it and every box on the way down carry `BF_LETTER` and are made again in every layout; the letter box carries
+  `BF_FIRSTLETTER`, and a block further out that also has a rule finds it and leaves it alone (the innermost rule wins, as in Edge).
+  What the rule does not set comes from where the text stands (a link keeps its colour). Known gaps: a size in % or em counts from the
+  element the rule names, Edge counts from the box the text stands in; punctuation alone in an inline element before the letter is
+  not enlarged.
+
 ## Scrollbars of the page
 `la_pagebars` decides about both bars together and lays the root out again when one takes room from the other (at most 4 passes).
 `LV_LOWBAR` is the height of the bar along the bottom. `la_page` gives the view without the bars; `bv_seen` the same after a flush.
