@@ -1,0 +1,703 @@
+// Writes a PDF file from what the painter draws. A canvas state with rec = 1 has no pixels: path.kry and
+// pttext.kry hand its shapes, pictures and letters to the functions here, which write them down as shapes,
+// pictures and letters. What PDF has no word for (blur, turning gradients, tiled pictures) is painted into a
+// picture first. Coordinates are canvas pixels, y down; the page turns them into points. Letters are drawn from
+// their outlines (Type 3 fonts), so every font works, and can be searched and copied.
+//
+//   po_open()                      a new file
+//   po_page(wide, high, m, w, h)   a page of so many points; m: from canvas pixels to points; gives the canvas state
+//   ... pt_draw with that state ...
+//   po_link(x0, y0, x1, y1, url)   a part of the page that leads somewhere
+//   po_pageend()
+//   po_close(title)                the bytes
+use path
+use pict
+use pack
+use imgenc
+use font
+use js
+use lagen
+
+let POB: [[i64]] = []           // the text of the page being written; on top of it that of the groups in it
+let POO: [[i64]] = []           // finished objects, number 1 first; 1 the catalogue, 2 the list of pages, 3 what pages use, 4 about the file
+let POP: [i64] = []             // the pages
+let POL: [i64] = []             // links of this page
+let POC: [[f64]] = []           // clip shapes: 1.0 when odd, then points x y, a break between two parts is a pair of POGAP
+let POS: [i64] = [0, 0, 0, 0, -1, 0]      // the clip that holds in the text now: rectangle, shape; how many clips were written
+let POA: map<i64, i64> = {}     // looks (alpha, blend) -> its number
+let POI: map<i64, i64> = {}     // pictures by what they show -> object
+let POX: [i64] = []             // objects that are drawn by name /X<object>
+let POG: map<i64, i64> = {}     // letter (font, glyph, how) -> font of the file * 256 + code
+let POF: [[i64]] = []           // the fonts of the file: font * 8 + how, then for each code glyph, place of its text in POU, object that draws it, width
+let POU: [[i64]] = []           // texts of letters
+let POT: map<i64, i64> = {}     // font * 8 + how -> the font of the file that still has room
+let POH: [i64] = []             // shadings
+let PO_GAP = 1000000000.0
+
+// --- bytes ---
+fn po_s(o: [i64], s: str) { let n = len(s)  let mut i = 0  while i < n { push(o, byte_at(s, i))  i = i + 1 } }
+fn po_int(o: [i64], v: i64) {
+    let mut a = v
+    if a < 0 { push(o, 45)  a = 0 - a }
+    let mut t = 1
+    while a / t >= 10 { t = t * 10 }
+    while t > 0 { push(o, 48 + a / t % 10)  t = t / 10 }
+}
+// A number and a space, to a thousandth.
+fn po_n(o: [i64], f: f64) {
+    if not (f > -100000000.0 and f < 100000000.0) { push(o, 48)  push(o, 32)  return }
+    let mut v = if f < 0.0 { 0 - ((0.5 - f * 1000.0) as i64) } else { (f * 1000.0 + 0.5) as i64 }
+    if v < 0 { push(o, 45)  v = 0 - v }
+    po_int(o, v / 1000)
+    let r = v % 1000
+    if r != 0 {
+        push(o, 46)
+        push(o, 48 + r / 100)
+        if r % 100 != 0 { push(o, 48 + r / 10 % 10)  if r % 10 != 0 { push(o, 48 + r % 10) } }
+    }
+    push(o, 32)
+}
+fn po_ns(o: [i64], l: [f64]) { let mut i = 0  while i < len(l) { po_n(o, l[i])  i = i + 1 } }
+fn po_part(c: i64) -> f64 { return (c as f64) / 255.0 }
+fn po_rgb(o: [i64], c: i64, op: str) { po_n(o, po_part((c >> 16) & 255))  po_n(o, po_part((c >> 8) & 255))  po_n(o, po_part(c & 255))  po_s(o, op) }
+fn po_hex(o: [i64], v: i64, digits: i64) { let mut k = digits - 1  while k >= 0 { let d = (v >> (k * 4)) & 15  push(o, if d < 10 { 48 + d } else { 55 + d })  k = k - 1 } }
+// Text of the person's: UTF-16 as hexadecimal digits.
+fn po_text(o: [i64], s: str) {
+    po_s(o, "<FEFF")
+    let u: [i64] = []
+    js_units(s, u)
+    for c in u { po_hex(o, c, 4) }
+    push(o, 62)
+}
+fn po_object(o: [i64]) -> i64 { push(POO, o)  return len(POO) }
+// An object with bytes behind it; `about`: the rest of what is said of it. packed: they are packed already
+@capabilities(compute)
+fn po_stream(about: str, bytes: [i64], packed: bool) -> i64 {
+    let o: [i64] = []
+    let small = if packed { bytes } else { pk_pack(bytes, 2) }
+    po_s(o, "<<" + about + (if packed { "" } else { "/Filter/FlateDecode" }) + "/Length {len(small)}>>\nstream\n")
+    let mut i = 0
+    let n = len(small)
+    while i < n { push(o, small[i])  i = i + 1 }
+    po_s(o, "\nendstream")
+    return po_object(o)
+}
+
+// --- the file ---
+@capabilities(compute)
+fn po_open() {
+    while len(POB) > 0 { pop(POB) }
+    while len(POO) > 0 { pop(POO) }
+    while len(POP) > 0 { pop(POP) }
+    while len(POL) > 0 { pop(POL) }
+    while len(POC) > 0 { pop(POC) }
+    while len(POX) > 0 { pop(POX) }
+    while len(POF) > 0 { pop(POF) }
+    while len(POU) > 0 { pop(POU) }
+    while len(POH) > 0 { pop(POH) }
+    for k in keys(POA) { map_delete(POA, k) }
+    for k in keys(POI) { map_delete(POI, k) }
+    for k in keys(POG) { map_delete(POG, k) }
+    for k in keys(POT) { map_delete(POT, k) }
+    let mut i = 0
+    while i < 4 { let none_: [i64] = []  push(POO, none_)  i = i + 1 }
+}
+fn po_state(w: i64, h: i64) -> [Gfx] {
+    let cell: [f64] = []
+    let a: [i64] = []
+    let b: [i64] = []
+    let c: [i64] = []
+    let d: [i64] = []
+    return [Gfx { w: w, h: h, argb: true, op: 0, alpha: 255, x0: 0, y0: 0, x1: w, y1: h, mask: 0, cell: cell, lo: a, hi: b, cov: c, src: d, pts: [], subs: [], box: [0, 0, 0, 0], rec: 1 }]
+}
+fn po_noclip() { POS[4] = -1 }
+@capabilities(compute)
+fn po_page(wide: f64, high: f64, m: [f64], w: i64, h: i64) -> [Gfx] {
+    while len(POB) > 0 { pop(POB) }
+    while len(POL) > 0 { pop(POL) }
+    while len(POC) > 0 { pop(POC) }
+    let o: [i64] = []
+    po_ns(o, m)
+    po_s(o, "cm\nq\n")
+    push(POB, o)
+    po_noclip()
+    let p: [i64] = []
+    po_s(p, "<</Type/Page/Parent 2 0 R/Resources 3 0 R/MediaBox[0 0 ")
+    po_n(p, wide)
+    po_n(p, high)
+    po_s(p, "]")
+    push(POO, p)
+    push(POP, len(POO))
+    return po_state(w, h)
+}
+// The part x0 y0 x1 y1 of the page (points) leads to url.
+@capabilities(compute)
+fn po_link(x0: f64, y0: f64, x1: f64, y1: f64, url: str) {
+    if len(POL) >= 5000 or len(url) > 4000 { return }
+    let o: [i64] = []
+    po_s(o, "<</Type/Annot/Subtype/Link/Border[0 0 0]/Rect[")
+    po_ns(o, [x0, y0, x1, y1])
+    po_s(o, "]/A<</S/URI/URI(")
+    for c in js_bytesof(url) { if c == 40 or c == 41 or c == 92 { push(o, 92) }  if c >= 32 and c < 127 { push(o, c) } }
+    po_s(o, ")>>>>")
+    push(POL, po_object(o))
+}
+@capabilities(compute)
+fn po_pageend() {
+    if len(POB) == 0 or len(POP) == 0 { return }
+    po_s(POB[0], "Q\n")
+    let c = po_stream("", POB[0], false)
+    let p = POP[len(POP) - 1] - 1
+    po_s(POO[p], "/Contents {c} 0 R")
+    if len(POL) > 0 {
+        po_s(POO[p], "/Annots[")
+        for l in POL { po_s(POO[p], "{l} 0 R ") }
+        po_s(POO[p], "]")
+    }
+    po_s(POO[p], ">>")
+}
+@capabilities(compute)
+fn po_close(title: str, date: str) -> [i64] {
+    let r: [i64] = []
+    po_s(r, "<</ProcSet[/PDF/Text/ImageC]/Font<<")
+    let mut i = 0
+    while i < len(POF) { let f = po_font(i)  po_s(r, "/F{i} {f} 0 R")  i = i + 1 }
+    po_s(r, ">>/XObject<<")
+    for x in POX { po_s(r, "/X{x} {x} 0 R") }
+    po_s(r, ">>/Shading<<")
+    for x in POH { po_s(r, "/H{x} {x} 0 R") }
+    po_s(r, ">>/ExtGState<<")
+    for k in keys(POA) {
+        po_s(r, "/G{POA[k]}<</ca ")
+        po_n(r, po_part(k & 255))
+        po_s(r, "/CA ")
+        po_n(r, po_part(k & 255))
+        po_s(r, "/BM/" + po_blend(k >> 8) + ">>")
+    }
+    po_s(r, ">>>>")
+    POO[2] = r
+    let a: [i64] = []
+    po_s(a, "<</Type/Catalog/Pages 2 0 R/ViewerPreferences<</DisplayDocTitle true>>>>")
+    POO[0] = a
+    let l: [i64] = []
+    po_s(l, "<</Type/Pages/Count {len(POP)}/Kids[")
+    for p in POP { po_s(l, "{p} 0 R ") }
+    po_s(l, "]>>")
+    POO[1] = l
+    let t: [i64] = []
+    po_s(t, "<</Producer(Kryos Browser)/Title")
+    po_text(t, title)
+    if date != "" { po_s(t, "/CreationDate(D:" + date + ")") }
+    po_s(t, ">>")
+    POO[3] = t
+    let o: [i64] = []
+    po_s(o, "%PDF-1.7\n%")
+    for c in [226, 227, 207, 211, 10] { push(o, c) }
+    let at: [i64] = []
+    i = 0
+    while i < len(POO) {
+        push(at, len(o))
+        po_s(o, "{i + 1} 0 obj\n")
+        po_add(o, POO[i])
+        po_s(o, "\nendobj\n")
+        i = i + 1
+    }
+    let start = len(o)
+    po_s(o, "xref\n0 {len(at) + 1}\n0000000000 65535 f \n")
+    for x in at {
+        let mut k = 1000000000
+        while k > 0 { push(o, 48 + x / k % 10)  k = k / 10 }
+        po_s(o, " 00000 n \n")
+    }
+    po_s(o, "trailer\n<</Size {len(at) + 1}/Root 1 0 R/Info 4 0 R>>\nstartxref\n{start}\n%%EOF\n")
+    po_open()
+    return o
+}
+fn po_add(o: [i64], l: [i64]) { let n = len(l)  let mut i = 0  while i < n { push(o, l[i])  i = i + 1 } }
+fn po_blend(op: i64) -> str {
+    return if op == PA_MULTIPLY { "Multiply" } elif op == PA_SCREEN { "Screen" } elif op == PA_OVERLAY { "Overlay" } elif op == PA_DARKEN { "Darken" } elif op == PA_LIGHTEN { "Lighten" }
+        elif op == PA_DODGE { "ColorDodge" } elif op == PA_BURN { "ColorBurn" } elif op == PA_HARD_LIGHT { "HardLight" } elif op == PA_SOFT_LIGHT { "SoftLight" } elif op == PA_DIFFERENCE { "Difference" }
+        elif op == PA_EXCLUSION { "Exclusion" } elif op == PA_HUE { "Hue" } elif op == PA_SATURATION { "Saturation" } elif op == PA_COLOR { "Color" } elif op == PA_LUMINOSITY { "Luminosity" } else { "Normal" }
+}
+
+// --- what holds for the next thing drawn ---
+// The clip of g and its looks (alpha 0..255 on top of its own), false: nothing of it would be seen.
+@capabilities(compute)
+fn po_ready(g: [Gfx], alpha: i64) -> bool {
+    let a = alpha * g[0].alpha / 255
+    if a <= 0 or g[0].x1 <= g[0].x0 or g[0].y1 <= g[0].y0 or len(POB) == 0 { return false }
+    let t = len(POB) - 1
+    let shape = if g[0].mask > 0 { MASKS[g[0].mask - 1][1] } else { 0 }
+    if POS[4] != shape or POS[0] != g[0].x0 or POS[1] != g[0].y0 or POS[2] != g[0].x1 or POS[3] != g[0].y1 {
+        po_s(POB[t], "Q q\n")
+        po_ns(POB[t], [g[0].x0 as f64, g[0].y0 as f64, (g[0].x1 - g[0].x0) as f64, (g[0].y1 - g[0].y0) as f64])
+        po_s(POB[t], "re W n\n")
+        let mut m = g[0].mask
+        while m > 0 {
+            let c = MASKS[m - 1][1] - 1
+            po_path(POB[t], POC[c], 1)
+            po_s(POB[t], if POC[c][0] == 1.0 { "W* n\n" } else { "W n\n" })
+            m = MASKS[m - 1][0]
+        }
+        POS[0] = g[0].x0
+        POS[1] = g[0].y0
+        POS[2] = g[0].x1
+        POS[3] = g[0].y1
+        POS[4] = shape
+        POS[5] = 255
+    }
+    let looks = g[0].op * 256 + a
+    if looks != POS[5] {
+        if not contains(POA, looks) { POA[looks] = len(keys(POA)) }
+        po_s(POB[t], "/G{POA[looks]} gs\n")
+        POS[5] = looks
+    }
+    return true
+}
+fn po_path(o: [i64], p: [f64], from: i64) {
+    let mut first = true
+    let mut i = from
+    while i + 1 < len(p) {
+        if p[i] == PO_GAP { po_s(o, "h\n")  first = true  i = i + 2  continue }
+        po_n(o, p[i])
+        po_n(o, p[i + 1])
+        po_s(o, if first { "m " } else { "l " })
+        first = false
+        i = i + 2
+    }
+}
+// The flat shape of g (pts, subs) as such a list.
+fn po_shape(g: [Gfx], odd: bool) -> [f64] {
+    let o: [f64] = [if odd { 1.0 } else { 0.0 }]
+    let pts = g[0].pts
+    let subs = g[0].subs
+    let mut s = 0
+    while s + 3 < len(subs) {
+        let mut i = subs[s] * 2
+        let end = i + subs[s + 1] * 2
+        if subs[s + 1] > 1 { while i < end { push(o, pts[i])  i = i + 1 }  push(o, PO_GAP)  push(o, PO_GAP) }
+        s = s + 4
+    }
+    return o
+}
+// pa_clip_path of a canvas state without pixels: the shape goes on the stack of clip shapes as [the one before, its number].
+@capabilities(compute)
+fn po_clip(g: [Gfx], odd: bool, r: [i64]) {
+    g[0].x0 = max(g[0].x0, r[0])
+    g[0].y0 = max(g[0].y0, r[1])
+    g[0].x1 = max(g[0].x0, min(g[0].x1, r[2]))
+    g[0].y1 = max(g[0].y0, min(g[0].y1, r[3]))
+    push(POC, po_shape(g, odd))
+    push(MASKS, [g[0].mask, len(POC)])
+    g[0].mask = len(MASKS)
+}
+
+// --- shapes ---
+@capabilities(compute)
+fn po_cover(g: [Gfx], paint: Paint, odd: bool) {
+    if pa_unbounded(g[0].op) { return }
+    let kind = paint.kind
+    if kind == 0 {
+        if not po_ready(g, (paint.color >> 24) & 255) { return }
+        po_fill(g, po_unmul(paint.color), odd)
+    } elif kind == 5 { po_sides(g, paint, odd) }
+    elif (kind == 1 or kind == 2) and paint.spread == 0 and po_opaque(paint.lut) { po_gradient(g, paint, odd) }
+    else { po_painted(g, paint, odd) }
+}
+// A colour that was multiplied by its opacity, as it was.
+fn po_unmul(c: i64) -> i64 {
+    let a = (c >> 24) & 255
+    if a == 255 or a == 0 { return c & 16777215 }
+    return (min(255, (((c >> 16) & 255) * 255 + a / 2) / a) << 16) | (min(255, (((c >> 8) & 255) * 255 + a / 2) / a) << 8) | min(255, ((c & 255) * 255 + a / 2) / a)
+}
+fn po_opaque(l: [i64]) -> bool { for c in l { if (c >> 24) != 255 { return false } }  return len(l) > 0 }
+fn po_fill(g: [Gfx], c: i64, odd: bool) {
+    let t = len(POB) - 1
+    po_rgb(POB[t], c, "rg\n")
+    let p = po_shape(g, odd)
+    po_path(POB[t], p, 1)
+    po_s(POB[t], if odd { "f*\n" } else { "f\n" })
+}
+@capabilities(compute)
+fn po_box(g: [Gfx], x: i64, y: i64, w: i64, h: i64, c: i64) {
+    if w <= 0 or h <= 0 or pa_unbounded(g[0].op) { return }
+    if x >= g[0].x1 or y >= g[0].y1 or x + w <= g[0].x0 or y + h <= g[0].y0 { return }
+    if not po_ready(g, (c >> 24) & 255) { return }
+    let t = len(POB) - 1
+    po_rgb(POB[t], c, "rg ")
+    po_ns(POB[t], [x as f64, y as f64, w as f64, h as f64])
+    po_s(POB[t], "re f\n")
+}
+// Four sides of a border in their colours: each cut out along the lines between the corners.
+fn po_sides(g: [Gfx], paint: Paint, odd: bool) {
+    let q = paint.geo
+    let shape = po_shape(g, odd)
+    let mut k = 0
+    while k < 4 {
+        let c = paint.lut[k]
+        let wide = q[4 + k]
+        if (c >> 24) != 0 and wide > 0.0 {
+            if po_ready(g, c >> 24) {
+                let t = len(POB) - 1
+                // the lines from the corners inwards, as long as half the box
+                let l: [f64] = []
+                let mut i = 0
+                while i < 4 {
+                    // corners: 0 top left, 1 top right, 2 bottom right, 3 bottom left
+                    let side = if i == 0 or i == 3 { q[7] } else { q[5] }
+                    let level = if i < 2 { q[4] } else { q[6] }
+                    let mut f = 1000000.0
+                    if side > 0.0 { f = q[2] / 2.0 / side }
+                    if level > 0.0 { let f2 = q[3] / 2.0 / level  if f2 < f { f = f2 } }
+                    if f == 1000000.0 { f = 0.0 }
+                    let cx = if i == 0 or i == 3 { q[0] } else { q[0] + q[2] }
+                    let cy = if i < 2 { q[1] } else { q[1] + q[3] }
+                    push(l, cx)
+                    push(l, cy)
+                    push(l, if i == 0 or i == 3 { cx + side * f } else { cx - side * f })
+                    push(l, if i < 2 { cy + level * f } else { cy - level * f })
+                    i = i + 1
+                }
+                let a = k * 4
+                let b = (k + 1) % 4 * 4
+                po_s(POB[t], "q ")
+                po_path(POB[t], [l[a], l[a + 1], l[b], l[b + 1], l[b + 2], l[b + 3], l[a + 2], l[a + 3], PO_GAP, PO_GAP], 0)
+                po_s(POB[t], "W n\n")
+                po_rgb(POB[t], po_unmul(c), "rg\n")
+                po_path(POB[t], shape, 1)
+                po_s(POB[t], if odd { "f* Q\n" } else { "f Q\n" })
+            }
+        }
+        k = k + 1
+    }
+}
+// Along a line or between two circles: PDF knows these too.
+@capabilities(compute)
+fn po_gradient(g: [Gfx], paint: Paint, odd: bool) {
+    let q = paint.geo
+    let m = pa_invert(paint.inv)
+    if not (pa_ok(m[0]) and pa_ok(m[3])) { po_painted(g, paint, odd)  return }
+    if not po_ready(g, 255) { return }
+    let f: [i64] = []
+    let n = min(256, len(paint.lut))
+    let mut i = 0
+    while i < n {
+        let c = paint.lut[if n == 1 { 0 } else { i * (len(paint.lut) - 1) / (n - 1) }]
+        push(f, (c >> 16) & 255)
+        push(f, (c >> 8) & 255)
+        push(f, c & 255)
+        i = i + 1
+    }
+    if n == 1 { push(f, f[0])  push(f, f[1])  push(f, f[2]) }
+    let colours = po_stream("/FunctionType 0/Domain[0 1]/Range[0 1 0 1 0 1]/Size[{max(2, n)}]/BitsPerSample 8", f, false)
+    let o: [i64] = []
+    let way = if paint.kind == 1 { 2 } else { 3 }
+    po_s(o, "<</ShadingType {way}/ColorSpace/DeviceRGB/Extend[true true]/Function {colours} 0 R/Coords[")
+    if paint.kind == 1 {
+        let d = q[2] * q[2] + q[3] * q[3]
+        po_ns(o, [q[0], q[1], q[0] + q[2] / d, q[1] + q[3] / d])
+    } else { po_ns(o, [q[0], q[1], q[2], q[0] + q[3], q[1] + q[4], q[2] + q[5]]) }
+    po_s(o, "]>>")
+    let no = po_object(o)
+    push(POH, no)
+    let t = len(POB) - 1
+    po_s(POB[t], "q ")
+    let p = po_shape(g, odd)
+    po_path(POB[t], p, 1)
+    po_s(POB[t], if odd { "W* n " } else { "W n " })
+    po_ns(POB[t], m)
+    po_s(POB[t], "cm /H{no} sh Q\n")
+}
+// How much smaller than the canvas a picture of so many pixels is painted.
+fn po_less(w: i64, h: i64) -> f64 { return if w * h > 12000000 { 0.25 } elif w * h > 3000000 { 0.5 } else { 1.0 } }
+// Everything else: painted, and the picture of it put there.
+@capabilities(compute)
+fn po_painted(g: [Gfx], paint: Paint, odd: bool) {
+    let r: [i64] = [0, 0, 0, 0]
+    pa_reach(g[0].pts, r)
+    let x0 = max(g[0].x0, r[0])
+    let y0 = max(g[0].y0, r[1])
+    let x1 = min(g[0].x1, r[2])
+    let y1 = min(g[0].y1, r[3])
+    if x1 <= x0 or y1 <= y0 { return }
+    let k = po_less(x1 - x0, y1 - y0)
+    let w = pa_ceil(((x1 - x0) as f64) * k)
+    let h = pa_ceil(((y1 - y0) as f64) * k)
+    let own = pa_new(w, h, true)
+    let px = pa_layer(own)
+    let pts: [f64] = []
+    let subs: [i64] = []
+    let mut i = 0
+    while i + 1 < len(g[0].pts) { push(pts, (g[0].pts[i] - (x0 as f64)) * k)  push(pts, (g[0].pts[i + 1] - (y0 as f64)) * k)  i = i + 2 }
+    i = 0
+    while i < len(g[0].subs) { push(subs, g[0].subs[i])  i = i + 1 }
+    own[0].pts = pts
+    own[0].subs = subs
+    let mut there = paint
+    if len(paint.inv) == 6 { there = Paint { kind: paint.kind, color: paint.color, inv: pa_mul(paint.inv, [1.0 / k, 0.0, 0.0, 1.0 / k, x0 as f64, y0 as f64]), geo: paint.geo, lut: paint.lut, spread: paint.spread, pic: paint.pic, pw: paint.pw, ph: paint.ph, smooth: paint.smooth } }
+    pa_cover(own, px, there, odd)
+    po_pixels(g, px, w, h, [1.0 / k, 0.0, 0.0, 1.0 / k, x0 as f64, y0 as f64], true)
+}
+
+// --- pictures ---
+// Multiplied pixels; m takes them to the canvas.
+@capabilities(compute)
+fn po_pixels(g: [Gfx], px0: [i64], w0: i64, h0: i64, m: [f64], smooth: bool) {
+    if w0 <= 0 or h0 <= 0 or len(px0) < w0 * h0 { return }
+    if not po_ready(g, 255) { return }
+    // finer than the canvas is of no use
+    let mut w = w0
+    let mut h = h0
+    let ax = sqrt(m[0] * m[0] + m[1] * m[1])
+    let ay = sqrt(m[2] * m[2] + m[3] * m[3])
+    let mut px = px0
+    if smooth and (ax < 0.7 or ay < 0.7) and pa_ok(ax) and pa_ok(ay) {
+        w = max(1, min(w0, pa_ceil((w0 as f64) * ax)))
+        h = max(1, min(h0, pa_ceil((h0 as f64) * ay)))
+        let less = pict_size(Pict { w: w0, h: h0, px: px0, clear: true }, w, h)
+        w = less.w
+        h = less.h
+        px = less.px
+    }
+    let no = po_picture(px, w, h, smooth)
+    if no == 0 { return }
+    let t = len(POB) - 1
+    po_s(POB[t], "q ")
+    po_ns(POB[t], pa_mul(m, [w0 as f64, 0.0, 0.0, 0.0 - (h0 as f64), 0.0, h0 as f64]))
+    po_s(POB[t], "cm /X{no} Do Q\n")
+}
+// The object of such a picture; the same picture again is the same object. 0: there is nothing to see in it.
+@capabilities(compute)
+fn po_picture(px: [i64], w: i64, h: i64, smooth: bool) -> i64 {
+    let n = w * h
+    let mut key = w * 65599 + h
+    let mut least = 255
+    let mut most = 0
+    let mut i = 0
+    while i < n {
+        let c = px[i]
+        let a = (c >> 24) & 255
+        if a < least { least = a }
+        if a > most { most = a }
+        key = ((key * 1000003) & 1152921504606846975) ^ c
+        i = i + 1
+    }
+    if most == 0 { return 0 }
+    if contains(POI, key) { return POI[key] }
+    let mut about = "/Type/XObject/Subtype/Image/Width {w}/Height {h}/BitsPerComponent 8/ColorSpace/DeviceRGB" + (if smooth { "/Interpolate true" } else { "" })
+    let plain: [i64] = []
+    if least < 255 {
+        let soft: [i64] = []
+        i = 0
+        while i < n { push(soft, (px[i] >> 24) & 255)  push(plain, po_unmul(px[i]))  i = i + 1 }
+        let veil = po_stream("/Type/XObject/Subtype/Image/Width {w}/Height {h}/BitsPerComponent 8/ColorSpace/DeviceGray", soft, false)
+        about = about + "/SMask {veil} 0 R"
+    } else { i = 0  while i < n { push(plain, px[i] & 16777215)  i = i + 1 } }
+    let mut no = 0
+    // few colours or little: exactly; a photograph as JPEG
+    if n < 4096 or po_few(plain) {
+        let b: [i64] = []
+        i = 0
+        while i < n { push(b, plain[i] >> 16)  push(b, (plain[i] >> 8) & 255)  push(b, plain[i] & 255)  i = i + 1 }
+        no = po_stream(about, b, false)
+    } else {
+        i = 0
+        while i < n { plain[i] = plain[i] | 4278190080  i = i + 1 }
+        no = po_stream(about + "/Filter/DCTDecode", ie_jpeg(plain, w, h, 90), true)
+    }
+    push(POX, no)
+    POI[key] = no
+    return no
+}
+fn po_few(px: [i64]) -> bool {
+    let seen: map<i64, i64> = {}
+    let mut many = 0
+    let step = max(1, len(px) / 20000)
+    let mut i = 0
+    while i < len(px) { if not contains(seen, px[i]) { seen[px[i]] = 1  many = many + 1  if many > 512 { return false } }  i = i + step }
+    return true
+}
+
+// --- groups: drawn apart, then put on the page as one ---
+@capabilities(compute)
+fn po_group(x0: i64, y0: i64, x1: i64, y1: i64) -> [Gfx] {
+    let o: [i64] = []
+    po_s(o, "q\n")
+    push(POB, o)
+    po_noclip()
+    let g = po_state(x1, y1)
+    g[0].x0 = x0
+    g[0].y0 = y0
+    return g
+}
+// m: where its canvas goes; alpha 0..255 and op come from g.
+@capabilities(compute)
+fn po_groupend(g: [Gfx], x0: i64, y0: i64, x1: i64, y1: i64, m: [f64]) {
+    let body = pop(POB)
+    po_s(body, "Q\n")
+    po_noclip()
+    if not po_ready(g, 255) { return }
+    let no = po_stream("/Type/XObject/Subtype/Form/Resources 3 0 R/Group<</S/Transparency/CS/DeviceRGB>>/BBox[{x0} {y0} {x1} {y1}]", body, false)
+    push(POX, no)
+    let t = len(POB) - 1
+    po_s(POB[t], "q ")
+    po_ns(POB[t], m)
+    po_s(POB[t], "cm /X{no} Do Q\n")
+}
+
+// --- letters ---
+// l: for each letter font, glyph, x and y on the canvas in 1/64 pixels, and its text in POU, or -1. how: as for font_raster.
+@capabilities(compute)
+fn po_letters(g: [Gfx], fs: [Font], l: [i64], size: f64, how: i64, color: i64) {
+    if len(l) == 0 or not po_ready(g, (color >> 24) & 255) { return }
+    let t = len(POB) - 1
+    po_rgb(POB[t], color, "rg\n")
+    if (how & 2) != 0 { po_rgb(POB[t], color, "RG\n") }
+    let mut now = -1
+    let mut line = 0
+    let mut pen = 0.0
+    let mut i = 0
+    while i < len(l) {
+        let code = po_code(fs, l[i], l[i + 1], how & 3, l[i + 4])
+        let x = (l[i + 2] as f64) / 64.0
+        if code / 256 != now or l[i + 3] != line {
+            if now >= 0 { po_s(POB[t], ">]TJ ET\n") }
+            now = code / 256
+            line = l[i + 3]
+            po_s(POB[t], "BT /F{now} ")
+            po_n(POB[t], size)
+            po_s(POB[t], "Tf 1 0 0 -1 ")
+            po_n(POB[t], x)
+            po_n(POB[t], (line as f64) / 64.0)
+            po_s(POB[t], "Tm [<")
+            pen = x
+        }
+        let off = (pen - x) / size * 1000.0
+        if off > 0.5 or off < -0.5 { push(POB[t], 62)  po_n(POB[t], off)  push(POB[t], 60)  pen = x }
+        po_hex(POB[t], code & 255, 2)
+        pen = pen + (po_wide(fs[l[i]], l[i + 1]) as f64) * size / 1000.0
+        i = i + 5
+    }
+    if now >= 0 { po_s(POB[t], ">]TJ ET\n") }
+}
+fn po_wide(f: Font, gid: i64) -> i64 { return (font_advance(f, gid) * 1000.0 + 0.5) as i64 }
+// Font and code of a letter in this file.
+fn po_code(fs: [Font], font: i64, gid: i64, how: i64, text: i64) -> i64 {
+    let key = (font * 65536 + gid) * 8 + how
+    if contains(POG, key) { return POG[key] }
+    let face = font * 8 + how
+    let mut f = if contains(POT, face) { POT[face] } else { -1 }
+    if f >= 0 { if len(POF[f]) >= 1 + 255 * 4 { f = -1 } }
+    if f < 0 {
+        push(POF, [face])
+        f = len(POF) - 1
+        POT[face] = f
+    }
+    let code = f * 256 + (len(POF[f]) - 1) / 4
+    let drawn = po_outline(fs[font], gid, how)
+    push(POF[f], gid)
+    push(POF[f], text)
+    push(POF[f], drawn)
+    push(POF[f], po_wide(fs[font], gid))
+    POG[key] = code
+    return code
+}
+// The object that draws a letter, 1000 units an em.
+@capabilities(compute)
+fn po_outline(f: Font, gid: i64, how: i64) -> i64 {
+    let k = 1000.0 / (f.upem as f64)
+    let s = f_shape(true)
+    f_outline(f, gid, [k, 0.0, if (how & 1) != 0 { k * 0.2 } else { 0.0 }, k, 0.0, 0.0], s)
+    f_close(s)
+    let r = s.rec
+    let p: [i64] = []
+    let mut x0 = 0.0
+    let mut y0 = 0.0
+    let mut x1 = 0.0
+    let mut y1 = 0.0
+    let mut cx = 0.0
+    let mut cy = 0.0
+    let mut open = false
+    let mut i = 0
+    while i < len(r) {
+        let n = if r[i] < 2.5 { 2 } elif r[i] < 3.5 { 4 } else { 6 }
+        if r[i] == 1.0 and open { po_s(p, "h ") }
+        if n == 4 {
+            let hx = r[i + 1]
+            let hy = r[i + 2]
+            po_ns(p, [cx + (hx - cx) * 2.0 / 3.0, cy + (hy - cy) * 2.0 / 3.0, r[i + 3] + (hx - r[i + 3]) * 2.0 / 3.0, r[i + 4] + (hy - r[i + 4]) * 2.0 / 3.0])
+        }
+        let mut j = 1
+        while j < n {
+            let x = r[i + j]
+            let y = r[i + j + 1]
+            if x < x0 { x0 = x }
+            if x > x1 { x1 = x }
+            if y < y0 { y0 = y }
+            if y > y1 { y1 = y }
+            if n != 4 or j == 3 { po_n(p, x)  po_n(p, y) }
+            cx = x
+            cy = y
+            j = j + 2
+        }
+        po_s(p, if r[i] == 1.0 { "m\n" } elif n == 2 { "l\n" } else { "c\n" })
+        open = true
+        i = i + 1 + n
+    }
+    let o: [i64] = []
+    let more = if (how & 2) != 0 { 18.0 } else { 0.0 }
+    po_ns(o, [po_wide(f, gid) as f64, 0.0, x0 - more, y0 - more, x1 + more, y1 + more])
+    po_s(o, "d1\n")
+    // letters made bold: their edge drawn too
+    if more > 0.0 { po_s(o, "36 w 1 j\n") }
+    po_add(o, p)
+    if open { po_s(o, if more > 0.0 { "h B" } else { "h f" }) }
+    return po_stream("", o, false)
+}
+fn po_known(font: i64, gid: i64, how: i64) -> bool { return contains(POG, (font * 65536 + gid) * 8 + (how & 3)) }
+// The text that a letter stands for, for searching and copying.
+fn po_word(u: [i64]) -> i64 { push(POU, u)  return len(POU) - 1 }
+@capabilities(compute)
+fn po_font(i: i64) -> i64 {
+    let f = POF[i]
+    let n = (len(f) - 1) / 4
+    let o: [i64] = []
+    po_s(o, "<</Type/Font/Subtype/Type3/FontBBox[0 0 0 0]/FontMatrix[0.001 0 0 0.001 0 0]/Resources<<>>/FirstChar 0/LastChar {n - 1}/Encoding<</Type/Encoding/Differences[0")
+    let mut k = 0
+    while k < n { po_s(o, "/g{k}")  k = k + 1 }
+    po_s(o, "]>>/CharProcs<<")
+    k = 0
+    while k < n { po_s(o, "/g{k} {f[3 + k * 4]} 0 R")  k = k + 1 }
+    po_s(o, ">>/Widths[")
+    k = 0
+    while k < n { po_s(o, "{f[4 + k * 4]} ")  k = k + 1 }
+    let c: [i64] = []
+    po_s(c, "/CIDInit /ProcSet findresource begin\n12 dict begin\nbegincmap\n/CIDSystemInfo <</Registry (Adobe) /Ordering (UCS) /Supplement 0>> def\n/CMapName /Adobe-Identity-UCS def\n/CMapType 2 def\n1 begincodespacerange\n<00> <FF>\nendcodespacerange\n")
+    k = 0
+    while k < n {
+        let m = min(100, n - k)
+        let mut many = 0
+        let mut j = k
+        while j < k + m { if f[2 + j * 4] >= 0 { many = many + 1 }  j = j + 1 }
+        if many > 0 {
+            po_s(c, "{many} beginbfchar\n")
+            j = k
+            while j < k + m {
+                if f[2 + j * 4] >= 0 {
+                    push(c, 60)
+                    po_hex(c, j, 2)
+                    po_s(c, "> <")
+                    for x in POU[f[2 + j * 4]] { po_hex(c, x, 4) }
+                    po_s(c, ">\n")
+                }
+                j = j + 1
+            }
+            po_s(c, "endbfchar\n")
+        }
+        k = k + m
+    }
+    po_s(c, "endcmap\nCMapName currentdict /CMap defineresource pop\nend\nend\n")
+    let words = po_stream("", c, false)
+    po_s(o, "]/ToUnicode {words} 0 R>>")
+    return po_object(o)
+}

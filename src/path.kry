@@ -5,6 +5,7 @@
 // or 0xAARRGGBB with the colours multiplied by the opacity in a layer.
 // Colours given to these functions are 0xAARRGGBB, not multiplied.
 use pict
+use pdfout
 
 let PA_OVER = 0
 let PA_SOURCE_IN = 1
@@ -36,8 +37,9 @@ let PA_CLEAR = 26
 
 // A drawing state for pixels of w x h. op: PA_*, alpha: 0 to 255 on top of
 // everything. x0..y1: the clip rectangle. mask: the clip shape, or empty.
-// cell, lo, hi, cov, src, pts, subs are working space.
-struct Gfx { w: i64, h: i64, argb: bool, op: i64, alpha: i64, x0: i64, y0: i64, x1: i64, y1: i64, mask: i64, cell: [f64], lo: [i64], hi: [i64], cov: [i64], src: [i64], pts: [f64], subs: [i64], box: [i64] }
+// cell, lo, hi, cov, src, pts, subs are working space. rec 1: there are no pixels, what is
+// drawn is written into a PDF file (pdfout.kry).
+struct Gfx { w: i64, h: i64, argb: bool, op: i64, alpha: i64, x0: i64, y0: i64, x1: i64, y1: i64, mask: i64, cell: [f64], lo: [i64], hi: [i64], cov: [i64], src: [i64], pts: [f64], subs: [i64], box: [i64], rec: i64 }
 
 // kind 0 solid, 1 linear, 2 radial, 3 conic, 4 picture, 5 four border sides
 struct Paint { kind: i64, color: i64, inv: [f64], geo: [f64], lut: [i64], spread: i64, pic: [i64], pw: i64, ph: i64, smooth: bool }
@@ -60,7 +62,7 @@ fn pa_new(w: i64, h: i64, argb: bool) -> [Gfx] {
     while i < b { push(lo, a + 2)  push(hi, 0)  i = i + 1 }
     let cov = pc_zeros(a + 2)
     let src = pc_zeros(a + 2)
-    return [Gfx { w: a, h: b, argb: argb, op: 0, alpha: 255, x0: 0, y0: 0, x1: a, y1: b, mask: 0, cell: cell, lo: lo, hi: hi, cov: cov, src: src, pts: [], subs: [], box: [0, 0, 0, 0] }]
+    return [Gfx { w: a, h: b, argb: argb, op: 0, alpha: 255, x0: 0, y0: 0, x1: a, y1: b, mask: 0, cell: cell, lo: lo, hi: hi, cov: cov, src: src, pts: [], subs: [], box: [0, 0, 0, 0], rec: 0 }]
 }
 
 // Empty see-through pixels of the same size, for a group drawn apart.
@@ -1123,6 +1125,7 @@ fn pa_flat_put(px: [i64], at: i64, cov: [i64], from: i64, n: i64, color: i64, ar
 
 // Fills what lies in the pieces kept in g (already in canvas coordinates).
 fn pa_cover(g: [Gfx], px: [i64], paint: Paint, odd: bool) {
+    if g[0].rec != 0 { po_cover(g, paint, odd)  return }
     let w = g[0].w
     if w == 0 or len(px) < w * g[0].h { return }
     let x0 = g[0].x0
@@ -1263,6 +1266,7 @@ fn pa_clip_path(g: [Gfx], path: [f64], m: [f64], odd: bool) {
     pa_flat(path, m, 0.1, g[0].pts, g[0].subs)
     let r: [i64] = [0, 0, 0, 0]
     pa_reach(g[0].pts, r)
+    if g[0].rec != 0 { po_clip(g, odd, r)  return }
     let x0 = max(g[0].x0, r[0])
     let y0 = max(g[0].y0, r[1])
     let x1 = min(g[0].x1, r[2])
@@ -1369,7 +1373,7 @@ fn pa_clip_map(g: [Gfx], m: [i64], x: i64, y: i64, wide: i64, high: i64) {
     let y0 = g[0].y0
     let x1 = g[0].x1
     let y1 = g[0].y1
-    if x1 <= x0 or y1 <= y0 { return }
+    if x1 <= x0 or y1 <= y0 or g[0].rec != 0 { return }
     let old = g[0].mask
     let out: [i64] = [x0, y0, x1 - x0, y1 - y0]
     let mut j = y0
@@ -1417,6 +1421,7 @@ fn pa_clip_asmap(g: [Gfx]) -> [i64] {
 // A rectangle on whole pixels, the fast way.
 @capabilities(compute)
 fn pa_box(g: [Gfx], px: [i64], x: i64, y: i64, w: i64, h: i64, color: i64) {
+    if g[0].rec != 0 { po_box(g, x, y, w, h, color)  return }
     let cw = g[0].w
     if len(px) < cw * g[0].h { return }
     let a = max(-100000000, min(100000000, x))
@@ -1484,6 +1489,7 @@ fn pa_fill_rect(g: [Gfx], px: [i64], x: f64, y: f64, w: f64, h: f64, m: [f64], p
 // with the state's op, alpha and clip.
 @capabilities(compute)
 fn pa_composite(g: [Gfx], px: [i64], s: [i64], sw: i64, sh: i64, x: i64, y: i64) {
+    if g[0].rec != 0 { po_pixels(g, s, sw, sh, [1.0, 0.0, 0.0, 1.0, x as f64, y as f64], true)  return }
     if len(px) < g[0].w * g[0].h or sw < 0 or sh < 0 or sw > 65535 or sh > 65535 or len(s) < sw * sh { return }
     pa_compositein(px, s, sw, sh, max(-100000000, min(100000000, x)), max(-100000000, min(100000000, y)), g[0].cov, g[0].src, g[0].w, g[0].x0, g[0].y0, g[0].x1, g[0].y1, g[0].op, g[0].alpha, g[0].mask, g[0].argb)
 }
@@ -1574,6 +1580,14 @@ fn pa_image(g: [Gfx], px: [i64], p: Pict, sx: f64, sy: f64, sw: f64, sh: f64, dx
         ay = sy - (y0 as f64)
     }
     let place = pa_mul(m, [dw / aw, 0.0, 0.0, dh / ah, dx - ax * dw / aw, dy - ay * dh / ah])
+    if g[0].rec != 0 {
+        let was = pa_clip_save(g)
+        let whole2 = ax == 0.0 and ay == 0.0 and aw == (pic.w as f64) and ah == (pic.h as f64)
+        if not whole2 { let c: [f64] = []  pa_rect(c, dx, dy, dw, dh)  pa_clip_path(g, c, m, false) }
+        po_pixels(g, pic.px, pic.w, pic.h, place, smooth)
+        pa_clip_back(g, was)
+        return
+    }
     let r: [f64] = []
     pa_rect(r, dx, dy, dw, dh)
     pa_fill(g, px, r, m, pa_pattern(pic, 4, smooth, place), false)
@@ -2276,7 +2290,7 @@ fn pa_mask_of(m: [Gfx], x: f64, y: f64, w: f64, h: f64, radii: [f64], ox: i64, o
 fn pa_shadow(g: [Gfx], px: [i64], x: f64, y: f64, w: f64, h: f64, radii: [f64], ox: f64, oy: f64, blur: f64, spread: f64, color: i64, inset: bool) {
     if not (pa_ok(x) and pa_ok(y) and w > 0.0 and h > 0.0 and pa_ok(w) and pa_ok(h) and pa_ok(ox) and pa_ok(oy) and pa_ok(spread)) { return }
     let cw = g[0].w
-    if len(px) < cw * g[0].h or cw == 0 { return }
+    if g[0].rec == 0 and len(px) < cw * g[0].h or cw == 0 { return }
     let sigma = if blur > 0.0 and blur < 1000.0 { blur / 2.0 } elif blur >= 1000.0 { 500.0 } else { 0.0 }
     let reach = pa_ceil(sigma * 3.0) + 2
     let r = pa_fit(w, h, radii)
@@ -2304,6 +2318,18 @@ fn pa_shadow(g: [Gfx], px: [i64], x: f64, y: f64, w: f64, h: f64, radii: [f64], 
     x1 = min(x1, g[0].x1)
     y1 = min(y1, g[0].y1)
     if x1 <= x0 or y1 <= y0 { return }
+    if g[0].rec != 0 {
+        // painted small: a shadow has no sharp edges, except where the box begins
+        let k = if blur > 6.0 { 0.5 } else { 1.0 }
+        let own = pa_new(pa_ceil(((x1 - x0) as f64) * k), pa_ceil(((y1 - y0) as f64) * k), true)
+        let there = pa_layer(own)
+        let small: [f64] = []
+        i = 0
+        while i < 8 { push(small, r[i] * k)  i = i + 1 }
+        pa_shadow(own, there, (x - (x0 as f64)) * k, (y - (y0 as f64)) * k, w * k, h * k, small, ox * k, oy * k, blur * k, spread * k, color, inset)
+        po_pixels(g, there, own[0].w, own[0].h, [1.0 / k, 0.0, 0.0, 1.0 / k, x0 as f64, y0 as f64], true)
+        return
+    }
     // the mask reaches further, so the blur sees what lies beyond the edge
     let edge = min(reach, 200 + min(1400, max(x1 - x0, y1 - y0)))
     let mx = x0 - edge
