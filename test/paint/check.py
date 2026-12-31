@@ -45,7 +45,7 @@ def compare(a, b):
     pixels = worst(ImageChops.difference(a, b)).histogram()
     return sum(blocks[20:]) / (small[0] * small[1]), sum(pixels[48:]) / (a.width * a.height)
 
-LIMIT = {"dots": 0.01, "bleed": 0.004, "tables": 0.02, "article": 0.03, "text": 0.04, "order": 0.02, "boxes": 0.02, "grad": 0.02}
+LIMIT = {"controls": 0.012, "dark": 0.012, "owncontrols": 0.012, "dots": 0.01, "bleed": 0.004, "tables": 0.02, "article": 0.03, "text": 0.04, "order": 0.02, "boxes": 0.02, "grad": 0.02}
 
 def main():
     names = [a for a in sys.argv[1:] if a != "-v"]

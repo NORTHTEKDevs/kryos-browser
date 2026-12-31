@@ -96,9 +96,12 @@ def rule(rng, shadow):
         if kind < 0.35: s = simple()
         elif kind < 0.6: s = simple() + rng.choice([" ", " > ", " + ", " ~ "]) + simple()
         elif kind < 0.66: s = simple() + rng.choice([":first-child", ":last-child", ":empty", ":nth-child(2)", ":not(.a)"])
-        elif kind < 0.7: s = simple() + ":has(%s)" % simple()
-        elif shadow and kind < 0.78: s = rng.choice([":host", ":host(.a)", ":host(.b) " + simple(), ":host-context(.c)", ":host-context(.d) " + simple()])
-        elif shadow and kind < 0.86: s = rng.choice(["", "slot[name=x]", ".a slot", "slot"]) + "::slotted(%s)" % rng.choice(["*", ".a", "i", ".b"])
+        elif kind < 0.76:
+            what = rng.choice([simple(), "> " + simple(), "+ " + simple(), "~ " + simple(), simple() + " + " + simple(), simple() + " > " + simple(), simple() + " " + simple(), ":nth-child(2 of %s)" % simple(),
+                               ":nth-last-child(1 of %s)" % simple(), simple() + ":first-child", ":not(%s)" % simple(), simple() + ":empty", ":is(%s, %s)" % (simple(), simple()), "> .a:last-child"])
+            s = simple() + ":has(%s)" % what + rng.choice(["", "", " " + simple(), " + " + simple(), " > " + simple()])
+        elif shadow and kind < 0.81: s = rng.choice([":host", ":host(.a)", ":host(.b) " + simple(), ":host-context(.c)", ":host-context(.d) " + simple()])
+        elif shadow and kind < 0.87: s = rng.choice(["", "slot[name=x]", ".a slot", "slot"]) + "::slotted(%s)" % rng.choice(["*", ".a", "i", ".b"])
         elif kind < 0.93: s = rng.choice(["", "div", ".a", "#n%d" % rng.randrange(1, 40), ".c > *"]) + "::part(%s)" % rng.choice(["p", "q", "p q"])
         else: s = simple()
         return s

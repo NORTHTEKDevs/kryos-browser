@@ -77,7 +77,7 @@ def cases():
         ["attr", "s", "class", "flag"], *looks, ["rm", "n2"], *looks, ["unattr", "i2", "class"], *looks, ["txt", "n1", "t"], *looks]))
 
     # changes that :has() does not ask about, and those it does
-    has = """.b { max-width: 100px } .x { padding-top: 1px } #w:has(.a) { color: rgb(1,0,0) } #w:has(.a + .c) { max-width: 7px } .b:has(:nth-child(2 of .x)) { max-height: 3px } .b:has(i:not(.k)) { margin-left: 2px }
+    has = """.b { max-width: 100px } .x { padding-top: 1px } #w:has(.a) { color: rgb(1,0,0) } #w:has(.a + .c) { max-width: 7px } .b:has(:nth-child(2)) { max-height: 3px } .b:has(i:not(.k)) { margin-left: 2px }
   .b:has(+ .b .c) { margin-top: 4px } body:has(#i3[title]) p { padding-left: 1px } #w:has(> i:last-child) { margin-right: 6px }"""
     body = '<p id="q">q</p><div id="v" class="b"><i id="i0" class="k">0</i></div><div id="w" class="b"><i id="i1" class="k">1</i><i id="i2" class="k">2</i><i id="i3" class="k">3</i></div>'
     looks = [dump("w", "color max-width max-height margin-left margin-right"), dump("v", "margin-top margin-left"), dump("q", "padding-left"), dump("i2", "padding-top")]
