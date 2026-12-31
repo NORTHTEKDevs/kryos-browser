@@ -50,6 +50,11 @@ struct Player {
     until: i64,        // end of what is decoded
     told: i64,
     rphase: i64,       // of the change to 48000
+    rest: i64,         // 1: the decoders are let go, only the picture is kept
+    slots: i64,        // places of the picture memory that are ours: 3, or 1 at rest
+    vw: i64,           // what the decoders were made with
+    vh: i64,
+    conf: [i64],
 }
 
 let APS: [Player] = []
@@ -57,7 +62,7 @@ let AP: [i64] = []      // 0 the sound ring, 1 the picture memory, 2 wire of the
 let APW: [Wire] = []
 
 fn ap_new(id: i64) -> Player {
-    return Player { id: id, vdec: [], adec: [], vcodec: 0, acodec: 0, rate: 0, chans: 0, bits: 0, vin: [], ain: [], frames: [], chunks: [], used: 0, phase: 0, marks: [], playing: 0, speed: 1000, vol: 1000, now: 0, base: 0, since: 0, seek: 0, target: 0, eos: 0, drained: 0, ended: 0, visible: 0, tw: 0, th: 0, pool: -1, part: 0, shown: -1, took: -1, last: 0, again: 0, until: 0, told: 0, rphase: 0 }
+    return Player { id: id, vdec: [], adec: [], vcodec: 0, acodec: 0, rate: 0, chans: 0, bits: 0, vin: [], ain: [], frames: [], chunks: [], used: 0, phase: 0, marks: [], playing: 0, speed: 1000, vol: 1000, now: 0, base: 0, since: 0, seek: 0, target: 0, eos: 0, drained: 0, ended: 0, visible: 0, tw: 0, th: 0, pool: -1, part: 0, shown: -1, took: -1, last: 0, again: 0, until: 0, told: 0, rphase: 0, rest: 0, slots: 3, vw: 0, vh: 0, conf: [] }
 }
 @capabilities(ffi, crypto, compute)
 fn ap_find(id: i64) -> i64 {
@@ -96,6 +101,52 @@ fn ap_close(i: i64) {
     APS[i] = fresh
 }
 
+// The decoders of player i, as it was opened.
+@capabilities(ffi, crypto, compute)
+fn ap_decoders(i: i64) {
+    let id = APS[i].id
+    if APS[i].vcodec != 0 {
+        let d = av_new(APS[i].vcodec, APS[i].vw, APS[i].vh, [])
+        if len(d) == 0 { wr_say(APW, MA_ERROR, [id])  APS[i].vcodec = 0 } else { APS[i].vdec = d }
+    }
+    if APS[i].acodec != 0 and APS[i].acodec != 8 {
+        let d = if len(APS[i].conf) <= 4096 { av_new(APS[i].acodec, APS[i].rate, APS[i].chans, APS[i].conf) } else { [] }
+        if len(d) == 0 { APS[i].acodec = 0  if APS[i].vcodec == 0 { wr_say(APW, MA_ERROR, [id]) } } else { APS[i].adec = d }
+    }
+}
+// A film that stands and was never played needs no decoder: only the place of its picture stays taken.
+@capabilities(ffi, crypto, compute)
+fn ap_rest(i: i64) {
+    if APS[i].rest == 1 { return }
+    ap_drop_frames(i)
+    ap_drop_sound(i)
+    ap_drop_input(i)
+    if len(APS[i].vdec) > 0 { av_free(APS[i].vdec) }
+    if len(APS[i].adec) > 0 { av_free(APS[i].adec) }
+    APS[i].vdec = []
+    APS[i].adec = []
+    APS[i].last = 0
+    APS[i].rest = 1
+    if APS[i].shown >= 0 { APS[i].pool = APS[i].shown  APS[i].slots = 1 }
+}
+@capabilities(ffi, crypto, compute)
+fn ap_wake(i: i64) {
+    APS[i].rest = 0
+    APS[i].slots = 3
+    // the held picture stays the first of three places when the two after it are free, else a new run is looked for
+    if APS[i].pool >= 0 {
+        let end = APS[i].pool + APS[i].part * 3
+        let mut free = end <= AV_POOL
+        let mut k = 0
+        while k < len(APS) {
+            if k != i and APS[k].id >= 0 and APS[k].pool >= 0 and APS[i].pool < APS[k].pool + APS[k].part * APS[k].slots and end > APS[k].pool { free = false }
+            k = k + 1
+        }
+        if not free { APS[i].pool = -1  APS[i].shown = -1  APS[i].took = -1 }
+    }
+    ap_decoders(i)
+}
+
 // --- messages of the page ----------------------------------------------------
 
 // true: the message is kept.
@@ -121,17 +172,10 @@ fn ap_message(m: i64) -> bool {
         APS[i].rate = ms_at(m, 5)
         APS[i].chans = ms_at(m, 6)
         APS[i].bits = ms_at(m, 7)
-        if APS[i].vcodec != 0 {
-            let w = ms_at(m, 2)
-            let h = ms_at(m, 3)
-            let d = av_new(APS[i].vcodec, w, h, [])
-            if len(d) == 0 { wr_say(APW, MA_ERROR, [id])  APS[i].vcodec = 0 } else { APS[i].vdec = d }
-        }
-        if APS[i].acodec != 0 and APS[i].acodec != 8 {
-            let c = ms_bytes(m)
-            let d = if len(c) <= 4096 { av_new(APS[i].acodec, APS[i].rate, APS[i].chans, c) } else { [] }
-            if len(d) == 0 { APS[i].acodec = 0  if APS[i].vcodec == 0 { wr_say(APW, MA_ERROR, [id]) } } else { APS[i].adec = d }
-        }
+        APS[i].vw = ms_at(m, 2)
+        APS[i].vh = ms_at(m, 3)
+        APS[i].conf = ms_bytes(m)
+        ap_decoders(i)
         return false
     }
     if i < 0 { return false }
@@ -158,7 +202,12 @@ fn ap_message(m: i64) -> bool {
         APS[i].told = 0
     }
     if kind == AM_VOL { let v = ms_at(m, 1)  APS[i].vol = if v < 0 { 0 } elif v > 1000 { 1000 } else { v } }
+    if kind == AM_REST {
+        // not when the page holds another picture than the last one given, or one is owed
+        if APS[i].target < 0 and (APS[i].vcodec == 0 or (APS[i].shown == ms_at(m, 1) and APS[i].shown >= 0 and APS[i].again == 0)) { ap_rest(i) }
+    }
     if kind == AM_SEEK {
+        if APS[i].rest == 1 { ap_wake(i) }
         let t = ms_at(m, 1)
         ap_drop_input(i)
         ap_drop_frames(i)
@@ -181,6 +230,7 @@ fn ap_message(m: i64) -> bool {
         let w = ms_at(m, 2)
         let h = ms_at(m, 3)
         APS[i].visible = ms_at(m, 1)
+        if APS[i].rest == 1 { return false }
         if w != APS[i].tw or h != APS[i].th {
             APS[i].tw = if w < 0 { 0 } elif w > 4096 { 4096 } else { w }
             APS[i].th = if h < 0 { 0 } elif h > 4096 { 4096 } else { h }
@@ -576,7 +626,7 @@ fn ap_room(i: i64, w: i64, h: i64) -> [i64] {
             moved = false
             let mut k = 0
             while k < len(APS) {
-                if k != i and APS[k].id >= 0 and APS[k].pool >= 0 and at < APS[k].pool + APS[k].part * 3 and at + part * 3 > APS[k].pool { at = APS[k].pool + APS[k].part * 3  moved = true }
+                if k != i and APS[k].id >= 0 and APS[k].pool >= 0 and at < APS[k].pool + APS[k].part * APS[k].slots and at + part * 3 > APS[k].pool { at = APS[k].pool + APS[k].part * APS[k].slots  moved = true }
                 k = k + 1
             }
         }
@@ -593,6 +643,7 @@ fn ap_room(i: i64, w: i64, h: i64) -> [i64] {
     return [0, 0]
 }
 // NV12 to 32-bit pixels of dw x dh. Nearest pixel; four of the light are averaged when much smaller.
+// Memory is read and written 8 bytes at a time: a byte at a time took ten times as long as the sums.
 @capabilities(ffi, crypto, compute)
 fn ap_convert(f: Frame, to: i64, dw: i64, dh: i64) {
     let xs: [i64] = []
@@ -621,21 +672,41 @@ fn ap_convert(f: Frame, to: i64, dw: i64, dh: i64) {
         let next = if small and line + 1 < f.cy + f.ch { row + f.stride } else { row }
         let c = uv + (line >> 1) * f.stride
         let out = to + y * dw * 4
+        let mut have = -1          // which 8 bytes of the line are in lw and cw
+        let mut lw = 0
+        let mut cw = 0
+        let mut uvat = -1          // the pair the three colour parts are worked out for
+        let mut pr = 0
+        let mut pg = 0
+        let mut pb = 0
+        let mut first = 0
         let mut x = 0
         while x < dw {
             let px = xs[x]
-            let mut l = ptr_byte_at(row, px) & 255
+            if px >> 3 != have { have = px >> 3  lw = read_i64(row + have * 8)  cw = read_i64(c + have * 8) }
+            if px >> 1 != uvat {
+                uvat = px >> 1
+                let sh = (px & 6) * 8
+                let u = ((cw >> sh) & 255) - 128
+                let v = ((cw >> (sh + 8)) & 255) - 128
+                pr = kr * v + 128
+                pg = 128 - kgu * u - kgv * v
+                pb = kb * u + 128
+            }
+            let mut l = (lw >> ((px & 7) * 8)) & 255
             if small and px + 1 < f.cx + f.cw { l = (l + (ptr_byte_at(row, px + 1) & 255) + (ptr_byte_at(next, px) & 255) + (ptr_byte_at(next, px + 1) & 255)) >> 2 }
-            let u = (ptr_byte_at(c, px & -2) & 255) - 128
-            let v = (ptr_byte_at(c, (px & -2) + 1) & 255) - 128
-            let base = 298 * (l - 16) + 128
-            let mut r = (base + kr * v) >> 8
-            let mut g = (base - kgu * u - kgv * v) >> 8
-            let mut b = (base + kb * u) >> 8
+            let base = 298 * (l - 16)
+            let mut r = (base + pr) >> 8
+            let mut g = (base + pg) >> 8
+            let mut b = (base + pb) >> 8
             r = if r < 0 { 0 } elif r > 255 { 255 } else { r }
             g = if g < 0 { 0 } elif g > 255 { 255 } else { g }
             b = if b < 0 { 0 } elif b > 255 { 255 } else { b }
-            write_i32(out + x * 4, r << 16 | g << 8 | b)
+            let p = r << 16 | g << 8 | b
+            if (x & 1) == 0 {
+                first = p
+                if x + 1 == dw { write_i32(out + x * 4, p) }
+            } else { write_i64(out + x * 4 - 4, first | p << 32) }
             x = x + 1
         }
         y = y + 1
@@ -666,6 +737,7 @@ fn ap_present(i: i64) {
     let now = ap_time(i)
     if len(APS[i].frames) == 0 { return }
     let mut k = -1
+    let mut arrived = false
     if APS[i].target >= 0 {
         // the picture of the new place: it is surely the one when a later one is there too
         ap_trim(i)
@@ -678,22 +750,27 @@ fn ap_present(i: i64) {
             APS[i].since = raw_us()
             APS[i].target = -1
             APS[i].again = 1
-            wr_say(APW, MA_SEEKED, [APS[i].id, APS[i].seek])
+            arrived = true
         }
     } else {
         let n = len(APS[i].frames)
         k = 0
         while k + 1 < n and APS[i].frames[k + 1].pts <= now + 4000 { k = k + 1 }
         if APS[i].frames[k].pts > now + 4000 { k = -1 }
+        // painted again in another size: the first picture may be a little later than the place
+        if k < 0 and APS[i].frames[0].at == APS[i].last { k = 0 }
         // the picture that is on already stays, unless it has to be painted again
         if k == 0 and APS[i].frames[0].at == APS[i].last and APS[i].again == 0 { return }
     }
     if k < 0 { return }
     let f = APS[i].frames[k]
-    if APS[i].visible == 1 and (f.at != APS[i].last or APS[i].again == 1) {
+    // the picture of a new place is given also when nobody looks: drawImage may ask for it
+    if (APS[i].visible == 1 or arrived) and (f.at != APS[i].last or APS[i].again == 1) {
         ap_give(i, f)
         APS[i].again = 0
     }
+    // after the picture: `seeked` is said when it can be shown
+    if arrived { wr_say(APW, MA_SEEKED, [APS[i].id, APS[i].seek]) }
     APS[i].last = f.at
     // those before it are over
     let n = len(APS[i].frames)
@@ -744,7 +821,7 @@ fn ap_round() -> bool {
     let mut busy = false
     let mut i = 0
     while i < len(APS) {
-        if APS[i].id >= 0 {
+        if APS[i].id >= 0 and APS[i].rest == 0 {
             ap_video(i)
             ap_audio(i)
         }
@@ -753,7 +830,7 @@ fn ap_round() -> bool {
     ap_mix()
     i = 0
     while i < len(APS) {
-        if APS[i].id >= 0 {
+        if APS[i].id >= 0 and APS[i].rest == 0 {
             ap_present(i)
             ap_report(i)
             if APS[i].playing == 1 or APS[i].target >= 0 or (len(APS[i].vin) > 0 and len(APS[i].frames) < 8) or (len(APS[i].ain) > 0 and ap_queued(i) < AV_RATE_OUT) { busy = true }

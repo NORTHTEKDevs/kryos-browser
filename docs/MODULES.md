@@ -233,6 +233,7 @@ Made by `python tools/modules.py` from the first comment of each file in `src/`.
 - `h2_net`: HTTP/2 on the wire: a network thread whose connection agreed on h2 stays with that site and carries all requests to it at once.
 - `hidb`: indexedDB, the side of the browser process.
 - `hmedia`: Sound and film, the browser's side
+- `idbwords`: indexedDB: the numbers page and browser talk in (bidb.kry is the side of the page, hidb.kry that of the browser).
 - `jintldat1`: en-GB, de, fr, es, it, pt, pt-PT, nl.
 - `jintldat2`: sv, da, nb, fi, pl, cs, sk, hu.
 - `jintldat3`: ro, el, tr, ru, uk, bg, hr, sr, sl, et, lv, lt.
