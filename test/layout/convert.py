@@ -256,7 +256,8 @@ BITS = {"contain": {"size": 1, "layout": 2, "paint": 4, "style": 8, "inline-size
         "will-change": {"transform": 1 | 8, "opacity": 2, "filter": 4 | 8, "perspective": 1 | 8}}
 
 def style(values):
-    v = dict(zip(PROPS, values))
+    before = values[-1] if values[-1].startswith("was:") else ""
+    v = dict(zip(PROPS, values[:-1] if before else values))     # (older dumps lack the last properties)
     out = {}
     def put(name, tokens): out[SP[name]] = tokens
     d = DISPLAY[v["display"]]
@@ -292,6 +293,8 @@ def style(values):
         put(p.replace("-", "_"), num(v[p]))
     lc = v["-webkit-line-clamp"]
     put("line_clamp", num(0 if lc == "none" else lc))
+    for p in ("break-inside", "break-before", "break-after", "column-fill"):
+        if v.get(p): put(p.replace("-", "_"), [kw(v[p])])
     if v.get("box-decoration-break"): put("box_decoration_break", [kw(v["box-decoration-break"])])
     put("font_family", font_family(v["font-family"]))
     for p in ("align-items", "align-self", "align-content", "justify-content", "justify-items", "justify-self"):
@@ -337,9 +340,16 @@ def style(values):
     put("content", content(v["content"]))
     for p in ("counter-reset", "counter-increment", "counter-set"):
         put(p.replace("-", "_"), counters(v[p]))
+    if before == "was:inline": put("flags", ["i8"])
     tokens = [str(len(out))]
     for k, t in out.items(): tokens += [str(k)] + t
     return " ".join(tokens)
+
+BLOCKS = set("address article aside blockquote details dialog div dl dd dt fieldset figure footer form h1 h2 h3 h4 h5 h6 header hr li main menu nav ol p pre section table ul".split())
+def was(values, tag):
+    # older dumps do not say what a positioned box was before: guess from its name
+    if values[-1].startswith("was:") or values[1] not in ("absolute", "fixed") or tag in BLOCKS: return values
+    return values + ["was:inline"]
 
 def case(name, dump):
     styles, index = [], {}
@@ -356,9 +366,9 @@ def case(name, dump):
             continue
         attrs = " ".join(f"{k} {codes(v)}" for k, v in n["a"].items())
         p = n["p"]
-        ps = " ".join(str(sid(p[str(i)])) if str(i) in p else "0" for i in (0, 1, 2, 3, 4, 5))
+        ps = " ".join(str(sid(was(p[str(i)], ""))) if str(i) in p else "0" for i in (0, 1, 2, 3, 4, 5, 6))
         nat = n.get("nat")
         nat = f"{nat[0] * 64} {nat[1] * 64}" if nat else "-1 -1"
-        lines.append(f"E {n['d']} {n['g']} {n['ns']} {len(n['a'])} {attrs} {sid(n['s'])} {ps} {nat}".replace("  ", " "))
+        lines.append(f"E {n['d']} {n['g']} {n['ns']} {len(n['a'])} {attrs} {sid(was(n['s'], n['g']))} {ps} {nat}".replace("  ", " "))
     head = f"CASE {name}\n{dump['mode']} {len(styles)}\n{style(dump['initial'])}\n" + "\n".join(styles)
     return head + "\n" + "\n".join(lines) + "\n"

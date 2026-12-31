@@ -20,7 +20,7 @@ flex-grow flex-shrink flex-basis order align-items align-self align-content just
 justify-items justify-self row-gap column-gap grid-template-columns grid-template-rows
 grid-template-areas grid-auto-columns grid-auto-rows grid-auto-flow grid-row-start grid-row-end
 grid-column-start grid-column-end content counter-reset counter-increment counter-set
-column-count column-width column-span -webkit-line-clamp box-decoration-break""".split()
+column-count column-width column-span -webkit-line-clamp box-decoration-break break-inside break-before break-after column-fill""".split()
 
 JS = r"""(() => {
 const P = %s, CSS = %s;
@@ -52,7 +52,7 @@ const rootDisplay = getComputedStyle(document.documentElement).display;
 const hide = document.documentElement.style.display;
 document.documentElement.style.setProperty('display', 'none', 'important');
 for (const o of nodes) {
-  const e = o.e; if (!e) continue; delete o.e;
+  const e = o.e; if (!e) continue;
   o.s = of(e);
   for (const [p, v] of o.live) o.s[P.indexOf(p)] = v; delete o.live;
   const pseudo = {};
@@ -68,8 +68,21 @@ for (const o of nodes) {
     const f = of(e, '::first-letter');
     if (f.join('|') !== o.s.join('|')) pseudo[5] = f;
   }
+  if ([...CSS.matchAll(/([^{}]*)::-webkit-scrollbar\s*\{/g)].some(m => e.matches(m[1].trim() || '*'))) pseudo[6] = of(e, '::-webkit-scrollbar');
   o.p = pseudo;
 }
+// what positioned boxes would have been without their position (Edge only tells what became of them)
+const plain = document.createElement('style');
+plain.textContent = '*,*::before,*::after{position:static!important;float:none!important}';
+document.documentElement.appendChild(plain);
+const line = d => /^(inline|ruby)/.test(d);
+for (const o of nodes) {
+  const e = o.e; if (!e) continue; delete o.e;
+  const out = s => s[1] === 'absolute' || s[1] === 'fixed';
+  if (out(o.s)) o.s.push(line(getComputedStyle(e).display) ? 'was:inline' : 'was:block');
+  for (const [i, pe] of [[0,'::before'],[1,'::after']]) if (o.p[i] && out(o.p[i])) o.p[i].push(line(getComputedStyle(e, pe).display) ? 'was:inline' : 'was:block');
+}
+plain.remove();
 nodes[0].s[0] = rootDisplay;
 const probe = document.createElement('div');
 const holder = document.createElement('div');

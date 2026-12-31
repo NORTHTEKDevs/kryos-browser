@@ -498,11 +498,11 @@ fn la_contentpart(h: [i64], y: [i64], x: [La], s: i64, from: i64, to: i64) -> st
 
 // --- flags from the style -------------------------------------------------------
 
-fn la_styleflags(y: [i64], b: [i64], box: i64) {
-    let s = b[box + BX_STYLE]
-    let k = b[box + BX_KIND]
+fn la_styleflags(y: [i64], b: [i64], box: i64) { b[box + BX_FLAGS] = b[box + BX_FLAGS] | la_flagsof(y, b[box + BX_STYLE], b[box + BX_KIND], true) }
+// cuts: what `overflow` says counts for the box itself (that of html or body goes to the window)
+fn la_flagsof(y: [i64], s: i64, k: i64, cuts: bool) -> i64 {
     let pos = y[s + SP_position]
-    let mut f = b[box + BX_FLAGS]
+    let mut f = 0
     if pos == V_absolute or pos == V_fixed {
         f = f | BF_OOF | BF_BFC
         if pos == V_fixed { f = f | BF_FIXED }
@@ -512,7 +512,7 @@ fn la_styleflags(y: [i64], b: [i64], box: i64) {
         if y[s + SP_transform] != 0 or y[s + SP_translate] != 0 or y[s + SP_rotate] != 0 or y[s + SP_scale] != 0 or y[s + SP_perspective] != LK_NONE and (y[s + SP_perspective] & 15) == 0 or y[s + SP_filter] != 0 or y[s + SP_backdrop_filter] != 0 or (y[s + SP_contain] & 6) != 0 or (y[s + SP_will_change] & 9) != 0 { f = f | BF_HOLDS }
         let ox = y[s + SP_overflow_x]
         let oy = y[s + SP_overflow_y]
-        if ox != V_visible and ox != 0 or oy != V_visible and oy != 0 {
+        if cuts and (ox != V_visible and ox != 0 or oy != V_visible and oy != 0) {
             f = f | BF_CLIP
             if ox == V_hidden or ox == V_scroll or ox == V_auto or oy == V_hidden or oy == V_scroll or oy == V_auto { f = f | BF_SCROLL | BF_BFC }
         }
@@ -521,8 +521,28 @@ fn la_styleflags(y: [i64], b: [i64], box: i64) {
         if (cc & 15) == LK_NUM or (cw & 15) == 0 and cw != 0 { f = f | BF_BFC }
         if y[s + SP_display_inside] == V_flow_root or (y[s + SP_contain] & 6) != 0 or k == BK_FLEX or k == BK_GRID or k == BK_TABLE or k == BK_CELL { f = f | BF_BFC }
     }
-    b[box + BX_FLAGS] = f
+    return f
 }
+// Gives `overflow` of html, or when that says nothing of body, to the window: that box itself cuts and scrolls nothing then.
+// What comes back is the style that speaks for the window.
+fn la_forwindow(h: [i64], y: [i64], b: [i64], rb: i64) -> i64 {
+    let rs = b[rb + BX_STYLE]
+    b[rb + BX_FLAGS] = b[rb + BX_FLAGS] & ~(BF_CLIP | BF_SCROLL)
+    let n = b[rb + BX_NODE]
+    let body = if n == 0 { 0 } else { la_bodyof(h, n) }
+    if body == 0 { return rs }
+    let q = h[body + DN_BOX] >> 3
+    if q == 0 or q >= len(b) { return rs }
+    if b[q + BX_NODE] != body { return rs }
+    let s = b[q + BX_STYLE]
+    let given = la_spills(y, rs) and y[rs + SP_contain] == 0 and y[s + SP_contain] == 0
+    let with = la_flagsof(y, s, b[q + BX_KIND], true)
+    let was = b[q + BX_FLAGS]
+    b[q + BX_FLAGS] = if given { was & ~(with & ~la_flagsof(y, s, b[q + BX_KIND], false)) } else { was | with }
+    if b[q + BX_FLAGS] != was { b[q + BX_CKMODE] = -2  b[rb + BX_CKMODE] = -2 }
+    return if given { s } else { rs }
+}
+fn la_spills(y: [i64], s: i64) -> bool { return y[s + SP_overflow_x] == V_visible and y[s + SP_overflow_y] == V_visible }
 
 fn la_pseudo(h: [i64], y: [i64], b: [i64], x: [La], node: i64, pe: i64, out: [i64], depth: i64, blockify: bool) {
     let s = cs_pseudo(h, y, node, pe)
@@ -728,13 +748,15 @@ fn la_make(h: [i64], y: [i64], b: [i64], x: [La], fs: [Font], node: i64, ps: i64
     elif inside == V_flex { kind = BK_FLEX }
     elif inside == V_grid { kind = BK_GRID }
     elif inside == V_table { kind = BK_TABLE }
-    elif disp == V_inline and (inside == V_flow or inside == V_ruby or inside == V_list_item) and not blockify and not widget and name != "button" { kind = BK_INLINE }
+    elif disp == V_inline and (inside == V_flow or inside == V_ruby or inside == V_list_item) and not blockify and not widget and name != "button" and len(said) == 0 { kind = BK_INLINE }
     elif disp == V_ruby_text and not blockify { kind = BK_INLINE }
     let box = la_alloc(b, kind)
     b[box + BX_NODE] = node
-    b[box + BX_STYLE] = s
+    // words in a line are as wide as they are, whatever the picture should have been
+    b[box + BX_STYLE] = if len(said) > 0 and disp == V_inline and inside == V_flow and ((y[s + SP_width] & 15) != LK_AUTO or (y[s + SP_height] & 15) != LK_AUTO or y[s + SP_aspect_ratio] != 0) { cs_with(y, s, [SP_width, LK_AUTO, SP_height, LK_AUTO, SP_aspect_ratio, 0]) } else { s }
     h[node + DN_BOX] = box * 8
     la_styleflags(y, b, box)
+    if (b[box + BX_FLAGS] & BF_SCROLL) != 0 { b[box + BX_BARS] = la_ownbars(h, y, node, s) }
     if contains(x[0].top, node) { la_set(b, box, BF_OOF | BF_BFC | BF_HOLDS | BF_NOREUSE) }
     if (b[box + BX_FLAGS] & (BF_OOF | BF_FLOAT)) != 0 and kind == BK_INLINE { b[box + BX_KIND] = BK_BLOCK  kind = BK_BLOCK }
     let atomic = (b[box + BX_FLAGS] & (BF_OOF | BF_FLOAT)) == 0 and (disp == V_inline or disp == V_ruby_text) and kind != BK_INLINE and kind != BK_BR and kind != BK_WBR and not blockify
