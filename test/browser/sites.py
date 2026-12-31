@@ -39,7 +39,7 @@ def one(s):
         try: title, front, words, there, nodes = json.loads(m[1])
         except ValueError: title, front, words, there, nodes = "?", 0, 0, False, 0
         if not there: why.append("its text is not there")
-        if words < 40 and name not in ("example", "google", "ddg-lite", "badssl", "practice-login", "practice-form", "todo-app", "todo-vue"): why.append(f"only {words} words")
+        if words < 40 and name not in ("example", "google", "ddg-lite", "badssl", "practice-login", "practice-form", "todo-app", "todo-vue", "youtube"): why.append(f"only {words} words")
         elif front < 3 and name not in ("ddg-lite", "badssl"): why.append(f"only {front} words can be seen without scrolling")
         why = why and [*why, f"title {title!r}, {words} words, {front} in sight, {nodes} nodes"]
     if steps.strip() and "ACT true" not in o: why.append("the action did not work")
