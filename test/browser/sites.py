@@ -1,10 +1,10 @@
-"""sites.py [--exe FILE] [--shots] [name ...]: opens the real sites of spec/sites.txt, one ordinary visit each, and tries what the
+"""sites.py [--exe FILE] [--shots] [--proof] [name ...]: opens the real sites of spec/sites.txt, one ordinary visit each, and tries what the
 list says. A site is good when its page is alive, has the wanted text and at least 40 words somebody can see, and the action works.
 Pictures of all sites go to out/sites/<name>.bmp (--shots: also as PNG). Nothing about anybody is sent."""
 import concurrent.futures as cf, os, pathlib, re, shutil, subprocess, sys, tempfile, time
 here = pathlib.Path(__file__).resolve().parent; root = here.parents[1]; args = sys.argv[1:]; exe = root / "out/browser/Kryos Browser.exe"
 if "--exe" in args: i = args.index("--exe"); exe = pathlib.Path(args[i + 1]).resolve(); del args[i:i + 2]
-shots = "--shots" in args; args = [a for a in args if a != "--shots"]
+shots = "--shots" in args; proof = "--proof" in args; args = [a for a in args if a not in ("--shots", "--proof")]
 sites = []
 for l in (root / "spec/sites.txt").read_text(encoding="utf-8").splitlines():
     if l.strip() and l[0] != "#": c = [x.strip() for x in l.split(" | ")]; sites.append((*c[:3], c[3] if len(c) > 3 else ""))
@@ -28,7 +28,7 @@ def one(s):
     L = ["window 1280 800", "go " + url, "idle 25000", "time idle", "wait 1500", "seek 9000 " + LOOK % repr(text.lower()), SEEN % has(text).replace("+ t +", "+ t +"), "wait 200", f"shot {out.as_posix()}/{name}.bmp"]
     if steps.strip(): L += [x.strip() for x in steps.split(";")] + ["wait 1500", "idle 15000", "eval (() => { const t = document.body.innerText; return 'ACT ' + " + has(want) + " })()", "wait 200", f"shot {out.as_posix()}/{name}-2.bmp"]
     f = work / (name + ".txt"); f.write_text("\n".join(L), encoding="utf-8"); t = time.time()
-    try: r = subprocess.run([str(prog), "--home", str(root / "out/browser"), "--folder", "none", "--test", str(f)], capture_output=True, timeout=120, creationflags=0x08000000); o = r.stdout.decode("utf-8", "replace"); end = r.returncode
+    try: r = subprocess.run([str(prog), "--home", str(root / "out/browser"), "--folder", "none", "--test", str(f), *(["--log", "1000000"] if proof else [])], capture_output=True, timeout=120, creationflags=0x08000000); o = r.stdout.decode("utf-8", "replace"); end = r.returncode
     except subprocess.TimeoutExpired as e: o = (e.stdout or b"").decode("utf-8", "replace"); end = "never"
     (out / (name + ".txt")).write_text(o, encoding="utf-8"); why = []
     m = re.search(r"SEE (\[.*\])", o); idle = re.search(r"time (\d+) idle", o)
@@ -42,6 +42,9 @@ def one(s):
         if words < 40 and name not in ("example", "google", "ddg-lite", "badssl", "practice-login", "practice-form", "todo-app", "todo-vue", "youtube"): why.append(f"only {words} words")
         elif front < 3 and name not in ("ddg-lite", "badssl"): why.append(f"only {front} words can be seen without scrolling")
         why = why and [*why, f"title {title!r}, {words} words, {front} in sight, {nodes} nodes"]
+    # --proof: the page process compares every layout and picture that kept something with one from nothing
+    wrong = [l for l in o.splitlines() if "WRONG" in l]
+    if proof and wrong: why.append(f"{len(wrong)} times wrong: {wrong[0][:300]}")
     if steps.strip() and "ACT true" not in o: why.append("the action did not work")
     errors = len(re.findall(r"Uncaught", o))
     return name, why, int(idle[1]) / 1000 if idle else 0, "still busy" in o, errors
