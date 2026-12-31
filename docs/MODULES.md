@@ -61,6 +61,7 @@ Made by `python tools/modules.py` from the first comment of each file in `src/`.
 - `csprop`: Longhand values: from tokens to what a style holds.
 - `csquery`: querySelector and matches, with compiled selectors kept for the next time.
 - `cssel`: Selectors: reading them into y and matching them against elements.
+- `csser`: Declared values and declaration blocks as CSSOM writes them.
 - `cssheet`: Sheets and rules: reading them, the environment's questions (media, supports) and the index the cascade looks rules up in.
 - `csshort`: Shorthands: split into longhands.
 - `cstab`: The properties: names, kinds, keywords and initial values.
@@ -192,6 +193,7 @@ Made by `python tools/modules.py` from the first comment of each file in `src/`.
 - `blater`: Pictures and frames with loading=lazy
 - `bload`: The web platform for scripts, part 6
 - `bmatrix`: DOMMatrix, DOMPoint.matrixTransform and DOMQuad (Geometry Interfaces).
+- `bmedia`: Sound and film in the page
 - `bmisc`: Geolocation (always refused), ClipboardItem and Clipboard.write/read, TrustedTypes without enforcement, Highlight and CSS.highlights (kept, not painted), and the fullscreen API.
 - `bmod`: Modules of a page: scripts with type=module, import maps, where import() finds things; links that load something early; pages that say after which time another one follows.
 - `bmouse`: The web platform for scripts
@@ -212,6 +214,7 @@ Made by `python tools/modules.py` from the first comment of each file in `src/`.
 - `btab`: Made by tools/webgen.py from res/webidl.json and the //web lines.
 - `burl`: The web platform for scripts, part 14
 - `bview`: The page as it is seen, for scripts and for the host
+- `bwasm`: WebAssembly: what scripts see (the JS API).
 - `bwatch`: The web platform for scripts, part 4
 - `bweb`: The web platform for scripts, part 1
 - `bwin`: The web platform for scripts, part 8
@@ -221,8 +224,15 @@ Made by `python tools/modules.py` from the first comment of each file in `src/`.
 
 ## Other
 
+- `avmf`: The decoders of Windows (Media Foundation transforms).
+- `avproc`: The media process: one for each page process that plays something.
+- `avshare`: Sound and film: what the page process, the media process and the browser share.
 - `encode`: Character encodings of the WHATWG Encoding Standard
+- `h2`: HTTP/2 (RFC 9113): one connection, as a machine that takes the bytes that came and gives the bytes to send and what happened.
+- `h2_hpack`: HPACK (RFC 7541): how HTTP/2 packs header lines.
+- `h2_net`: HTTP/2 on the wire: a network thread whose connection agreed on h2 stays with that site and carries all requests to it at once.
 - `hidb`: indexedDB, the side of the browser process.
+- `hmedia`: Sound and film, the browser's side
 - `jintldat1`: en-GB, de, fr, es, it, pt, pt-PT, nl.
 - `jintldat2`: sv, da, nb, fi, pl, cs, sk, hu.
 - `jintldat3`: ro, el, tr, ru, uk, bg, hr, sr, sl, et, lv, lt.
@@ -233,3 +243,11 @@ Made by `python tools/modules.py` from the first comment of each file in `src/`.
 - `kpread`: Kryos programs in pages (docs/KRYOS-PAGES.md), part 1
 - `kprun`: Kryos programs in pages, part 4
 - `kpweb`: Kryos programs in pages, part 5
+- `mmaudio`: Sound and film containers, part 4
+- `mmbase`: Sound and film containers, part 1
+- `mmdemux`: Sound and film containers, part 5
+- `mmmp4`: Sound and film containers, part 2
+- `mmwebm`: Sound and film containers, part 3
+- `wabin`: WebAssembly: the binary form of a module, read and checked into one list of numbers.
+- `wacomp`: WebAssembly: checks a function body and translates it into the code warun.kry runs.
+- `warun`: WebAssembly: runs the code wacomp.kry makes.

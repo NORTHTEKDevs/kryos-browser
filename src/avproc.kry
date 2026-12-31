@@ -1,0 +1,800 @@
+// The media process: one for each page process that plays something. It is locked like a page (pr_lock) after the
+// decoders of Windows are loaded, gets nothing but access units from its page, and gives back pictures in shared
+// memory, sound in a ring the browser plays, and where each player is in time. It sees no address, cookie or file.
+// Prefix ap_.
+use std::ffi::{read_i16, read_i32, read_i64, write_i16, write_i32, write_i64}
+use raw
+use prc
+use avmf
+use avshare
+
+struct Frame { at: i64, size: i64, pts: i64, dur: i64, w: i64, h: i64, stride: i64, cx: i64, cy: i64, cw: i64, ch: i64 }
+// a piece of decoded sound: n frames of 16-bit stereo at 48000, the first one at time pts
+struct Chunk { at: i64, n: i64, pts: i64 }
+struct Player {
+    id: i64,
+    vdec: [i64],
+    adec: [i64],
+    vcodec: i64,
+    acodec: i64,
+    rate: i64,
+    chans: i64,
+    bits: i64,
+    vin: [i64],        // messages with picture units that wait
+    ain: [i64],
+    frames: [Frame],
+    chunks: [Chunk],
+    used: i64,         // frames of the first chunk that are played
+    phase: i64,        // place between two frames, * 65536, when the speed is not 1
+    marks: [i64],      // [ring from, ring to, time from, time to] of the sound given to the ring
+    playing: i64,
+    speed: i64,        // * 1000
+    vol: i64,
+    now: i64,          // the time of the player
+    base: i64,         // without sound: time and system clock when it began to run
+    since: i64,
+    seek: i64,         // number of the last jump
+    target: i64,       // where it jumped to, -1 when arrived
+    eos: i64,          // no more units come
+    drained: i64,
+    ended: i64,
+    visible: i64,
+    tw: i64,           // size the pictures are wanted in
+    th: i64,
+    pool: i64,         // our part of the picture memory, -1 none
+    part: i64,         // bytes of one of its three places
+    shown: i64,        // the place last given to the page
+    took: i64,         // the place it last painted
+    last: i64,         // the last picture, kept to give again in another size
+    again: i64,
+    until: i64,        // end of what is decoded
+    told: i64,
+    rphase: i64,       // of the change to 48000
+}
+
+let APS: [Player] = []
+let AP: [i64] = []      // 0 the sound ring, 1 the picture memory, 2 wire of the page is here, 3 when something was told last
+let APW: [Wire] = []
+
+fn ap_new(id: i64) -> Player {
+    return Player { id: id, vdec: [], adec: [], vcodec: 0, acodec: 0, rate: 0, chans: 0, bits: 0, vin: [], ain: [], frames: [], chunks: [], used: 0, phase: 0, marks: [], playing: 0, speed: 1000, vol: 1000, now: 0, base: 0, since: 0, seek: 0, target: 0, eos: 0, drained: 0, ended: 0, visible: 0, tw: 0, th: 0, pool: -1, part: 0, shown: -1, took: -1, last: 0, again: 0, until: 0, told: 0, rphase: 0 }
+}
+@capabilities(ffi, crypto, compute)
+fn ap_find(id: i64) -> i64 {
+    let mut i = 0
+    while i < len(APS) { if APS[i].id == id { return i }  i = i + 1 }
+    return -1
+}
+@capabilities(ffi, crypto, compute)
+fn ap_drop_frames(i: i64) {
+    for f in APS[i].frames { free_bytes(f.at, f.size + 8) }
+    APS[i].frames = []
+}
+@capabilities(ffi, crypto, compute)
+fn ap_drop_sound(i: i64) {
+    for c in APS[i].chunks { free_bytes(c.at, c.n * 4 + 8) }
+    APS[i].chunks = []
+    APS[i].used = 0
+    APS[i].phase = 0
+    APS[i].marks = []
+}
+@capabilities(ffi, crypto, compute)
+fn ap_drop_input(i: i64) {
+    for m in APS[i].vin { ms_free(m) }
+    for m in APS[i].ain { ms_free(m) }
+    APS[i].vin = []
+    APS[i].ain = []
+}
+@capabilities(ffi, crypto, compute)
+fn ap_close(i: i64) {
+    ap_drop_frames(i)
+    ap_drop_sound(i)
+    ap_drop_input(i)
+    if len(APS[i].vdec) > 0 { av_free(APS[i].vdec) }
+    if len(APS[i].adec) > 0 { av_free(APS[i].adec) }
+    let fresh = ap_new(-1)
+    APS[i] = fresh
+}
+
+// --- messages of the page ----------------------------------------------------
+
+// true: the message is kept.
+@capabilities(ffi, crypto, compute)
+fn ap_message(m: i64) -> bool {
+    let kind = ms_kind(m)
+    let id = ms_at(m, 0)
+    if id < 0 { return false }
+    let mut i = ap_find(id)
+    if kind == AM_OPEN {
+        if i >= 0 { ap_close(i) }
+        i = ap_find(-1)
+        if i < 0 {
+            if len(APS) >= AV_PLAYERS { return false }
+            let p = ap_new(-1)
+            push(APS, p)
+            i = len(APS) - 1
+        }
+        let p = ap_new(id)
+        APS[i] = p
+        APS[i].vcodec = ms_at(m, 1)
+        APS[i].acodec = ms_at(m, 4)
+        APS[i].rate = ms_at(m, 5)
+        APS[i].chans = ms_at(m, 6)
+        APS[i].bits = ms_at(m, 7)
+        if APS[i].vcodec != 0 {
+            let w = ms_at(m, 2)
+            let h = ms_at(m, 3)
+            let d = av_new(APS[i].vcodec, w, h, [])
+            if len(d) == 0 { wr_say(APW, MA_ERROR, [id])  APS[i].vcodec = 0 } else { APS[i].vdec = d }
+        }
+        if APS[i].acodec != 0 and APS[i].acodec != 8 {
+            let c = ms_bytes(m)
+            let d = if len(c) <= 4096 { av_new(APS[i].acodec, APS[i].rate, APS[i].chans, c) } else { [] }
+            if len(d) == 0 { APS[i].acodec = 0  if APS[i].vcodec == 0 { wr_say(APW, MA_ERROR, [id]) } } else { APS[i].adec = d }
+        }
+        return false
+    }
+    if i < 0 { return false }
+    if kind == AM_UNIT {
+        if ms_at(m, 5) != APS[i].seek { return false }
+        if ms_at(m, 1) == 1 {
+            if APS[i].vcodec == 0 or len(APS[i].vin) > 4000 { return false }
+            push(APS[i].vin, m)
+        } else {
+            if APS[i].acodec == 0 or len(APS[i].ain) > 4000 { return false }
+            push(APS[i].ain, m)
+        }
+        return true
+    }
+    if kind == AM_PLAY {
+        let speed = ms_at(m, 2)
+        APS[i].now = ap_time(i)
+        APS[i].speed = if speed < 62 or speed > 16000 { 1000 } else { speed }
+        APS[i].playing = if ms_at(m, 1) == 1 { 1 } else { 0 }
+        APS[i].base = APS[i].now
+        APS[i].since = raw_us()
+        // what waits in the ring for this player is not heard any more: its time stays where it is
+        if APS[i].playing == 0 { ap_unqueue(i) }
+        APS[i].told = 0
+    }
+    if kind == AM_VOL { let v = ms_at(m, 1)  APS[i].vol = if v < 0 { 0 } elif v > 1000 { 1000 } else { v } }
+    if kind == AM_SEEK {
+        let t = ms_at(m, 1)
+        ap_drop_input(i)
+        ap_drop_frames(i)
+        ap_drop_sound(i)
+        if len(APS[i].vdec) > 0 { av_flush(APS[i].vdec) }
+        if len(APS[i].adec) > 0 { av_flush(APS[i].adec) }
+        APS[i].seek = ms_at(m, 2)
+        APS[i].target = t
+        APS[i].now = t
+        APS[i].base = t
+        APS[i].since = raw_us()
+        APS[i].until = t
+        APS[i].eos = 0
+        APS[i].drained = 0
+        APS[i].ended = 0
+        APS[i].rphase = 0
+        APS[i].told = 0
+    }
+    if kind == AM_SHOW {
+        let w = ms_at(m, 2)
+        let h = ms_at(m, 3)
+        APS[i].visible = ms_at(m, 1)
+        if w != APS[i].tw or h != APS[i].th {
+            APS[i].tw = if w < 0 { 0 } elif w > 4096 { 4096 } else { w }
+            APS[i].th = if h < 0 { 0 } elif h > 4096 { 4096 } else { h }
+            APS[i].pool = -1
+            APS[i].shown = -1
+            APS[i].took = -1
+            APS[i].again = 1
+        }
+        if APS[i].visible == 1 { APS[i].again = 1 }
+    }
+    if kind == AM_EOS { if ms_at(m, 1) == APS[i].seek { APS[i].eos = 1 } }
+    if kind == AM_TOOK { APS[i].took = ms_at(m, 1) }
+    if kind == AM_CLOSE { ap_close(i) }
+    return false
+}
+
+// --- decoding ----------------------------------------------------------------
+
+@capabilities(ffi, crypto, compute)
+fn ap_first(l: [i64]) -> [i64] {
+    let r: [i64] = []
+    let mut i = 1
+    while i < len(l) { push(r, l[i])  i = i + 1 }
+    return r
+}
+// A decoded picture into the queue, in the order of the times.
+@capabilities(ffi, crypto, compute)
+fn ap_picture(i: i64, at: [i64], pts: i64, dur: i64) {
+    let d = APS[i].vdec
+    let stride = d[AV_STRIDE]
+    let h = d[AV_H]
+    let need = stride * h + stride * ((h + 1) / 2)
+    if stride <= 0 or h <= 0 or h > 8192 or stride > 16384 or at[1] < need { return }
+    let p = alloc(need + 8)
+    wn_copy(p, at[0], need)
+    let f = Frame { at: p, size: need, pts: pts, dur: dur, w: d[AV_W], h: h, stride: stride, cx: d[AV_CX], cy: d[AV_CY], cw: d[AV_CW], ch: d[AV_CH] }
+    push(APS[i].frames, f)
+    let mut k = len(APS[i].frames) - 1
+    while k > 0 and APS[i].frames[k - 1].pts > pts {
+        let a = APS[i].frames[k - 1]
+        let b = APS[i].frames[k]
+        APS[i].frames[k - 1] = b
+        APS[i].frames[k] = a
+        k = k - 1
+    }
+    if pts + dur > APS[i].until { APS[i].until = pts + dur }
+}
+@capabilities(ffi, crypto, compute)
+fn ap_pull_video(i: i64) -> bool {
+    let at = [0, 0, 0]
+    let d = APS[i].vdec
+    let mut any = false
+    while len(APS[i].frames) < 8 {
+        let r = av_pull(d, at)
+        if r <= 0 {
+            if r < 0 { ap_broken(i) }
+            break
+        }
+        // durations are not kept by every decoder
+        ap_picture(i, at, at[2] / 10, 33333)
+        av_done(d)
+        any = true
+    }
+    return any
+}
+@capabilities(ffi, crypto, compute)
+fn ap_broken(i: i64) {
+    wr_say(APW, MA_ERROR, [APS[i].id])
+    APS[i].vcodec = 0
+    APS[i].acodec = 0
+    ap_drop_input(i)
+}
+// On the way to a place jumped to, pictures with a later one before that place are let go.
+@capabilities(ffi, crypto, compute)
+fn ap_trim(i: i64) {
+    if APS[i].target < 0 { return }
+    while len(APS[i].frames) >= 2 and APS[i].frames[1].pts <= APS[i].target {
+        let x = APS[i].frames[0]
+        free_bytes(x.at, x.size + 8)
+        let rest: [Frame] = []
+        let mut j = 1
+        while j < len(APS[i].frames) { let y = APS[i].frames[j]  push(rest, y)  j = j + 1 }
+        APS[i].frames = rest
+    }
+}
+@capabilities(ffi, crypto, compute)
+fn ap_video(i: i64) {
+    if APS[i].vcodec == 0 { return }
+    let mut rounds = 0
+    while rounds < 16 {
+        rounds = rounds + 1
+        ap_pull_video(i)
+        ap_trim(i)
+        if len(APS[i].frames) >= 8 or APS[i].vcodec == 0 { return }
+        if len(APS[i].vin) == 0 {
+            if APS[i].eos == 1 and (APS[i].drained & 1) == 0 { av_drain(APS[i].vdec)  APS[i].drained = APS[i].drained | 1  continue }
+            return
+        }
+        let m = APS[i].vin[0]
+        let fed = av_feed(APS[i].vdec, ms_data(m), ms_size(m), ms_at(m, 2) * 10, ms_at(m, 3) * 10)
+        if fed == 0 { continue }
+        // a unit the decoder refuses is left out
+        APS[i].vin = ap_first(APS[i].vin)
+        ms_free(m)
+    }
+}
+// One sample of the decoder's output as 16 bit.
+@capabilities(ffi, crypto, compute)
+fn ap_sample(p: i64, k: i64, float: i64) -> i64 {
+    if float == 0 { return read_i16(p + k * 2) }
+    let v = read_i32(p + k * 4) & 4294967295
+    let e = (v >> 23 & 255) - 127
+    if e < -16 { return 0 }
+    let mut r = if e > 0 { 32767 } else { ((v & 8388607 | 8388608) >> (8 - e)) }
+    if r > 32767 { r = 32767 }
+    return if (v >> 31) != 0 { 0 - r } else { r }
+}
+// Left and right of frame k: channels in the order L R C LFE and the two behind.
+@capabilities(ffi, crypto, compute)
+fn ap_stereo(p: i64, k: i64, chans: i64, float: i64) -> [i64] {
+    let b = k * chans
+    let l = ap_sample(p, b, float)
+    if chans == 1 { return [l, l] }
+    let mut a = l
+    let mut c = ap_sample(p, b + 1, float)
+    if chans >= 3 {
+        let m = ap_sample(p, b + 2, float)
+        a = a + m * 7 / 10
+        c = c + m * 7 / 10
+    }
+    if chans >= 6 {
+        a = a + ap_sample(p, b + 4, float) * 7 / 10
+        c = c + ap_sample(p, b + 5, float) * 7 / 10
+    }
+    return [a, c]
+}
+fn ap_clip(v: i64) -> i64 { return if v > 32767 { 32767 } elif v < -32768 { -32768 } else { v } }
+// n frames at p, `rate` a second, as a chunk at 48000 beginning at time pts.
+@capabilities(ffi, crypto, compute)
+fn ap_sound_in(i: i64, p: i64, n: i64, rate: i64, chans: i64, float: i64, pts: i64) {
+    if n <= 0 or rate < 3000 or rate > 768000 or chans < 1 or chans > 8 or len(APS[i].chunks) > 600 { return }
+    let step = rate * 65536 / AV_RATE_OUT
+    let out = (n * 65536) / step
+    if out <= 0 or out > 1048576 { return }
+    let end = pts + n * 1000000 / rate
+    // all of it before the place jumped to
+    if APS[i].target >= 0 and end <= APS[i].target { return }
+    let q = alloc(out * 4 + 8)
+    let mut j = 0
+    while j < out {
+        let at = j * step
+        let k = at >> 16
+        let f = at & 65535
+        let a = ap_stereo(p, k, chans, float)
+        let mut l = a[0]
+        let mut r = a[1]
+        if f != 0 and k + 1 < n {
+            let b = ap_stereo(p, k + 1, chans, float)
+            l = l + (b[0] - l) * f / 65536
+            r = r + (b[1] - r) * f / 65536
+        }
+        write_i32(q + j * 4, (ap_clip(l) & 65535) | (ap_clip(r) & 65535) << 16)
+        j = j + 1
+    }
+    let c = Chunk { at: q, n: out, pts: pts }
+    push(APS[i].chunks, c)
+    if end > APS[i].until or APS[i].vcodec == 0 { APS[i].until = end }
+}
+// Frames of sound waiting for player i.
+@capabilities(ffi, crypto, compute)
+fn ap_queued(i: i64) -> i64 {
+    let mut n = 0 - APS[i].used
+    for c in APS[i].chunks { n = n + c.n }
+    return if n < 0 { 0 } else { n }
+}
+@capabilities(ffi, crypto, compute)
+fn ap_audio(i: i64) {
+    if APS[i].acodec == 0 { return }
+    let at = [0, 0, 0]
+    let mut rounds = 0
+    // about a second ahead
+    while rounds < 64 and ap_queued(i) < AV_RATE_OUT {
+        rounds = rounds + 1
+        if APS[i].acodec == 8 {
+            if len(APS[i].ain) == 0 {
+                if APS[i].eos == 1 { APS[i].drained = APS[i].drained | 2 }
+                return
+            }
+            let m = APS[i].ain[0]
+            let bits = APS[i].bits
+            let chans = APS[i].chans
+            let size = if bits == 33 { 4 } else { bits / 8 }
+            if size >= 1 and size <= 4 and chans >= 1 and chans <= 8 {
+                let n = ms_size(m) / (size * chans)
+                ap_pcm(i, ms_data(m), n, bits, chans, ms_at(m, 2))
+            }
+            APS[i].ain = ap_first(APS[i].ain)
+            ms_free(m)
+            continue
+        }
+        let d = APS[i].adec
+        let r = av_pull(d, at)
+        if r == 1 {
+            let width = if d[AV_FLOAT] == 1 { 4 } else { 2 }
+            if d[AV_CHANS] > 0 { ap_sound_in(i, at[0], at[1] / (width * d[AV_CHANS]), d[AV_RATE], d[AV_CHANS], d[AV_FLOAT], if at[2] < 0 { APS[i].until } else { at[2] / 10 }) }
+            av_done(d)
+            continue
+        }
+        if r < 0 { ap_broken(i)  return }
+        if len(APS[i].ain) == 0 {
+            if APS[i].eos == 1 and (APS[i].drained & 2) == 0 { av_drain(d)  APS[i].drained = APS[i].drained | 2  continue }
+            return
+        }
+        let m = APS[i].ain[0]
+        let fed = av_feed(d, ms_data(m), ms_size(m), ms_at(m, 2) * 10, ms_at(m, 3) * 10)
+        if fed == 0 { continue }
+        APS[i].ain = ap_first(APS[i].ain)
+        ms_free(m)
+    }
+}
+// Samples of a WAV file: made 16 bit first.
+@capabilities(ffi, crypto, compute)
+fn ap_pcm(i: i64, p: i64, n: i64, bits: i64, chans: i64, pts: i64) {
+    if n <= 0 or n > 1048576 { return }
+    let all = n * chans
+    let q = alloc(all * 2 + 8)
+    let mut k = 0
+    while k < all {
+        let v = if bits == 8 { ((ptr_byte_at(p, k) & 255) - 128) << 8 }
+            elif bits == 16 { read_i16(p + k * 2) }
+            elif bits == 24 { let x = ((ptr_byte_at(p, k * 3 + 1) & 255) | (ptr_byte_at(p, k * 3 + 2) & 255) << 8)  if x >= 32768 { x - 65536 } else { x } }
+            elif bits == 32 { read_i32(p + k * 4) >> 16 }
+            else { ap_sample(p, k, 1) }
+        write_i16(q + k * 2, v)
+        k = k + 1
+    }
+    ap_sound_in(i, q, n, APS[i].rate, chans, 0, pts)
+    free_bytes(q, all * 2 + 8)
+}
+
+// --- time and sound ----------------------------------------------------------
+
+@capabilities(ffi, crypto, compute)
+fn ap_written() -> i64 { return read_i64(AP[0]) }
+@capabilities(ffi, crypto, compute)
+fn ap_played() -> i64 { return read_i64(AP[0] + 8) }
+@capabilities(ffi, crypto, compute)
+fn ap_sounds(i: i64) -> bool { return APS[i].acodec != 0 and not (APS[i].eos == 1 and len(APS[i].ain) == 0 and (APS[i].drained & 2) != 0 and len(APS[i].chunks) == 0 and ap_marked(i) <= ap_played()) }
+@capabilities(ffi, crypto, compute)
+fn ap_marked(i: i64) -> i64 { let n = len(APS[i].marks)  return if n == 0 { 0 } else { APS[i].marks[n - 3] } }
+// Where player i is: by the sound that has left the ring, else by the clock of the system.
+@capabilities(ffi, crypto, compute)
+fn ap_time(i: i64) -> i64 {
+    if APS[i].playing == 0 { return APS[i].now }
+    if ap_sounds(i) {
+        let played = ap_played()
+        let n = len(APS[i].marks)
+        if n == 0 { return APS[i].now }
+        let mut k = 0
+        while k + 4 < n and APS[i].marks[k + 1] <= played { k = k + 4 }
+        let from = APS[i].marks[k]
+        let to = APS[i].marks[k + 1]
+        if played <= from { return if APS[i].marks[k + 2] < APS[i].now { APS[i].now } else { APS[i].marks[k + 2] } }
+        let t = APS[i].marks[k + 2] + (if played >= to { APS[i].marks[k + 3] - APS[i].marks[k + 2] } else { (APS[i].marks[k + 3] - APS[i].marks[k + 2]) * (played - from) / (to - from) })
+        return if t < APS[i].now { APS[i].now } else { t }
+    }
+    // the sound is over: from where it ended the clock of the system goes on
+    let n = len(APS[i].marks)
+    if n > 0 {
+        APS[i].base = if APS[i].marks[n - 1] > APS[i].now { APS[i].marks[n - 1] } else { APS[i].now }
+        APS[i].since = raw_us()
+        APS[i].marks = []
+    }
+    let t = APS[i].base + (raw_us() - APS[i].since) * APS[i].speed / 1000
+    // what has not arrived stops the clock
+    let most = if APS[i].until > APS[i].base { APS[i].until } else { APS[i].base }
+    if t > most {
+        APS[i].base = most
+        APS[i].since = raw_us()
+        return most
+    }
+    return if t < APS[i].now { APS[i].now } else { t }
+}
+// The sound of player i that is in the ring and not played yet will not be heard (it paused): forget the marks.
+@capabilities(ffi, crypto, compute)
+fn ap_unqueue(i: i64) { APS[i].marks = [] }
+// Frames of player i are added into the block at q. Returns the time after them.
+@capabilities(ffi, crypto, compute)
+fn ap_take(i: i64, q: [i64], n: i64) -> i64 {
+    let speed = APS[i].speed
+    let vol = APS[i].vol
+    let mut j = 0
+    let mut t = APS[i].until
+    while j < n and len(APS[i].chunks) > 0 {
+        let c = APS[i].chunks[0]
+        let mut used = APS[i].used
+        // the part before the place jumped to
+        if APS[i].target >= 0 and used == 0 and c.pts < APS[i].target { used = (APS[i].target - c.pts) * AV_RATE_OUT / 1000000  if used > c.n { used = c.n } }
+        let mut phase = APS[i].phase
+        while j < n and used < c.n {
+            let v = read_i32(c.at + used * 4)
+            let l = v << 48 >> 48
+            let r = v << 32 >> 48
+            q[j * 2] = q[j * 2] + l * vol / 1000
+            q[j * 2 + 1] = q[j * 2 + 1] + r * vol / 1000
+            j = j + 1
+            phase = phase + speed * 65536 / 1000
+            used = used + (phase >> 16)
+            phase = phase & 65535
+        }
+        APS[i].phase = phase
+        t = c.pts + (if used > c.n { c.n } else { used }) * 1000000 / AV_RATE_OUT
+        if used >= c.n {
+            free_bytes(c.at, c.n * 4 + 8)
+            let rest: [Chunk] = []
+            let mut k = 1
+            while k < len(APS[i].chunks) { let x = APS[i].chunks[k]  push(rest, x)  k = k + 1 }
+            APS[i].chunks = rest
+            used = used - c.n
+        }
+        APS[i].used = used
+    }
+    return t
+}
+// Puts blocks of 10 ms into the ring until a fifth of a second waits there.
+@capabilities(ffi, crypto, compute)
+fn ap_mix() {
+    let ring = AP[0]
+    let mut audible = 0
+    let mut rounds = 0
+    while rounds < 40 {
+        rounds = rounds + 1
+        let played = ap_played()
+        let mut written = ap_written()
+        if written < played { written = played }
+        if written - played >= 7200 { break }
+        let who: [i64] = []
+        let mut i = 0
+        while i < len(APS) {
+            if APS[i].id >= 0 and APS[i].playing == 1 and APS[i].acodec != 0 and len(APS[i].chunks) > 0 and (APS[i].target < 0 or APS[i].vcodec == 0 or len(APS[i].frames) > 0) { push(who, i) }
+            i = i + 1
+        }
+        if len(who) == 0 { break }
+        let n = 480
+        let q: [i64] = []
+        while len(q) < n * 2 { push(q, 0) }
+        for k in who {
+            let t0 = ap_next_time(k)
+            let t1 = ap_take(k, q, n)
+            if APS[k].vol > 0 { audible = 1 }
+            // only the marks still to come are kept
+            while len(APS[k].marks) >= 4 and APS[k].marks[1] <= played and len(APS[k].marks) > 4 { APS[k].marks = ap_first(ap_first(ap_first(ap_first(APS[k].marks)))) }
+            push(APS[k].marks, written)
+            push(APS[k].marks, written + n)
+            push(APS[k].marks, t0)
+            push(APS[k].marks, t1)
+        }
+        let mut j = 0
+        while j < n {
+            let at = (written + j) % AV_RING
+            write_i32(ring + AV_RHEAD + at * 4, (ap_clip(q[j * 2]) & 65535) | (ap_clip(q[j * 2 + 1]) & 65535) << 16)
+            j = j + 1
+        }
+        write_i64(ring, written + n)
+    }
+    let mut any = 0
+    let mut i = 0
+    while i < len(APS) { if APS[i].id >= 0 and APS[i].playing == 1 and APS[i].acodec != 0 and APS[i].vol > 0 and ap_sounds(i) { any = 1 }  i = i + 1 }
+    write_i64(ring + 16, any)
+}
+@capabilities(ffi, crypto, compute)
+fn ap_next_time(i: i64) -> i64 {
+    if len(APS[i].chunks) == 0 { return APS[i].until }
+    let t = APS[i].chunks[0].pts + APS[i].used * 1000000 / AV_RATE_OUT
+    return if APS[i].target >= 0 and t < APS[i].target { APS[i].target } else { t }
+}
+
+// --- pictures ----------------------------------------------------------------
+
+// Room for three pictures of w x h: [w, h] that fit, the player's part of the memory is set. [0, 0] none.
+@capabilities(ffi, crypto, compute)
+fn ap_room(i: i64, w: i64, h: i64) -> [i64] {
+    let mut a = w
+    let mut b = h
+    for tries in 0..8 {
+        let part = a * b * 4
+        if a <= 0 or b <= 0 { break }
+        if APS[i].pool >= 0 and APS[i].part == part { return [a, b] }
+        // the first gap between the parts of the others
+        let mut at = 0
+        let mut moved = true
+        while moved {
+            moved = false
+            let mut k = 0
+            while k < len(APS) {
+                if k != i and APS[k].id >= 0 and APS[k].pool >= 0 and at < APS[k].pool + APS[k].part * 3 and at + part * 3 > APS[k].pool { at = APS[k].pool + APS[k].part * 3  moved = true }
+                k = k + 1
+            }
+        }
+        if at + part * 3 <= AV_POOL {
+            APS[i].pool = at
+            APS[i].part = part
+            APS[i].shown = -1
+            APS[i].took = -1
+            return [a, b]
+        }
+        a = a / 2
+        b = b / 2
+    }
+    return [0, 0]
+}
+// NV12 to 32-bit pixels of dw x dh. Nearest pixel; four of the light are averaged when much smaller.
+@capabilities(ffi, crypto, compute)
+fn ap_convert(f: Frame, to: i64, dw: i64, dh: i64) {
+    let xs: [i64] = []
+    let mut x = 0
+    let stepx = f.cw * 65536 / dw
+    while x < dw {
+        let mut s = (x * stepx + stepx / 2) >> 16
+        if s >= f.cw { s = f.cw - 1 }
+        push(xs, f.cx + s)
+        x = x + 1
+    }
+    let small = dw * 3 < f.cw * 2 and dh * 3 < f.ch * 2
+    let wide = f.ch >= 720
+    let kr = if wide { 459 } else { 409 }
+    let kgu = if wide { 55 } else { 100 }
+    let kgv = if wide { 136 } else { 208 }
+    let kb = if wide { 541 } else { 516 }
+    let uv = f.at + f.stride * f.h
+    let stepy = f.ch * 65536 / dh
+    let mut y = 0
+    while y < dh {
+        let mut s = (y * stepy + stepy / 2) >> 16
+        if s >= f.ch { s = f.ch - 1 }
+        let line = f.cy + s
+        let row = f.at + line * f.stride
+        let next = if small and line + 1 < f.cy + f.ch { row + f.stride } else { row }
+        let c = uv + (line >> 1) * f.stride
+        let out = to + y * dw * 4
+        let mut x = 0
+        while x < dw {
+            let px = xs[x]
+            let mut l = ptr_byte_at(row, px) & 255
+            if small and px + 1 < f.cx + f.cw { l = (l + (ptr_byte_at(row, px + 1) & 255) + (ptr_byte_at(next, px) & 255) + (ptr_byte_at(next, px + 1) & 255)) >> 2 }
+            let u = (ptr_byte_at(c, px & -2) & 255) - 128
+            let v = (ptr_byte_at(c, (px & -2) + 1) & 255) - 128
+            let base = 298 * (l - 16) + 128
+            let mut r = (base + kr * v) >> 8
+            let mut g = (base - kgu * u - kgv * v) >> 8
+            let mut b = (base + kb * u) >> 8
+            r = if r < 0 { 0 } elif r > 255 { 255 } else { r }
+            g = if g < 0 { 0 } elif g > 255 { 255 } else { g }
+            b = if b < 0 { 0 } elif b > 255 { 255 } else { b }
+            write_i32(out + x * 4, r << 16 | g << 8 | b)
+            x = x + 1
+        }
+        y = y + 1
+    }
+}
+// Gives frame f to the page in a place it is not looking at.
+@capabilities(ffi, crypto, compute)
+fn ap_give(i: i64, f: Frame) {
+    let mut w = APS[i].tw
+    let mut h = APS[i].th
+    if w <= 0 or h <= 0 { return }
+    let r = ap_room(i, w, h)
+    if r[0] == 0 { return }
+    let base = APS[i].pool
+    let part = APS[i].part
+    let mut k = 0
+    while k < 3 and (base + k * part == APS[i].shown or base + k * part == APS[i].took) { k = k + 1 }
+    if k > 2 { k = 0 }
+    let at = base + k * part
+    ap_convert(f, AP[1] + at, r[0], r[1])
+    APS[i].shown = at
+    wr_say(APW, MA_FRAME, [APS[i].id, at, r[0], r[1], f.pts, APS[i].seek])
+}
+// Shows the picture that is due; late ones are thrown away.
+@capabilities(ffi, crypto, compute)
+fn ap_present(i: i64) {
+    if APS[i].vcodec == 0 { return }
+    let now = ap_time(i)
+    if len(APS[i].frames) == 0 { return }
+    let mut k = -1
+    if APS[i].target >= 0 {
+        // the picture of the new place: it is surely the one when a later one is there too
+        ap_trim(i)
+        let m = len(APS[i].frames)
+        let last = APS[i].eos == 1 and len(APS[i].vin) == 0 and (APS[i].drained & 1) != 0
+        if m >= 2 or last or APS[i].frames[0].pts >= APS[i].target - 1000 { k = 0 }
+        if k >= 0 {
+            APS[i].now = APS[i].target
+            APS[i].base = APS[i].target
+            APS[i].since = raw_us()
+            APS[i].target = -1
+            APS[i].again = 1
+            wr_say(APW, MA_SEEKED, [APS[i].id, APS[i].seek])
+        }
+    } else {
+        let n = len(APS[i].frames)
+        k = 0
+        while k + 1 < n and APS[i].frames[k + 1].pts <= now + 4000 { k = k + 1 }
+        if APS[i].frames[k].pts > now + 4000 { k = -1 }
+        // the picture that is on already stays, unless it has to be painted again
+        if k == 0 and APS[i].frames[0].at == APS[i].last and APS[i].again == 0 { return }
+    }
+    if k < 0 { return }
+    let f = APS[i].frames[k]
+    if APS[i].visible == 1 and (f.at != APS[i].last or APS[i].again == 1) {
+        ap_give(i, f)
+        APS[i].again = 0
+    }
+    APS[i].last = f.at
+    // those before it are over
+    let n = len(APS[i].frames)
+    let rest: [Frame] = []
+    let mut j = 0
+    while j < n {
+        let x = APS[i].frames[j]
+        if j < k { free_bytes(x.at, x.size + 8) } else { push(rest, x) }
+        j = j + 1
+    }
+    APS[i].frames = rest
+}
+@capabilities(ffi, crypto, compute)
+fn ap_report(i: i64) {
+    let now = ap_time(i)
+    if APS[i].playing == 1 { APS[i].now = now }
+    // without pictures a jump is over when there is sound
+    if APS[i].target >= 0 and APS[i].vcodec == 0 and (len(APS[i].chunks) > 0 or (APS[i].eos == 1 and len(APS[i].ain) == 0)) {
+        APS[i].now = APS[i].target
+        APS[i].target = -1
+        APS[i].since = raw_us()
+        wr_say(APW, MA_SEEKED, [APS[i].id, APS[i].seek])
+    }
+    if APS[i].ended == 0 and APS[i].eos == 1 and APS[i].playing == 1 and len(APS[i].vin) == 0 and len(APS[i].ain) == 0 {
+        let pictures = APS[i].vcodec == 0 or ((APS[i].drained & 1) != 0 and (len(APS[i].frames) == 0 or (len(APS[i].frames) == 1 and now >= APS[i].until)))
+        let sound = APS[i].acodec == 0 or ((APS[i].drained & 2) != 0 and len(APS[i].chunks) == 0 and ap_marked(i) <= ap_played())
+        if pictures and sound {
+            APS[i].ended = 1
+            APS[i].playing = 0
+            APS[i].now = if APS[i].until > now { APS[i].until } else { now }
+            wr_say(APW, MA_TIME, [APS[i].id, APS[i].now, 0, APS[i].seek, APS[i].until])
+            wr_say(APW, MA_ENDED, [APS[i].id, APS[i].seek])
+            return
+        }
+    }
+    let t = raw_us()
+    if t - APS[i].told >= (if APS[i].playing == 1 { 100000 } else { 1000000000 }) {
+        APS[i].told = t
+        wr_say(APW, MA_TIME, [APS[i].id, APS[i].now, APS[i].playing, APS[i].seek, APS[i].until])
+    }
+}
+
+// --- the process -------------------------------------------------------------
+
+// One round: true when something runs or is still to be decoded (look again soon).
+@capabilities(ffi, crypto, compute)
+fn ap_round() -> bool {
+    let mut busy = false
+    let mut i = 0
+    while i < len(APS) {
+        if APS[i].id >= 0 {
+            ap_video(i)
+            ap_audio(i)
+        }
+        i = i + 1
+    }
+    ap_mix()
+    i = 0
+    while i < len(APS) {
+        if APS[i].id >= 0 {
+            ap_present(i)
+            ap_report(i)
+            if APS[i].playing == 1 or APS[i].target >= 0 or (len(APS[i].vin) > 0 and len(APS[i].frames) < 8) or (len(APS[i].ain) > 0 and ap_queued(i) < AV_RATE_OUT) { busy = true }
+        }
+        i = i + 1
+    }
+    return busy
+}
+@capabilities(ffi, crypto, compute)
+fn ap_loop() {
+    let mut busy = false
+    while not APW[0].bad {
+        let mut n = 0
+        while n < 2000 {
+            let m = wr_next(APW)
+            if m == 0 { break }
+            if not ap_message(m) { ms_free(m) }
+            n = n + 1
+        }
+        busy = ap_round()
+        wr_wait(APW, if busy { 4 } else { -1 })
+    }
+}
+// --media <wire memory> <our event> <event of the page> <sound ring> <picture memory> [open]
+@capabilities(ffi, crypto, compute)
+fn ap_main(a: [str]) {
+    if len(a) < 7 { return }
+    let base = pr_view(parse_int(a[2]))
+    let ring = pr_view(parse_int(a[5]))
+    let pool = pr_view(parse_int(a[6]))
+    if base == 0 or ring == 0 or pool == 0 { exit(2) }
+    push(AP, ring)
+    push(AP, pool)
+    push(APW, wr_new(base, parse_int(a[4]), parse_int(a[3]), false)[0])
+    // everything of Windows that is needed, before the lock
+    let ready = av_start()
+    let open_ = len(a) > 7 and a[7] == "open"
+    let ok = if open_ { true } else { pr_lock() }
+    if not ok or not ready { exit(3) }
+    let has: [i64] = [0]
+    for c in 1..AV_CODECS { push(has, if av_has(c) { 1 } else { 0 }) }
+    wr_say(APW, MA_HELLO, has)
+    try { ap_loop() } catch e { exit(4) }
+}

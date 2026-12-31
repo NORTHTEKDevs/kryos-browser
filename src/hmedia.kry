@@ -1,0 +1,277 @@
+// Sound and film, the browser's side: it starts a media process for a page that asks, hands the page the memory
+// the two talk through, plays the sound of its ring on the computer and marks the tabs that make a sound. Nothing
+// of a film passes through here. Prefix hv_.
+use std::ffi::{open, sym, call1, call2, call3, call4, read_i32, read_i64, write_i16, write_i32, write_i64}
+use raw
+use prc
+use host
+use avshare
+
+let QM_AVSTART = 70        // a page wants a media process
+let QM_AVSTOP = 71         // and no longer
+let PM_AVSTARTED = 70      // its wire memory, picture memory and event in the page; all 0: there is none
+let PM_AVGONE = 71         // the media process has ended by itself
+
+let HVB = 8                // pieces of sound with the computer
+let HVN = 480              // frames in one
+
+struct Snd {
+    page: i64,             // place in HP, -1 free
+    no: i64,
+    proc: Proc,
+    ringm: i64,
+    ring: i64,
+    poolm: i64,
+    ev: i64,
+    out: i64,              // the device, 0 closed
+    block: i64,            // HVB headers of 48 bytes, then their samples
+    used: i64,             // bit for every header that is with the device
+    fed: i64,              // frames of the ring given on
+    sent: i64,             // frames given to the device since it was opened
+    idle: i64,             // since when nothing came, ms
+    start: i64,            // without a device: when frame 0 would have begun, us
+    audible: i64,
+    heard: i64,            // for tests: frames that would have sounded, the loudest, upward crossings
+    peak: i64,
+    waves: i64,
+    prev: i64,
+}
+
+let HVS: [Snd] = []
+let HVMUTE: map<i64, i64> = {}     // tab numbers that are muted
+
+fn hv_new() -> Snd { return Snd { page: -1, no: 0, proc: Proc { process: 0, pid: 0, job: 0, map: 0, wake: 0 }, ringm: 0, ring: 0, poolm: 0, ev: 0, out: 0, block: 0, used: 0, fed: 0, sent: 0, idle: 0, start: 0, audible: 0, heard: 0, peak: 0, waves: 0, prev: 0 } }
+fn hv_find(p: i64) -> i64 { let mut i = 0  while i < len(HVS) { if HVS[i].page == p and HVS[i].no == HP[p].no { return i }  i = i + 1 }  return -1 }
+
+@capabilities(all)
+fn hv_mm(name: str) -> i64 { return sym(open("winmm.dll"), name) }
+@capabilities(all)
+fn hv_close_device(i: i64) {
+    let o = HVS[i].out
+    if o == 0 { return }
+    call1(hv_mm("waveOutReset"), o)
+    for k in 0..HVB { call3(hv_mm("waveOutUnprepareHeader"), o, HVS[i].block + k * 48, 48) }
+    call1(hv_mm("waveOutClose"), o)
+    free_bytes(HVS[i].block, HVB * 48 + HVB * HVN * 4 + 8)
+    HVS[i].out = 0
+    HVS[i].block = 0
+    HVS[i].used = 0
+    HVS[i].sent = 0
+}
+@capabilities(all)
+fn hv_open_device(i: i64) -> bool {
+    let f = wn_zero(24)
+    write_i16(f, 1)
+    write_i16(f + 2, 2)
+    write_i32(f + 4, AV_RATE_OUT)
+    write_i32(f + 8, AV_RATE_OUT * 4)
+    write_i16(f + 12, 4)
+    write_i16(f + 14, 16)
+    let h = wn_zero(8)
+    let r = raw_calln(hv_mm("waveOutOpen"), [h, 0 - 1, f, 0, 0, 0]) & 4294967295
+    let o = read_i64(h)
+    free_bytes(f, 24)
+    free_bytes(h, 8)
+    if r != 0 or o == 0 { return false }
+    let block = wn_zero(HVB * 48 + HVB * HVN * 4 + 8)
+    for k in 0..HVB {
+        let d = block + k * 48
+        write_i64(d, block + HVB * 48 + k * HVN * 4)
+        write_i32(d + 8, HVN * 4)
+        call3(hv_mm("waveOutPrepareHeader"), o, d, 48)
+    }
+    HVS[i].out = o
+    HVS[i].block = block
+    HVS[i].used = 0
+    HVS[i].sent = 0
+    return true
+}
+// Frames the device has played since it was opened.
+@capabilities(all)
+fn hv_position(i: i64) -> i64 {
+    let t = wn_zero(16)
+    write_i32(t, 2)
+    call3(hv_mm("waveOutGetPosition"), HVS[i].out, t, 12)
+    let v = if (read_i32(t) & 4294967295) == 2 { read_i32(t + 4) & 4294967295 } else { (read_i32(t + 4) & 4294967295) / 4 }
+    free_bytes(t, 16)
+    return v
+}
+fn hv_muted_page(p: i64) -> bool { return HP[p].tab >= 0 and contains(HVMUTE, HT[HP[p].tab].no) }
+@capabilities(all)
+fn hv_count(i: i64, v: i64, muted: bool) {
+    let l = if muted { 0 } else { v << 48 >> 48 }
+    if l > HVS[i].peak { HVS[i].peak = l }
+    if HVS[i].prev < 0 and l >= 0 { HVS[i].waves = HVS[i].waves + 1 }
+    HVS[i].prev = l
+    HVS[i].heard = HVS[i].heard + 1
+}
+// Takes sound out of the ring: to the device, or, without windows (tests), by the clock into the counts.
+@capabilities(all)
+fn hv_pump(i: i64) {
+    let ring = HVS[i].ring
+    let written = read_i64(ring)
+    let muted = hv_muted_page(HVS[i].page)
+    let now = raw_ms()
+    if HX[HX_SEEN] == 0 {
+        let played = read_i64(ring + 8)
+        if written <= played { HVS[i].start = 0  return }
+        let t = raw_us()
+        if HVS[i].start == 0 { HVS[i].start = t - played * 1000000 / AV_RATE_OUT }
+        let mut due = (t - HVS[i].start) * AV_RATE_OUT / 1000000
+        if due > written { due = written  HVS[i].start = t - written * 1000000 / AV_RATE_OUT }
+        let mut k = played
+        if due - k > AV_RING { k = due - AV_RING }
+        while k < due {
+            hv_count(i, read_i32(ring + AV_RHEAD + (k % AV_RING) * 4), muted)
+            k = k + 1
+        }
+        if due > played { write_i64(ring + 8, due) }
+        return
+    }
+    if HVS[i].fed > written or written - HVS[i].fed > AV_RING { HVS[i].fed = written }
+    if HVS[i].out == 0 {
+        if written <= HVS[i].fed { return }
+        if not hv_open_device(i) { HVS[i].fed = written  write_i64(ring + 8, written)  return }
+    }
+    let pos = hv_position(i)
+    let behind = HVS[i].sent - pos
+    let played = HVS[i].fed - (if behind < 0 { 0 } else { behind })
+    if played > read_i64(ring + 8) { write_i64(ring + 8, played) }
+    for k in 0..HVB {
+        let d = HVS[i].block + k * 48
+        if (HVS[i].used & (1 << k)) != 0 {
+            if (read_i32(d + 24) & 1) == 0 { continue }
+            HVS[i].used = HVS[i].used ^ (1 << k)
+        }
+        let mut n = written - HVS[i].fed
+        if n <= 0 { continue }
+        if n > HVN { n = HVN }
+        let to = read_i64(d)
+        let mut j = 0
+        while j < n {
+            write_i32(to + j * 4, if muted { 0 } else { read_i32(ring + AV_RHEAD + ((HVS[i].fed + j) % AV_RING) * 4) })
+            j = j + 1
+        }
+        write_i32(d + 8, n * 4)
+        if (call3(hv_mm("waveOutWrite"), HVS[i].out, d, 48) & 4294967295) == 0 {
+            HVS[i].used = HVS[i].used | (1 << k)
+            HVS[i].fed = HVS[i].fed + n
+            HVS[i].sent = HVS[i].sent + n
+        }
+    }
+    if HVS[i].used != 0 or written > HVS[i].fed { HVS[i].idle = now }
+    elif now - HVS[i].idle > 3000 { write_i64(ring + 8, written)  hv_close_device(i) }
+}
+
+// --- the media process -------------------------------------------------------
+
+@capabilities(all)
+fn hv_start(p: i64) {
+    let had = hv_find(p)
+    if had >= 0 { hv_end(had) }
+    let map = pr_memory(WR_ALL, true)
+    let ringm = pr_memory(AV_RINGBYTES, true)
+    let poolm = pr_memory(AV_POOL, true)
+    let ev = pr_event(true)
+    let ring = if ringm == 0 { 0 } else { pr_view(ringm) }
+    let page = HP[p].proc.wake
+    let mut proc = Proc { process: 0, pid: 0, job: 0, map: 0, wake: 0 }
+    if map != 0 and ring != 0 and poolm != 0 {
+        proc = pr_start(HS[2], "--media {map} {ev} {page} {ringm} {poolm}" + (if HX[HX_OPEN] == 1 { " open" } else { "" }), map, [map, ev, page, ringm, poolm], ev, HX[HX_OUT], HX[HX_OPEN] == 1)
+    }
+    if proc.process == 0 {
+        if ring != 0 { call1(wn_k("UnmapViewOfFile"), ring) }
+        wn_close(map)  wn_close(ringm)  wn_close(poolm)  wn_close(ev)
+        ho_say(p, PM_AVSTARTED, [0, 0, 0])
+        return
+    }
+    let mut i = 0
+    while i < len(HVS) and HVS[i].page >= 0 { i = i + 1 }
+    if i == len(HVS) { push(HVS, hv_new()) }
+    let fresh = hv_new()
+    HVS[i] = fresh
+    HVS[i].page = p
+    HVS[i].no = HP[p].no
+    HVS[i].proc = proc
+    HVS[i].ringm = ringm
+    HVS[i].ring = ring
+    HVS[i].poolm = poolm
+    HVS[i].ev = ev
+    ho_say(p, PM_AVSTARTED, [pr_give(HP[p].proc, map), pr_give(HP[p].proc, poolm), pr_give(HP[p].proc, ev)])
+}
+@capabilities(all)
+fn hv_end(i: i64) {
+    hv_close_device(i)
+    pr_kill(HVS[i].proc)
+    if HVS[i].ring != 0 { call1(wn_k("UnmapViewOfFile"), HVS[i].ring) }
+    wn_close(HVS[i].ringm)
+    wn_close(HVS[i].poolm)
+    if HVS[i].audible == 1 { hv_stale() }
+    let fresh = hv_new()
+    HVS[i] = fresh
+}
+// The page in place p goes.
+@capabilities(all)
+fn hv_gone(p: i64) {
+    let mut i = 0
+    while i < len(HVS) { if HVS[i].page == p { hv_end(i) }  i = i + 1 }
+}
+fn hv_stale() { let mut k = 0  while k < len(HW) { if HW[k].slot >= 0 { HW[k].stale = true }  k = k + 1 } }
+@capabilities(all)
+fn hv_tick() {
+    let mut i = 0
+    while i < len(HVS) {
+        let p = HVS[i].page
+        if p >= 0 {
+            if HP[p].no != HVS[i].no { hv_end(i) }
+            elif not pr_alive(HVS[i].proc) { hv_end(i)  ho_say(p, PM_AVGONE, []) }
+            else {
+                hv_pump(i)
+                let a = if read_i64(HVS[i].ring + 16) == 1 { 1 } else { 0 }
+                if a != HVS[i].audible { HVS[i].audible = a  hv_stale() }
+            }
+        }
+        i = i + 1
+    }
+}
+// How soon the sound wants looking after, ms.
+@capabilities(all)
+fn hv_rest() -> i64 {
+    for s in HVS { if s.page >= 0 { if s.out != 0 or read_i64(s.ring) > read_i64(s.ring + 8) or s.audible == 1 { return 5 } } }
+    for s in HVS { if s.page >= 0 { return 50 } }
+    return 1000
+}
+// Tab t: 0 silent, 1 it can be heard, 2 it is muted.
+fn hv_mark(t: i64) -> i64 {
+    if contains(HVMUTE, HT[t].no) { return 2 }
+    for s in HVS { if s.page >= 0 and s.audible == 1 { if HP[s.page].no == s.no and HP[s.page].tab == t { return 1 } } }
+    return 0
+}
+fn hv_toggle(t: i64) {
+    if contains(HVMUTE, HT[t].no) { map_delete(HVMUTE, HT[t].no) } else { HVMUTE[HT[t].no] = 1 }
+    hv_stale()
+}
+// For the checks: what tab t would have sounded like since the last asking.
+@capabilities(all)
+fn hv_report(t: i64) {
+    let mut heard = 0
+    let mut peak = 0
+    let mut waves = 0
+    let mut n = 0
+    let mut i = 0
+    while i < len(HVS) {
+        if HVS[i].page >= 0 {
+            if HP[HVS[i].page].tab == t {
+                n = n + 1
+                heard = heard + HVS[i].heard
+                if HVS[i].peak > peak { peak = HVS[i].peak }
+                waves = waves + HVS[i].waves
+                HVS[i].heard = 0
+                HVS[i].peak = 0
+                HVS[i].waves = 0
+            }
+        }
+        i = i + 1
+    }
+    println("sound processes {n} frames {heard} peak {peak} waves {waves} mark {hv_mark(t)}")
+}

@@ -1,0 +1,518 @@
+// The decoders of Windows (Media Foundation transforms). They are the one part of sound and film that is not Kryos.
+// They get bytes and give back pictures or samples, nothing else. Everything that needs the registry or files
+// (av_start) happens before the process locks itself (pr_lock); decoders are made later from the class factories
+// kept from then. Prefix av_.
+use std::ffi::{open, sym, read_i16, read_i32, read_i64, write_i16, write_i32, write_i64}
+use raw
+use prc
+
+// the codecs
+let AV_H264 = 1
+let AV_AAC = 2
+let AV_MP3 = 3
+let AV_VP9 = 4
+let AV_AV1 = 5
+let AV_OPUS = 6
+let AV_HEVC = 7
+let AV_CODECS = 8
+
+// a decoder is a list
+let AV_T = 0          // the transform
+let AV_CODEC = 1
+let AV_VIDEO = 2      // 1 pictures, 0 sound
+let AV_OUTSIZE = 3    // bytes a room for one output needs
+let AV_OUTALIGN = 4
+let AV_GIVES = 5      // 1 the transform brings its own samples
+let AV_W = 6          // pictures: coded size, bytes of a line, the part to show
+let AV_H = 7
+let AV_STRIDE = 8
+let AV_CX = 9
+let AV_CY = 10
+let AV_CW = 11
+let AV_CH = 12
+let AV_RATE = 13      // sound
+let AV_CHANS = 14
+let AV_FLOAT = 15     // 1 the samples are 32-bit floats, 0 16-bit
+let AV_SAMPLE = 16    // the output sample that waits to be read
+let AV_BUFFER = 17    // its locked buffer
+let AV_ROOM = 18      // our own sample, used again
+let AV_ROOMSIZE = 19
+let AV_ERR = 20        // what Windows said when it failed
+let AV_SIZE = 21
+
+let AV_NEEDMORE = 3222105458   // MF_E_TRANSFORM_NEED_MORE_INPUT
+let AV_CHANGED = 3222105441    // MF_E_TRANSFORM_STREAM_CHANGE
+let AV_NOTNOW = 3222091445     // MF_E_NOTACCEPTING
+
+// what stays from before the lock: 0 mfplat 1 ole32, then for every codec its class factory
+let AVF: [i64] = []
+let AVN: [str] = []       // the name Windows gives the decoder of each codec, "" when there is none
+
+@capabilities(ffi, crypto, compute)
+fn av_c(obj: i64, index: i64, a: [i64]) -> i64 {
+    let all: [i64] = [obj]
+    for x in a { push(all, x) }
+    return raw_calln(read_i64(read_i64(obj) + index * 8), all) & 4294967295
+}
+@capabilities(ffi, crypto, compute)
+fn av_release(obj: i64) { if obj != 0 { raw_calln(read_i64(read_i64(obj) + 16), [obj]) } }
+fn av_hex(c: i64) -> i64 { return if c >= 48 and c <= 57 { c - 48 } elif c >= 97 and c <= 102 { c - 87 } else { c - 55 } }
+// A GUID in its usual writing as the 16 bytes Windows wants.
+@capabilities(ffi, crypto, compute)
+fn av_guid(s: str) -> i64 {
+    let d: [i64] = []
+    let mut i = 0
+    let mut half = -1
+    while i < len(s) {
+        let c = byte_at(s, i)
+        i = i + 1
+        if c == 45 { continue }
+        if half < 0 { half = av_hex(c) } else { push(d, half * 16 + av_hex(c))  half = -1 }
+    }
+    let p = wn_zero(16)
+    let order = [3, 2, 1, 0, 5, 4, 7, 6, 8, 9, 10, 11, 12, 13, 14, 15]
+    let mut k = 0
+    while k < 16 and len(d) == 16 { ptr_set_byte(p, k, d[order[k]])  k = k + 1 }
+    return p
+}
+// The GUID Windows makes of a format number or four letters.
+@capabilities(ffi, crypto, compute)
+fn av_fourcc(v: i64) -> i64 {
+    let p = av_guid("00000000-0000-0010-8000-00aa00389b71")
+    write_i32(p, v)
+    return p
+}
+fn av_four(s: str) -> i64 { return byte_at(s, 0) | byte_at(s, 1) << 8 | byte_at(s, 2) << 16 | byte_at(s, 3) << 24 }
+fn av_sub(codec: i64) -> i64 {
+    if codec == AV_H264 { return av_four("H264") }
+    if codec == AV_AAC { return 5648 }
+    if codec == AV_MP3 { return 85 }
+    if codec == AV_VP9 { return av_four("VP90") }
+    if codec == AV_AV1 { return av_four("AV01") }
+    if codec == AV_OPUS { return 28751 }
+    return av_four("HEVC")
+}
+fn av_isvideo(codec: i64) -> bool { return codec == AV_H264 or codec == AV_VP9 or codec == AV_AV1 or codec == AV_HEVC }
+@capabilities(ffi, crypto, compute)
+fn av_major(video: bool) -> i64 { return av_fourcc(av_four(if video { "vids" } else { "auds" })) }
+@capabilities(ffi, crypto, compute)
+fn av_dll(n: i64, name: str) -> i64 { return sym(AVF[n], name) }
+
+// --- attributes and media types ----------------------------------------------
+
+@capabilities(ffi, crypto, compute)
+fn av_set32(o: i64, key: str, v: i64) { let k = av_guid(key)  av_c(o, 21, [k, v])  free_bytes(k, 16) }
+@capabilities(ffi, crypto, compute)
+fn av_set64(o: i64, key: str, v: i64) { let k = av_guid(key)  av_c(o, 22, [k, v])  free_bytes(k, 16) }
+@capabilities(ffi, crypto, compute)
+fn av_setguid(o: i64, key: str, g: i64) { let k = av_guid(key)  av_c(o, 24, [k, g])  free_bytes(k, 16)  free_bytes(g, 16) }
+@capabilities(ffi, crypto, compute)
+fn av_setblob(o: i64, key: str, p: i64, n: i64) { let k = av_guid(key)  av_c(o, 26, [k, p, n])  free_bytes(k, 16) }
+@capabilities(ffi, crypto, compute)
+fn av_get32(o: i64, key: str, else_: i64) -> i64 {
+    let k = av_guid(key)
+    let out = wn_zero(8)
+    let r = av_c(o, 7, [k, out])
+    let v = if r == 0 { read_i32(out) & 4294967295 } else { else_ }
+    free_bytes(k, 16)
+    free_bytes(out, 8)
+    return v
+}
+@capabilities(ffi, crypto, compute)
+fn av_get64(o: i64, key: str) -> i64 {
+    let k = av_guid(key)
+    let out = wn_zero(8)
+    let r = av_c(o, 8, [k, out])
+    let v = if r == 0 { read_i64(out) } else { 0 }
+    free_bytes(k, 16)
+    free_bytes(out, 8)
+    return v
+}
+@capabilities(ffi, crypto, compute)
+fn av_subtype(t: i64) -> i64 {
+    let k = av_guid("f7e34c9a-42e8-4714-b74b-cb29d72c35e5")
+    let g = wn_zero(16)
+    let r = av_c(t, 10, [k, g])
+    let v = if r == 0 { read_i32(g) & 4294967295 } else { 0 }
+    free_bytes(k, 16)
+    free_bytes(g, 16)
+    return v
+}
+@capabilities(ffi, crypto, compute)
+fn av_newtype(video: bool, sub: i64) -> i64 {
+    let out = wn_zero(8)
+    raw_calln(av_dll(0, "MFCreateMediaType"), [out])
+    let t = read_i64(out)
+    free_bytes(out, 8)
+    if t == 0 { return 0 }
+    av_setguid(t, "48eba18e-f8c9-4687-bf11-0a74c9f96a8f", av_major(video))
+    av_setguid(t, "f7e34c9a-42e8-4714-b74b-cb29d72c35e5", av_fourcc(sub))
+    return t
+}
+
+// --- before the lock ---------------------------------------------------------
+
+// The decoders that are files of Windows are taken straight from their files: activating them through COM
+// reads the registry in ways the first token of a locked process is not allowed to (access denied).
+fn av_file(codec: i64) -> str {
+    if codec == AV_H264 { return "msmpeg2vdec.dll" }
+    if codec == AV_AAC { return "MSAudDecMFT.dll" }
+    if codec == AV_MP3 { return "mp3dmod.dll" }
+    if codec == AV_OPUS { return "MSOpusDecoder.dll" }
+    return ""
+}
+fn av_class(codec: i64) -> str {
+    if codec == AV_H264 { return "62ce7e72-4c71-4d20-b15d-452831a87d9d" }
+    if codec == AV_AAC { return "32d186a7-218f-4c75-8876-dd77273a8999" }
+    if codec == AV_MP3 { return "bbeea841-0a63-4f52-a7ab-a9b3a84ed38a" }
+    if codec == AV_OPUS { return "63e17c10-2d43-4c42-8fe3-8d8b63e46a6a" }
+    return ""
+}
+fn av_named(codec: i64) -> str {
+    if codec == AV_H264 { return "Microsoft H264 Video Decoder" }
+    if codec == AV_AAC { return "Microsoft AAC Audio Decoder" }
+    if codec == AV_MP3 { return "MP3 Decoder" }
+    if codec == AV_OPUS { return "Microsoft Opus Audio Decoder" }
+    return if codec == AV_VP9 { "VP9 Video Extension" } elif codec == AV_AV1 { "AV1 Video Extension" } else { "HEVC Video Extension" }
+}
+// The class factory in a file of System32, 0 when it is not there.
+@capabilities(ffi, crypto, compute)
+fn av_factory(file: str, class: str) -> i64 {
+    let dll = open("C:\\Windows\\System32\\" + file)
+    if dll == 0 { return 0 }
+    let f = sym(dll, "DllGetClassObject")
+    if f == 0 { return 0 }
+    let clsid = av_guid(class)
+    let iid = av_guid("00000001-0000-0000-c000-000000000046")
+    let out = wn_zero(8)
+    let hr = raw_calln(f, [clsid, iid, out]) & 4294967295
+    let r = if hr == 0 { read_i64(out) } else { 0 }
+    free_bytes(clsid, 16)
+    free_bytes(iid, 16)
+    free_bytes(out, 8)
+    return r
+}
+// VP9, AV1 and HEVC come with Windows as packages of the store: [family, file, name of the class].
+fn av_package(codec: i64) -> [str] {
+    if codec == AV_VP9 { return ["Microsoft.VP9VideoExtensions_8wekyb3d8bbwe", "msvp9dec_store.dll", "WebmMfVp8DecLib.MSMfVp9Dec"] }
+    if codec == AV_AV1 { return ["Microsoft.AV1VideoExtension_8wekyb3d8bbwe", "av1decodermft_store.dll", "AV1DecMft"] }
+    if codec == AV_HEVC { return ["Microsoft.HEVCVideoExtension_8wekyb3d8bbwe", "HEVCDECODER_STORE.dll", "H265Decoder.CH265DecoderTransform"] }
+    return ["", "", ""]
+}
+// Where the package of a family is installed, "" when it is not.
+@capabilities(ffi, crypto, compute)
+fn av_where(family: str) -> str {
+    let f = wn_wide(family)
+    let count = wn_zero(8)
+    let size = wn_zero(8)
+    raw_calln(wn_k("GetPackagesByPackageFamily"), [f, count, 0, size, 0])
+    let n = read_i32(count) & 4294967295
+    let m = read_i32(size) & 4294967295
+    let mut r = ""
+    if n > 0 and n < 16 and m > 0 and m < 65536 {
+        let names = wn_zero(n * 8)
+        let text = wn_zero(m * 2 + 8)
+        if (raw_calln(wn_k("GetPackagesByPackageFamily"), [f, count, names, size, text]) & 4294967295) == 0 {
+            let room = wn_zero(8)
+            let path = wn_zero(2048)
+            // several when an old version has not gone yet, and one for each processor: the one that fits loads
+            let mut i = 0
+            while i < n and r == "" {
+                write_i32(room, 1000)
+                let full = read_i64(names + i * 8)
+                if index_of(wn_text(full, -1), "_x64_") >= 0 and (raw_calln(wn_k("GetPackagePathByFullName"), [full, room, path]) & 4294967295) == 0 { r = wn_text(path, -1) }
+                i = i + 1
+            }
+            free_bytes(room, 8)
+            free_bytes(path, 2048)
+        }
+        free_bytes(names, n * 8)
+        free_bytes(text, m * 2 + 8)
+    }
+    wn_drop(f, family)
+    free_bytes(count, 8)
+    free_bytes(size, 8)
+    return r
+}
+// The activation factory of a class in a package, 0 when there is none.
+@capabilities(ffi, crypto, compute)
+fn av_activation(codec: i64) -> i64 {
+    let p = av_package(codec)
+    if p[0] == "" { return 0 }
+    let folder = av_where(p[0])
+    if folder == "" { return 0 }
+    let dll = open(folder + "\\x64\\" + p[1])
+    if dll == 0 { return 0 }
+    let f = sym(dll, "DllGetActivationFactory")
+    if f == 0 { return 0 }
+    let w = wn_wide(p[2])
+    let out = wn_zero(8)
+    let text = wn_zero(8)
+    let mut r = 0
+    if (raw_calln(sym(AVF[1], "WindowsCreateString"), [w, len(p[2]), text]) & 4294967295) == 0 {
+        let hr = raw_calln(f, [read_i64(text), out]) & 4294967295
+        if hr == 0 { r = read_i64(out) }
+        raw_calln(sym(AVF[1], "WindowsDeleteString"), [read_i64(text)])
+    }
+    wn_drop(w, p[2])
+    free_bytes(out, 8)
+    free_bytes(text, 8)
+    return r
+}
+// Loads Media Foundation and the decoders. Must run before the process locks itself.
+@capabilities(ffi, crypto, compute)
+fn av_start() -> bool {
+    if len(AVF) > 0 { return true }
+    push(AVF, open("mfplat.dll"))
+    // not ole32: it wants windows, which a locked process has none of
+    push(AVF, open("combase.dll"))
+    if AVF[0] == 0 or AVF[1] == 0 { return false }
+    raw_calln(sym(AVF[1], "CoInitializeEx"), [0, 0])
+    if (raw_calln(av_dll(0, "MFStartup"), [131184, 1]) & 4294967295) != 0 { return false }
+    push(AVN, "")
+    push(AVF, 0)
+    let mut codec = 1
+    while codec < AV_CODECS {
+        let file = av_file(codec)
+        let factory = if file == "" { av_activation(codec) } else { av_factory(file, av_class(codec)) }
+        push(AVF, factory)
+        push(AVN, if factory == 0 { "" } else { av_named(codec) })
+        codec = codec + 1
+    }
+    return true
+}
+fn av_has(codec: i64) -> bool { return codec > 0 and codec < AV_CODECS and len(AVF) >= AV_CODECS + 2 and AVF[codec + 2] != 0 }
+
+// --- decoders ------------------------------------------------------------------
+
+// A new transform for the codec, 0 when Windows has none.
+@capabilities(ffi, crypto, compute)
+fn av_make(codec: i64) -> i64 {
+    if not av_has(codec) { return 0 }
+    let iid = av_guid("bf94c121-5b05-4e6f-8000-ba598961414d")
+    let out = wn_zero(8)
+    if av_file(codec) != "" { av_c(AVF[codec + 2], 3, [0, iid, out]) }
+    else {
+        // IActivationFactory::ActivateInstance, then ask what it gave for the transform
+        let any = wn_zero(8)
+        if av_c(AVF[codec + 2], 6, [any]) == 0 and read_i64(any) != 0 {
+            av_c(read_i64(any), 0, [iid, out])
+            av_release(read_i64(any))
+        }
+        free_bytes(any, 8)
+    }
+    let t = read_i64(out)
+    free_bytes(iid, 16)
+    free_bytes(out, 8)
+    return t
+}
+@capabilities(ffi, crypto, compute)
+fn av_streaminfo(d: [i64]) {
+    let p = wn_zero(16)
+    if av_c(d[AV_T], 7, [0, p]) == 0 {
+        d[AV_GIVES] = if (read_i32(p) & 768) != 0 { 1 } else { 0 }
+        d[AV_OUTSIZE] = read_i32(p + 4) & 4294967295
+        d[AV_OUTALIGN] = read_i32(p + 8) & 4294967295
+    }
+    free_bytes(p, 16)
+}
+// Takes the format of the output the transform offers that we can read: NV12, floats, else 16 bit.
+@capabilities(ffi, crypto, compute)
+fn av_output(d: [i64]) -> bool {
+    let video = d[AV_VIDEO] == 1
+    let want = if video { [av_four("NV12")] } else { [3, 1] }
+    let out = wn_zero(8)
+    let mut chosen = false
+    for sub in want {
+        let mut i = 0
+        while i < 32 and not chosen {
+            write_i64(out, 0)
+            if av_c(d[AV_T], 14, [0, i, out]) != 0 { break }
+            let t = read_i64(out)
+            if t == 0 { break }
+            if av_subtype(t) == sub and av_c(d[AV_T], 16, [0, t, 0]) == 0 {
+                chosen = true
+                if video {
+                    let size = av_get64(t, "1652c33d-d6b2-4012-b834-72030849a37d")
+                    d[AV_W] = size >> 32
+                    d[AV_H] = size & 4294967295
+                    let stride = av_get32(t, "644b4e48-1e02-4516-b0eb-c01ca9d49ac6", d[AV_W])
+                    d[AV_STRIDE] = if stride >= d[AV_W] and stride < d[AV_W] + 4096 { stride } else { d[AV_W] }
+                    d[AV_CX] = 0  d[AV_CY] = 0  d[AV_CW] = d[AV_W]  d[AV_CH] = d[AV_H]
+                    let k = av_guid("d7388766-18fe-48c6-a177-ee894867c8c4")
+                    let area = wn_zero(16)
+                    if av_c(t, 15, [k, area, 16, 0]) == 0 {
+                        let x = read_i16(area + 2) & 65535
+                        let y = read_i16(area + 6) & 65535
+                        let cw = read_i32(area + 8)
+                        let ch = read_i32(area + 12)
+                        if cw > 0 and ch > 0 and x + cw <= d[AV_W] and y + ch <= d[AV_H] { d[AV_CX] = x  d[AV_CY] = y  d[AV_CW] = cw  d[AV_CH] = ch }
+                    }
+                    free_bytes(k, 16)
+                    free_bytes(area, 16)
+                } else {
+                    d[AV_FLOAT] = if sub == 3 { 1 } else { 0 }
+                    d[AV_RATE] = av_get32(t, "5faeeae7-0290-4c31-9e8a-c534f68d9dba", 0)
+                    d[AV_CHANS] = av_get32(t, "37e48bf5-645e-4c5b-89de-ada9e29b696a", 0)
+                }
+            }
+            av_release(t)
+            i = i + 1
+        }
+    }
+    free_bytes(out, 8)
+    if chosen { av_streaminfo(d) }
+    return chosen
+}
+// A decoder, empty when there is none or it does not take the stream.
+//   pictures: rate and chans are the width and height the container says (VP9 and HEVC want to know), config unused
+//   sound: rate and channels of the stream; config: AudioSpecificConfig for AAC, the OpusHead for Opus
+@capabilities(ffi, crypto, compute)
+fn av_new(codec: i64, rate: i64, chans: i64, config: [i64]) -> [i64] {
+    let nothing: [i64] = []
+    let t = av_make(codec)
+    if t == 0 { return nothing }
+    let d: [i64] = []
+    while len(d) < AV_SIZE { push(d, 0) }
+    d[AV_T] = t
+    d[AV_CODEC] = codec
+    let video = av_isvideo(codec)
+    d[AV_VIDEO] = if video { 1 } else { 0 }
+    if video {
+        // a picture out as soon as it is decoded
+        let out = wn_zero(8)
+        if av_c(t, 8, [out]) == 0 and read_i64(out) != 0 {
+            av_set32(read_i64(out), "9c27891a-ed7a-40e1-88e8-b22727a024ee", 1)
+            av_release(read_i64(out))
+        }
+        free_bytes(out, 8)
+    }
+    let it = av_newtype(video, av_sub(codec))
+    if it == 0 { av_release(t)  return nothing }
+    if video {
+        if rate > 0 and chans > 0 and rate <= 8192 and chans <= 8192 { av_set64(it, "1652c33d-d6b2-4012-b834-72030849a37d", rate << 32 | chans) }
+    } else {
+        av_set32(it, "5faeeae7-0290-4c31-9e8a-c534f68d9dba", rate)
+        av_set32(it, "37e48bf5-645e-4c5b-89de-ada9e29b696a", chans)
+        let n = len(config)
+        if codec == AV_AAC {
+            // the end of HEAACWAVEINFO (raw frames), then the AudioSpecificConfig
+            let p = wn_zero(12 + n + 8)
+            write_i16(p + 2, 254)
+            let mut i = 0
+            while i < n { ptr_set_byte(p, 12 + i, config[i])  i = i + 1 }
+            av_set32(it, "bfbabe79-7434-4d1c-94f0-72a3b9e17188", 0)
+            av_setblob(it, "b6bc765f-4c3b-40a4-bd51-2535b66fe09d", p, 12 + n)
+            free_bytes(p, 12 + n + 8)
+        } elif n > 0 {
+            let p = wn_zero(n + 8)
+            let mut i = 0
+            while i < n { ptr_set_byte(p, i, config[i])  i = i + 1 }
+            av_setblob(it, "b6bc765f-4c3b-40a4-bd51-2535b66fe09d", p, n)
+            free_bytes(p, n + 8)
+        }
+        if codec == AV_MP3 {
+            av_set32(it, "322de230-9eeb-43bd-ab7a-ff412251541d", 1)
+            av_set32(it, "1aab75c8-cfef-451c-ab95-ac034b8e1731", 16000)
+        }
+    }
+    let ok = av_c(t, 15, [0, it, 0])
+    av_release(it)
+    if ok != 0 { av_release(t)  return nothing }
+    if not av_output(d) and not video { av_release(t)  return nothing }
+    av_c(t, 23, [268435456, 0])
+    av_c(t, 23, [268435459, 0])
+    return d
+}
+// A sample around a copy of n bytes at p (n 0: room for n bytes of output).
+@capabilities(ffi, crypto, compute)
+fn av_sample(p: i64, n: i64, room: i64, align: i64) -> i64 {
+    let out = wn_zero(8)
+    raw_calln(av_dll(0, "MFCreateSample"), [out])
+    let s = read_i64(out)
+    write_i64(out, 0)
+    raw_calln(av_dll(0, "MFCreateAlignedMemoryBuffer"), [if room > n { room } else { n }, if align > 1 { align - 1 } else { 0 }, out])
+    let b = read_i64(out)
+    if s == 0 or b == 0 { av_release(s)  av_release(b)  free_bytes(out, 8)  return 0 }
+    if n > 0 {
+        write_i64(out, 0)
+        if av_c(b, 3, [out, 0, 0]) == 0 {
+            wn_copy(read_i64(out), p, n)
+            av_c(b, 4, [])
+            av_c(b, 6, [n])
+        }
+    }
+    av_c(s, 42, [b])
+    av_release(b)
+    free_bytes(out, 8)
+    return s
+}
+// Gives one access unit, times in 100 ns. 1 taken, 0 the output must be read first, -1 the decoder refuses it.
+@capabilities(ffi, crypto, compute)
+fn av_feed(d: [i64], p: i64, n: i64, time: i64, lasts: i64) -> i64 {
+    let s = av_sample(p, n, 0, 1)
+    if s == 0 { return -1 }
+    av_c(s, 36, [time])
+    if lasts > 0 { av_c(s, 38, [lasts]) }
+    let r = av_c(d[AV_T], 24, [0, s, 0])
+    av_release(s)
+    if r == 0 { return 1 }
+    if r == AV_NOTNOW { return 0 }
+    d[AV_ERR] = r
+    return -1
+}
+// The next output: 1 there is one (av_data, then av_done), 0 the decoder wants more, -1 it gave up.
+// The place and size of the bytes and the time come into at: [address, bytes, time].
+@capabilities(ffi, crypto, compute)
+fn av_pull(d: [i64], at: [i64]) -> i64 {
+    let mut changes = 0
+    while changes < 4 {
+        let buf = wn_zero(32)
+        let status = wn_zero(8)
+        if d[AV_GIVES] == 0 {
+            let size = if d[AV_OUTSIZE] > 0 { d[AV_OUTSIZE] } else { 65536 }
+            write_i64(buf + 8, av_sample(0, 0, size, d[AV_OUTALIGN]))
+        }
+        let r = av_c(d[AV_T], 25, [0, 1, buf, status])
+        let s = read_i64(buf + 8)
+        av_release(read_i64(buf + 24))
+        free_bytes(buf, 32)
+        free_bytes(status, 8)
+        if r == 0 and s != 0 {
+            let out = wn_zero(24)
+            if av_c(s, 41, [out]) == 0 and av_c(read_i64(out), 3, [out + 8, 0, out + 16]) == 0 {
+                d[AV_SAMPLE] = s
+                d[AV_BUFFER] = read_i64(out)
+                at[0] = read_i64(out + 8)
+                at[1] = read_i32(out + 16) & 4294967295
+                write_i64(out, 0)
+                at[2] = if av_c(s, 35, [out]) == 0 { read_i64(out) } else { -1 }
+                free_bytes(out, 24)
+                return 1
+            }
+            free_bytes(out, 24)
+            av_release(s)
+            return -1
+        }
+        av_release(s)
+        if r == AV_NEEDMORE { return 0 }
+        if r != AV_CHANGED { d[AV_ERR] = r  return -1 }
+        if not av_output(d) { return -1 }
+        changes = changes + 1
+    }
+    return -1
+}
+@capabilities(ffi, crypto, compute)
+fn av_done(d: [i64]) {
+    if d[AV_BUFFER] != 0 { av_c(d[AV_BUFFER], 4, [])  av_release(d[AV_BUFFER])  d[AV_BUFFER] = 0 }
+    av_release(d[AV_SAMPLE])
+    d[AV_SAMPLE] = 0
+}
+// Forgets everything it holds (a jump).
+@capabilities(ffi, crypto, compute)
+fn av_flush(d: [i64]) { av_done(d)  av_c(d[AV_T], 23, [0, 0])  av_c(d[AV_T], 23, [268435459, 0]) }
+// No more input: what it still holds comes out.
+@capabilities(ffi, crypto, compute)
+fn av_drain(d: [i64]) { av_c(d[AV_T], 23, [268435458, 0])  av_c(d[AV_T], 23, [1, 0]) }
+@capabilities(ffi, crypto, compute)
+fn av_free(d: [i64]) { if len(d) > 0 { av_done(d)  av_release(d[AV_T])  d[AV_T] = 0 } }

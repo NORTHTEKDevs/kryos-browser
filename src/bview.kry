@@ -43,6 +43,7 @@ use laforeign
 use pgproc
 use bobs
 use lagen
+use cssel
 
 //web show CaretPosition
 
@@ -64,6 +65,8 @@ let PG_SHOWN = 71      // number * 8: 1 when something must be painted
 // --- layout ------------------------------------------------------------------
 
 fn bv_b(h: [i64]) -> i64 { return bl_pg(h, PG_BOXES) >> 3 }
+// Was the running window ever laid out? Without a view its place is 0, which is the styles.
+fn bv_laid(h: [i64], w: World) -> bool { return if bv_b(h) == 0 { false } else { len(w[bv_b(h)]) > 0 } }
 fn bv_vw(x: [La]) -> i64 { return x[0].v[LV_VW] }
 fn bv_vh(x: [La]) -> i64 { return x[0].v[LV_VH] }
 fn bv_fresh(x: [La]) -> bool { return x[0].v[LV_NOREUSE] != 0 }
@@ -225,14 +228,43 @@ fn bv_deadkeys(h: [i64], x: [La]) {
     let b = keys(x[0].scrolls)
     i = 0
     while i < len(b) { if not gc_alive(h, b[i] * 8 + 1) { map_delete(x[0].scrolls, b[i]) }  i = i + 1 }
+    // (each once: a layout notes them again while they wait)
+    let waits: map<i64, i64> = {}
+    while len(x[0].cswait) > 0 { let e = pop(x[0].cswait)  if gc_alive(h, e * 8 + 1) { waits[e] = 1 } }
+    let e = keys(waits)
+    i = 0
+    while i < len(e) { push(x[0].cswait, e[i])  i = i + 1 }
     let c = keys(x[0].top)
     i = 0
     while i < len(c) { if not gc_alive(h, c[i] * 8 + 1) { map_delete(x[0].top, c[i]) }  i = i + 1 }
 }
+// Pictures named in styles whose size counts (content, list-style-image): new ones are asked for, and
+// what waited for one that came is laid out again. True when something is.
+fn bv_csspics(h: [i64], w: World, x: [La]) -> bool {
+    if len(x[0].csask) == 0 and (len(x[0].cswait) == 0 or x[0].v[LV_CAME] == PT_CAME[0]) { return false }
+    x[0].v[LV_CAME] = PT_CAME[0]
+    while len(x[0].csask) > 0 { pop(x[0].csask) }
+    let names = keys(x[0].cssize)
+    let mut any = false
+    let mut i = 0
+    while i < len(names) {
+        if x[0].cssize[names[i]] == 0 {
+            let p = bv_stylepic(h, w, names[i])
+            if h[p + PI_STATE] != 0 {
+                let size = max(1, h[p + PI_W] >> 3) * 64 * 4294967296 + max(1, h[p + PI_H] >> 3) * 64
+                x[0].cssize[names[i]] = if h[p + PI_STATE] != 8 { -1 } elif h[p + PI_SHAPE] != 0 { 0 - size } else { size }
+                any = true
+            }
+        }
+        i = i + 1
+    }
+    if any { while len(x[0].cswait) > 0 { dm_touch(h, pop(x[0].cswait)) } }
+    return any
+}
 // The size of what a picture-like element shows, 1/64 px; -1: nothing there.
 fn bv_natural(h: [i64], w: World, e: i64, wide: i64, high: i64) {
     let i = bv_no(h, w)
-    if wide < 0 { bv_unnatural(h, VX[i], e) } else { la_natural(h, VX[i], e, wide, high) }
+    if wide < 0 { la_nopicture(h, VX[i], e) } else { la_natural(h, VX[i], e, wide, high) }
 }
 // A picture of which only the shape is known fills the width there is.
 fn bv_shaped(h: [i64], w: World, e: i64, wide: i64, high: i64) { let i = bv_no(h, w)  la_shaped(h, VX[i], e, wide, high) }
@@ -240,7 +272,8 @@ fn bv_naturalat(h: [i64], w: World, e: i64, wide: i64, high: i64) {
     if h[e + DN_DOC] != h[H_DOC] and wide < 0 { return }
     bv_natural(h, w, e, wide, high)
 }
-fn bv_unnatural(h: [i64], x: [La], e: i64) { if contains(x[0].natural, e) { map_delete(x[0].natural, e)  dm_touch(h, e) } }
+// Another picture is on its way for e: what stood for the last one goes. (words: only when words stand there)
+fn bv_nolonger(h: [i64], w: World, e: i64, words: bool) { let i = bv_no(h, w)  if la_lost(VX[i], e) { if not words { map_delete(VX[i][0].natural, e) }  dm_touch(h, e) } }
 
 // Every place and size is right after this, in this window and in those around it.
 fn bv_flush(h: [i64], w: World) {
@@ -251,13 +284,19 @@ fn bv_flush(h: [i64], w: World) {
     }
     bv_own(h, w)
 }
-// Place, size, what it can scroll and the lines of every box.
+// Place, size, what it can scroll, the lines and the style of every box, also in shadow trees: BV_ROW numbers for each.
+let BV_ROW = 9
 fn bv_all(h: [i64], w: World, b: [i64], d: i64) -> [i64] {
     let out: [i64] = []
+    bv_allin(h, w, b, d, out)
+    return out
+}
+fn bv_allin(h: [i64], w: World, b: [i64], d: i64, out: [i64]) {
     let mut n = dm_walk(h, d, d)
     while n != 0 {
         let box = if dm_iselement(h, n) { h[n + DN_BOX] >> 3 } else { 0 }
-        if box > 0 {
+        if box >= len(b) { push(VSLOW, "layout WRONG: a box that is gone, " + bv_saypath(h, n)) }
+        if box > 0 and box < len(b) {
             push(out, n)
             push(out, b[box + BX_X])
             push(out, b[box + BX_Y])
@@ -269,10 +308,24 @@ fn bv_all(h: [i64], w: World, b: [i64], d: i64) -> [i64] {
             if b[box + BX_KIND] == BK_BLOCK { let mut l = b[box + BX_LINES]  while l != 0 { sum = (sum * 31 + b[l + BX_X] * 7 + b[l + BX_Y] * 3 + b[l + BX_H]) & 1099511627775  l = b[l + BX_NEXT] } }
             if b[box + BX_KIND] == BK_BLOCK and b[box + BX_MARKLEN] > 0 and b[box + BX_NODE] == n { let mut k = 0  while k < b[box + BX_MARKLEN] { sum = (sum * 31 + VX[bv_no(h, w)][0].tpool[b[box + BX_MARK] + k]) & 1099511627775  k = k + 1 } }
             push(out, sum)
+            push(out, b[box + BX_STYLE])
         }
+        if dm_iselement(h, n) { let s = sel_shadowof(h, n)  if s != 0 { bv_allin(h, w, b, s, out) } }
         n = dm_walk(h, n, d)
     }
-    return out
+}
+fn bv_sayrow(h: [i64], got: [i64], want: [i64], q: i64) -> str { return bv_saypath(h, want[q]) + " has {got[q + 1]} {got[q + 2]} {got[q + 3]} {got[q + 4]} {got[q + 5]} {got[q + 6]} {got[q + 7]} style {got[q + 8]}, right {want[q + 1]} {want[q + 2]} {want[q + 3]} {want[q + 4]} {want[q + 5]} {want[q + 6]} {want[q + 7]} style {want[q + 8]}" }
+fn bv_saypath(h: [i64], e: i64) -> str {
+    let mut s = bn_say(h, e)
+    let mut u = sel_flatup(h, e)
+    let mut k = 0
+    while u != 0 and k < 5 { s = s + " in " + bn_say(h, u)  u = sel_flatup(h, u)  k = k + 1 }
+    return s
+}
+fn bv_within(h: [i64], n: i64, top: i64) -> bool {
+    let mut u = n
+    while u != 0 and u != top { u = sel_flatup(h, u) }
+    return u != 0
 }
 // For tests (--log 1000000): does a layout that kept what was still right give what a layout from nothing gives?
 fn bv_proof(h: [i64], w: World, i: i64, d: i64) {
@@ -283,18 +336,26 @@ fn bv_proof(h: [i64], w: World, i: i64, d: i64) {
     la_layout_of(h, w[y], w[k], VX[i], VF[0].list, d)
     let want = bv_all(h, w, w[k], d)
     let mut bad = 0
+    let mut deep = -1
+    let moving = cs_moving(w[y]) > 0
     let mut q = 0
     while q < len(want) and q < len(got) {
         let mut f = 0
-        while f < 8 and got[q + f] == want[q + f] { f = f + 1 }
-        if f < 8 {
-            if bad == 0 { push(VSLOW, "layout WRONG: " + bn_say(h, want[q]) + " has {got[q + 1]} {got[q + 2]} {got[q + 3]} {got[q + 4]} {got[q + 5]} {got[q + 6]} {got[q + 7]}, right {want[q + 1]} {want[q + 2]} {want[q + 3]} {want[q + 4]} {want[q + 5]} {want[q + 6]} {want[q + 7]}") }
+        // (while something moves, what can be scrolled follows when it has arrived)
+        while f < BV_ROW and (got[q + f] == want[q + f] or moving and (f == 5 or f == 6)) { f = f + 1 }
+        if f < BV_ROW {
+            if bad == 0 { push(VSLOW, "layout WRONG: " + bv_sayrow(h, got, want, q)) }
+            // the innermost box of another size is where it began
+            if got[q + 3] != want[q + 3] or got[q + 4] != want[q + 4] or got[q + 5] != want[q + 5] or got[q + 6] != want[q + 6] {
+                if deep < 0 { deep = q } elif bv_within(h, want[q], want[deep]) { deep = q }
+            }
             bad = bad + 1
-            if f == 0 { break }
+            if f == 0 { push(VSLOW, "layout WRONG: " + bv_saypath(h, got[q]) + " stands where nothing should")  break }
         }
-        q = q + 8
+        q = q + BV_ROW
     }
     if bad > 1 { push(VSLOW, "layout WRONG in {bad} boxes") }
+    if deep > 0 { push(VSLOW, "layout WRONG, innermost: " + bv_sayrow(h, got, want, deep)) }
     if bad == 0 { push(VSLOW, "layout good") }
 }
 fn bn_say(h: [i64], e: i64) -> str {
@@ -369,6 +430,7 @@ fn bv_own(h: [i64], w: World) {
             let seen = h[H_STYLECHANGED] + h[H_TREECHANGED]
             if VX[i][0].v[LV_FOLLOWED] != seen or am_count(h) > 0 or bl_pg(h, PG_SMILON) != 0 { bv_follow(h, w[h[373] >> 3], w[bl_pg(h, PG_BOXES) >> 3], VX[i], seen) }
         }
+        bv_csspics(h, w, VX[i])
         if (h[d + DN_BITS] & ((DB_LAYOUT | DB_LAYBELOW) * 8)) == 0 and not bv_fresh(VX[i]) { break }
         let from = raw_ms()
         la_layout_of(h, w[h[373] >> 3], w[bl_pg(h, PG_BOXES) >> 3], VX[i], VF[0].list, d)
@@ -376,6 +438,7 @@ fn bv_own(h: [i64], w: World) {
         if jw_logs() and VX[i][0].v[LV_REUSED] > 0 { if VLOG[0] >= 1000000 { bv_proof(h, w, i, d) } }
         bv_changed(h)
         if la_makefaces(VX[i], VF) { continue }
+        if bv_csspics(h, w, VX[i]) { continue }
         fo_wanted(h, w, i)
         // fonts of Windows are here in a moment, and nobody should measure or see letters of another one
         if len(VWANT) > 0 and len(PW) > 0 { pg_fonts(true)  if bv_fresh(VX[i]) { continue } }
@@ -493,13 +556,16 @@ fn b_el_rects(h: [i64], w: World, at: i64, n: i64) -> i64 {
     return bv_rectlist(h, w, r)
 }
 //web Range.getClientRects
-fn b_ra_rects(h: [i64], w: World, at: i64, n: i64) -> i64 { return bv_rectlist(h, w, bv_rangerects(h, w, h[at - 5] >> 3)) }
+fn b_ra_rects(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let r = bv_rangerects(h, w, h[at - 5] >> 3)
+    return bv_rectlist(h, w, r)
+}
 //web Range.getBoundingClientRect
 fn b_ra_bounds(h: [i64], w: World, at: i64, n: i64) -> i64 {
     let r = bv_rangerects(h, w, h[at - 5] >> 3)
     if len(r) == 0 { return bu_rect(h, 0, 0, 0, 0) }
     let o: [i64] = []
-    la_union(r, o)
+    la_joined(r, o)
     return bu_rect(h, o[0] - w[WN][WN_SCROLLX], o[1] - w[WN][WN_SCROLLY], o[2], o[3])
 }
 // Whole elements give their boxes, the rest the letters. From the page's corner.
@@ -1188,12 +1254,15 @@ fn bv_whole(v: f64) -> i64 { return j_int(if v < 0.0 { 0 - ((0.5 - v) as i64) } 
 // --- what the painter asks ---------------------------------------------------
 
 // The list of the world with the bytes of the picture e shows. 0: not there yet, -1: broken.
-fn bv_picture(h: [i64], w: World, e: i64) -> i64 { let p = bn_extra(h, e, EX_IMAGE) >> 3  return if p == 0 { 0 } elif h[p + PI_STATE] == 8 { h[p + PI_SLOT] >> 3 } elif h[p + PI_STATE] == 0 { 0 } else { -1 } }
-fn bv_background(h: [i64], w: World, e: i64, url: str) -> i64 {
-    // an address in a style sheet is taken against the page's own
+fn bv_picture(h: [i64], w: World, e: i64) -> i64 { let p = bn_extra(h, e, EX_IMAGE) >> 3  return if p == 0 { 0 } elif h[p + PI_STATE] == 8 { h[p + PI_SLOT] >> 3 } elif h[p + PI_STATE] == 0 or h[p + PI_SHAPE] != 0 { 0 } else { -1 } }
+// The picture of an address in a style sheet, taken against the page's own.
+fn bv_stylepic(h: [i64], w: World, url: str) -> i64 {
     let u = url_parse(url, js_str(h, bh_base(h, h[H_DOC] >> 3)))
     let t = js_text(h, if u.ok { url_href(u) } else { url })
-    let p = bm_picture(h, w, t, 0)
+    return bm_picture(h, w, t, 0)
+}
+fn bv_background(h: [i64], w: World, e: i64, url: str) -> i64 {
+    let p = bv_stylepic(h, w, url)
     return if h[p + PI_STATE] == 8 { h[p + PI_SLOT] >> 3 } elif h[p + PI_STATE] == 0 { 0 } else { -1 }
 }
 // The block of the window inside frame e, 0: nothing here.

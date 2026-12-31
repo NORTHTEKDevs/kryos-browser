@@ -14,6 +14,7 @@ use cook
 use stash
 use cert
 use tls
+use h2_net
 use std::ffi::{open, sym, call1, call2, call4, read_i64, write_i64, read_i32, write_i32}
 
 extern {
@@ -49,7 +50,7 @@ struct Ask { method: str, url: str, headers: [str], body: [i64], kind: i64, top:
 
 // body is raw memory of `size` bytes owned by the caller (net_free).
 // status 0 means it failed; error then says why.
-struct Reply { id: i64, status: i64, url: str, headers: [str], body: i64, size: i64, error: str, cached: bool, secure: bool, version: str, cipher: str, cert: str, file: str, redirected: bool, part: i64, worker: i64 }
+struct Reply { id: i64, status: i64, url: str, headers: [str], body: i64, size: i64, error: str, cached: bool, secure: bool, version: str, cipher: str, cert: str, file: str, redirected: bool, part: i64, worker: i64, proto: str }
 
 struct Net { s: i64, open: bool }
 
@@ -66,14 +67,17 @@ let NX_ANSWER = 24
 let NX_WORKERS = 32
 let NX_SET_EVENT = 40
 let NX_NEXT = 48          // number of the next request; here, because a list that is taken out of another one is a copy
+let NX_ROOT = 56          // a certificate the tests add to the trusted ones: [size][bytes], 0 none
 let NX_CANCEL = 64
-let NX_JOBS = 576
-let NX_PROGRESS = 1088
-let NX_ACK = 9280         // per worker: bytes of its answer the caller has used, -1 no limit
-let NX_ACKID = 9792       // per worker: the request the word above belongs to
-let NX_SHARED = 10304
+let NX_JOBS = 1088
+let NX_PROGRESS = 2112
+let NX_ACK = 10304        // per worker: bytes of its answer the caller has used, -1 no limit
+let NX_ACKID = 11328      // per worker: the request the word above belongs to
+let NX_WAKE = 12352       // per worker: the event that wakes it while it serves an h2 connection
+let NX_SHARED = 13376
 let NX_MOST_WORKERS = 32
-let NX_ALL_WORKERS = 64   // with those that are busy with an answer that goes on and on
+let NX_ALL_WORKERS = 128  // with those that are busy with an answer that goes on and on, or hold an h2 connection
+let NX_MOST_H2 = 48       // h2 connections held at once
 let NX_MOST_LONG = 40
 let NX_LONG_PER_HOST = 32
 let NX_WINDOW = 1048576   // bytes on their way before a worker stops reading
@@ -233,8 +237,9 @@ fn net_done(n: [Net]) -> [Reply] {
         let redirected = rd_int(r) == 1
         let part = rd_int(r)
         let worker = rd_int(r)
+        let proto = rd_str(r)
         rd_end(r)
-        push(out, Reply { id: id, status: status, url: url, headers: headers, body: body, size: size, error: error, cached: cached, secure: secure, version: version, cipher: cipher, cert: cert, file: file, redirected: redirected, part: part, worker: worker })
+        push(out, Reply { id: id, status: status, url: url, headers: headers, body: body, size: size, error: error, cached: cached, secure: secure, version: version, cipher: cipher, cert: cert, file: file, redirected: redirected, part: part, worker: worker, proto: proto })
     }
     return out
 }
@@ -259,12 +264,25 @@ fn net_progress(n: [Net], id: i64) -> [i64] {
 // The caller has used `bytes` more of the pieces of reply `r` (-1: take all there is, as fast as it comes).
 @capabilities(all)
 fn net_ack(n: [Net], worker: i64, id: i64, bytes: i64) {
-    if not n[0].open or worker < 0 or worker >= NX_ALL_WORKERS { return }
+    if not n[0].open or worker < 0 { return }
+    // a stream of an h2 connection: its thread is told through the boss
+    if worker >= 1000 { nx_tell(n, 14, id, "{bytes}", "{worker - 1000}")  return }
+    if worker >= NX_ALL_WORKERS { return }
     let s = n[0].s
     if read_i64(s + NX_ACKID + worker * 8) != id { return }
     let v = read_i64(s + NX_ACK + worker * 8)
     if bytes < 0 { write_i64(s + NX_ACK + worker * 8, -1) }
     elif v >= 0 { write_i64(s + NX_ACK + worker * 8, v + bytes) }
+}
+
+// For tests with a server of their own: one more trusted root.
+@capabilities(all)
+fn net_test_root(n: [Net], der: [i64]) {
+    let p = alloc(len(der) + 8)
+    write_i64(p, len(der))
+    let mut i = 0
+    while i < len(der) { ptr_set_byte(p + 8, i, der[i])  i = i + 1 }
+    write_i64(n[0].s + NX_ROOT, p)
 }
 
 @capabilities(all)
@@ -375,6 +393,20 @@ fn nx_trust() -> Trust {
 }
 
 // Addresses of a host as 16 bytes each, joined as one list; answers are kept a minute.
+// The computer's roots, and the one of a test if there is one.
+@capabilities(all)
+fn nx_trust_of(s: i64) -> Trust {
+    let t = nx_trust()
+    let p = read_i64(s + NX_ROOT)
+    if p != 0 {
+        let der: [i64] = []
+        let mut i = 0
+        while i < read_i64(p) { push(der, ptr_byte_at(p + 8, i) & 255)  i = i + 1 }
+        push(t.roots, cert_read(der))
+    }
+    return t
+}
+
 @capabilities(all)
 fn nx_resolve(w: [Work], host: str) -> [i64] {
     let now = kryos_time_steady_millis()
@@ -453,15 +485,15 @@ fn nx_open(w: [Work], line: [Line], trust: [Trust], kept: [Session], j: Job, bad
             if fd < 0 { return "The site cannot be reached." }
             kryos_socket_close(fd)
         }
-        if len(trust) == 0 { push(trust, nx_trust()) }
+        if len(trust) == 0 { push(trust, nx_trust_of(w[0].s)) }
         // a session from before saves half of the greeting
         let usual = tls_limits()
-        let t = tls_open_limited(j.host, j.port, trust[0], kept, TlsLimits { connect: usual.connect, handshake: usual.handshake, read: usual.read, stop: w[0].s + NX_CANCEL + w[0].me * 8, stop_id: w[0].id })
+        let t = tls_open_alpn(j.host, j.port, trust[0], kept, TlsLimits { connect: usual.connect, handshake: usual.handshake, read: usual.read, stop: w[0].s + NX_CANCEL + w[0].me * 8, stop_id: w[0].id }, (j.flags & 16) != 0)
         if not t[0].open {
             bad[0] = if t[0].why == "The site cannot be reached." { 1 } else { 2 }
             return t[0].why
         }
-        if t[0].grew { let r = nx_trust()  trust[0] = r }
+        if t[0].grew { let r = nx_trust_of(w[0].s)  trust[0] = r }
         push(line, t[0])
         w[0].fd = t[0].fd
         w[0].tls = true
@@ -849,6 +881,18 @@ fn nx_run(w: [Work], line: [Line], trust: [Trust], kept: [Session], j: Job) -> G
         if not reuse {
             let why = nx_open(w, line, trust, kept, j, bad)
             if len(why) > 0 { return nx_fail(bad[0], why) }
+            if (j.flags & 16) != 0 {
+                // the boss hears what was agreed; those who wait for this site go on
+                let two = w[0].tls and len(line) > 0 and line[0].proto == "h2"
+                let m: [i64] = []
+                pk_int(m, 106)
+                pk_int(m, w[0].me)
+                pk_int(m, if two { 1 } else { 0 })
+                pk_str(m, w[0].key)
+                pk_int(m, if w[0].private { 1 } else { 0 })
+                pk_post(read_i64(w[0].s + NX_CMD), m)
+                if two { return nx_fail(9, "") }
+            }
         }
         let g = nx_exchange(w, line, j, head, dead)
         if g.code != 0 {
@@ -896,6 +940,25 @@ fn hp_get_pairs(pairs: [str], name: str) -> str {
     return join(w, ", ")
 }
 
+// An order for a request, after its kind.
+fn nx_job(r: [i64]) -> Job {
+    let slot = rd_int(r)
+    let id = rd_int(r)
+    let tls = rd_int(r) == 1
+    let host = rd_str(r)
+    let port = rd_int(r)
+    let key = rd_str(r)
+    let method = rd_str(r)
+    let head = rd_str(r)
+    let body = rd_int(r)
+    let bodyn = rd_int(r)
+    let flags = rd_int(r)
+    let file = rd_str(r)
+    let most = rd_int(r)
+    let mapped = rd_str(r)
+    return Job { slot: slot, id: id, tls: tls, host: host, port: port, key: key, method: method, head: head, body: body, bodyn: bodyn, flags: flags, file: file, most: most, map: mapped }
+}
+
 @capabilities(all)
 fn nx_worker(s: i64, me: i64) {
     let names: map<str, str> = {}
@@ -909,25 +972,22 @@ fn nx_worker(s: i64, me: i64) {
     let boss = read_i64(s + NX_CMD)
     loop {
         let r = rd_new(recv(jobs))
-        if rd_int(r) == 0 { rd_end(r)  break }
-        let slot = rd_int(r)
-        let id = rd_int(r)
-        let tls = rd_int(r) == 1
-        let host = rd_str(r)
-        let port = rd_int(r)
-        let key = rd_str(r)
-        let method = rd_str(r)
-        let head = rd_str(r)
-        let body = rd_int(r)
-        let bodyn = rd_int(r)
-        let flags = rd_int(r)
-        let file = rd_str(r)
-        let most = rd_int(r)
-        let mapped = rd_str(r)
+        let kind = rd_int(r)
+        if kind == 0 { rd_end(r)  break }
+        // a word for an h2 connection this thread no longer has
+        if kind != 1 { rd_end(r)  continue }
+        let j = nx_job(r)
         rd_end(r)
-        let j = Job { slot: slot, id: id, tls: tls, host: host, port: port, key: key, method: method, head: head, body: body, bodyn: bodyn, flags: flags, file: file, most: most, map: mapped }
-        w[0].id = id
+        let slot = j.slot
+        let most = j.most
+        w[0].id = j.id
         let mut g = nx_run(w, line, trust, kept, j)
+        if g.code == 9 {
+            let quit = h2n_serve(w, line, kept, j, jobs, dict)
+            nx_drop(w, line)
+            if quit { break }
+            continue
+        }
         if w[0].tls and len(line) > 0 { tls_keep(line, kept) }
         if g.code == 0 { g = nx_unpack(g, most, dict) }
         let m: [i64] = []
@@ -952,7 +1012,7 @@ fn nx_worker(s: i64, me: i64) {
 // --- boss --------------------------------------------------------------------
 
 // state: 0 free, 1 waiting, 2 with a worker, 3 stopped but still with a worker
-struct Req { state: i64, id: i64, seq: i64, prio: i64, method: str, url: str, frag: str, headers: [str], body: i64, bodyn: i64, kind: i64, top: str, from: str, creds: bool, redirect: i64, cache: i64, file: str, hops: i64, upgraded: bool, crossed: bool, worker: i64, sent: i64, reval: bool, origin: str, cors: i64, pieces: bool, live: bool, policy: i64, ref: str }
+struct Req { state: i64, id: i64, seq: i64, prio: i64, method: str, url: str, frag: str, headers: [str], body: i64, bodyn: i64, kind: i64, top: str, from: str, creds: bool, redirect: i64, cache: i64, file: str, hops: i64, upgraded: bool, crossed: bool, worker: i64, sent: i64, reval: bool, origin: str, cors: i64, pieces: bool, live: bool, policy: i64, ref: str, h2: bool, tries: i64, again: bool }
 
 struct Boss {
     s: i64, folder: str, jobs: [Req], seq: i64,
@@ -960,7 +1020,11 @@ struct Boss {
     jar: [Jar], rules: map<str, i64>, cache: [Stash],
     plain: map<str, i64>, private: map<str, i64>, hosts: map<str, str>,
     strict: map<str, i64>, under: map<str, i64>,
-    waiting: i64, open: bool
+    waiting: i64, open: bool,
+    // per origin: 1 it speaks HTTP/1.1, 2 h2; the thread (plus one) that holds its h2 connection; the one finding out
+    proto: map<str, i64>, h2w: map<str, i64>, opening: map<str, i64>,
+    // per thread: it serves an h2 connection; the origin it is finding out about
+    h2on: [i64], probe: [str]
 }
 
 fn nx_prio(kind: i64) -> i64 {
@@ -1000,7 +1064,12 @@ fn nx_boss_new(s: i64, folder: str) -> [Boss] {
     let mut held: [str] = []
     let mut long: [i64] = []
     let mut i = 0
-    while i < read_i64(s + NX_WORKERS) { push(busy, -1)  push(held, "")  push(long, 0)  i = i + 1 }
+    let mut h2on: [i64] = []
+    let mut probe: [str] = []
+    while i < read_i64(s + NX_WORKERS) { push(busy, -1)  push(held, "")  push(long, 0)  push(h2on, 0)  push(probe, "")  i = i + 1 }
+    let proto: map<str, i64> = {}
+    let h2w: map<str, i64> = {}
+    let opening: map<str, i64> = {}
     let rules = ck_rules(raw_text(raw_data("", "suffix.txt")))
     let jar = ck_new()
     let plain: map<str, i64> = {}
@@ -1010,7 +1079,7 @@ fn nx_boss_new(s: i64, folder: str) -> [Boss] {
     let under: map<str, i64> = {}
     if len(folder) > 0 { st_mkdir(folder) }
     let cache = st_open(if len(folder) > 0 { folder + "/cache" } else { "" })
-    let b = [Boss { s: s, folder: folder, jobs: jobs, seq: 1, busy: busy, held: held, long: long, usual: len(busy), jar: jar, rules: rules, cache: cache, plain: plain, private: private, hosts: hosts, strict: strict, under: under, waiting: 0, open: true }]
+    let b = [Boss { s: s, folder: folder, jobs: jobs, seq: 1, busy: busy, held: held, long: long, usual: len(busy), jar: jar, rules: rules, cache: cache, plain: plain, private: private, hosts: hosts, strict: strict, under: under, waiting: 0, open: true, proto: proto, h2w: h2w, opening: opening, h2on: h2on, probe: probe }]
     if len(folder) > 0 {
         let text = nx_unseal_file(folder + "/cookies.bin")
         ck_load_text(b[0].jar, text, time_now())
@@ -1150,6 +1219,14 @@ fn nx_handle(b: [Boss], m: i64) {
     if kind == 3 { nx_returned(b, r)  return }
     if kind == 104 { nx_head(b, r)  return }
     if kind == 105 { nx_piece(b, r)  return }
+    if kind == 106 { nx_agreed(b, r)  return }
+    if kind == 109 { nx_ask_again(b, r)  return }
+    if kind == 110 or kind == 111 {
+        let w = rd_int(r)
+        rd_end(r)
+        nx_h2_closed(b, w, kind == 111)
+        return
+    }
     let num = rd_int(r)
     let a = rd_str(r)
     let c = rd_str(r)
@@ -1160,7 +1237,11 @@ fn nx_handle(b: [Boss], m: i64) {
     }
     let third = rd_str(r)
     rd_end(r)
-    if kind == 4 {
+    if kind == 14 {
+        // the caller has used bytes of a stream
+        let w = hp_int(c)
+        if w >= 0 and w < len(b[0].h2on) and b[0].h2on[w] == 1 { nx_h2_tell(b, w, 4, num, hp_int(a)) }
+    } elif kind == 4 {
         let who = nx_script(b, a, c)
         nx_answer(b, [if len(who.host) == 0 { "" } else { ck_header(b[0].jar, who, time_now()) }])
     } elif kind == 5 {
@@ -1199,9 +1280,11 @@ fn nx_handle(b: [Boss], m: i64) {
         let mut i = 0
         while i < len(b[0].busy) {
             if b[0].busy[i] >= 0 { write_i64(b[0].s + NX_CANCEL + i * 8, b[0].jobs[b[0].busy[i]].id) }
+            if b[0].h2on[i] == 1 { write_i64(b[0].s + NX_CANCEL + i * 8, -2) }
             let q: [i64] = []
             pk_int(q, 0)
             pk_post(read_i64(b[0].s + NX_JOBS + i * 8), q)
+            if b[0].h2on[i] == 1 { nx_wake(b, i) }
             i = i + 1
         }
         nx_save(b)
@@ -1211,7 +1294,7 @@ fn nx_handle(b: [Boss], m: i64) {
 
 // A request of a page's script that is made elsewhere, as far as cookies go.
 fn nx_beside(url: str, top: str) -> Req {
-    return Req { state: 0, id: 0, seq: 0, prio: 0, method: "GET", url: url, frag: "", headers: [], body: 0, bodyn: 0, kind: NET_FETCH, top: top, from: "", creds: true, redirect: 0, cache: 0, file: "", hops: 0, upgraded: false, crossed: false, worker: -1, sent: 0, reval: false, origin: "", cors: 0, pieces: false, live: false, policy: 0, ref: "" }
+    return Req { state: 0, id: 0, seq: 0, prio: 0, method: "GET", url: url, frag: "", headers: [], body: 0, bodyn: 0, kind: NET_FETCH, top: top, from: "", creds: true, redirect: 0, cache: 0, file: "", hops: 0, upgraded: false, crossed: false, worker: -1, sent: 0, reval: false, origin: "", cors: 0, pieces: false, live: false, policy: 0, ref: "", h2: false, tries: 0, again: false }
 }
 
 // The asker for document.cookie; host is "" when the page gets no cookies.
@@ -1258,7 +1341,7 @@ fn nx_asked(b: [Boss], r: [i64]) {
     let mut frag = ""
     if contains(url, "#") { frag = substr(url, len(split(url, "#")[0]), len(url)) }
     b[0].seq = b[0].seq + 1
-    let q = Req { state: 1, id: id, seq: b[0].seq, prio: nx_prio(kind), method: method, url: url, frag: frag, headers: headers, body: body, bodyn: bodyn, kind: kind, top: top, from: from, creds: creds, redirect: redirect, cache: cache, file: file, hops: 0, upgraded: false, crossed: false, worker: -1, sent: 0, reval: false, origin: "", cors: cors, pieces: pieces, live: false, policy: policy, ref: ref }
+    let q = Req { state: 1, id: id, seq: b[0].seq, prio: nx_prio(kind), method: method, url: url, frag: frag, headers: headers, body: body, bodyn: bodyn, kind: kind, top: top, from: from, creds: creds, redirect: redirect, cache: cache, file: file, hops: 0, upgraded: false, crossed: false, worker: -1, sent: 0, reval: false, origin: "", cors: cors, pieces: pieces, live: false, policy: policy, ref: ref, h2: false, tries: 0, again: false }
     let mut slot = 0
     while slot < len(b[0].jobs) { if b[0].jobs[slot].state == 0 { break }  slot = slot + 1 }
     if slot < len(b[0].jobs) { b[0].jobs[slot] = q } else { push(b[0].jobs, q) }
@@ -1295,6 +1378,12 @@ fn nx_deliver(b: [Boss], id: i64, status: i64, url: str, headers: [str], body: i
     pk_int(m, if redirected { 1 } else { 0 })
     pk_int(m, 0)
     pk_int(m, -1)
+    let mut proto = ""
+    if not cached and status > 0 {
+        let mut i = 0
+        while i < len(b[0].jobs) { if b[0].jobs[i].state != 0 and b[0].jobs[i].id == id { proto = if b[0].jobs[i].h2 { "h2" } else { "http/1.1" }  break }  i = i + 1 }
+    }
+    pk_str(m, proto)
     pk_post(read_i64(b[0].s + NX_BACK), m)
     call1(read_i64(b[0].s + NX_SET_EVENT), read_i64(b[0].s + NX_EVENT))
 }
@@ -1320,7 +1409,8 @@ fn nx_part(b: [Boss], slot: i64, part: i64, status: i64, headers: [str], body: i
     pk_str(m, "")
     pk_int(m, if q.hops > 0 { 1 } else { 0 })
     pk_int(m, part)
-    pk_int(m, q.worker)
+    pk_int(m, if q.h2 { 1000 + q.worker } else { q.worker })
+    pk_str(m, if q.h2 { "h2" } else { "http/1.1" })
     pk_post(read_i64(b[0].s + NX_BACK), m)
     call1(read_i64(b[0].s + NX_SET_EVENT), read_i64(b[0].s + NX_EVENT))
 }
@@ -1339,6 +1429,12 @@ fn nx_head(b: [Boss], r: [i64]) {
     if q.state != 2 { return }
     let u = url_parse(q.url, "")
     if private and not hp_local_host(u.host) { b[0].private[u.host] = 1 }
+    if q.h2 {
+        // a stream takes no thread of its own
+        b[0].jobs[slot].live = true
+        nx_answer_head(b, slot, u, status, headers)
+        return
+    }
     let mut all = 0
     let mut there = 0
     let mut i = 0
@@ -1354,14 +1450,14 @@ fn nx_head(b: [Boss], r: [i64]) {
     }
     b[0].long[w] = 1
     b[0].jobs[slot].live = true
-    if len(b[0].busy) - (all + 1) < b[0].usual and len(b[0].busy) < NX_ALL_WORKERS {
-        let n = len(b[0].busy)
-        write_i64(b[0].s + NX_JOBS + n * 8, chan())
-        push(b[0].busy, -1)
-        push(b[0].held, "")
-        push(b[0].long, 0)
-        spawn nx_worker(b[0].s, n)
-    }
+    nx_replace(b)
+    nx_answer_head(b, slot, u, status, headers)
+}
+
+// What the head of a long answer changes, and the head for the caller.
+@capabilities(all)
+fn nx_answer_head(b: [Boss], slot: i64, u: Url, status: i64, headers: [str]) {
+    let q = b[0].jobs[slot]
     if u.scheme == "https" { nx_keep_strict(b, u.host, hp_get_pairs(headers, "strict-transport-security")) }
     nx_cookies(b, slot, u, headers)
     if q.method != "GET" and q.method != "HEAD" and q.method != "OPTIONS" and status < 400 { st_drop(b[0].cache, url_href_no_frag(u)) }
@@ -1392,7 +1488,8 @@ fn nx_stop(b: [Boss], id: i64) {
         let q = b[0].jobs[i]
         if q.id == id and q.state == 1 { b[0].waiting = b[0].waiting - 1  nx_error(b, i, "Stopped.")  return }
         if q.id == id and q.state == 2 {
-            write_i64(b[0].s + NX_CANCEL + q.worker * 8, id)
+            if q.h2 { nx_h2_tell(b, q.worker, 2, id, 0) }
+            else { write_i64(b[0].s + NX_CANCEL + q.worker * 8, id) }
             b[0].jobs[i].state = 3
             nx_deliver(b, id, 0, q.url, [], 0, 0, "Stopped.", false, false, "", q.hops > 0)
             return
@@ -1619,18 +1716,113 @@ fn nx_default(h: [str], own: [str], name: str, value: str) {
 
 fn nx_origin_key(u: Url) -> str { return u.scheme + "://" + url_hostport(u) }
 
-// Gives waiting requests to idle workers, most important first.
+// h2 connections.
+@capabilities(all)
+fn nx_wake(b: [Boss], w: i64) { call1(read_i64(b[0].s + NX_SET_EVENT), read_i64(b[0].s + NX_WAKE + w * 8)) }
+
+// A word to a thread that serves an h2 connection: 2 stop request id, 3 you may end, 4 bytes used.
+@capabilities(all)
+fn nx_h2_tell(b: [Boss], w: i64, kind: i64, id: i64, bytes: i64) {
+    let m: [i64] = []
+    pk_int(m, kind)
+    pk_int(m, id)
+    pk_int(m, bytes)
+    pk_post(read_i64(b[0].s + NX_JOBS + w * 8), m)
+    nx_wake(b, w)
+}
+
+// Enough threads stay free for HTTP/1.1, whatever the others are busy with.
+@capabilities(all)
+fn nx_replace(b: [Boss]) {
+    let mut taken = 0
+    let mut i = 0
+    while i < len(b[0].busy) { if b[0].h2on[i] == 1 or b[0].busy[i] >= 0 and b[0].long[i] == 1 { taken = taken + 1 }  i = i + 1 }
+    if len(b[0].busy) - taken < b[0].usual and len(b[0].busy) < NX_ALL_WORKERS {
+        let n = len(b[0].busy)
+        write_i64(b[0].s + NX_JOBS + n * 8, chan())
+        push(b[0].busy, -1)
+        push(b[0].held, "")
+        push(b[0].long, 0)
+        push(b[0].h2on, 0)
+        push(b[0].probe, "")
+        spawn nx_worker(b[0].s, n)
+    }
+}
+
+fn nx_probe_over(b: [Boss], w: i64) {
+    let k = b[0].probe[w]
+    if len(k) == 0 { return }
+    if contains(b[0].opening, k) and b[0].opening[k] == w + 1 { map_delete(b[0].opening, k) }
+    b[0].probe[w] = ""
+}
+
+// A thread has a new connection and says what was agreed on it.
+@capabilities(all)
+fn nx_agreed(b: [Boss], r: [i64]) {
+    let w = rd_int(r)
+    let two = rd_int(r) == 1
+    let key = rd_str(r)
+    let private = rd_int(r) == 1
+    rd_end(r)
+    nx_probe_over(b, w)
+    b[0].proto[key] = if two { 2 } else { 1 }
+    if not two { return }
+    let slot = b[0].busy[w]
+    if slot < 0 { return }
+    b[0].h2w[key] = w + 1
+    b[0].h2on[w] = 1
+    b[0].busy[w] = -1
+    b[0].held[w] = ""
+    b[0].jobs[slot].h2 = true
+    b[0].jobs[slot].worker = w
+    if private { let u = url_parse(b[0].jobs[slot].url, "")  if not hp_local_host(u.host) { b[0].private[u.host] = 1 } }
+    nx_replace(b)
+}
+
+// The connection takes no more requests (done false), or its thread is through (true).
+@capabilities(all)
+fn nx_h2_closed(b: [Boss], w: i64, done: bool) {
+    let mut gone: [str] = []
+    for k in keys(b[0].h2w) { if b[0].h2w[k] == w + 1 { push(gone, k) } }
+    for k in gone { map_delete(b[0].h2w, k) }
+    if not done { return }
+    b[0].h2on[w] = 0
+    nx_h2_tell(b, w, 3, 0, 0)
+}
+
+// A request on an h2 connection was surely not acted on (sure), or may safely be sent once more.
+@capabilities(all)
+fn nx_ask_again(b: [Boss], r: [i64]) {
+    let slot = rd_int(r)
+    let sure = rd_int(r) == 1
+    let why = rd_str(r)
+    rd_end(r)
+    let q = b[0].jobs[slot]
+    if q.state == 3 { nx_release(b, slot)  return }
+    if q.state != 2 { return }
+    if q.tries >= 4 or not sure and q.again { nx_error(b, slot, why)  return }
+    b[0].jobs[slot].tries = q.tries + 1
+    if not sure { b[0].jobs[slot].again = true }
+    b[0].jobs[slot].state = 1
+    b[0].jobs[slot].h2 = false
+    b[0].jobs[slot].live = false
+    b[0].waiting = b[0].waiting + 1
+}
+
+// Whether a request may go over h2 at all, going by its address. Downloads stay with HTTP/1.1.
+fn nx_may_h2(q: Req) -> bool { return q.kind != NET_DOWNLOAD and starts_with(q.url, "https:") }
+
+// Gives waiting requests to idle workers and h2 connections, most important first.
 @capabilities(all)
 fn nx_dispatch(b: [Boss]) {
     loop {
+        if b[0].waiting == 0 { return }
         let mut idle = false
-        let mut w = 0
-        while w < len(b[0].busy) { if b[0].busy[w] < 0 { idle = true  break }  w = w + 1 }
-        if not idle or b[0].waiting == 0 { return }
         let load: map<str, i64> = {}
-        w = 0
+        let mut w = 0
         while w < len(b[0].busy) {
-            if b[0].busy[w] >= 0 and b[0].long[w] == 0 {
+            if b[0].busy[w] < 0 { if b[0].h2on[w] == 0 { idle = true } }
+            elif b[0].long[w] == 0 {
                 let k = b[0].held[w]
                 load[k] = if contains(load, k) { load[k] + 1 } else { 1 }
             }
@@ -1646,7 +1838,9 @@ fn nx_dispatch(b: [Boss]) {
                 let s = b[0].jobs[i].seq
                 if best < 0 or p < bp or (p == bp and s < bs) {
                     let k = b[0].jobs[i].origin
-                    if not contains(load, k) or load[k] < NX_PER_HOST { best = i  bp = p  bs = s }
+                    let two = nx_may_h2(b[0].jobs[i])
+                    if two and contains(b[0].h2w, k) { best = i  bp = p  bs = s }
+                    elif idle and not (two and contains(b[0].opening, k)) and (not contains(load, k) or load[k] < NX_PER_HOST) { best = i  bp = p  bs = s }
                 }
             }
             i = i + 1
@@ -1661,12 +1855,14 @@ fn nx_start(b: [Boss], slot: i64) {
     let q = b[0].jobs[slot]
     let u = url_parse(q.url, "")
     let key = nx_origin_key(u)
-    // a worker that already holds a connection there, else one holding none
-    let mut pick = -1
-    let mut rank = 3
+    // the h2 connection of the site; else a worker that already holds a connection there, else one holding none
+    let two = nx_may_h2(q)
+    let over = if two and contains(b[0].h2w, key) { b[0].h2w[key] - 1 } else { -1 }
+    let mut pick = over
+    let mut rank = if over >= 0 { 0 } else { 3 }
     let mut w = 0
-    while w < len(b[0].busy) {
-        if b[0].busy[w] < 0 {
+    while over < 0 and w < len(b[0].busy) {
+        if b[0].busy[w] < 0 and b[0].h2on[w] == 0 {
             let r = if b[0].held[w] == key { 0 } elif len(b[0].held[w]) == 0 { 1 } else { 2 }
             if r < rank { pick = w  rank = r }
         }
@@ -1693,18 +1889,33 @@ fn nx_start(b: [Boss], slot: i64) {
     if q.upgraded { flags = flags | 2 }
     if q.kind == NET_DOWNLOAD { flags = flags | 4 }
     if q.pieces { flags = flags | 8 }
+    if two {
+        let mut held = 0
+        let mut i = 0
+        while i < len(b[0].h2on) { held = held + b[0].h2on[i]  i = i + 1 }
+        if over >= 0 or held < NX_MOST_H2 { flags = flags | 16 }
+    }
+    flags = flags | (q.kind << 8)
     let host = if starts_with(u.host, "[") { substr(u.host, 1, len(u.host) - 1) } else { u.host }
     let mapped = if contains(b[0].hosts, u.host) { b[0].hosts[u.host] } else { "" }
     b[0].jobs[slot].state = 2
     b[0].jobs[slot].worker = pick
     b[0].jobs[slot].sent = time_now()
     b[0].waiting = b[0].waiting - 1
-    b[0].busy[pick] = slot
-    b[0].held[pick] = key
-    write_i64(b[0].s + NX_CANCEL + pick * 8, 0)
-    write_i64(b[0].s + NX_ACKID + pick * 8, 0)
-    write_i64(b[0].s + NX_ACK + pick * 8, 0)
-    write_i64(b[0].s + NX_ACKID + pick * 8, q.id)
+    b[0].jobs[slot].h2 = over >= 0
+    if over < 0 {
+        b[0].busy[pick] = slot
+        b[0].held[pick] = key
+        // one thread finds out what a site speaks; the others wait for it, unless it is known to be HTTP/1.1
+        if (flags & 16) != 0 and not (contains(b[0].proto, key) and b[0].proto[key] == 1) {
+            b[0].opening[key] = pick + 1
+            b[0].probe[pick] = key
+        }
+        write_i64(b[0].s + NX_CANCEL + pick * 8, 0)
+        write_i64(b[0].s + NX_ACKID + pick * 8, 0)
+        write_i64(b[0].s + NX_ACK + pick * 8, 0)
+        write_i64(b[0].s + NX_ACKID + pick * 8, q.id)
+    }
     let m: [i64] = []
     pk_int(m, 1)
     pk_int(m, slot)
@@ -1722,6 +1933,7 @@ fn nx_start(b: [Boss], slot: i64) {
     pk_int(m, if q.kind == NET_DOWNLOAD { NX_DOWNLOAD_LIMIT } else { NX_PAGE_LIMIT })
     pk_str(m, mapped)
     pk_post(read_i64(b[0].s + NX_JOBS + pick * 8), m)
+    if over >= 0 { nx_wake(b, over) }
 }
 
 @capabilities(all)
@@ -1739,10 +1951,13 @@ fn nx_returned(b: [Boss], r: [i64]) {
     let filed = rd_int(r) == 1
     let live = rd_int(r) == 1
     rd_end(r)
-    b[0].busy[w] = -1
-    b[0].held[w] = held
-    b[0].long[w] = 0
     let q = b[0].jobs[slot]
+    if not q.h2 {
+        nx_probe_over(b, w)
+        b[0].busy[w] = -1
+        b[0].held[w] = held
+        b[0].long[w] = 0
+    }
     if q.state == 3 {
         st_free(body, size)
         nx_release(b, slot)

@@ -1,0 +1,512 @@
+// HTTP/2 on the wire: a network thread whose connection agreed on h2 stays with that site and
+// carries all requests to it at once. net.kry hands them in; answers leave as they do for HTTP/1.1.
+
+use raw
+use stash
+use tls
+use http
+use h2
+use h2_hpack
+use net
+use std::ffi::{open, sym, call1, call2, call3, call4, read_i64, write_i64}
+
+// One request of the connection. stream 0: not sent yet. acked: bytes of pieces the taker has used,
+// -1 no limit. A sink grows as needed: buf, room, held.
+struct H2Run { slot: i64, id: i64, job: Job, stream: i64, at: i64, off: i64, status: i64, names: [str], values: [str], buf: i64, room: i64, held: i64, size: i64, live: bool, told: bool, handed: i64, acked: i64, used: i64, headed: i64 }
+
+// The connection's own state: how many answers it has finished, when something last came,
+// whether the boss was told that no new request may be given here.
+struct H2Run2 { done: i64, heard: i64, closing: bool, quit: bool, idle: i64 }
+
+@capabilities(all)
+fn h2n_post(w: [Work], m: [i64]) { pk_post(read_i64(w[0].s + NX_CMD), m) }
+
+@capabilities(all)
+fn h2n_bytes(s: str) -> [i64] {
+    let p = str_to_ptr(s)
+    let out: [i64] = []
+    let mut i = 0
+    while i < len(s) { push(out, ptr_byte_at(p, i) & 255)  i = i + 1 }
+    return out
+}
+
+// What RFC 9218 calls urgency, from the kind of thing asked for.
+@capabilities(all)
+fn h2n_priority(kind: i64) -> str {
+    if kind == NET_PAGE { return "u=0, i" }
+    if kind == NET_FRAME { return "u=1, i" }
+    if kind == NET_STYLE { return "u=1" }
+    if kind == NET_SCRIPT or kind == NET_FETCH { return "u=2" }
+    if kind == NET_FONT { return "u=3" }
+    return "u=5, i"
+}
+
+// The header block of a request, from the HTTP/1.1 head net.kry made of it.
+@capabilities(all)
+fn h2n_block(j: Job) -> [i64] {
+    let lines = split(j.head, "\r\n")
+    let first = lines[0]
+    let a = index_of(first, " ")
+    let target = substr(first, a + 1, len(first) - 9)
+    let names: [str] = []
+    let values: [str] = []
+    let mut authority = ""
+    let mut i = 1
+    while i < len(lines) {
+        let l = lines[i]
+        let c = index_of(l, ": ")
+        if c > 0 {
+            let n = to_lower(substr(l, 0, c))
+            let v = substr(l, c + 2, len(l))
+            if n == "host" { authority = v }
+            elif n != "connection" and n != "keep-alive" and n != "transfer-encoding" and n != "upgrade" and n != "proxy-connection" and (n != "te" or v == "trailers") { push(names, n)  push(values, v) }
+        }
+        i = i + 1
+    }
+    // unless the page said how urgent it is itself
+    let mut said = false
+    for n in names { if n == "priority" { said = true } }
+    if not said {
+        push(names, "priority")
+        push(values, h2n_priority(j.flags >> 8))
+    }
+    let out: [i64] = []
+    let top: [str] = [":method", j.method, ":authority", authority, ":scheme", "https", ":path", target]
+    i = 0
+    while i < len(top) { h2_line(out, top[i], h2n_bytes(top[i]), top[i + 1], h2n_bytes(top[i + 1]))  i = i + 2 }
+    i = 0
+    while i < len(names) { h2_line(out, names[i], h2n_bytes(names[i]), values[i], h2n_bytes(values[i]))  i = i + 1 }
+    return out
+}
+
+@capabilities(all)
+fn h2n_run(j: Job) -> H2Run {
+    let n: [str] = []
+    let v: [str] = []
+    return H2Run { slot: j.slot, id: j.id, job: j, stream: 0, at: raw_ms(), off: 0, status: 0, names: n, values: v, buf: 0, room: 0, held: 0, size: 0, live: false, told: false, handed: 0, acked: 0, used: 0, headed: 0 }
+}
+
+// Puts a run into a free place of the list (slot -1: free).
+@capabilities(all)
+fn h2n_add(r: [H2Run], j: Job) {
+    let mut i = 0
+    while i < len(r) { if r[i].slot < 0 { r[i] = h2n_run(j)  return }  i = i + 1 }
+    push(r, h2n_run(j))
+}
+@capabilities(all)
+fn h2n_of(r: [H2Run], stream: i64) -> i64 {
+    let mut i = 0
+    while i < len(r) { if r[i].slot >= 0 and r[i].stream == stream { return i }  i = i + 1 }
+    return -1
+}
+@capabilities(all)
+fn h2n_byid(r: [H2Run], id: i64) -> i64 {
+    let mut i = 0
+    while i < len(r) { if r[i].slot >= 0 and r[i].id == id { return i }  i = i + 1 }
+    return -1
+}
+@capabilities(all)
+fn h2n_busy(r: [H2Run]) -> i64 {
+    let mut n = 0
+    let mut i = 0
+    while i < len(r) { if r[i].slot >= 0 { n = n + 1 }  i = i + 1 }
+    return n
+}
+
+@capabilities(all)
+fn h2n_keep(r: [H2Run], i: i64, d: [i64]) {
+    let n = len(d)
+    if n == 0 { return }
+    if r[i].held + n > r[i].room {
+        let room = max(r[i].held + n, max(16384, r[i].room * 2))
+        let p = st_alloc(room)
+        st_copy(p, r[i].buf, r[i].held)
+        st_free(r[i].buf, r[i].room)
+        r[i].buf = p
+        r[i].room = room
+    }
+    let at = r[i].buf + r[i].held
+    let mut k = 0
+    while k < n { ptr_set_byte(at, k, d[k])  k = k + 1 }
+    r[i].held = r[i].held + n
+}
+// The held bytes as a block of exactly their size, which the taker frees; the sink is empty after.
+@capabilities(all)
+fn h2n_take(r: [H2Run], i: i64) -> i64 {
+    let mut p = r[i].buf
+    if r[i].held != r[i].room {
+        p = st_alloc(r[i].held)
+        st_copy(p, r[i].buf, r[i].held)
+        st_free(r[i].buf, r[i].room)
+    }
+    r[i].buf = 0
+    r[i].room = 0
+    r[i].held = 0
+    return p
+}
+
+@capabilities(all)
+fn h2n_pairs(names: [str], values: [str]) -> [str] {
+    let out: [str] = []
+    let mut i = 0
+    while i < len(names) { push(out, names[i])  push(out, values[i])  i = i + 1 }
+    return out
+}
+
+// The last word on a request: as nx_worker says it.
+@capabilities(all)
+fn h2n_done(w: [Work], slot: i64, code: i64, error: str, status: i64, headers: [str], body: i64, size: i64, live: bool) {
+    let m: [i64] = []
+    pk_int(m, 3)
+    pk_int(m, slot)
+    pk_int(m, w[0].me)
+    pk_int(m, code)
+    pk_str(m, error)
+    pk_int(m, status)
+    pk_list(m, headers)
+    pk_int(m, body)
+    pk_int(m, size)
+    pk_int(m, if w[0].private { 1 } else { 0 })
+    pk_str(m, "")
+    pk_int(m, 0)
+    pk_int(m, if live { 1 } else { 0 })
+    h2n_post(w, m)
+}
+// Not looked at, or safe to ask again: the boss puts it back in line. sure: it was surely not acted on.
+@capabilities(all)
+fn h2n_again(w: [Work], slot: i64, sure: bool, why: str) {
+    let m: [i64] = []
+    pk_int(m, 109)
+    pk_int(m, slot)
+    pk_int(m, if sure { 1 } else { 0 })
+    pk_str(m, why)
+    h2n_post(w, m)
+}
+
+// The head and what has arrived go to the taker (pieces).
+@capabilities(all)
+fn h2n_flush(w: [Work], r: [H2Run], i: i64) {
+    if not r[i].told {
+        r[i].told = true
+        let m: [i64] = []
+        pk_int(m, 104)
+        pk_int(m, r[i].slot)
+        pk_int(m, w[0].me)
+        pk_int(m, r[i].status)
+        pk_list(m, h2n_pairs(r[i].names, r[i].values))
+        pk_int(m, if w[0].private { 1 } else { 0 })
+        h2n_post(w, m)
+    }
+    if r[i].held > 0 {
+        let n = r[i].held
+        let p = h2n_take(r, i)
+        let m: [i64] = []
+        pk_int(m, 105)
+        pk_int(m, r[i].slot)
+        pk_int(m, p)
+        pk_int(m, n)
+        h2n_post(w, m)
+        r[i].handed = r[i].handed + n
+    }
+}
+
+@capabilities(all)
+fn h2n_forget(r: [H2Run], i: i64) {
+    st_free(r[i].buf, r[i].room)
+    r[i].buf = 0
+    r[i].room = 0
+    r[i].held = 0
+    r[i].slot = -1
+}
+
+// Request i is over with an error.
+@capabilities(all)
+fn h2n_error(w: [Work], r: [H2Run], i: i64, code: i64, why: str) {
+    if r[i].told {
+        if code != 3 { h2n_flush(w, r, i) }
+        h2n_done(w, r[i].slot, code, why, 0, [], 0, 0, true)
+    } else { h2n_done(w, r[i].slot, code, why, 0, [], 0, 0, false) }
+    h2n_forget(r, i)
+}
+
+// The whole answer of request i is here.
+@capabilities(all)
+fn h2n_finish(w: [Work], c: [H2], r: [H2Run], st: [H2Run2], i: i64, dict: [i64]) {
+    st[0].done = st[0].done + 1
+    if r[i].told {
+        h2n_flush(w, r, i)
+        h2n_done(w, r[i].slot, 0, "", r[i].status, [], 0, 0, true)
+    } else {
+        let size = r[i].held
+        let body = h2n_take(r, i)
+        let got = Got { code: 0, error: "", status: r[i].status, minor: 1, headers: h2n_pairs(r[i].names, r[i].values), body: body, size: size, filed: false, live: false }
+        let g = nx_unpack(got, r[i].job.most, dict)
+        h2n_done(w, r[i].slot, g.code, g.error, g.status, g.headers, g.body, g.size, false)
+    }
+    h2n_forget(r, i)
+}
+
+@capabilities(all)
+fn h2n_events(w: [Work], c: [H2], r: [H2Run], st: [H2Run2], dict: [i64]) {
+    let mut k = 0
+    while k < len(c[0].events) {
+        let e = c[0].events[k]
+        k = k + 1
+        if e.kind == H2E_GOAWAY {
+            h2n_closing(w, st)
+            let mut i = 0
+            while i < len(r) {
+                if r[i].slot >= 0 and (r[i].stream == 0 or r[i].stream > e.stream) { h2n_again(w, r[i].slot, true, "The connection was cut.")  h2n_forget(r, i) }
+                i = i + 1
+            }
+            continue
+        }
+        let i = h2n_of(r, e.stream)
+        if i < 0 { continue }
+        r[i].at = raw_ms()
+        if e.kind == H2E_HEAD {
+            r[i].status = e.status
+            r[i].names = e.names
+            r[i].values = e.values
+            r[i].headed = raw_ms()
+            let coding = to_lower(hp_get(e.names, e.values, "content-encoding"))
+            let moved = e.status >= 301 and e.status <= 308 and hp_has(e.names, "location")
+            r[i].live = (r[i].job.flags & 8) != 0 and r[i].job.method != "HEAD" and e.status != 204 and e.status != 304 and (len(coding) == 0 or coding == "identity") and not moved
+            if not r[i].live and hp_length(e.names, e.values) > r[i].job.most { h2_reset(c, e.stream, H2_CANCEL)  h2n_error(w, r, i, 2, "The page is too large.")  continue }
+            if e.end { h2n_finish(w, c, r, st, i, dict) }
+        } elif e.kind == H2E_DATA {
+            let n = len(e.data)
+            r[i].size = r[i].size + n
+            if r[i].size > r[i].job.most and not (r[i].told and r[i].acked >= 0) { h2_reset(c, e.stream, H2_CANCEL)  h2n_error(w, r, i, 2, "The page is too large.")  continue }
+            h2n_keep(r, i, e.data)
+            // whole answers are taken as they come; pieces at the taker's pace
+            if not r[i].live or r[i].acked < 0 { h2_used(c, e.stream, n)  r[i].used = r[i].used + n }
+            if e.end { h2n_finish(w, c, r, st, i, dict) }
+        } elif e.kind == H2E_END {
+            h2n_finish(w, c, r, st, i, dict)
+        } elif e.kind == H2E_RESET {
+            if e.code == H2_REFUSED and r[i].status == 0 { h2n_again(w, r[i].slot, true, "The connection was cut.")  h2n_forget(r, i) }
+            else { h2n_error(w, r, i, 2, if r[i].status == 0 { "The connection was cut." } else { "The page arrived incomplete." }) }
+        }
+    }
+    while len(c[0].events) > 0 { pop(c[0].events) }
+}
+
+// No new request may be given to this connection.
+@capabilities(all)
+fn h2n_closing(w: [Work], st: [H2Run2]) {
+    if st[0].closing { return }
+    st[0].closing = true
+    let m: [i64] = []
+    pk_int(m, 110)
+    pk_int(m, w[0].me)
+    h2n_post(w, m)
+}
+
+// The connection is gone: what may be asked again is, the rest fails.
+@capabilities(all)
+fn h2n_lost(w: [Work], c: [H2], r: [H2Run], st: [H2Run2], why: str) {
+    h2n_closing(w, st)
+    let mut i = 0
+    while i < len(r) {
+        if r[i].slot >= 0 {
+            let m = r[i].job.method
+            if r[i].stream == 0 { h2n_again(w, r[i].slot, true, why)  h2n_forget(r, i) }
+            // as for a kept HTTP/1.1 connection that was closed under us
+            elif r[i].status == 0 and st[0].done > 0 and m != "POST" and m != "PATCH" { h2n_again(w, r[i].slot, false, why)  h2n_forget(r, i) }
+            elif r[i].status == 0 { h2n_error(w, r, i, 2, why) }
+            else { h2n_error(w, r, i, 2, "The page arrived incomplete.") }
+        }
+        i = i + 1
+    }
+}
+
+@capabilities(all)
+fn h2n_send(w: [Work], line: [Line], c: [H2]) -> bool {
+    if len(c[0].out) == 0 { return true }
+    let ok = tls_write(line, c[0].out)
+    while len(c[0].out) > 0 { pop(c[0].out) }
+    return ok
+}
+
+// Starts what waits, the most important first, and sends what bodies may send.
+@capabilities(all)
+fn h2n_push(w: [Work], c: [H2], r: [H2Run]) {
+    while h2_room(c) {
+        let mut best = -1
+        let mut i = 0
+        while i < len(r) {
+            if r[i].slot >= 0 and r[i].stream == 0 { if best < 0 or (r[i].job.flags >> 8) != (r[best].job.flags >> 8) and nx_prio(r[i].job.flags >> 8) < nx_prio(r[best].job.flags >> 8) { best = i } }
+            i = i + 1
+        }
+        if best < 0 { break }
+        let j = r[best].job
+        r[best].stream = h2_open(c, h2n_block(j), j.bodyn == 0, j.method == "HEAD")
+        r[best].at = raw_ms()
+    }
+    let mut i = 0
+    while i < len(r) {
+        if r[i].slot >= 0 and r[i].stream > 0 and r[i].off < r[i].job.bodyn {
+            while r[i].off < r[i].job.bodyn and len(c[0].out) < 262144 {
+                let k = min(h2_sendable(c, r[i].stream), r[i].job.bodyn - r[i].off)
+                if k <= 0 { break }
+                h2_data(c, r[i].stream, st_bytes(r[i].job.body + r[i].off, k), r[i].off + k == r[i].job.bodyn)
+                r[i].off = r[i].off + k
+                r[i].at = raw_ms()
+            }
+        }
+        i = i + 1
+    }
+}
+
+// An order from the boss. Returns false when the thread is to end.
+@capabilities(all)
+fn h2n_order(w: [Work], c: [H2], r: [H2Run], st: [H2Run2], p: i64) {
+    let q = rd_new(p)
+    let kind = rd_int(q)
+    if kind == 1 {
+        let j = nx_job(q)
+        if st[0].closing { h2n_again(w, j.slot, true, "The connection was cut.") }
+        elif w[0].private and (j.flags & 1) != 0 { h2n_done(w, j.slot, 2, "A public page may not reach your computer or local network.", 0, [], 0, 0, false) }
+        else { h2n_add(r, j) }
+    } elif kind == 0 {
+        st[0].quit = true
+    } elif kind == 2 {
+        let id = rd_int(q)
+        let i = h2n_byid(r, id)
+        if i >= 0 {
+            if r[i].stream > 0 { h2_reset(c, r[i].stream, H2_CANCEL) }
+            h2n_error(w, r, i, 3, "Stopped.")
+        }
+    } elif kind == 4 {
+        let id = rd_int(q)
+        let bytes = rd_int(q)
+        let i = h2n_byid(r, id)
+        if i >= 0 {
+            if bytes < 0 { r[i].acked = -1 } elif r[i].acked >= 0 { r[i].acked = r[i].acked + bytes }
+            let upto = if r[i].acked < 0 { r[i].size } else { min(r[i].acked, r[i].size) }
+            if upto > r[i].used and r[i].stream > 0 { h2_used(c, r[i].stream, upto - r[i].used)  r[i].used = upto }
+            r[i].at = raw_ms()
+        }
+    }
+    rd_end(q)
+}
+
+// Sleeps until the socket has something, an order comes or ms have passed.
+@capabilities(all)
+fn h2n_wait(line: [Line], ev: i64, wake: i64, ws: i64, k: i64, ms: i64) {
+    call3(sym(ws, "WSAEventSelect"), line[0].fd, ev, 33)
+    let h = alloc(16)
+    write_i64(h, ev)
+    write_i64(h + 8, wake)
+    call4(sym(k, "WaitForMultipleObjects"), 2, h, 0, ms)
+    free_bytes(h, 16)
+    call1(sym(k, "ResetEvent"), ev)
+}
+
+// The life of the connection in `line`, beginning with request `first`. True: the browser ends.
+@capabilities(all)
+fn h2n_serve(w: [Work], line: [Line], kept: [Session], first: Job, jobs: i64, dict: [i64]) -> bool {
+    let c = h2_new()
+    let r: [H2Run] = []
+    let st = [H2Run2 { done: 0, heard: raw_ms(), closing: false, quit: false, idle: raw_ms() }]
+    let ws = open("ws2_32.dll")
+    let k = open("kernel32.dll")
+    let ev = call4(sym(k, "CreateEventA"), 0, 1, 0, 0)
+    // the boss signals this one when it has a word for this thread; kept for the thread's life
+    if read_i64(w[0].s + NX_WAKE + w[0].me * 8) == 0 { write_i64(w[0].s + NX_WAKE + w[0].me * 8, call4(sym(k, "CreateEventA"), 0, 1, 0, 0)) }
+    let wake = read_i64(w[0].s + NX_WAKE + w[0].me * 8)
+    let stop = w[0].s + NX_CANCEL + w[0].me * 8
+    line[0].stop_id = -2
+    if read_i64(stop) == first.id { h2n_done(w, first.slot, 3, "Stopped.", 0, [], 0, 0, false) }
+    else { h2n_add(r, first) }
+    let mut lost = false
+    while not st[0].quit {
+        // whatever the boss says (the wake event is cleared first, so nothing said after is missed)
+        call1(sym(k, "ResetEvent"), wake)
+        while chan_try_recv(jobs) == 1 { h2n_order(w, c, r, st, chan_last_recv()) }
+        let told = read_i64(stop)
+        if told == -2 { break }
+        // a stop that was asked while the connection was still being made
+        if told > 0 {
+            let i = h2n_byid(r, told)
+            if i >= 0 { if r[i].stream > 0 { h2_reset(c, r[i].stream, H2_CANCEL) }  h2n_error(w, r, i, 3, "Stopped.") }
+            write_i64(stop, 0)
+        }
+        h2n_push(w, c, r)
+        if not h2n_send(w, line, c) { lost = true }
+        let mut got = false
+        let mut turns = 0
+        while not lost and turns < 64 {
+            let n = tls_ready(line)
+            if n == 0 { break }
+            if n < 0 { lost = true  break }
+            let d = tls_read(line)
+            if len(d) == 0 { lost = true  break }
+            h2_feed(c, d)
+            h2n_events(w, c, r, st, dict)
+            got = true
+            turns = turns + 1
+        }
+        if got { st[0].heard = raw_ms()  tls_keep(line, kept) }
+        if not h2n_send(w, line, c) { lost = true }
+        if c[0].dead or lost { h2n_lost(w, c, r, st, if c[0].dead { "The site broke the rules of the connection." } else { "The site closed the connection without answering." })  break }
+        // hand on pieces and look at the clocks
+        let now = raw_ms()
+        let mut soon = false
+        let mut i = 0
+        while i < len(r) {
+            if r[i].slot >= 0 {
+                if r[i].live and (r[i].held > 0 or not r[i].told and r[i].status > 0) {
+                    // a short answer that is nearly whole goes in one
+                    let stated = hp_length(r[i].names, r[i].values)
+                    if not r[i].told and stated >= 0 and stated <= 65536 and now - r[i].headed < 30 { soon = true }
+                    else { h2n_flush(w, r, i) }
+                }
+                if r[i].stream > 0 {
+                    let held_back = r[i].live and r[i].size > r[i].used
+                    let limit = if r[i].status == 0 { NX_FIRST_BYTE } elif r[i].live { NX_IDLE } else { NX_STALL }
+                    if not held_back and now - r[i].at > limit {
+                        // nothing at all came since it was asked: the connection is dead
+                        if r[i].status == 0 and st[0].heard < r[i].at { lost = true }
+                        h2_reset(c, r[i].stream, H2_CANCEL)
+                        h2n_error(w, r, i, 2, "The site took too long to answer.")
+                    }
+                }
+            }
+            i = i + 1
+        }
+        if lost { h2n_lost(w, c, r, st, "The site closed the connection without answering.")  break }
+        let busy = h2n_busy(r)
+        if busy > 0 { st[0].idle = now }
+        if busy == 0 and (st[0].closing or now - st[0].idle >= 60000) { break }
+        if len(c[0].out) > 0 { continue }
+        if tls_ready(line) != 0 { continue }
+        h2n_wait(line, ev, wake, ws, k, if soon { 5 } elif busy > 0 { 250 } else { 5000 })
+    }
+    // say goodbye, tell the boss, and wait until it has heard (a stop that brought us here must not stop that)
+    line[0].stop_id = -3
+    h2_bye(c)
+    if not lost { h2n_send(w, line, c) }
+    let mut i = 0
+    while i < len(r) {
+        if r[i].slot >= 0 { h2n_done(w, r[i].slot, 3, "Stopped.", 0, [], 0, 0, r[i].told)  h2n_forget(r, i) }
+        i = i + 1
+    }
+    call1(sym(k, "CloseHandle"), ev)
+    if st[0].quit { return true }
+    h2n_closing(w, st)
+    let m: [i64] = []
+    pk_int(m, 111)
+    pk_int(m, w[0].me)
+    h2n_post(w, m)
+    loop {
+        let q = rd_new(recv(jobs))
+        let kind = rd_int(q)
+        if kind == 1 { let j = nx_job(q)  h2n_again(w, j.slot, true, "The connection was cut.") }
+        rd_end(q)
+        if kind == 3 { return false }
+        if kind == 0 { return true }
+    }
+    return false
+}
