@@ -1,0 +1,1280 @@
+// WebAssembly: runs the code wacomp.kry makes. One loop that only sees the numbered
+// places (rs), the code, the module, the instance, the frames and the script memory.
+// Whatever needs more than these (another instance, a script function, a function
+// not yet translated, an exception) ends the loop; wa_run does it and starts it again.
+//
+// Values: i32 kept with its sign in 64 bits, i64 as it is, f32 its 32 bits, f64 its
+// 64 bits, references as script values (null is NULL = 16).
+use js
+use jsk
+use jval
+use jprop
+use jrun
+use jbase
+use jworld
+use jhost
+use jnum
+use jbig
+use jtyped
+use wabin
+use wacomp
+use std::bits::{f64_to_bits, f64_from_bits}
+
+// --- the script objects (class WA_CLASS; own field 0 says which) --------------
+let WA_CLASS = 31
+let WO_KIND = 6
+let WA_OMODULE = 1
+let WA_OINSTANCE = 2
+let WA_OMEMORY = 3
+let WA_OTABLE = 4
+let WA_OGLOBAL = 5
+let WA_OTAG = 6
+let WA_OEXN = 7
+// module
+let WM_SLOT = 7        // number * 8: the three lists of the world
+// instance
+let WI_NO = 7          // number * 8: its list of the world
+let WI_EXPORTS = 8
+let WI_KEEP = 9        // list block of everything it needs
+let WI_MODULE = 10
+// memory
+let WMM_DATA = 7       // ref of the data block, laid out as for ArrayBuffer
+let WMM_LEN = 8        // bytes * 8
+let WMM_MAX = 9        // pages * 8, -8 none
+let WMM_BUF = 10       // the ArrayBuffer handed out, or 0
+// table
+let WT_ELEMS = 7       // ref of a block of values
+let WT_LEN = 8
+let WT_MAX = 9         // number * 8, -8 none
+let WT_TYPE = 10
+// global
+let WG_CELL = 7        // ref of the cell block: [head, value]
+let WG_TYPE = 8
+let WG_MUT = 9
+// tag
+let WTG_SIG = 7        // number * 8: the same for the same parameter types
+let WTG_PARAMS = 8     // ref of a raw block [head, n, types]
+// exception
+let WE_TAG = 7         // the tag object
+let WE_RAW = 8         // ref of a raw block with the numbers
+let WE_REFS = 9        // ref of a value block with the references
+
+// --- the instance list x ------------------------------------------------------
+let WX_NO = 0          // its own number in the world
+let WX_OBJ = 1         // place of the instance object
+let WX_MOD = 2         // number of the module's first list
+let WX_MEM = 3         // place of the memory object, 0 none
+let WX_NIMPF = 4
+let WX_FUNCS = 5       // where in x: one function object value for each function (0 none yet)
+let WX_GLOBALS = 6     // where: place of each cell
+let WX_TABLES = 7      // where: place of each table object
+let WX_TAGS = 8        // where: place of each tag object
+let WX_ELEMS = 9       // where: ref of each element segment's block, 0 dropped
+let WX_DATAS = 10      // where: 1 for a dropped data segment
+let WX_IMPS = 11        // where: what a call of each imported function calls
+let WX_HEAD = 16
+
+// --- the lists of the world ---------------------------------------------------
+let WA_FREE = 57       // numbers of lists to use again
+let WA_REG = 58        // for each module and instance: place of its object, its number, its kind
+let WA_RS = 59         // the numbered places
+let WA_FS = 60         // the state and the frames
+
+// fs: 0 where to go on, 1 first place of the frame, 2 function, 3 script stack at its
+// start, 4 end of the frames, 5..9 what the loop ended for, 10 how many runs are
+// inside each other, 11 the last trap's error, 12 first free place
+let WF_PC = 0
+let WF_BASE = 1
+let WF_FUNC = 2
+let WF_SP = 3
+let WF_TOP = 4
+let WF_A = 5
+let WF_B = 6
+let WF_C = 7
+let WF_TAIL = 9
+let WF_LEVEL = 10
+let WF_TRAP = 11
+let WF_FREE = 12
+let WF_FIRST = 16
+let WA_PLACES = 524288
+let WA_FRAMES = 20000
+let WA_PAGE = 65536
+let WA_MOSTPAGES = 4096   // 256 MiB, as large as an ArrayBuffer here can be
+
+fn wa_world(w: World) {
+    while len(w) < 64 { push(w, []) }
+    if len(w[WA_RS]) > 0 { return }
+    let mut i = 0
+    while i < WA_PLACES { push(w[WA_RS], 0)  i = i + 1 }
+    i = 0
+    while i < WF_FIRST + WA_FRAMES * 4 { push(w[WA_FS], 0)  i = i + 1 }
+    w[WA_FS][WF_TOP] = WF_FIRST
+}
+
+fn wa_kind(h: [i64], v: i64) -> i64 {
+    if not j_isobj(v) { return 0 }
+    let o = v >> 3
+    if ((h[o + 1] >> 3) & 255) != WA_CLASS { return 0 }
+    return h[o + WO_KIND] >> 3
+}
+// Is v a function of a WebAssembly instance?
+fn wa_isfn(h: [i64], v: i64) -> bool {
+    if not j_isobj(v) { return false }
+    let o = v >> 3
+    return ((h[o + 1] >> 3) & 255) == C_NATIVE and (h[o + NX_ID] >> 3) == NATIVE_wa_fn
+}
+
+// --- floats -------------------------------------------------------------------
+
+fn wa_f32(x: i64) -> f64 {
+    let e = (x >> 23) & 255
+    let sign = ((x >> 31) & 1) << 63
+    let m = x & 8388607
+    if e != 0 and e != 255 { return f64_from_bits(sign | ((e + 896) << 52) | (m << 29)) }
+    if e == 255 { return f64_from_bits(sign | 9218868437227405312 | (m << 29)) }
+    let v = (m as f64) * jn_pow2(-149)
+    return f64_from_bits(f64_to_bits(v) | sign)
+}
+// The nearest 32 bit float.
+fn wa_tof32(x: f64) -> i64 {
+    let b = f64_to_bits(x)
+    let sign = (b >> 32) & 2147483648
+    let a = b & 9223372036854775807
+    if a > 9218868437227405312 { return 2143289344 }
+    if a >= 5183643170566569984 { return sign | 2139095040 }
+    let e = (a >> 52) - 1023
+    if e >= -126 {
+        let mut q = a >> 29
+        let r = a & 536870911
+        if r > 268435456 or (r == 268435456 and (q & 1) != 0) { q = q + 1 }
+        return sign | (q - (896 << 23))
+    }
+    if e < -150 { return sign }
+    let m = (a & 4503599627370495) | 4503599627370496
+    let shift = 29 + (-126 - e)
+    let mut q = m >> shift
+    let r = m & ((1 << shift) - 1)
+    let half = 1 << (shift - 1)
+    if r > half or (r == half and (q & 1) != 0) { q = q + 1 }
+    return sign | q
+}
+// A NaN an operation made: the usual one.
+fn wa_d(x: f64) -> i64 { if x != x { return 9221120237041090560 }  return f64_to_bits(x) }
+fn wa_nearest(x: f64) -> f64 {
+    let a = jn_abs(x)
+    if not (a < 4503599627370496.0) { return x }
+    let mut r = (a + 4503599627370496.0) - 4503599627370496.0
+    if f64_to_bits(x) < 0 { r = f64_from_bits(f64_to_bits(r) | (-9223372036854775807 - 1)) }
+    return r
+}
+fn wa_fmin(a: f64, b: f64) -> f64 {
+    if a != a or b != b { return jn_nan() }
+    if a == b { return f64_from_bits(f64_to_bits(a) | f64_to_bits(b)) }
+    return if a < b { a } else { b }
+}
+fn wa_fmax(a: f64, b: f64) -> f64 {
+    if a != a or b != b { return jn_nan() }
+    if a == b { return f64_from_bits(f64_to_bits(a) & f64_to_bits(b)) }
+    return if a > b { a } else { b }
+}
+// The one-operand and two-operand float operations: k 0 ceil, 1 floor, 2 trunc, 3 nearest, 4 sqrt
+fn wa_funop(k: i64, x: f64) -> f64 {
+    match k { 0 => { return jn_ceil(x) } 1 => { return jn_floor(x) } 2 => { return jn_trunc(x) } 3 => { return wa_nearest(x) } _ => { return jn_sqrt(x) } }
+    return x
+}
+fn wa_u64f(x: i64) -> f64 {
+    if x >= 0 { return x as f64 }
+    return (((x >> 1) & 9223372036854775807) | (x & 1)) as f64 * 2.0
+}
+// i64 to f32 must round only once.
+fn wa_i64f32(x: i64, signed: bool) -> i64 {
+    let small = x >= -9007199254740992 and x <= 9007199254740992
+    if signed and small { return wa_tof32(x as f64) }
+    if not signed and x >= 0 and small { return wa_tof32(x as f64) }
+    let sticky = if (x & 2047) != 0 { 1 } else { 0 }
+    let y = if signed { (x >> 11) | sticky } else { ((x >> 11) & 9007199254740991) | sticky }
+    return wa_tof32((y as f64) * 2048.0)
+}
+// Float to whole. kind: 0 i32, 1 u32, 2 i64, 3 u64. trap: 0 fine, 4 overflow, 5 not a number
+fn wa_trunccheck(x: f64, kind: i64) -> i64 {
+    if x != x { return 5 }
+    match kind {
+        0 => { if x <= -2147483649.0 or x >= 2147483648.0 { return 4 } }
+        1 => { if x <= -1.0 or x >= 4294967296.0 { return 4 } }
+        2 => { if x < -9223372036854775808.0 or x >= 9223372036854775808.0 { return 4 } }
+        _ => { if x <= -1.0 or x >= 18446744073709551616.0 { return 4 } }
+    }
+    return 0
+}
+// Saturating: the nearest number that fits, 0 for NaN.
+fn wa_trunc(x: f64, kind: i64) -> i64 {
+    if x != x { return 0 }
+    match kind {
+        0 => { if x <= -2147483648.0 { return -2147483648 } if x >= 2147483647.0 { return 2147483647 } return x as i64 }
+        1 => { if x <= 0.0 { return 0 } if x >= 4294967295.0 { return -1 } return ((x as i64) << 32) >> 32 }
+        2 => { if x <= -9223372036854775808.0 { return -9223372036854775807 - 1 } if x >= 9223372036854775808.0 { return 9223372036854775807 } return x as i64 }
+        _ => {
+            if x <= 0.0 { return 0 }
+            if x >= 18446744073709551616.0 { return -1 }
+            if x >= 9223372036854775808.0 { return ((x - 9223372036854775808.0) as i64) ^ (-9223372036854775807 - 1) }
+            return x as i64
+        }
+    }
+    return 0
+}
+
+// --- whole numbers ------------------------------------------------------------
+
+fn wa_clz(x: i64) -> i64 {
+    if x == 0 { return 64 }
+    if x < 0 { return 0 }
+    let mut v = x
+    let mut n = 63
+    if (v >> 32) != 0 { v = v >> 32  n = n - 32 }
+    if (v >> 16) != 0 { v = v >> 16  n = n - 16 }
+    if (v >> 8) != 0 { v = v >> 8  n = n - 8 }
+    if (v >> 4) != 0 { v = v >> 4  n = n - 4 }
+    if (v >> 2) != 0 { v = v >> 2  n = n - 2 }
+    if (v >> 1) != 0 { n = n - 1 }
+    return n
+}
+fn wa_ctz(x: i64) -> i64 {
+    if x == 0 { return 64 }
+    let mut v = x
+    let mut n = 0
+    if (v & 4294967295) == 0 { v = v >> 32  n = 32 }
+    if (v & 65535) == 0 { v = v >> 16  n = n + 16 }
+    if (v & 255) == 0 { v = v >> 8  n = n + 8 }
+    if (v & 15) == 0 { v = v >> 4  n = n + 4 }
+    if (v & 3) == 0 { v = v >> 2  n = n + 2 }
+    if (v & 1) == 0 { n = n + 1 }
+    return n
+}
+fn wa_popcnt(x: i64) -> i64 {
+    let a = wrapping_sub(x, (x >> 1) & 6148914691236517205)
+    let b = (a & 3689348814741910323) + ((a >> 2) & 3689348814741910323)
+    let c = (b + (b >> 4)) & 1085102592571150095
+    return (wrapping_mul(c, 72340172838076673) >> 56) & 255
+}
+// unsigned division of 64 bits; y is not 0
+fn wa_divu(x: i64, y: i64) -> i64 {
+    let low = -9223372036854775807 - 1
+    if y < 0 { return if (x ^ low) >= (y ^ low) { 1 } else { 0 } }
+    if x >= 0 { return x / y }
+    let q = (((x >> 1) & 9223372036854775807) / y) << 1
+    let r = wrapping_sub(x, wrapping_mul(q, y))
+    return if (r ^ low) >= (y ^ low) { q + 1 } else { q }
+}
+
+// --- memory -------------------------------------------------------------------
+// d: place of the first data word; byte p is in h[d + (p >> 3)]
+
+fn wa_get(h: [i64], d: i64, p: i64, n: i64) -> i64 {
+    let k = d + (p >> 3)
+    let s = (p & 7) * 8
+    let bits = n * 8
+    if s + bits <= 64 {
+        if bits == 64 { return h[k] }
+        return (h[k] >> s) & ((1 << bits) - 1)
+    }
+    let v = ((h[k] >> s) & ((1 << (64 - s)) - 1)) | (h[k + 1] << (64 - s))
+    if bits == 64 { return v }
+    return v & ((1 << bits) - 1)
+}
+fn wa_put(h: [i64], d: i64, p: i64, n: i64, v: i64) {
+    let k = d + (p >> 3)
+    let s = (p & 7) * 8
+    let bits = n * 8
+    if s + bits <= 64 {
+        if bits == 64 { h[k] = v  return }
+        let m = (1 << bits) - 1
+        h[k] = (h[k] & ~(m << s)) | ((v & m) << s)
+        return
+    }
+    let first = 64 - s
+    h[k] = (h[k] & ((1 << s) - 1)) | (v << s)
+    let rest = bits - first
+    let m = (1 << rest) - 1
+    h[k + 1] = (h[k + 1] & ~m) | ((v >> first) & m)
+}
+fn wa_fill(h: [i64], d: i64, p: i64, byte: i64, n: i64) {
+    let end = p + n
+    let mut i = p
+    while i < end and (i & 7) != 0 { jt_putbyte(h, d, i, byte)  i = i + 1 }
+    let word = wrapping_mul(byte & 255, 72340172838076673)
+    while i + 8 <= end { h[d + (i >> 3)] = word  i = i + 8 }
+    while i < end { jt_putbyte(h, d, i, byte)  i = i + 1 }
+}
+// A new memory object's data: n bytes, room for more.
+fn wa_newdata(h: [i64], n: i64, room: i64) -> i64 {
+    let words = 2 + (max(n, room) + 7) / 8
+    if words + h[H_LIVE] > h[H_MOST] { return 0 }
+    let mut a = 0
+    try { a = j_alloc(h, words, T_RAW) } catch e { if e != "memory" { throw e }  return 0 }
+    return a
+}
+// Gives the old size in pages, or -1. An ArrayBuffer handed out before is detached.
+fn wa_memgrow(h: [i64], mo: i64, delta: i64) -> i64 {
+    let have = h[mo + WMM_LEN] >> 3
+    let old = have / WA_PAGE
+    let most = h[mo + WMM_MAX] >> 3
+    let lim = if most < 0 { WA_MOSTPAGES } else { min(most, WA_MOSTPAGES) }
+    if delta < 0 or delta > lim - old { return -1 }
+    let want = (old + delta) * WA_PAGE
+    let a = h[mo + WMM_DATA] >> 3
+    let room = ((h[a] >> 8) - 2) * 8
+    let buf = h[mo + WMM_BUF]
+    if buf == 0 and want <= room { h[mo + WMM_LEN] = want * 8  return old }
+    let mut next = wa_newdata(h, want, if buf == 0 { min(have + have / 2, lim * WA_PAGE) } else { want })
+    if next == 0 { next = wa_newdata(h, want, want) }
+    if next == 0 { return -1 }
+    jt_copy(h, next + 2, 0, a + 2, 0, have)
+    if buf != 0 {
+        let b = buf >> 3
+        h[a + 1] = 1
+        h[b + JAB_DATA] = 0
+        h[b + JAB_LEN] = 0
+        h[b + JAB_FLAGS] = h[b + JAB_FLAGS] | (JAB_DETACHED * 8)
+        h[mo + WMM_BUF] = 0
+    }
+    h[mo + WMM_DATA] = j_ref(next)
+    h[mo + WMM_LEN] = want * 8
+    return old
+}
+
+// --- tables -------------------------------------------------------------------
+
+fn wa_tget(h: [i64], t: i64, i: i64) -> i64 { return h[(h[t + WT_ELEMS] >> 3) + 1 + i] }
+fn wa_tset(h: [i64], t: i64, i: i64, v: i64) { h[(h[t + WT_ELEMS] >> 3) + 1 + i] = v }
+// Gives the old length, or -1.
+fn wa_tgrow(h: [i64], t: i64, delta: i64, v: i64) -> i64 {
+    let have = h[t + WT_LEN] >> 3
+    let most = h[t + WT_MAX] >> 3
+    let lim = if most < 0 { WA_MAXTABLE } else { min(most, WA_MAXTABLE) }
+    if delta < 0 or delta > lim - have { return -1 }
+    let a = h[t + WT_ELEMS] >> 3
+    let room = (h[a] >> 8) - 1
+    let want = have + delta
+    let mut to = a
+    if want > room {
+        let size = max(want, min(room * 2, lim))
+        if size + h[H_LIVE] > h[H_MOST] { return -1 }
+        try { to = j_alloc(h, size + 1, T_VALS) } catch e { if e != "memory" { throw e }  return -1 }
+        let mut i = 0
+        while i < have { h[to + 1 + i] = h[a + 1 + i]  i = i + 1 }
+        h[t + WT_ELEMS] = j_ref(to)
+    }
+    let mut i = have
+    while i < want { h[to + 1 + i] = v  i = i + 1 }
+    h[t + WT_LEN] = want * 8
+    return have
+}
+
+// --- the loop -----------------------------------------------------------------
+// What it ends for: 0 the first function returned, 1 an imported function, 2 a
+// function to translate, 3 a function of another instance, 4 time to look around,
+// 5 a trap, 6 a throw.
+
+@capabilities(compute)
+fn wa_loop(h: [i64], rs: [i64], c: [i64], m: [i64], x: [i64], fs: [i64]) -> i64 {
+    let mut pc = fs[WF_PC]
+    let mut base = fs[WF_BASE]
+    let mut cur = fs[WF_FUNC]
+    let mut fuel = 100000
+    let ftab = m[WA_M_FUNCS] + 1
+    let ttab = m[WA_M_TYPES] + 1
+    let nimp = x[WX_NIMPF]
+    let nplaces = len(rs)
+    let nframes = len(fs)
+    let low = -9223372036854775807 - 1
+    let mo = x[WX_MEM]
+    let mut d = 0
+    let mut ms = 0
+    if mo != 0 { d = (h[mo + WMM_DATA] >> 3) + 2  ms = h[mo + WMM_LEN] >> 3 }
+
+    while true {
+        let i = c[pc]
+        pc = pc + 1
+        let a = base + ((i >> 16) & 65535)
+        let bi = (i >> 32) & 65535
+        let ci = (i >> 48) & 65535
+        match i & 65535 {
+            1 => { rs[a] = rs[base + bi] }
+            2 => { rs[a] = c[pc]  pc = pc + 1 }
+            3 => {
+                let to = (i >> 16) & 4294967295
+                if to < pc { fuel = fuel - 1  if fuel < 0 { fs[WF_PC] = to  fs[WF_BASE] = base  fs[WF_FUNC] = cur  return 4 } }
+                pc = to
+            }
+            4 => {
+                if rs[base + ci] != 0 {
+                    let to = (i >> 16) & 4294967295
+                    if to < pc { fuel = fuel - 1  if fuel < 0 { fs[WF_PC] = to  fs[WF_BASE] = base  fs[WF_FUNC] = cur  return 4 } }
+                    pc = to
+                }
+            }
+            5 => {
+                if rs[base + ci] == 0 {
+                    let to = (i >> 16) & 4294967295
+                    if to < pc { fuel = fuel - 1  if fuel < 0 { fs[WF_PC] = to  fs[WF_BASE] = base  fs[WF_FUNC] = cur  return 4 } }
+                    pc = to
+                }
+            }
+            6 => {
+                let n = c[pc]
+                let mut k = rs[base + ci] & 4294967295
+                if k > n { k = n }
+                let to = c[pc + 1 + k]
+                if to < pc { fuel = fuel - 1  if fuel < 0 { fs[WF_PC] = to  fs[WF_BASE] = base  fs[WF_FUNC] = cur  return 4 } }
+                pc = to
+            }
+            7 => {
+                if bi == 1 { rs[base] = rs[a] }
+                else { let mut k = 0  while k < bi { rs[base + k] = rs[a + k]  k = k + 1 } }
+                let top = fs[WF_TOP] - 4
+                fs[WF_TOP] = top
+                let to = fs[top]
+                if to < 0 { return 0 }
+                pc = to
+                base = fs[top + 1]
+                cur = fs[top + 2]
+                fs[WF_SP] = fs[top + 3]
+            }
+            8 | 35 => {
+                let f = c[pc]
+                pc = pc + 1
+                let tail = (i & 65535) == 35
+                if f < nimp {
+                    fs[WF_PC] = pc
+                    fs[WF_BASE] = base
+                    fs[WF_FUNC] = cur
+                    fs[WF_A] = f
+                    fs[WF_B] = a
+                    fs[WF_TAIL] = if tail { 1 } else { 0 }
+                    return 1
+                }
+                let rec = ftab + f * 8
+                let e = m[rec + 3]
+                if e == 0 { fs[WF_PC] = pc - 2  fs[WF_BASE] = base  fs[WF_FUNC] = cur  fs[WF_A] = f  return 2 }
+                fuel = fuel - 1
+                if fuel < 0 { fs[WF_PC] = pc - 2  fs[WF_BASE] = base  fs[WF_FUNC] = cur  return 4 }
+                if tail {
+                    let n = m[rec + 5]
+                    let mut k = 0
+                    while k < n { rs[base + k] = rs[a + k]  k = k + 1 }
+                } else {
+                    let top = fs[WF_TOP]
+                    if top + 4 > nframes { fs[WF_A] = 9  return 5 }
+                    fs[top] = pc
+                    fs[top + 1] = base
+                    fs[top + 2] = cur
+                    fs[top + 3] = fs[WF_SP]
+                    fs[WF_TOP] = top + 4
+                    fs[WF_SP] = h[H_SP]
+                    base = a
+                }
+                if base + m[rec + 4] >= nplaces { fs[WF_A] = 9  return 5 }
+                pc = e
+                cur = f
+            }
+            9 | 36 => {
+                let ty = c[pc]
+                pc = pc + 1
+                let tail = (i & 65535) == 36
+                let t = x[x[WX_TABLES] + ci]
+                let k = rs[base + bi] & 4294967295
+                if k >= (h[t + WT_LEN] >> 3) { fs[WF_A] = 10  return 5 }
+                let v = wa_tget(h, t, k)
+                if v == 16 { fs[WF_A] = 7  return 5 }
+                let fo = v >> 3
+                let io = h[fo + NX_A] >> 3
+                let want = m[m[ttab + ty]]
+                let f = h[fo + NX_B] >> 3
+                if (h[io + WI_NO] >> 3) != x[WX_NO] or f < nimp {
+                    fs[WF_PC] = pc
+                    fs[WF_BASE] = base
+                    fs[WF_FUNC] = cur
+                    fs[WF_A] = v
+                    fs[WF_B] = a
+                    fs[WF_C] = want
+                    fs[WF_TAIL] = if tail { 1 } else { 0 }
+                    return 3
+                }
+                let rec = ftab + f * 8
+                if m[m[ttab + m[rec]]] != want { fs[WF_A] = 8  return 5 }
+                let e = m[rec + 3]
+                if e == 0 { fs[WF_PC] = pc - 2  fs[WF_BASE] = base  fs[WF_FUNC] = cur  fs[WF_A] = f  return 2 }
+                fuel = fuel - 1
+                if fuel < 0 { fs[WF_PC] = pc - 2  fs[WF_BASE] = base  fs[WF_FUNC] = cur  return 4 }
+                if tail {
+                    let n = m[rec + 5]
+                    let mut j = 0
+                    while j < n { rs[base + j] = rs[a + j]  j = j + 1 }
+                } else {
+                    let top = fs[WF_TOP]
+                    if top + 4 > nframes { fs[WF_A] = 9  return 5 }
+                    fs[top] = pc
+                    fs[top + 1] = base
+                    fs[top + 2] = cur
+                    fs[top + 3] = fs[WF_SP]
+                    fs[WF_TOP] = top + 4
+                    fs[WF_SP] = h[H_SP]
+                    base = a
+                }
+                if base + m[rec + 4] >= nplaces { fs[WF_A] = 9  return 5 }
+                pc = e
+                cur = f
+            }
+            11 => { fs[WF_A] = 1  return 5 }
+            12 => { let cond = rs[base + c[pc]]  pc = pc + 1  rs[a] = if cond != 0 { rs[base + bi] } else { rs[base + ci] } }
+            13 => { rs[a] = h[x[x[WX_GLOBALS] + c[pc]] + 1]  pc = pc + 1 }
+            14 => { h[x[x[WX_GLOBALS] + c[pc]] + 1] = rs[base + bi]  pc = pc + 1 }
+            15 => { rs[a] = ms / WA_PAGE }
+            16 => {
+                let r = wa_memgrow(h, mo, rs[base + bi] & 4294967295)
+                rs[a] = r
+                d = (h[mo + WMM_DATA] >> 3) + 2
+                ms = h[mo + WMM_LEN] >> 3
+            }
+            17 => {
+                let to = rs[a] & 4294967295
+                let from = rs[base + bi] & 4294967295
+                let n = rs[base + ci] & 4294967295
+                if to + n > ms or from + n > ms { fs[WF_A] = 2  return 5 }
+                jt_copy(h, d, to, d, from, n)
+            }
+            18 => {
+                let to = rs[a] & 4294967295
+                let n = rs[base + ci] & 4294967295
+                if to + n > ms { fs[WF_A] = 2  return 5 }
+                wa_fill(h, d, to, rs[base + bi], n)
+            }
+            19 => {
+                let seg = c[pc]
+                pc = pc + 1
+                let to = rs[a] & 4294967295
+                let from = rs[base + bi] & 4294967295
+                let n = rs[base + ci] & 4294967295
+                let rec = m[WA_M_DATAS] + 1 + seg * 4
+                let size = if x[x[WX_DATAS] + seg] != 0 { 0 } else { m[rec + 3] }
+                if from + n > size or to + n > ms { fs[WF_A] = 2  return 5 }
+                // the bytes of the segment are in the module
+                fs[WF_PC] = pc
+                fs[WF_BASE] = base
+                fs[WF_FUNC] = cur
+                fs[WF_A] = d
+                fs[WF_B] = to
+                fs[WF_C] = m[rec + 2] + from
+                fs[WF_TAIL] = n
+                return 7
+            }
+            20 => { x[x[WX_DATAS] + c[pc]] = 1  pc = pc + 1 }
+            21 => {
+                let t = x[x[WX_TABLES] + c[pc]]
+                pc = pc + 1
+                let k = rs[base + bi] & 4294967295
+                if k >= (h[t + WT_LEN] >> 3) { fs[WF_A] = 6  return 5 }
+                rs[a] = wa_tget(h, t, k)
+            }
+            22 => {
+                let t = x[x[WX_TABLES] + c[pc]]
+                pc = pc + 1
+                let k = rs[a] & 4294967295
+                if k >= (h[t + WT_LEN] >> 3) { fs[WF_A] = 6  return 5 }
+                wa_tset(h, t, k, rs[base + bi])
+            }
+            23 => { rs[a] = h[x[x[WX_TABLES] + c[pc]] + WT_LEN] >> 3  pc = pc + 1 }
+            24 => {
+                let t = x[x[WX_TABLES] + c[pc]]
+                pc = pc + 1
+                let r = wa_tgrow(h, t, rs[base + ci] & 4294967295, rs[base + bi])
+                rs[a] = r
+            }
+            25 => {
+                let t = x[x[WX_TABLES] + c[pc]]
+                pc = pc + 1
+                let to = rs[a] & 4294967295
+                let n = rs[base + ci] & 4294967295
+                if to + n > (h[t + WT_LEN] >> 3) { fs[WF_A] = 6  return 5 }
+                let v = rs[base + bi]
+                let mut k = 0
+                while k < n { wa_tset(h, t, to + k, v)  k = k + 1 }
+            }
+            26 => {
+                let both = c[pc]
+                pc = pc + 1
+                let dt = x[x[WX_TABLES] + (both & 4294967295)]
+                let st = x[x[WX_TABLES] + (both >> 32)]
+                let to = rs[a] & 4294967295
+                let from = rs[base + bi] & 4294967295
+                let n = rs[base + ci] & 4294967295
+                if to + n > (h[dt + WT_LEN] >> 3) or from + n > (h[st + WT_LEN] >> 3) { fs[WF_A] = 6  return 5 }
+                if to <= from { let mut k = 0  while k < n { let v = wa_tget(h, st, from + k)  wa_tset(h, dt, to + k, v)  k = k + 1 } }
+                else { let mut k = n - 1  while k >= 0 { let v = wa_tget(h, st, from + k)  wa_tset(h, dt, to + k, v)  k = k - 1 } }
+            }
+            27 => {
+                let both = c[pc]
+                pc = pc + 1
+                let seg = x[x[WX_ELEMS] + (both & 4294967295)]
+                let t = x[x[WX_TABLES] + (both >> 32)]
+                let to = rs[a] & 4294967295
+                let from = rs[base + bi] & 4294967295
+                let n = rs[base + ci] & 4294967295
+                let size = if seg == 0 { 0 } else { (h[seg >> 3] >> 8) - 1 }
+                if from + n > size or to + n > (h[t + WT_LEN] >> 3) { fs[WF_A] = 6  return 5 }
+                let mut k = 0
+                while k < n { let v = h[(seg >> 3) + 1 + from + k]  wa_tset(h, t, to + k, v)  k = k + 1 }
+            }
+            28 => { x[x[WX_ELEMS] + c[pc]] = 0  pc = pc + 1 }
+            29 => { rs[a] = if rs[base + bi] == 16 { 1 } else { 0 } }
+            30 => { rs[a] = x[x[WX_FUNCS] + c[pc]]  pc = pc + 1 }
+            31 => { let v = rs[base + bi]  j_hold(h, v) }
+            32 => { h[H_SP] = h[H_SP] - bi }
+            33 => { fs[WF_A] = c[pc]  pc = pc + 1  fs[WF_PC] = pc  fs[WF_BASE] = base  fs[WF_FUNC] = cur  fs[WF_B] = a  return 6 }
+            34 => {
+                let v = rs[base + bi]
+                if v == 16 { fs[WF_A] = 11  return 5 }
+                fs[WF_PC] = pc
+                fs[WF_BASE] = base
+                fs[WF_FUNC] = cur
+                fs[WF_A] = -1
+                fs[WF_C] = v
+                return 6
+            }
+            39 => { let mut k = 0  while k < bi { rs[a + k] = 0  k = k + 1 } }
+
+            // loads: a = memory[b + next]
+            40 | 52 => { let e = (rs[base + bi] & 4294967295) + c[pc]  pc = pc + 1  if e + 4 > ms { fs[WF_A] = 2  return 5 }  rs[a] = (wa_get(h, d, e, 4) << 32) >> 32 }
+            41 | 43 => { let e = (rs[base + bi] & 4294967295) + c[pc]  pc = pc + 1  if e + 8 > ms { fs[WF_A] = 2  return 5 }  rs[a] = wa_get(h, d, e, 8) }
+            42 | 53 => { let e = (rs[base + bi] & 4294967295) + c[pc]  pc = pc + 1  if e + 4 > ms { fs[WF_A] = 2  return 5 }  rs[a] = wa_get(h, d, e, 4) }
+            44 | 48 => { let e = (rs[base + bi] & 4294967295) + c[pc]  pc = pc + 1  if e >= ms { fs[WF_A] = 2  return 5 }  rs[a] = (((h[d + (e >> 3)] >> ((e & 7) * 8)) & 255) << 56) >> 56 }
+            45 | 49 => { let e = (rs[base + bi] & 4294967295) + c[pc]  pc = pc + 1  if e >= ms { fs[WF_A] = 2  return 5 }  rs[a] = (h[d + (e >> 3)] >> ((e & 7) * 8)) & 255 }
+            46 | 50 => { let e = (rs[base + bi] & 4294967295) + c[pc]  pc = pc + 1  if e + 2 > ms { fs[WF_A] = 2  return 5 }  rs[a] = (wa_get(h, d, e, 2) << 48) >> 48 }
+            47 | 51 => { let e = (rs[base + bi] & 4294967295) + c[pc]  pc = pc + 1  if e + 2 > ms { fs[WF_A] = 2  return 5 }  rs[a] = wa_get(h, d, e, 2) }
+            // stores: memory[a + next] = b
+            54 | 56 | 62 => { let e = (rs[a] & 4294967295) + c[pc]  pc = pc + 1  if e + 4 > ms { fs[WF_A] = 2  return 5 }  wa_put(h, d, e, 4, rs[base + bi]) }
+            55 | 57 => { let e = (rs[a] & 4294967295) + c[pc]  pc = pc + 1  if e + 8 > ms { fs[WF_A] = 2  return 5 }  wa_put(h, d, e, 8, rs[base + bi]) }
+            58 | 60 => { let e = (rs[a] & 4294967295) + c[pc]  pc = pc + 1  if e >= ms { fs[WF_A] = 2  return 5 }  let k = d + (e >> 3)  let s = (e & 7) * 8  h[k] = (h[k] & ~(255 << s)) | ((rs[base + bi] & 255) << s) }
+            59 | 61 => { let e = (rs[a] & 4294967295) + c[pc]  pc = pc + 1  if e + 2 > ms { fs[WF_A] = 2  return 5 }  wa_put(h, d, e, 2, rs[base + bi]) }
+
+            // comparisons
+            69 => { rs[a] = if rs[base + bi] == 0 { 1 } else { 0 } }
+            70 => { rs[a] = if rs[base + bi] == rs[base + ci] { 1 } else { 0 } }
+            71 => { rs[a] = if rs[base + bi] != rs[base + ci] { 1 } else { 0 } }
+            72 => { rs[a] = if rs[base + bi] < rs[base + ci] { 1 } else { 0 } }
+            73 => { rs[a] = if (rs[base + bi] ^ low) < (rs[base + ci] ^ low) { 1 } else { 0 } }
+            74 => { rs[a] = if rs[base + bi] > rs[base + ci] { 1 } else { 0 } }
+            75 => { rs[a] = if (rs[base + bi] ^ low) > (rs[base + ci] ^ low) { 1 } else { 0 } }
+            76 => { rs[a] = if rs[base + bi] <= rs[base + ci] { 1 } else { 0 } }
+            77 => { rs[a] = if (rs[base + bi] ^ low) <= (rs[base + ci] ^ low) { 1 } else { 0 } }
+            78 => { rs[a] = if rs[base + bi] >= rs[base + ci] { 1 } else { 0 } }
+            79 => { rs[a] = if (rs[base + bi] ^ low) >= (rs[base + ci] ^ low) { 1 } else { 0 } }
+            91 => { rs[a] = if wa_f32(rs[base + bi]) == wa_f32(rs[base + ci]) { 1 } else { 0 } }
+            92 => { rs[a] = if wa_f32(rs[base + bi]) != wa_f32(rs[base + ci]) { 1 } else { 0 } }
+            93 => { rs[a] = if wa_f32(rs[base + bi]) < wa_f32(rs[base + ci]) { 1 } else { 0 } }
+            94 => { rs[a] = if wa_f32(rs[base + bi]) > wa_f32(rs[base + ci]) { 1 } else { 0 } }
+            95 => { rs[a] = if wa_f32(rs[base + bi]) <= wa_f32(rs[base + ci]) { 1 } else { 0 } }
+            96 => { rs[a] = if wa_f32(rs[base + bi]) >= wa_f32(rs[base + ci]) { 1 } else { 0 } }
+            97 => { rs[a] = if f64_from_bits(rs[base + bi]) == f64_from_bits(rs[base + ci]) { 1 } else { 0 } }
+            98 => { rs[a] = if f64_from_bits(rs[base + bi]) != f64_from_bits(rs[base + ci]) { 1 } else { 0 } }
+            99 => { rs[a] = if f64_from_bits(rs[base + bi]) < f64_from_bits(rs[base + ci]) { 1 } else { 0 } }
+            100 => { rs[a] = if f64_from_bits(rs[base + bi]) > f64_from_bits(rs[base + ci]) { 1 } else { 0 } }
+            101 => { rs[a] = if f64_from_bits(rs[base + bi]) <= f64_from_bits(rs[base + ci]) { 1 } else { 0 } }
+            102 => { rs[a] = if f64_from_bits(rs[base + bi]) >= f64_from_bits(rs[base + ci]) { 1 } else { 0 } }
+
+            // i32
+            103 => { rs[a] = wa_clz(rs[base + bi] & 4294967295) - 32 }
+            104 => { let v = rs[base + bi] & 4294967295  rs[a] = if v == 0 { 32 } else { wa_ctz(v) } }
+            105 => { rs[a] = wa_popcnt(rs[base + bi] & 4294967295) }
+            106 => { rs[a] = (wrapping_add(rs[base + bi], rs[base + ci]) << 32) >> 32 }
+            107 => { rs[a] = (wrapping_sub(rs[base + bi], rs[base + ci]) << 32) >> 32 }
+            108 => { rs[a] = (wrapping_mul(rs[base + bi], rs[base + ci]) << 32) >> 32 }
+            109 => {
+                let p = rs[base + bi]
+                let q = rs[base + ci]
+                if q == 0 { fs[WF_A] = 3  return 5 }
+                if q == -1 and p == -2147483648 { fs[WF_A] = 4  return 5 }
+                rs[a] = p / q
+            }
+            110 => { let q = rs[base + ci] & 4294967295  if q == 0 { fs[WF_A] = 3  return 5 }  rs[a] = (((rs[base + bi] & 4294967295) / q) << 32) >> 32 }
+            111 => { let q = rs[base + ci]  if q == 0 { fs[WF_A] = 3  return 5 }  rs[a] = if q == -1 { 0 } else { rs[base + bi] % q } }
+            112 => { let q = rs[base + ci] & 4294967295  if q == 0 { fs[WF_A] = 3  return 5 }  rs[a] = (((rs[base + bi] & 4294967295) % q) << 32) >> 32 }
+            113 => { rs[a] = rs[base + bi] & rs[base + ci] }
+            114 => { rs[a] = rs[base + bi] | rs[base + ci] }
+            115 => { rs[a] = rs[base + bi] ^ rs[base + ci] }
+            116 => { rs[a] = (rs[base + bi] << (32 + (rs[base + ci] & 31))) >> 32 }
+            117 => { rs[a] = rs[base + bi] >> (rs[base + ci] & 31) }
+            118 => { rs[a] = (((rs[base + bi] & 4294967295) >> (rs[base + ci] & 31)) << 32) >> 32 }
+            119 => { let v = rs[base + bi] & 4294967295  let s = rs[base + ci] & 31  rs[a] = (((v << s) | (v >> (32 - s))) << 32) >> 32 }
+            120 => { let v = rs[base + bi] & 4294967295  let s = rs[base + ci] & 31  rs[a] = (((v >> s) | (v << (32 - s))) << 32) >> 32 }
+
+            // i64
+            121 => { rs[a] = wa_clz(rs[base + bi]) }
+            122 => { rs[a] = wa_ctz(rs[base + bi]) }
+            123 => { rs[a] = wa_popcnt(rs[base + bi]) }
+            124 => { rs[a] = wrapping_add(rs[base + bi], rs[base + ci]) }
+            125 => { rs[a] = wrapping_sub(rs[base + bi], rs[base + ci]) }
+            126 => { rs[a] = wrapping_mul(rs[base + bi], rs[base + ci]) }
+            127 => {
+                let p = rs[base + bi]
+                let q = rs[base + ci]
+                if q == 0 { fs[WF_A] = 3  return 5 }
+                if q == -1 and p == low { fs[WF_A] = 4  return 5 }
+                rs[a] = p / q
+            }
+            128 => { let q = rs[base + ci]  if q == 0 { fs[WF_A] = 3  return 5 }  rs[a] = wa_divu(rs[base + bi], q) }
+            129 => { let q = rs[base + ci]  if q == 0 { fs[WF_A] = 3  return 5 }  rs[a] = if q == -1 { 0 } else { rs[base + bi] % q } }
+            130 => { let p = rs[base + bi]  let q = rs[base + ci]  if q == 0 { fs[WF_A] = 3  return 5 }  rs[a] = wrapping_sub(p, wrapping_mul(wa_divu(p, q), q)) }
+            134 => { rs[a] = rs[base + bi] << (rs[base + ci] & 63) }
+            135 => { rs[a] = rs[base + bi] >> (rs[base + ci] & 63) }
+            136 => { let s = rs[base + ci] & 63  rs[a] = if s == 0 { rs[base + bi] } else { (rs[base + bi] >> s) & (9223372036854775807 >> (s - 1)) } }
+            137 => { let v = rs[base + bi]  let s = rs[base + ci] & 63  rs[a] = if s == 0 { v } else { (v << s) | ((v >> (64 - s)) & (9223372036854775807 >> (63 - s))) } }
+            138 => { let v = rs[base + bi]  let s = rs[base + ci] & 63  rs[a] = if s == 0 { v } else { (v << (64 - s)) | ((v >> s) & (9223372036854775807 >> (s - 1))) } }
+
+            // f32
+            139 => { rs[a] = rs[base + bi] & 2147483647 }
+            140 => { rs[a] = rs[base + bi] ^ 2147483648 }
+            141 | 142 | 143 | 144 | 145 => { rs[a] = wa_tof32(wa_funop((i & 65535) - 141, wa_f32(rs[base + bi]))) }
+            146 => { rs[a] = wa_tof32(wa_f32(rs[base + bi]) + wa_f32(rs[base + ci])) }
+            147 => { rs[a] = wa_tof32(wa_f32(rs[base + bi]) - wa_f32(rs[base + ci])) }
+            148 => { rs[a] = wa_tof32(wa_f32(rs[base + bi]) * wa_f32(rs[base + ci])) }
+            149 => { rs[a] = wa_tof32(wa_f32(rs[base + bi]) / wa_f32(rs[base + ci])) }
+            150 => { rs[a] = wa_tof32(wa_fmin(wa_f32(rs[base + bi]), wa_f32(rs[base + ci]))) }
+            151 => { rs[a] = wa_tof32(wa_fmax(wa_f32(rs[base + bi]), wa_f32(rs[base + ci]))) }
+            152 => { rs[a] = (rs[base + bi] & 2147483647) | (rs[base + ci] & 2147483648) }
+
+            // f64
+            153 => { rs[a] = rs[base + bi] & 9223372036854775807 }
+            154 => { rs[a] = rs[base + bi] ^ low }
+            155 | 156 | 157 | 158 | 159 => { rs[a] = wa_d(wa_funop((i & 65535) - 155, f64_from_bits(rs[base + bi]))) }
+            160 => { rs[a] = wa_d(f64_from_bits(rs[base + bi]) + f64_from_bits(rs[base + ci])) }
+            161 => { rs[a] = wa_d(f64_from_bits(rs[base + bi]) - f64_from_bits(rs[base + ci])) }
+            162 => { rs[a] = wa_d(f64_from_bits(rs[base + bi]) * f64_from_bits(rs[base + ci])) }
+            163 => { rs[a] = wa_d(f64_from_bits(rs[base + bi]) / f64_from_bits(rs[base + ci])) }
+            164 => { rs[a] = wa_d(wa_fmin(f64_from_bits(rs[base + bi]), f64_from_bits(rs[base + ci]))) }
+            165 => { rs[a] = wa_d(wa_fmax(f64_from_bits(rs[base + bi]), f64_from_bits(rs[base + ci]))) }
+            166 => { rs[a] = (rs[base + bi] & 9223372036854775807) | (rs[base + ci] & low) }
+
+            // conversions
+            167 => { rs[a] = (rs[base + bi] << 32) >> 32 }
+            168 | 169 | 170 | 171 | 174 | 175 | 176 | 177 => {
+                let op = i & 65535
+                let v = if op == 168 or op == 169 or op == 174 or op == 175 { wa_f32(rs[base + bi]) } else { f64_from_bits(rs[base + bi]) }
+                let kind = match op { 168 => 0, 169 => 1, 170 => 0, 171 => 1, 174 => 2, 175 => 3, 176 => 2, _ => 3 }
+                let bad = wa_trunccheck(v, kind)
+                if bad != 0 { fs[WF_A] = bad  return 5 }
+                rs[a] = wa_trunc(v, kind)
+            }
+            173 => { rs[a] = rs[base + bi] & 4294967295 }
+            178 => { rs[a] = wa_tof32(rs[base + bi] as f64) }
+            179 => { rs[a] = wa_tof32((rs[base + bi] & 4294967295) as f64) }
+            180 => { rs[a] = wa_i64f32(rs[base + bi], true) }
+            181 => { rs[a] = wa_i64f32(rs[base + bi], false) }
+            182 => { rs[a] = wa_tof32(f64_from_bits(rs[base + bi])) }
+            183 => { rs[a] = f64_to_bits(rs[base + bi] as f64) }
+            184 => { rs[a] = f64_to_bits((rs[base + bi] & 4294967295) as f64) }
+            185 => { rs[a] = f64_to_bits(rs[base + bi] as f64) }
+            186 => { rs[a] = f64_to_bits(wa_u64f(rs[base + bi])) }
+            187 => { rs[a] = wa_d(wa_f32(rs[base + bi])) }
+            188 => { rs[a] = (rs[base + bi] << 32) >> 32 }
+            190 => { rs[a] = rs[base + bi] & 4294967295 }
+            192 | 194 => { rs[a] = (rs[base + bi] << 56) >> 56 }
+            193 | 195 => { rs[a] = (rs[base + bi] << 48) >> 48 }
+            196 => { rs[a] = (rs[base + bi] << 32) >> 32 }
+            200 | 201 | 204 | 205 => { let op = i & 65535  rs[a] = wa_trunc(wa_f32(rs[base + bi]), if op == 200 { 0 } elif op == 201 { 1 } elif op == 204 { 2 } else { 3 }) }
+            202 | 203 | 206 | 207 => { let op = i & 65535  rs[a] = wa_trunc(f64_from_bits(rs[base + bi]), if op == 202 { 0 } elif op == 203 { 1 } elif op == 206 { 2 } else { 3 }) }
+
+            // with a constant in the next word
+            256 => { rs[a] = (wrapping_add(rs[base + bi], c[pc]) << 32) >> 32  pc = pc + 1 }
+            257 => { rs[a] = rs[base + bi] & c[pc]  pc = pc + 1 }
+            258 => { rs[a] = rs[base + bi] | c[pc]  pc = pc + 1 }
+            259 => { rs[a] = rs[base + bi] ^ c[pc]  pc = pc + 1 }
+            260 => { rs[a] = (rs[base + bi] << (32 + (c[pc] & 31))) >> 32  pc = pc + 1 }
+            261 => { rs[a] = rs[base + bi] >> (c[pc] & 31)  pc = pc + 1 }
+            262 => { rs[a] = (((rs[base + bi] & 4294967295) >> (c[pc] & 31)) << 32) >> 32  pc = pc + 1 }
+            263 => { rs[a] = (wrapping_mul(rs[base + bi], c[pc]) << 32) >> 32  pc = pc + 1 }
+            264 => { rs[a] = wrapping_add(rs[base + bi], c[pc])  pc = pc + 1 }
+
+            // compare and jump, to the place in the next word
+            270 => { let to = c[pc]  pc = pc + 1  if rs[base + bi] == rs[base + ci] { if to < pc { fuel = fuel - 1  if fuel < 0 { fs[WF_PC] = to  fs[WF_BASE] = base  fs[WF_FUNC] = cur  return 4 } } pc = to } }
+            271 => { let to = c[pc]  pc = pc + 1  if rs[base + bi] != rs[base + ci] { if to < pc { fuel = fuel - 1  if fuel < 0 { fs[WF_PC] = to  fs[WF_BASE] = base  fs[WF_FUNC] = cur  return 4 } } pc = to } }
+            272 => { let to = c[pc]  pc = pc + 1  if rs[base + bi] < rs[base + ci] { if to < pc { fuel = fuel - 1  if fuel < 0 { fs[WF_PC] = to  fs[WF_BASE] = base  fs[WF_FUNC] = cur  return 4 } } pc = to } }
+            273 => { let to = c[pc]  pc = pc + 1  if (rs[base + bi] ^ low) < (rs[base + ci] ^ low) { if to < pc { fuel = fuel - 1  if fuel < 0 { fs[WF_PC] = to  fs[WF_BASE] = base  fs[WF_FUNC] = cur  return 4 } } pc = to } }
+            274 => { let to = c[pc]  pc = pc + 1  if rs[base + bi] > rs[base + ci] { if to < pc { fuel = fuel - 1  if fuel < 0 { fs[WF_PC] = to  fs[WF_BASE] = base  fs[WF_FUNC] = cur  return 4 } } pc = to } }
+            275 => { let to = c[pc]  pc = pc + 1  if (rs[base + bi] ^ low) > (rs[base + ci] ^ low) { if to < pc { fuel = fuel - 1  if fuel < 0 { fs[WF_PC] = to  fs[WF_BASE] = base  fs[WF_FUNC] = cur  return 4 } } pc = to } }
+            276 => { let to = c[pc]  pc = pc + 1  if rs[base + bi] <= rs[base + ci] { if to < pc { fuel = fuel - 1  if fuel < 0 { fs[WF_PC] = to  fs[WF_BASE] = base  fs[WF_FUNC] = cur  return 4 } } pc = to } }
+            277 => { let to = c[pc]  pc = pc + 1  if (rs[base + bi] ^ low) <= (rs[base + ci] ^ low) { if to < pc { fuel = fuel - 1  if fuel < 0 { fs[WF_PC] = to  fs[WF_BASE] = base  fs[WF_FUNC] = cur  return 4 } } pc = to } }
+            278 => { let to = c[pc]  pc = pc + 1  if rs[base + bi] >= rs[base + ci] { if to < pc { fuel = fuel - 1  if fuel < 0 { fs[WF_PC] = to  fs[WF_BASE] = base  fs[WF_FUNC] = cur  return 4 } } pc = to } }
+            279 => { let to = c[pc]  pc = pc + 1  if (rs[base + bi] ^ low) >= (rs[base + ci] ^ low) { if to < pc { fuel = fuel - 1  if fuel < 0 { fs[WF_PC] = to  fs[WF_BASE] = base  fs[WF_FUNC] = cur  return 4 } } pc = to } }
+            // compare with a constant and jump, to the place in bits 32..63
+            280 | 281 | 282 | 283 | 284 | 285 | 286 | 287 | 288 | 289 => {
+                let p = rs[base + ((i >> 16) & 65535)]
+                let q = c[pc]
+                pc = pc + 1
+                let yes = match (i & 65535) - 280 {
+                    0 => p == q, 1 => p != q, 2 => p < q, 3 => (p ^ low) < (q ^ low), 4 => p > q,
+                    5 => (p ^ low) > (q ^ low), 6 => p <= q, 7 => (p ^ low) <= (q ^ low), 8 => p >= q, _ => (p ^ low) >= (q ^ low),
+                }
+                if yes {
+                    let to = (i >> 32) & 4294967295
+                    if to < pc { fuel = fuel - 1  if fuel < 0 { fs[WF_PC] = to  fs[WF_BASE] = base  fs[WF_FUNC] = cur  return 4 } }
+                    pc = to
+                }
+            }
+            300 | 301 | 302 | 303 | 304 | 305 | 306 | 307 | 308 | 309 => {
+                let p = rs[base + bi]
+                let q = c[pc]
+                pc = pc + 1
+                let yes = match (i & 65535) - 300 {
+                    0 => p == q, 1 => p != q, 2 => p < q, 3 => (p ^ low) < (q ^ low), 4 => p > q,
+                    5 => (p ^ low) > (q ^ low), 6 => p <= q, 7 => (p ^ low) <= (q ^ low), 8 => p >= q, _ => (p ^ low) >= (q ^ low),
+                }
+                rs[a] = if yes { 1 } else { 0 }
+            }
+            _ => { fs[WF_A] = 1  return 5 }
+        }
+    }
+    return 0
+}
+
+// --- errors -------------------------------------------------------------------
+
+fn wa_trapname(code: i64) -> str {
+    return match code {
+        1 => "unreachable", 2 => "memory access out of bounds", 3 => "divide by zero", 4 => "divide result unrepresentable",
+        5 => "float unrepresentable in integer range", 6 => "table index is out of bounds", 7 => "null function or function signature mismatch",
+        8 => "null function or function signature mismatch", 10 => "table index is out of bounds", 11 => "rethrowing null value", _ => "trap",
+    }
+}
+// Throws an error object of one of WebAssembly's kinds.
+fn wa_throwerr(h: [i64], proto: i64, msg: str) {
+    let t = js_text(h, msg)
+    j_hold(h, t)
+    let e = jr_error(h, proto, t)
+    j_hold(h, e)
+    h[(e >> 3) + EX_STACK] = j_ref(jr_trace(h, h[H_FP], h[H_PC]))
+    h[H_EXC] = e
+    throw "js"
+}
+fn wa_trap(h: [i64], w: World, code: i64) {
+    if code == 9 { jr_range(h, "Maximum call stack size exceeded") }
+    let t = js_text(h, wa_trapname(code))
+    j_hold(h, t)
+    let e = jr_error(h, h[P_RuntimeErrorPrototype], t)
+    j_hold(h, e)
+    h[(e >> 3) + EX_STACK] = j_ref(jr_trace(h, h[H_FP], h[H_PC]))
+    w[WA_FS][WF_TRAP] = e
+    h[H_EXC] = e
+    throw "js"
+}
+
+// --- values to and from scripts -----------------------------------------------
+
+fn wa_tojs(h: [i64], t: i64, v: i64) -> i64 {
+    match t {
+        127 => { return j_int(v) }
+        126 => { return bi_of_i64(h, v) }
+        125 => { return j_num(wa_f32(v)) }
+        124 => { return j_num(f64_from_bits(v)) }
+        _ => { return if v == 16 { NULL } else { v } }
+    }
+    return UNDEF
+}
+// ToWebAssemblyValue. It can run script.
+fn wa_fromjs(h: [i64], w: World, v: i64, t: i64) -> i64 {
+    match t {
+        127 => { return (jr_int32(h, w, v) << 32) >> 32 }
+        126 => { let b = jt_tobigint(h, w, v)  return bi_to_i64(h, b) }
+        125 => { let f = jr_f64(h, w, v)  return wa_tof32(f) }
+        124 => { let f = jr_f64(h, w, v)  return f64_to_bits(f) }
+        112 => {
+            if v == NULL { return 16 }
+            if not wa_isfn(h, v) { jr_type(h, "value is not a WebAssembly function or null") }
+            return v
+        }
+        111 => { return v }
+        105 => { if v == NULL { return 16 }  jr_type(h, "invalid type exnref") }
+        _ => { jr_type(h, "invalid type v128") }
+    }
+    return 0
+}
+
+// --- exceptions ---------------------------------------------------------------
+
+// An exception object of tag object `tag`, its values from rs[at] on.
+fn wa_newexn(h: [i64], w: World, tag: i64, at: i64) -> i64 {
+    let pt = h[tag + WTG_PARAMS] >> 3
+    let n = h[pt + 1]
+    let raw = j_alloc(h, n + 2, T_RAW)
+    let refs = j_alloc(h, n + 2, T_VALS)
+    let mut i = 0
+    while i < n {
+        if wa_isref(h[pt + 2 + i]) { h[refs + 1 + i] = w[WA_RS][at + i] } else { h[raw + 1 + i] = w[WA_RS][at + i] }
+        i = i + 1
+    }
+    let o = jo_make(h, WA_CLASS, sh_root(h, h[P_ExceptionPrototype]), 5, 2)
+    h[o + WO_KIND] = WA_OEXN * 8
+    h[o + WE_TAG] = tag * 8 + 1
+    h[o + WE_RAW] = j_ref(raw)
+    h[o + WE_REFS] = j_ref(refs)
+    return o * 8 + 1
+}
+// Is there a handler for h[H_EXC] in the frame at fs's state? Then the state is set to
+// it and true is given.
+fn wa_catches(h: [i64], w: World, xs: i64, pc: i64, base: i64, func: i64) -> bool {
+    let s = w[xs][WX_MOD]
+    let rec = w[s + 1][WA_M_FUNCS] + 1 + func * 8
+    let table = w[s + 1][rec + 7]
+    if table == 0 { return false }
+    let n = w[s + 2][table]
+    let at = pc - 1
+    let v = h[H_EXC]
+    let mut tag = 0
+    if wa_kind(h, v) == WA_OEXN { tag = h[(v >> 3) + WE_TAG] >> 3 }
+    let jst = w[WA_REG][0]
+    let mut i = 0
+    while i < n {
+        let e = table + 1 + i * 6
+        i = i + 1
+        if at < w[s + 2][e] or at >= w[s + 2][e + 1] { continue }
+        let kind = w[s + 2][e + 2]
+        let ti = w[s + 2][e + 3]
+        let to = w[s + 2][e + 4]
+        let dst = base + w[s + 2][e + 5]
+        let mut count = 0
+        if kind < 2 {
+            let want = w[xs][w[xs][WX_TAGS] + ti]
+            if tag != 0 and want == tag {
+                let pt = h[want + WTG_PARAMS] >> 3
+                count = h[pt + 1]
+                let raw = h[(v >> 3) + WE_RAW] >> 3
+                let refs = h[(v >> 3) + WE_REFS] >> 3
+                let mut k = 0
+                while k < count {
+                    w[WA_RS][dst + k] = if wa_isref(h[pt + 2 + k]) { h[refs + 1 + k] } else { h[raw + 1 + k] }
+                    k = k + 1
+                }
+            } elif want == jst and tag == 0 {
+                count = 1
+                w[WA_RS][dst] = v
+            } else { continue }
+        }
+        if (kind & 1) != 0 {
+            // the reference keeps a value of a script as it is; throwing it again gives the same
+            w[WA_RS][dst + count] = if v == NULL { wa_wrapped(h, w, v) } else { v }
+        }
+        h[H_EXC] = 0
+        w[WA_FS][WF_PC] = to
+        w[WA_FS][WF_BASE] = base
+        w[WA_FS][WF_FUNC] = func
+        return true
+    }
+    return false
+}
+// A thrown null as a reference that is not the null reference.
+fn wa_wrapped(h: [i64], w: World, v: i64) -> i64 {
+    let jst = w[WA_REG][0]
+    let e = wa_newexn(h, w, jst, 0)
+    h[(h[(e >> 3) + WE_REFS] >> 3) + 1] = v
+    return e
+}
+
+// --- running ------------------------------------------------------------------
+
+fn wa_translate(w: World, xs: i64, f: i64) {
+    let s = w[xs][WX_MOD]
+    wa_compile(w[s], w[s + 1], w[s + 2], f, true)
+}
+
+// Calls the function value v (a script's) with the arguments of type ty at rs[at];
+// the results are put there.
+fn wa_host(h: [i64], w: World, v: i64, xs: i64, ty: i64, at: i64) {
+    let s = w[xs][WX_MOD]
+    let np = wa_np(w[s + 1], ty)
+    let nr = wa_nr(w[s + 1], ty)
+    let sp = h[H_SP]
+    j_hold(h, v)
+    let mut i = 0
+    while i < np {
+        let t = wa_pt(w[s + 1], ty, i)
+        if t == WA_V128 or t == WA_EXNREF { jr_type(h, "type incompatibility when transforming from/to JS") }
+        i = i + 1
+    }
+    let list = ja_new(h, np + 1)
+    j_hold(h, list * 8 + 1)
+    i = 0
+    while i < np {
+        let t = wa_pt(w[s + 1], ty, i)
+        let bits = w[WA_RS][at + i]
+        let val = wa_tojs(h, t, bits)
+        ja_push(h, list, val)
+        i = i + 1
+    }
+    let free = w[WA_FS][WF_FREE]
+    w[WA_FS][WF_FREE] = at + max(np, nr) + 1
+    let a = jc_area(h, v, UNDEF, np)
+    i = 0
+    while i < np { h[a + i] = h[(h[list + 4] >> 3) + 1 + i]  i = i + 1 }
+    let r = jc_done(h, w, a, np)
+    j_hold(h, r)
+    w[WA_FS][WF_FREE] = free
+    if nr == 1 {
+        let t = wa_rt(w[s + 1], ty, 0)
+        let bits = wa_fromjs(h, w, r, t)
+        w[WA_RS][at] = bits
+    } elif nr > 1 {
+        let all = ja_new(h, nr)
+        j_hold(h, all * 8 + 1)
+        ji_spread(h, w, all, r)
+        if (h[all + 5] >> 3) != nr { jr_type(h, "multi-return arity mismatch") }
+        let vals: [i64] = []
+        i = 0
+        while i < nr {
+            let t = wa_rt(w[s + 1], ty, i)
+            let item = h[(h[all + 4] >> 3) + 1 + i]
+            let bits = wa_fromjs(h, w, item, t)
+            push(vals, bits)
+            if wa_isref(t) { j_hold(h, bits) }
+            i = i + 1
+        }
+        i = 0
+        while i < nr { w[WA_RS][at + i] = vals[i]  i = i + 1 }
+    }
+    h[H_SP] = sp
+}
+// A function value called by code of instance xs with a type: of another instance, or
+// a script's. want: the type the call names, 0 for a direct call of an import.
+fn wa_foreign(h: [i64], w: World, xs: i64, v: i64, ty: i64, want: i64, at: i64) {
+    if wa_isfn(h, v) {
+        let fo = v >> 3
+        let io = h[fo + NX_A] >> 3
+        let other = h[io + WI_NO] >> 3
+        let f = h[fo + NX_B] >> 3
+        let s = w[other][WX_MOD]
+        let rec = w[s + 1][WA_M_FUNCS] + 1 + f * 8
+        let their = w[s + 1][rec]
+        let tab = w[s + 1][WA_M_TYPES] + 1
+        let canon = w[s + 1][w[s + 1][tab + their]]
+        if want != 0 and canon != want { wa_trap(h, w, 8) }
+        wa_run(h, w, other, f, at)
+        return
+    }
+    wa_host(h, w, v, xs, ty, at)
+}
+// After a tail call that the loop could not do itself: return from the frame.
+// Gives false when that was the run's first function.
+fn wa_leave(w: World, from: i64, n: i64) -> bool {
+    let base = w[WA_FS][WF_BASE]
+    let mut i = 0
+    while i < n { w[WA_RS][base + i] = w[WA_RS][from + i]  i = i + 1 }
+    let top = w[WA_FS][WF_TOP] - 4
+    w[WA_FS][WF_TOP] = top
+    if w[WA_FS][top] < 0 { return false }
+    w[WA_FS][WF_PC] = w[WA_FS][top]
+    w[WA_FS][WF_BASE] = w[WA_FS][top + 1]
+    w[WA_FS][WF_FUNC] = w[WA_FS][top + 2]
+    w[WA_FS][WF_SP] = w[WA_FS][top + 3]
+    return true
+}
+
+// One turn: the loop and what it ended for. false: the function has returned.
+fn wa_step(h: [i64], w: World, xs: i64) -> bool {
+    let s = w[xs][WX_MOD]
+    let why = wa_loop(h, w[WA_RS], w[s + 2], w[s + 1], w[xs], w[WA_FS])
+    match why {
+        0 => { return false }
+        1 => {
+            let f = w[WA_FS][WF_A]
+            let at = w[WA_FS][WF_B]
+            let tail = w[WA_FS][WF_TAIL]
+            let v = w[xs][w[xs][WX_IMPS] + f]
+            let rec = w[s + 1][WA_M_FUNCS] + 1 + f * 8
+            let ty = wa_typeat(w[s + 1], w[s + 1][rec])
+            wa_foreign(h, w, xs, v, ty, 0, at)
+            if tail != 0 { return wa_leave(w, at, wa_nr(w[s + 1], ty)) }
+        }
+        2 => { let f = w[WA_FS][WF_A]  wa_translate(w, xs, f) }
+        3 => {
+            let v = w[WA_FS][WF_A]
+            let at = w[WA_FS][WF_B]
+            let want = w[WA_FS][WF_C]
+            let tail = w[WA_FS][WF_TAIL]
+            // the type the instruction names is the word before where we go on
+            let ti = w[s + 2][w[WA_FS][WF_PC] - 1]
+            let ty = wa_typeat(w[s + 1], ti)
+            wa_foreign(h, w, xs, v, ty, want, at)
+            if tail != 0 { return wa_leave(w, at, wa_nr(w[s + 1], ty)) }
+        }
+        4 => {
+            h[H_TICKS] = 0
+            // no cleaning here: references may be in numbered places
+            if jh_tick(h, w) { h[H_STOPPED] = 8  throw "stop" }
+            h[H_TICKS] = 100000
+        }
+        5 => { let code = w[WA_FS][WF_A]  wa_trap(h, w, code) }
+        6 => {
+            let ti = w[WA_FS][WF_A]
+            if ti < 0 {
+                let v = w[WA_FS][WF_C]
+                let jst = w[WA_REG][0]
+                h[H_EXC] = v
+                if wa_kind(h, v) == WA_OEXN and (h[(v >> 3) + WE_TAG] >> 3) == jst { h[H_EXC] = h[(h[(v >> 3) + WE_REFS] >> 3) + 1] }
+            } else {
+                let tag = w[xs][w[xs][WX_TAGS] + ti]
+                let at = w[WA_FS][WF_B]
+                let e = wa_newexn(h, w, tag, at)
+                j_hold(h, e)
+                h[H_EXC] = e
+            }
+            throw "js"
+        }
+        _ => {
+            // memory.init: copy from the module's bytes
+            let d = w[WA_FS][WF_A]
+            let to = w[WA_FS][WF_B]
+            let from = w[WA_FS][WF_C]
+            let n = w[WA_FS][WF_TAIL]
+            wa_bytes(h, d, to, w[s], from, n)
+        }
+    }
+    return true
+}
+fn wa_bytes(h: [i64], d: i64, to: i64, b: [i64], from: i64, n: i64) {
+    let mut i = 0
+    while i < n and ((to + i) & 7) != 0 { jt_putbyte(h, d, to + i, b[from + i])  i = i + 1 }
+    while i + 8 <= n {
+        let k = from + i
+        h[d + ((to + i) >> 3)] = b[k] | (b[k + 1] << 8) | (b[k + 2] << 16) | (b[k + 3] << 24) | (b[k + 4] << 32) | (b[k + 5] << 40) | (b[k + 6] << 48) | (b[k + 7] << 56)
+        i = i + 8
+    }
+    while i < n { jt_putbyte(h, d, to + i, b[from + i])  i = i + 1 }
+}
+
+// Runs function f of instance xs: its arguments are at rs[at] and its results are left there.
+fn wa_run(h: [i64], w: World, xs: i64, f: i64, at: i64) {
+    let s = w[xs][WX_MOD]
+    if f < w[xs][WX_NIMPF] {
+        let v = w[xs][w[xs][WX_IMPS] + f]
+        let rec = w[s + 1][WA_M_FUNCS] + 1 + f * 8
+        let ty = wa_typeat(w[s + 1], w[s + 1][rec])
+        wa_foreign(h, w, xs, v, ty, 0, at)
+        return
+    }
+    let level = w[WA_FS][WF_LEVEL]
+    let top = w[WA_FS][WF_TOP]
+    if level >= 200 or top + 4 > len(w[WA_FS]) { jr_range(h, "Maximum call stack size exceeded") }
+    let rec = w[s + 1][WA_M_FUNCS] + 1 + f * 8
+    if w[s + 1][rec + 3] == 0 { wa_translate(w, xs, f) }
+    if at + w[s + 1][rec + 4] >= WA_PLACES { jr_range(h, "Maximum call stack size exceeded") }
+    let pc = w[WA_FS][WF_PC]
+    let base = w[WA_FS][WF_BASE]
+    let func = w[WA_FS][WF_FUNC]
+    let sp = w[WA_FS][WF_SP]
+    let hsp = h[H_SP]
+    // the instance stays while it runs
+    let io = w[xs][WX_OBJ]
+    j_hold(h, io * 8 + 1)
+    w[WA_FS][top] = -1
+    w[WA_FS][WF_TOP] = top + 4
+    w[WA_FS][WF_LEVEL] = level + 1
+    w[WA_FS][WF_PC] = w[s + 1][rec + 3]
+    w[WA_FS][WF_BASE] = at
+    w[WA_FS][WF_FUNC] = f
+    w[WA_FS][WF_SP] = h[H_SP]
+    let mut good = true
+    let mut why = ""
+    let mut more = true
+    while more {
+        try {
+            while wa_step(h, w, xs) { }
+            more = false
+        } catch e {
+            why = e
+            if e == "js" and h[H_EXC] != w[WA_FS][WF_TRAP] and wa_unwind(h, w, xs, top) { why = "" }
+            else { more = false  good = false }
+        }
+    }
+    w[WA_FS][WF_TOP] = top
+    w[WA_FS][WF_LEVEL] = level
+    w[WA_FS][WF_PC] = pc
+    w[WA_FS][WF_BASE] = base
+    w[WA_FS][WF_FUNC] = func
+    w[WA_FS][WF_SP] = sp
+    h[H_SP] = hsp
+    if not good { throw why }
+}
+// Looks for a handler from the running frame outwards, down to the run's first one.
+fn wa_unwind(h: [i64], w: World, xs: i64, first: i64) -> bool {
+    while true {
+        let pc = w[WA_FS][WF_PC]
+        let base = w[WA_FS][WF_BASE]
+        let func = w[WA_FS][WF_FUNC]
+        let own = w[WA_FS][WF_SP]
+        h[H_SP] = own
+        let v = h[H_EXC]
+        j_hold(h, v)
+        let found = wa_catches(h, w, xs, pc, base, func)
+        h[H_SP] = own
+        if found { return true }
+        let top = w[WA_FS][WF_TOP] - 4
+        if top <= first { return false }
+        w[WA_FS][WF_TOP] = top
+        w[WA_FS][WF_PC] = w[WA_FS][top]
+        w[WA_FS][WF_BASE] = w[WA_FS][top + 1]
+        w[WA_FS][WF_FUNC] = w[WA_FS][top + 2]
+        w[WA_FS][WF_SP] = w[WA_FS][top + 3]
+    }
+    return false
+}
+
+// --- called by scripts --------------------------------------------------------
+
+//js hidden wa_fn/0
+fn n_wa_fn(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let fo = h[at - 6] >> 3
+    let io = h[fo + NX_A] >> 3
+    let xs = h[io + WI_NO] >> 3
+    let f = h[fo + NX_B] >> 3
+    let s = w[xs][WX_MOD]
+    let rec = w[s + 1][WA_M_FUNCS] + 1 + f * 8
+    let ty = wa_typeat(w[s + 1], w[s + 1][rec])
+    let np = wa_np(w[s + 1], ty)
+    let nr = wa_nr(w[s + 1], ty)
+    let mut i = 0
+    while i < np + nr {
+        let t = if i < np { wa_pt(w[s + 1], ty, i) } else { wa_rt(w[s + 1], ty, i - np) }
+        if t == WA_V128 or t == WA_EXNREF { jr_type(h, "type incompatibility when transforming from/to JS") }
+        i = i + 1
+    }
+    // converting can run script, so all is converted before any of it is placed
+    let vals: [i64] = []
+    i = 0
+    while i < np {
+        let t = wa_pt(w[s + 1], ty, i)
+        let v = if i < n { h[at + i] } else { UNDEF }
+        let bits = wa_fromjs(h, w, v, t)
+        push(vals, bits)
+        if wa_isref(t) { j_hold(h, bits) }
+        i = i + 1
+    }
+    let free = w[WA_FS][WF_FREE]
+    if free + np + nr + 2 >= WA_PLACES { jr_range(h, "Maximum call stack size exceeded") }
+    i = 0
+    while i < np { w[WA_RS][free + i] = vals[i]  i = i + 1 }
+    w[WA_FS][WF_FREE] = free + max(np, nr) + 1
+    try { wa_run(h, w, xs, f, free) } catch e { w[WA_FS][WF_FREE] = free  throw e }
+    w[WA_FS][WF_FREE] = free
+    if nr == 0 { return UNDEF }
+    if nr == 1 { return wa_tojs(h, wa_rt(w[s + 1], ty, 0), w[WA_RS][free]) }
+    let list = ja_new(h, nr)
+    j_hold(h, list * 8 + 1)
+    i = 0
+    while i < nr {
+        let t = wa_rt(w[s + 1], ty, i)
+        let bits = w[WA_RS][free + i]
+        let v = wa_tojs(h, t, bits)
+        ja_push(h, list, v)
+        i = i + 1
+    }
+    return list * 8 + 1
+}

@@ -212,6 +212,7 @@ Made by `python tools/modules.py` from the first comment of each file in `src/`.
 - `btab`: Made by tools/webgen.py from res/webidl.json and the //web lines.
 - `burl`: The web platform for scripts, part 14
 - `bview`: The page as it is seen, for scripts and for the host
+- `bwasm`: WebAssembly: what scripts see (the JS API).
 - `bwatch`: The web platform for scripts, part 4
 - `bweb`: The web platform for scripts, part 1
 - `bwin`: The web platform for scripts, part 8
@@ -236,3 +237,6 @@ Made by `python tools/modules.py` from the first comment of each file in `src/`.
 - `kpread`: Kryos programs in pages (docs/KRYOS-PAGES.md), part 1
 - `kprun`: Kryos programs in pages, part 4
 - `kpweb`: Kryos programs in pages, part 5
+- `wabin`: WebAssembly: the binary form of a module, read and checked into one list of numbers.
+- `wacomp`: WebAssembly: checks a function body and translates it into the code warun.kry runs.
+- `warun`: WebAssembly: runs the code wacomp.kry makes.

@@ -1,0 +1,687 @@
+// WebAssembly: the binary form of a module, read and checked into one list of numbers.
+// The function bodies are checked and translated in wacomp.kry.
+//
+// b: the bytes of the module, one per element. m: the module, a header of places
+// followed by tables. A table is [count, records of a fixed size].
+// Errors are thrown as "wa:message".
+
+// --- the header of m ---------------------------------------------------------
+let WA_M_TYPES = 1      // [count, place of each type: canon, np, params, nr, results]
+let WA_M_FUNCS = 2      // 8 words: type, code from, code to, entry (0 not yet), frame, params, locals, handlers
+let WA_M_TABLES = 3     // 4 words: element type, minimum, maximum (-1 none), 0
+let WA_M_MEMS = 4       // 2 words: minimum, maximum (-1 none)
+let WA_M_GLOBALS = 5    // 4 words: type, mutable, init from, init to (in b)
+let WA_M_EXPORTS = 6    // 4 words: name at, name length, kind, index
+let WA_M_IMPORTS = 7    // 6 words: module at, length, name at, length, kind, index in its kind
+let WA_M_ELEMS = 8      // 8 words: mode, table, offset at, element type, count, place of items, 1 when items are expressions, 0
+let WA_M_DATAS = 9      // 4 words: mode, offset at, bytes at, length
+let WA_M_TAGS = 10      // 2 words: type, 0
+let WA_M_CUSTOM = 11    // 4 words: name at, name length, from, to
+let WA_M_START = 12     // function, or -1
+let WA_M_NIMPF = 13
+let WA_M_NIMPT = 14
+let WA_M_NIMPM = 15
+let WA_M_NIMPG = 16
+let WA_M_NIMPTAG = 17
+let WA_M_DATACOUNT = 18
+let WA_M_DECL = 19      // place of one number per function: 1 when ref.func may name it
+let WA_M_BT = 20        // place of the nine block types without an index: none, then one of each value type
+let WA_M_SIZE = 32
+
+// --- value types: the bytes of the binary form; 0 is "anything" in dead code --
+let WA_I32 = 127
+let WA_I64 = 126
+let WA_F32 = 125
+let WA_F64 = 124
+let WA_V128 = 123
+let WA_FUNCREF = 112
+let WA_EXTERNREF = 111
+let WA_EXNREF = 105
+
+// limits of the JS API
+let WA_MAXMODULE = 67108864
+let WA_MAXFUNCS = 1000000
+let WA_MAXLOCALS = 50000
+let WA_MAXPAGES = 65536
+let WA_MAXTABLE = 10000000
+
+// one number for every shape of a function type, the same in every module
+let WA_SIG: map<str, i64> = {}
+
+fn wa_fail(msg: str) { throw "wa:" + msg }
+
+fn wa_isref(t: i64) -> bool { return t == 112 or t == 111 or t == 105 }
+fn wa_isvaltype(t: i64) -> bool { return (t >= 123 and t <= 127) or t == 112 or t == 111 or t == 105 }
+
+// --- reading -----------------------------------------------------------------
+// p: [0] where we are, [1] where the current part ends
+
+fn wa_byte(b: [i64], p: [i64]) -> i64 {
+    let at = p[0]
+    if at >= p[1] { wa_fail("unexpected end") }
+    p[0] = at + 1
+    return b[at]
+}
+fn wa_u32(b: [i64], p: [i64]) -> i64 {
+    let mut r = 0
+    let mut s = 0
+    while true {
+        let c = wa_byte(b, p)
+        if s == 28 and (c & 240) != 0 { if (c & 128) != 0 { wa_fail("integer representation too long") } wa_fail("integer too large") }
+        r = r | ((c & 127) << s)
+        if (c & 128) == 0 { break }
+        s = s + 7
+    }
+    return r
+}
+// signed numbers of `bits` bits
+fn wa_sleb(b: [i64], p: [i64], bits: i64) -> i64 {
+    let mut r = 0
+    let mut s = 0
+    let mut c = 0
+    while true {
+        c = wa_byte(b, p)
+        if s + 7 >= bits {
+            // the last byte: the bits above the number must be its sign
+            if (c & 128) != 0 { wa_fail("integer representation too long") }
+            let used = bits - s
+            let rest = (c & 127) >> (used - 1)
+            if rest != 0 and rest != (127 >> (used - 1)) { wa_fail("integer too large") }
+        }
+        r = r | ((c & 127) << s)
+        s = s + 7
+        if (c & 128) == 0 { break }
+    }
+    if s < 64 and (c & 64) != 0 { r = r | (-1 << s) }
+    return r
+}
+// a count of things that each take at least one byte
+fn wa_count(b: [i64], p: [i64]) -> i64 {
+    let n = wa_u32(b, p)
+    if n > p[1] - p[0] { wa_fail("length out of bounds") }
+    return n
+}
+// a name: checked UTF-8; returns where it starts, the length is p[0] - that
+fn wa_name(b: [i64], p: [i64]) -> i64 {
+    let n = wa_u32(b, p)
+    if n > p[1] - p[0] { wa_fail("length out of bounds") }
+    let from = p[0]
+    let end = from + n
+    let mut i = from
+    while i < end {
+        let c = b[i]
+        if c < 128 { i = i + 1  continue }
+        let mut more = 0
+        let mut low = 128
+        let mut high = 191
+        if c >= 194 and c <= 223 { more = 1 }
+        elif c >= 224 and c <= 239 { more = 2  if c == 224 { low = 160 } if c == 237 { high = 159 } }
+        elif c >= 240 and c <= 244 { more = 3  if c == 240 { low = 144 } if c == 244 { high = 143 } }
+        else { wa_fail("malformed UTF-8 encoding") }
+        if i + more >= end { wa_fail("malformed UTF-8 encoding") }
+        let mut k = 1
+        while k <= more {
+            let d = b[i + k]
+            if d < low or d > high { wa_fail("malformed UTF-8 encoding") }
+            low = 128
+            high = 191
+            k = k + 1
+        }
+        i = i + more + 1
+    }
+    p[0] = end
+    return from
+}
+fn wa_valtype(b: [i64], p: [i64]) -> i64 {
+    let t = wa_byte(b, p)
+    // anyref and eqref: only the helper imports of the test suite use them in signatures;
+    // they are taken as opaque references of the script
+    if t == 110 or t == 109 { return 111 }
+    if not wa_isvaltype(t) { wa_fail("malformed value type") }
+    return t
+}
+fn wa_reftype(b: [i64], p: [i64]) -> i64 {
+    let t = wa_byte(b, p)
+    if not wa_isref(t) { wa_fail("malformed reference type") }
+    return t
+}
+// limits: gives minimum and maximum (-1) into out
+fn wa_limits(b: [i64], p: [i64], most: i64, what: str, out: [i64]) {
+    let flags = wa_byte(b, p)
+    if flags > 1 { wa_fail("malformed limits flags") }
+    let low = wa_u32(b, p)
+    let high = if flags == 1 { wa_u32(b, p) } else { -1 }
+    if low > most or high > most { wa_fail(what) }
+    if high >= 0 and low > high { wa_fail("size minimum must not be greater than maximum") }
+    push(out, low)
+    push(out, high)
+}
+
+// --- types -------------------------------------------------------------------
+
+fn wa_typeat(m: [i64], t: i64) -> i64 {
+    let tab = m[WA_M_TYPES]
+    if t < 0 or t >= m[tab] { wa_fail("unknown type") }
+    return m[tab + 1 + t]
+}
+// Appends a type record to m and returns its place.
+fn wa_addtype(m: [i64], ps: [i64], rs: [i64]) -> i64 {
+    let mut key = ""
+    let parts: [str] = []
+    let mut i = 0
+    while i < len(ps) { push(parts, "{ps[i]}")  i = i + 1 }
+    push(parts, ":")
+    i = 0
+    while i < len(rs) { push(parts, "{rs[i]}")  i = i + 1 }
+    key = join(parts, ",")
+    let mut canon = 0
+    if contains(WA_SIG, key) { canon = WA_SIG[key] } else { canon = len(WA_SIG) + 1  WA_SIG[key] = canon }
+    let at = len(m)
+    push(m, canon)
+    push(m, len(ps))
+    i = 0
+    while i < len(ps) { push(m, ps[i])  i = i + 1 }
+    push(m, len(rs))
+    i = 0
+    while i < len(rs) { push(m, rs[i])  i = i + 1 }
+    return at
+}
+
+// --- constant expressions ----------------------------------------------------
+
+fn wa_cpush(stack: [i64], t: i64) { push(stack, t) }
+// Checks an expression that gives one value of type `want`; p ends behind its `end`.
+// nglobals: the globals it may read. decl: functions named by ref.func.
+fn wa_constexpr(b: [i64], p: [i64], want: i64, gtype: [i64], gmut: [i64], nglobals: i64, nfuncs: i64, decl: [i64]) {
+    let stack: [i64] = []
+    while true {
+        let op = wa_byte(b, p)
+        match op {
+            11 => { break }
+            65 => { wa_sleb(b, p, 32)  wa_cpush(stack, WA_I32) }
+            66 => { wa_sleb(b, p, 64)  wa_cpush(stack, WA_I64) }
+            67 => { if p[1] - p[0] < 4 { wa_fail("unexpected end") } p[0] = p[0] + 4  wa_cpush(stack, WA_F32) }
+            68 => { if p[1] - p[0] < 8 { wa_fail("unexpected end") } p[0] = p[0] + 8  wa_cpush(stack, WA_F64) }
+            35 => {
+                let g = wa_u32(b, p)
+                if g >= nglobals { wa_fail("unknown global") }
+                if gmut[g] != 0 { wa_fail("constant expression required") }
+                wa_cpush(stack, gtype[g])
+            }
+            208 => { wa_cpush(stack, wa_reftype(b, p)) }
+            210 => {
+                let f = wa_u32(b, p)
+                if f >= nfuncs { wa_fail("unknown function") }
+                decl[f] = 1
+                wa_cpush(stack, WA_FUNCREF)
+            }
+            253 => {
+                if wa_u32(b, p) != 12 { wa_fail("constant expression required") }
+                if p[1] - p[0] < 16 { wa_fail("unexpected end") }
+                p[0] = p[0] + 16
+                wa_cpush(stack, WA_V128)
+            }
+            106 | 107 | 108 => { wa_constbin(stack, WA_I32) }
+            124 | 125 | 126 => { wa_constbin(stack, WA_I64) }
+            _ => { wa_fail("constant expression required") }
+        }
+        if len(stack) > 10000 { wa_fail("constant expression too long") }
+    }
+    if len(stack) != 1 { wa_fail("type mismatch") }
+    if stack[0] != want { wa_fail("type mismatch") }
+}
+fn wa_constbin(stack: [i64], t: i64) {
+    if len(stack) < 2 { wa_fail("type mismatch") }
+    let x = pop(stack)
+    let y = pop(stack)
+    if x != t or y != t { wa_fail("type mismatch") }
+    push(stack, t)
+}
+
+// --- the module --------------------------------------------------------------
+
+fn wa_table(m: [i64], head: i64, records: [i64], stride: i64) {
+    m[head] = len(m)
+    push(m, len(records) / stride)
+    let mut i = 0
+    while i < len(records) { push(m, records[i])  i = i + 1 }
+}
+
+// The order sections must come in; 0 for a custom section.
+fn wa_order(id: i64) -> i64 {
+    match id {
+        1 => 1, 2 => 2, 3 => 3, 4 => 4, 5 => 5, 13 => 6, 6 => 7, 7 => 8, 8 => 9, 9 => 10, 12 => 11, 10 => 12, 11 => 13, _ => -1,
+    }
+}
+
+// Reads everything but the function bodies, which are only found. m must be empty.
+@capabilities(compute)
+fn wa_read(b: [i64], m: [i64]) {
+    let size = len(b)
+    if size > WA_MAXMODULE { wa_fail("module too large") }
+    if size < 4 { wa_fail("unexpected end") }
+    if b[0] != 0 or b[1] != 97 or b[2] != 115 or b[3] != 109 { wa_fail("magic header not detected") }
+    if size < 8 { wa_fail("unexpected end") }
+    if b[4] != 1 or b[5] != 0 or b[6] != 0 or b[7] != 0 { wa_fail("unknown binary version") }
+
+    let mut i = 0
+    while i < WA_M_SIZE { push(m, 0)  i = i + 1 }
+    m[WA_M_START] = -1
+    m[WA_M_DATACOUNT] = -1
+    let plain: [i64] = [0, WA_I32, WA_I64, WA_F32, WA_F64, WA_V128, WA_FUNCREF, WA_EXTERNREF, WA_EXNREF]
+    let nothing: [i64] = []
+    let places: [i64] = []
+    while len(places) < 9 {
+        let t = plain[len(places)]
+        let one: [i64] = []
+        if t != 0 { push(one, t) }
+        push(places, wa_addtype(m, nothing, one))
+    }
+    m[WA_M_BT] = len(m)
+    let mut j = 0
+    while j < 9 { push(m, places[j])  j = j + 1 }
+
+    let types: [i64] = []
+    let imports: [i64] = []
+    let exports: [i64] = []
+    let customs: [i64] = []
+    let ftype: [i64] = []
+    let tables: [i64] = []
+    let mems: [i64] = []
+    let tags: [i64] = []
+    let gtype: [i64] = []
+    let gmut: [i64] = []
+    let gfrom: [i64] = []
+    let gto: [i64] = []
+    let elems: [i64] = []
+    let datas: [i64] = []
+    let bodies: [i64] = []
+    let decl: [i64] = []
+    let items: [i64] = []
+    let mut nimpf = 0
+    let mut nimpt = 0
+    let mut nimpm = 0
+    let mut nimpg = 0
+    let mut nimptag = 0
+    let mut last = 0
+    let mut ncode = -1
+
+    let p: [i64] = [8, size]
+    while p[0] < size {
+        p[1] = size
+        let id = wa_byte(b, p)
+        let n = wa_u32(b, p)
+        if n > size - p[0] { wa_fail("length out of bounds") }
+        let end = p[0] + n
+        p[1] = end
+        if id != 0 {
+            let o = wa_order(id)
+            if o < 0 { wa_fail("malformed section id") }
+            if o <= last { wa_fail("unexpected content after last section") }
+            last = o
+        }
+        match id {
+            0 => {
+                let from = wa_name(b, p)
+                let l = p[0] - from
+                push(customs, from)
+                push(customs, l)
+                push(customs, p[0])
+                push(customs, end)
+                p[0] = end
+            }
+            1 => {
+                let count = wa_count(b, p)
+                if count > WA_MAXFUNCS { wa_fail("too many types") }
+                i = 0
+                while i < count {
+                    if wa_byte(b, p) != 96 { wa_fail("malformed type") }
+                    let ps: [i64] = []
+                    let rs: [i64] = []
+                    let np = wa_count(b, p)
+                    if np > 1000 { wa_fail("too many parameters") }
+                    let mut k = 0
+                    while k < np { push(ps, wa_valtype(b, p))  k = k + 1 }
+                    let nr = wa_count(b, p)
+                    if nr > 1000 { wa_fail("too many results") }
+                    k = 0
+                    while k < nr { push(rs, wa_valtype(b, p))  k = k + 1 }
+                    push(types, wa_addtype(m, ps, rs))
+                    i = i + 1
+                }
+            }
+            2 => {
+                let count = wa_count(b, p)
+                if count > 100000 { wa_fail("too many imports") }
+                i = 0
+                while i < count {
+                    let mat = wa_name(b, p)
+                    let mlen = p[0] - mat
+                    let nat = wa_name(b, p)
+                    let nlen = p[0] - nat
+                    let kind = wa_byte(b, p)
+                    let mut index = 0
+                    match kind {
+                        0 => {
+                            let t = wa_u32(b, p)
+                            if t >= len(types) { wa_fail("unknown type") }
+                            index = len(ftype)
+                            push(ftype, t)
+                            nimpf = nimpf + 1
+                        }
+                        1 => {
+                            let t = wa_reftype(b, p)
+                            index = len(tables) / 4
+                            push(tables, t)
+                            wa_limits(b, p, 4294967295, "table size too large", tables)
+                            push(tables, 0)
+                            nimpt = nimpt + 1
+                        }
+                        2 => {
+                            index = len(mems) / 2
+                            wa_limits(b, p, WA_MAXPAGES, "memory size must be at most 65536 pages (4GiB)", mems)
+                            nimpm = nimpm + 1
+                        }
+                        3 => {
+                            let t = wa_valtype(b, p)
+                            let mu = wa_byte(b, p)
+                            if mu > 1 { wa_fail("malformed mutability") }
+                            index = len(gtype)
+                            push(gtype, t)
+                            push(gmut, mu)
+                            push(gfrom, 0)
+                            push(gto, 0)
+                            nimpg = nimpg + 1
+                        }
+                        4 => {
+                            if wa_byte(b, p) != 0 { wa_fail("malformed tag attribute") }
+                            let t = wa_u32(b, p)
+                            if t >= len(types) { wa_fail("unknown type") }
+                            let at = types[t]
+                            if m[at + 2 + m[at + 1]] != 0 { wa_fail("non-empty tag result type") }
+                            index = len(tags) / 2
+                            push(tags, t)
+                            push(tags, 0)
+                            nimptag = nimptag + 1
+                        }
+                        _ => { wa_fail("malformed import kind") }
+                    }
+                    push(imports, mat)
+                    push(imports, mlen)
+                    push(imports, nat)
+                    push(imports, nlen)
+                    push(imports, kind)
+                    push(imports, index)
+                    i = i + 1
+                }
+            }
+            3 => {
+                let count = wa_count(b, p)
+                if count > WA_MAXFUNCS { wa_fail("too many functions") }
+                i = 0
+                while i < count {
+                    let t = wa_u32(b, p)
+                    if t >= len(types) { wa_fail("unknown type") }
+                    push(ftype, t)
+                    i = i + 1
+                }
+            }
+            4 => {
+                let count = wa_count(b, p)
+                if len(tables) / 4 + count > 100000 { wa_fail("too many tables") }
+                i = 0
+                while i < count {
+                    let t = wa_reftype(b, p)
+                    push(tables, t)
+                    wa_limits(b, p, 4294967295, "table size too large", tables)
+                    push(tables, 0)
+                    i = i + 1
+                }
+            }
+            5 => {
+                let count = wa_count(b, p)
+                if count + nimpm > 1 { wa_fail("multiple memories") }
+                i = 0
+                while i < count { wa_limits(b, p, WA_MAXPAGES, "memory size must be at most 65536 pages (4GiB)", mems)  i = i + 1 }
+            }
+            13 => {
+                let count = wa_count(b, p)
+                i = 0
+                while i < count {
+                    if wa_byte(b, p) != 0 { wa_fail("malformed tag attribute") }
+                    let t = wa_u32(b, p)
+                    if t >= len(types) { wa_fail("unknown type") }
+                    let at = types[t]
+                    if m[at + 2 + m[at + 1]] != 0 { wa_fail("non-empty tag result type") }
+                    push(tags, t)
+                    push(tags, 0)
+                    i = i + 1
+                }
+            }
+            6 => {
+                let count = wa_count(b, p)
+                if count > WA_MAXFUNCS { wa_fail("too many globals") }
+                while len(decl) < len(ftype) { push(decl, 0) }
+                i = 0
+                while i < count {
+                    let t = wa_valtype(b, p)
+                    let mu = wa_byte(b, p)
+                    if mu > 1 { wa_fail("malformed mutability") }
+                    let from = p[0]
+                    wa_constexpr(b, p, t, gtype, gmut, len(gtype), len(ftype), decl)
+                    push(gtype, t)
+                    push(gmut, mu)
+                    push(gfrom, from)
+                    push(gto, p[0])
+                    i = i + 1
+                }
+            }
+            7 => {
+                let count = wa_count(b, p)
+                if count > 100000 { wa_fail("too many exports") }
+                while len(decl) < len(ftype) { push(decl, 0) }
+                let seen: map<str, i64> = {}
+                i = 0
+                while i < count {
+                    let nat = wa_name(b, p)
+                    let nlen = p[0] - nat
+                    let key = wa_key(b, nat, nlen)
+                    if contains(seen, key) { wa_fail("duplicate export name") }
+                    seen[key] = 1
+                    let kind = wa_byte(b, p)
+                    let index = wa_u32(b, p)
+                    match kind {
+                        0 => { if index >= len(ftype) { wa_fail("unknown function") } decl[index] = 1 }
+                        1 => { if index >= len(tables) / 4 { wa_fail("unknown table") } }
+                        2 => { if index >= len(mems) / 2 { wa_fail("unknown memory") } }
+                        3 => { if index >= len(gtype) { wa_fail("unknown global") } }
+                        4 => { if index >= len(tags) / 2 { wa_fail("unknown tag") } }
+                        _ => { wa_fail("malformed export kind") }
+                    }
+                    push(exports, nat)
+                    push(exports, nlen)
+                    push(exports, kind)
+                    push(exports, index)
+                    i = i + 1
+                }
+            }
+            8 => {
+                let f = wa_u32(b, p)
+                if f >= len(ftype) { wa_fail("unknown function") }
+                let at = types[ftype[f]]
+                if m[at + 1] != 0 or m[at + 2] != 0 { wa_fail("start function") }
+                m[WA_M_START] = f
+            }
+            9 => {
+                let count = wa_count(b, p)
+                if count > 1000000 { wa_fail("too many element segments") }
+                while len(decl) < len(ftype) { push(decl, 0) }
+                i = 0
+                while i < count {
+                    wa_elemseg(b, p, elems, items, gtype, gmut, len(ftype), tables, decl)
+                    i = i + 1
+                }
+            }
+            12 => {
+                let n2 = wa_u32(b, p)
+                if n2 > 100000 { wa_fail("too many data segments") }
+                m[WA_M_DATACOUNT] = n2
+            }
+            10 => {
+                let count = wa_count(b, p)
+                ncode = count
+                if count != len(ftype) - nimpf { wa_fail("function and code section have inconsistent lengths") }
+                i = 0
+                while i < count {
+                    let l = wa_u32(b, p)
+                    if l > end - p[0] { wa_fail("length out of bounds") }
+                    if l > 7654321 { wa_fail("function body too large") }
+                    push(bodies, p[0])
+                    push(bodies, p[0] + l)
+                    p[0] = p[0] + l
+                    i = i + 1
+                }
+            }
+            11 => {
+                let count = wa_count(b, p)
+                if count > 100000 { wa_fail("too many data segments") }
+                if m[WA_M_DATACOUNT] >= 0 and count != m[WA_M_DATACOUNT] { wa_fail("data count and data section have inconsistent lengths") }
+                while len(decl) < len(ftype) { push(decl, 0) }
+                i = 0
+                while i < count {
+                    let flags = wa_u32(b, p)
+                    let mut mode = 0
+                    let mut off = 0
+                    if flags == 1 { mode = 1 }
+                    elif flags == 0 or flags == 2 {
+                        let mi = if flags == 2 { wa_u32(b, p) } else { 0 }
+                        if mi >= len(mems) / 2 { wa_fail("unknown memory") }
+                        off = p[0]
+                        wa_constexpr(b, p, WA_I32, gtype, gmut, len(gtype), len(ftype), decl)
+                    } else { wa_fail("malformed data segment") }
+                    let l = wa_u32(b, p)
+                    if l > end - p[0] { wa_fail("length out of bounds") }
+                    push(datas, mode)
+                    push(datas, off)
+                    push(datas, p[0])
+                    push(datas, l)
+                    p[0] = p[0] + l
+                    i = i + 1
+                }
+            }
+            _ => { wa_fail("malformed section id") }
+        }
+        if p[0] != end { wa_fail("section size mismatch") }
+    }
+    if ncode < 0 and len(ftype) > nimpf { wa_fail("function and code section have inconsistent lengths") }
+    if m[WA_M_DATACOUNT] > 0 and len(datas) == 0 { wa_fail("data count and data section have inconsistent lengths") }
+    if len(mems) > 2 { wa_fail("multiple memories") }
+
+    // the tables of m
+    while len(decl) < len(ftype) { push(decl, 0) }
+    wa_table(m, WA_M_TYPES, types, 1)
+    let funcs: [i64] = []
+    i = 0
+    while i < len(ftype) {
+        let at = types[ftype[i]]
+        push(funcs, ftype[i])
+        push(funcs, if i < nimpf { -1 } else { bodies[(i - nimpf) * 2] })
+        push(funcs, if i < nimpf { -1 } else { bodies[(i - nimpf) * 2 + 1] })
+        push(funcs, 0)
+        push(funcs, 0)
+        push(funcs, m[at + 1])
+        push(funcs, 0)
+        push(funcs, 0)
+        i = i + 1
+    }
+    wa_table(m, WA_M_FUNCS, funcs, 8)
+    wa_table(m, WA_M_TABLES, tables, 4)
+    wa_table(m, WA_M_MEMS, mems, 2)
+    let globals: [i64] = []
+    i = 0
+    while i < len(gtype) {
+        push(globals, gtype[i])
+        push(globals, gmut[i])
+        push(globals, gfrom[i])
+        push(globals, gto[i])
+        i = i + 1
+    }
+    wa_table(m, WA_M_GLOBALS, globals, 4)
+    wa_table(m, WA_M_EXPORTS, exports, 4)
+    wa_table(m, WA_M_IMPORTS, imports, 6)
+    // element items lie in one list; their places become places in m
+    let base = len(m)
+    i = 0
+    while i < len(items) { push(m, items[i])  i = i + 1 }
+    i = 0
+    while i < len(elems) { elems[i + 5] = elems[i + 5] + base  i = i + 8 }
+    wa_table(m, WA_M_ELEMS, elems, 8)
+    wa_table(m, WA_M_DATAS, datas, 4)
+    wa_table(m, WA_M_TAGS, tags, 2)
+    wa_table(m, WA_M_CUSTOM, customs, 4)
+    m[WA_M_NIMPF] = nimpf
+    m[WA_M_NIMPT] = nimpt
+    m[WA_M_NIMPM] = nimpm
+    m[WA_M_NIMPG] = nimpg
+    m[WA_M_NIMPTAG] = nimptag
+    m[WA_M_DECL] = len(m)
+    i = 0
+    while i < len(decl) { push(m, decl[i])  i = i + 1 }
+}
+
+fn wa_elemseg(b: [i64], p: [i64], elems: [i64], items: [i64], gtype: [i64], gmut: [i64], nfuncs: i64, tables: [i64], decl: [i64]) {
+    let flags = wa_u32(b, p)
+    if flags > 7 { wa_fail("malformed elements segment kind") }
+    let exprs = (flags & 4) != 0
+    let mode = if (flags & 1) == 0 { 0 } elif (flags & 2) == 0 { 1 } else { 2 }
+    let mut table = 0
+    let mut off = 0
+    if mode == 0 {
+        if (flags & 2) != 0 { table = wa_u32(b, p) }
+        if table >= len(tables) / 4 { wa_fail("unknown table") }
+        off = p[0]
+        wa_constexpr(b, p, WA_I32, gtype, gmut, len(gtype), nfuncs, decl)
+    }
+    let mut type_ = WA_FUNCREF
+    if (flags & 3) != 0 {
+        if exprs { type_ = wa_reftype(b, p) }
+        else { if wa_byte(b, p) != 0 { wa_fail("malformed element kind") } }
+    }
+    if mode == 0 and tables[table * 4] != type_ { wa_fail("type mismatch") }
+    let count = wa_count(b, p)
+    if count > WA_MAXTABLE { wa_fail("too many elements") }
+    push(elems, mode)
+    push(elems, table)
+    push(elems, off)
+    push(elems, type_)
+    push(elems, count)
+    push(elems, len(items))
+    push(elems, if exprs { 1 } else { 0 })
+    push(elems, 0)
+    let mut i = 0
+    while i < count {
+        if exprs {
+            push(items, p[0])
+            wa_constexpr(b, p, type_, gtype, gmut, len(gtype), nfuncs, decl)
+        } else {
+            let f = wa_u32(b, p)
+            if f >= nfuncs { wa_fail("unknown function") }
+            decl[f] = 1
+            push(items, f)
+        }
+        i = i + 1
+    }
+}
+
+// A name as a key of a map: the bytes as numbers.
+fn wa_key(b: [i64], at: i64, n: i64) -> str {
+    let parts: [str] = []
+    let mut i = 0
+    let mut word = 0
+    while i < n {
+        word = (word << 8) | b[at + i]
+        if (i & 6) == 6 or i == n - 1 { push(parts, "{word}")  word = 0 }
+        i = i + 1
+    }
+    return "{n}:" + join(parts, ".")
+}
