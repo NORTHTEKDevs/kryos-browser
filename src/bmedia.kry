@@ -7,6 +7,7 @@ use prc
 use js
 use jsk
 use jval
+use jnum
 use jgen
 use jworld
 use jbase
@@ -25,6 +26,7 @@ use bview
 use mmbase
 use mmdemux
 use mmmp4
+use bmse
 use avshare
 use path
 use ptbox
@@ -34,6 +36,7 @@ let PG_MVLIST = 170         // list: the elements that have a player
 let PG_MVPLAYS = 171         // list: element, promise of play() pairs that wait
 let MV_LOAD = 12           // b of a BT_MEDIA task: run the load of element a
 let MV_RESOLVE = 4         // b: the waiting promises of a are fulfilled
+let MV_APPEND = 5          // b: SourceBuffer a does its append or remove
 let MV_CHUNK = 524288         // a file is asked for in pieces of this size (Range)
 let MV_AHEAD = 6              // pieces kept read ahead of the place that plays
 let MV_MOSTBLOCKS = 192       // and never more than this many in all
@@ -85,6 +88,7 @@ struct MvP {
     until: i64,            // time of the first sample to send that is not there, -1 none
     jump: i64,             // a place jumped to whose samples are not read yet, -1 none
     tries: i64,
+    ms: i64,               // the MediaSource it plays from, -1 none
     fed: i64,              // the demux has the bytes up to here
 }
 
@@ -100,7 +104,7 @@ fn mv_m() { while len(MVM) < 12 { push(MVM, 0) } }
 fn mv_find(e: i64) -> i64 { let mut i = 0  while i < len(MVS) { if MVS[i].e == e { return i }  i = i + 1 }  return -1 }
 fn mv_video(h: [i64], e: i64) -> bool { return ((h[e + 1] >> 19) & 65535) == IF_HTMLVideoElement }
 fn mv_new(e: i64) -> MvP {
-    return MvP { e: e, serial: 0, url: "", state: 0, n: 0, ready: 0, net: 0, vt: -1, at: -1, paused: 1, ended: 0, seeking: 0, autod: 0, time: 0, dur: 0, seek: 1, next: 0, nexta: 0, eos: 0, open: 0, vw: 0, vh: 0, frame: -1, fw: 0, fh: 0, fresh: 0, took: -1, x0: 0, y0: 0, x1: 0, y1: 0, shw: -1, shh: -1, seen: -1, stale: 0, moved: 0, tick: 0, total: -1, asked: -1, came: 0, prog: 0, stall: 0, waits: 0, until: 0, jump: -1, tries: 0, fed: 0 }
+    return MvP { e: e, serial: 0, url: "", state: 0, n: 0, ready: 0, net: 0, vt: -1, at: -1, paused: 1, ended: 0, seeking: 0, autod: 0, time: 0, dur: 0, seek: 1, next: 0, nexta: 0, eos: 0, open: 0, vw: 0, vh: 0, frame: -1, fw: 0, fh: 0, fresh: 0, took: -1, x0: 0, y0: 0, x1: 0, y1: 0, shw: -1, shh: -1, seen: -1, stale: 0, moved: 0, tick: 0, total: -1, asked: -1, came: 0, prog: 0, stall: 0, waits: 0, until: 0, jump: -1, tries: 0, fed: 0, ms: -1 }
 }
 // The player of an element, made when there is none; -1 when all are taken.
 fn mv_of(h: [i64], e: i64) -> i64 {
@@ -206,19 +210,29 @@ fn mv_bytes(src: i64, at: i64, size: i64) -> [i64] {
     return out
 }
 
+// Lets go of the blocks of a source that end before place `at`.
+fn mv_freebelow(src: i64, at: i64) { let mut k = 0  while k * 3 < len(MVBI) { if MVBI[k * 3] == src and MVBI[k * 3 + 1] + MVBI[k * 3 + 2] <= at { mv_free(k) }  k = k + 1 } }
+
 // Tells the media process about a player whose file is read, at the time it stands at.
 fn mv_open(h: [i64], w: World, i: i64) {
     if MVS[i].state != 2 or MVS[i].open == 1 or len(MVW) == 0 { return }
-    let d = MVD[i]
+    let mut vd = MVD[i]
+    let mut ad = MVD[i]
     let v = MVS[i].vt
     let a = MVS[i].at
-    let words = [i, if v >= 0 { d[0].tracks[v + MM_CODEC] } else { 0 }, if v >= 0 { d[0].tracks[v + MM_WIDTH] } else { 0 }, if v >= 0 { d[0].tracks[v + MM_HEIGHT] } else { 0 }, if a >= 0 { d[0].tracks[a + MM_CODEC] } else { 0 }, if a >= 0 { d[0].tracks[a + MM_RATE] } else { 0 }, if a >= 0 { d[0].tracks[a + MM_CHANS] } else { 0 }, if a >= 0 { d[0].tracks[a + MM_BITS] } else { 0 }]
+    if MVS[i].ms >= 0 {
+        let bv = mse_of(MVS[i].ms, 1)
+        let ba = mse_of(MVS[i].ms, 2)
+        if bv >= 0 { vd = MSD[bv] }
+        if ba >= 0 { ad = MSD[ba] }
+    }
+    let words = [i, if v >= 0 { vd[0].tracks[v + MM_CODEC] } else { 0 }, if v >= 0 { vd[0].tracks[v + MM_WIDTH] } else { 0 }, if v >= 0 { vd[0].tracks[v + MM_HEIGHT] } else { 0 }, if a >= 0 { ad[0].tracks[a + MM_CODEC] } else { 0 }, if a >= 0 { ad[0].tracks[a + MM_RATE] } else { 0 }, if a >= 0 { ad[0].tracks[a + MM_CHANS] } else { 0 }, if a >= 0 { ad[0].tracks[a + MM_BITS] } else { 0 }]
     let conf: [i64] = []
     let mut cn = 0
     if a >= 0 {
-        let from = d[0].tracks[a + MM_CONF]
-        let k = d[0].tracks[a + MM_CONFLEN]
-        while cn < k and cn < 4096 and from + cn < len(d[0].conf) { mm_put(conf, cn, d[0].conf[from + cn])  cn = cn + 1 }
+        let from = ad[0].tracks[a + MM_CONF]
+        let k = ad[0].tracks[a + MM_CONFLEN]
+        while cn < k and cn < 4096 and from + cn < len(ad[0].conf) { mm_put(conf, cn, ad[0].conf[from + cn])  cn = cn + 1 }
     }
     mv_send(AM_OPEN, words, conf, cn)
     MVS[i].open = 1
@@ -238,6 +252,16 @@ fn mv_show(i: i64, seen: i64, wide: i64, high: i64) {
 }
 // The next samples to send are from the last key picture (or piece of sound) at or before t.
 fn mv_jump(i: i64, t: i64) {
+    if MVS[i].ms >= 0 {
+        // the units are found again: from the key picture before t, when it is there
+        MVS[i].next = -4000000000000000
+        MVS[i].nexta = -4000000000000000
+        MVS[i].eos = 0
+        MVS[i].jump = t
+        MVS[i].seek = MVS[i].seek + 1
+        mv_tell(AM_SEEK, [i, t, MVS[i].seek])
+        return
+    }
     let d = MVD[i]
     let v = if MVS[i].vt >= 0 { MVS[i].vt / MM_T } else { -1 }
     let a = if MVS[i].at >= 0 { MVS[i].at / MM_T } else { -1 }
@@ -291,7 +315,54 @@ fn mv_feedtrack(i: i64, trk: i64, which: i64, from: i64) -> i64 {
     }
     return s
 }
+// The units of one kind that are due, out of a MediaSource. `from` is the time to decode of the last one sent.
+fn mv_feedsource(i: i64, which: i64, from: i64) -> i64 {
+    let s = MVS[i].ms
+    let b = mse_of(s, which)
+    if b < 0 { return from }
+    let mut at = from
+    if at == -4000000000000000 {
+        // nothing sent since a jump: begin at a key unit
+        if mse_reach(s, MVS[i].jump) < 0 { return at }
+        at = mse_keyat(b, which, MVS[i].jump)
+        if at == -4000000000000000 { return at }
+        at = at - 1
+    }
+    let horizon = MVS[i].time + 1500000
+    let mut sent = 0
+    let mut r = 0
+    while r + MSE_R <= len(MSR[b]) and sent < 100 {
+        if MSR[b][r] == which and MSR[b][r + 1] > at {
+            let dts = MSR[b][r + 1]
+            // a hole: what is behind it waits
+            if dts > horizon or at > -3000000000000000 and dts > max(at, MVS[i].time) + 500000 and MSR[b][r + 4] == 0 { break }
+            let bytes = MSU[MSR[b][r + 5]]
+            mv_send(AM_UNIT, [i, which, MSR[b][r + 2], MSR[b][r + 3], MSR[b][r + 4], MVS[i].seek], bytes, MSR[b][r + 6])
+            at = dts
+            sent = sent + 1
+        }
+        r = r + MSE_R
+    }
+    return at
+}
+// Is there a unit of the kind still to be sent?
+fn mv_more(i: i64, which: i64, from: i64) -> bool {
+    let b = mse_of(MVS[i].ms, which)
+    if b < 0 { return false }
+    let mut r = 0
+    while r + MSE_R <= len(MSR[b]) { if MSR[b][r] == which and MSR[b][r + 1] > from { return true }  r = r + MSE_R }
+    return false
+}
 fn mv_feed(i: i64) {
+    if MVS[i].ms >= 0 {
+        if MVS[i].open == 0 or MVS[i].eos == 1 { return }
+        let v = mv_feedsource(i, 1, MVS[i].next)
+        MVS[i].next = v
+        let a = mv_feedsource(i, 2, MVS[i].nexta)
+        MVS[i].nexta = a
+        if MSS[MVS[i].ms].state == 2 and not mv_more(i, 1, v) and not mv_more(i, 2, a) { MVS[i].eos = 1  mv_tell(AM_EOS, [i, MVS[i].seek]) }
+        return
+    }
     if MVS[i].open == 0 or MVS[i].eos == 1 or MVS[i].jump >= 0 { return }
     MVS[i].until = -1
     let end = len(MVD[i][0].samples)
@@ -360,6 +431,7 @@ fn mv_load(h: [i64], w: World, e: i64, forced: bool) {
     h[d + 5] = 0
     let had = MVS[i].state != 0
     mv_close(i)
+    if had { mse_detach(h, MVS[i].ms) }
     if had { mv_reject(h, w, e, "AbortError", "The play() request was interrupted by a new load request.")  bl_fire(h, e, h[K_emptied]) }
     let serial = MVS[i].serial + 1
     let was = MVS[i].paused
@@ -379,6 +451,14 @@ fn mv_load(h: [i64], w: World, e: i64, forced: bool) {
     MVS[i].state = 1
     MVS[i].net = 2
     bl_fire(h, e, h[K_loadstart])
+    let source = mse_at(h, w, url)
+    if source >= 0 {
+        if MSS[source].el != 0 { mv_fail(h, w, i)  return }
+        MVS[i].ms = source
+        mv_need(h, w)
+        mse_attach(h, source, e)
+        return
+    }
     if mv_preload(h, e) == 0 and MVS[i].paused == 1 and not forced {
         // nothing is fetched until it is played
         MVS[i].net = 1
@@ -485,9 +565,90 @@ fn mv_drop(i: i64) {
     }
     if used > MV_MOSTBLOCKS and far >= 0 { mv_free(far) }
 }
+// It plays and what it needs is not there, or is there again.
+fn mv_short(h: [i64], i: i64, short: bool) {
+    let e = MVS[i].e
+    if short and MVS[i].waits == 0 and MVS[i].ready >= 3 {
+        MVS[i].waits = 1
+        MVS[i].ready = 2
+        bl_fire(h, e, h[K_timeupdate])
+        bl_fire(h, e, h[K_waiting])
+    } elif not short and MVS[i].waits == 1 {
+        MVS[i].waits = 0
+        MVS[i].ready = 4
+        bl_fire(h, e, h[K_canplay])
+        bl_fire(h, e, h[K_playing])
+    }
+}
+// --- a MediaSource ------------------------------------------------------------
+
+// The buffers of the source of element e have something new.
+fn mv_source(h: [i64], w: World, e: i64) {
+    let i = mv_find(e)
+    if i < 0 or MVS[i].ms < 0 { return }
+    let s = MVS[i].ms
+    let all = mse_all(s)
+    if MVS[i].state == 1 and mse_known(s) {
+        MVS[i].state = 2
+        MVS[i].ready = 1
+        let b = mse_of(s, 1)
+        if b >= 0 {
+            let t = MSB[b].vt
+            MVS[i].vw = max(1, min(8192, MSD[b][0].tracks[t + MM_WIDTH]))
+            MVS[i].vh = max(1, min(8192, MSD[b][0].tracks[t + MM_HEIGHT]))
+            MVS[i].vt = t
+            bv_naturalat(h, w, e, MVS[i].vw * 64, MVS[i].vh * 64)
+        }
+        let a = mse_of(s, 2)
+        if a >= 0 { MVS[i].at = MSB[a].at }
+        MVS[i].dur = if MSS[s].dur >= 0 { MSS[s].dur } else { 0 }
+        if MSS[s].dur < 0 {
+            // the file may say how long it is
+            let mut k = 0
+            while k < len(MSB) { if MSB[k].src == s and MSD[k][0].duration > MSS[s].dur { MSS[s].dur = MSD[k][0].duration }  k = k + 1 }
+            MVS[i].dur = max(0, MSS[s].dur)
+        }
+        bl_fire(h, e, h[K_durationchange])
+        if b >= 0 { bl_fire(h, e, h[K_resize]) }
+        bl_fire(h, e, h[K_loadedmetadata])
+        MVS[i].stale = 1
+        MVM[9] = 1
+        mv_need(h, w)
+        mv_open(h, w, i)
+        if MVS[i].paused == 0 { mv_tell(AM_PLAY, [i, 1, mv_speed(h, e)]) }
+    }
+    if MVS[i].state == 2 and len(all) > 0 { bl_fire(h, e, h[K_progress])  mv_feed(i) }
+}
+fn mv_length(h: [i64], w: World, e: i64, us: i64) {
+    let i = mv_find(e)
+    if i < 0 or MVS[i].ms < 0 or MVS[i].state != 2 or MVS[i].dur == us { return }
+    MVS[i].dur = us
+    bl_fire(h, e, h[K_durationchange])
+}
+// The page says the stream is broken (2 the network, 3 decoding).
+fn mv_broken(h: [i64], w: World, e: i64, code: i64) {
+    let i = mv_find(e)
+    if i < 0 { return }
+    if MVS[i].ready == 0 { mv_fail(h, w, i)  return }
+    let r = bx_new(h, IF_MediaError, 8)
+    h[r + 6] = j_int(code)
+    h[r + 7] = js_text(h, "")
+    h[bi_media(h, e) + 5] = r * 8 + 1
+    mv_pause(h, w, e)
+    bl_fire(h, e, h[K_error])
+}
 // Once a turn for a file that is being read: read on, ask for what is missing, say how it goes.
 fn mv_pump(h: [i64], w: World, i: i64) {
     if MVS[i].state == 0 or MVS[i].url == "" { return }
+    if MVS[i].ms >= 0 {
+        // playing and come to the end of what was appended
+        if MVS[i].state == 2 and MVS[i].paused == 0 and MVS[i].ended == 0 {
+            let reach = mse_reach(MVS[i].ms, MVS[i].time)
+            let short = MSS[MVS[i].ms].state != 2 and (reach < 0 or reach - MVS[i].time < 150000)
+            mv_short(h, i, short)
+        }
+        return
+    }
     let now = raw_ms()
     let e = MVS[i].e
     let mut piece = -1
@@ -511,17 +672,7 @@ fn mv_pump(h: [i64], w: World, i: i64) {
     // playing and come to the end of what is there
     if MVS[i].state == 2 and MVS[i].paused == 0 and MVS[i].eos == 0 {
         let short = MVS[i].jump >= 0 or MVS[i].until >= 0 and MVS[i].time >= MVS[i].until - 300000
-        if short and MVS[i].waits == 0 and MVS[i].ready >= 3 {
-            MVS[i].waits = 1
-            MVS[i].ready = 2
-            bl_fire(h, e, h[K_timeupdate])
-            bl_fire(h, e, h[K_waiting])
-        } elif not short and MVS[i].waits == 1 {
-            MVS[i].waits = 0
-            MVS[i].ready = 4
-            bl_fire(h, e, h[K_canplay])
-            bl_fire(h, e, h[K_playing])
-        }
+        mv_short(h, i, short)
     }
     if piece >= 0 and MVS[i].asked < 0 { mv_ask(h, w, i, piece)  return }
     if MVS[i].asked >= 0 {
@@ -645,6 +796,7 @@ fn mv_there(i: i64, trk: i64) -> [i64] {
 fn mv_buffered(i: i64) -> [i64] {
     let none_: [i64] = []
     if i < 0 or MVS[i].state != 2 { return none_ }
+    if MVS[i].ms >= 0 { return mse_all(MVS[i].ms) }
     if MVS[i].vt < 0 { return mv_there(i, MVS[i].at / MM_T) }
     let v = mv_there(i, MVS[i].vt / MM_T)
     if MVS[i].at < 0 { return v }
@@ -711,7 +863,7 @@ fn mv_play(h: [i64], w: World, e: i64) -> i64 {
     }
     mv_wait(h, e, p)
     mv_start(h, w, i)
-    if MVS[i].state == 1 and MVS[i].asked < 0 { mv_ask(h, w, i, 0) }
+    if MVS[i].state == 1 and MVS[i].asked < 0 and MVS[i].ms < 0 { mv_ask(h, w, i, 0) }
     return p * 8 + 1
 }
 fn mv_pause(h: [i64], w: World, e: i64) {

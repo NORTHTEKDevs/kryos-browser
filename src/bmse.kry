@@ -1,0 +1,688 @@
+// Media Source Extensions: a page's own script gives a film to <video> in pieces. Each SourceBuffer reads what is
+// appended with the readers of files (mm_*) and keeps the units as the decoder wants them; the player (bmedia.kry)
+// takes from here what is due. Prefix ms_ is taken by messages, so this one is mse_.
+use std::ffi::{read_i64}
+use raw
+use js
+use jsk
+use jval
+use jnum
+use jgen
+use jworld
+use jbase
+use jprop
+use jtyped
+use bweb
+use btab
+use bbytes
+use battr
+use bload
+use bmedia
+use mmbase
+use mmdemux
+use mmmp4
+
+let PG_MSLIST = 172       // list: the MediaSource and SourceBuffer objects, so that they stay
+let PG_MSURL = 173        // object: blob address -> MediaSource
+let PG_MSCAPS = 174       // navigator.mediaCapabilities
+let MSE_MOST = 8          // sources of a page, and buffers of all of them
+let MSE_MOSTBUFFERS = 16
+let MSE_MOSTBYTES = 157286400   // of one SourceBuffer
+let MSE_MOSTAPPEND = 67108864
+let MSE_R = 8             // a unit kept: kind (1 picture 2 sound), dts, pts, duration, key, place in MSU, bytes, -
+
+struct MsS {
+    obj: i64,       // the MediaSource
+    el: i64,        // the <video> it is attached to, 0 none
+    state: i64,     // 0 closed, 1 open, 2 ended
+    dur: i64,       // microseconds, -1 not set
+}
+struct MsB {
+    obj: i64,       // the SourceBuffer
+    src: i64,       // its source, -1 removed
+    updating: i64,
+    sequence: i64,
+    offset: i64,
+    wstart: i64,
+    wend: i64,      // -1 no end
+    pos: i64,       // bytes appended since the demux began
+    op: i64,        // 0 none, 1 append, 2 remove
+    rs: i64,
+    re: i64,
+    needkey: i64,   // bit 1 pictures, 2 sound
+    cursor: i64,    // samples of the demux already taken
+    groupend: i64,  // where the next group of a sequence begins
+    fresh: i64,     // 1: the offset of a sequence is to be set by the next unit
+    bytes: i64,     // bytes of the units kept
+    vt: i64,        // tracks in the demux, -1 none
+    at: i64,
+}
+
+let MSS: [MsS] = []
+let MSB: [MsB] = []
+let MSD: [[Demux]] = []     // of each buffer
+let MSR: [[i64]] = []       // of each buffer: its units, MSE_R numbers each, by the time to decode
+let MSP: [[i64]] = []       // of each buffer: the bytes being appended
+let MSU: [[i64]] = []       // the bytes of the units
+let MSUF: [i64] = []        // free places in MSU
+
+fn mse_slot(bytes: [i64]) -> i64 {
+    if len(MSUF) > 0 { let k = pop(MSUF)  MSU[k] = bytes  return k }
+    push(MSU, bytes)
+    return len(MSU) - 1
+}
+fn mse_drop(k: i64) { let none_: [i64] = []  MSU[k] = none_  push(MSUF, k) }
+fn mse_keep(h: [i64], o: i64) {
+    let l = jl_push(h, bl_list(h, PG_MSLIST), o * 8 + 1)
+    bl_put(h, PG_MSLIST, j_ref(l))
+}
+fn mse_source(o: i64) -> i64 { let mut i = 0  while i < len(MSS) { if MSS[i].obj == o { return i }  i = i + 1 }  return -1 }
+fn mse_buffer(o: i64) -> i64 { let mut i = 0  while i < len(MSB) { if MSB[i].obj == o { return i }  i = i + 1 }  return -1 }
+fn mse_fire(h: [i64], o: i64, kind_: i64) { bl_task(h, TK_FIRE, kind_, o * 8 + 1, 0) }
+
+// --- times ----------------------------------------------------------------------
+
+// The stretches of one kind of unit in buffer b, as [from, to] pairs, in order.
+fn mse_spans(b: i64, kind: i64) -> [i64] {
+    let out: [i64] = []
+    let mut r = 0
+    while r + MSE_R <= len(MSR[b]) {
+        if MSR[b][r] == kind {
+            let from = MSR[b][r + 2]
+            let to = from + MSR[b][r + 3]
+            // where it goes among those there are, joined with what it touches (small gaps are no gaps)
+            let mut k = len(out) - 2
+            while k >= 0 and out[k] > to + 150000 { k = k - 2 }
+            if k >= 0 and out[k + 1] + 150000 >= from {
+                out[k] = min(out[k], from)
+                out[k + 1] = max(out[k + 1], to)
+                while k >= 2 and out[k - 1] + 150000 >= out[k] {
+                    out[k - 2] = min(out[k - 2], out[k])
+                    out[k - 1] = max(out[k - 1], out[k + 1])
+                    let x = pop(out)
+                    let y = pop(out)
+                    k = k - 2
+                }
+            } else {
+                push(out, from)
+                push(out, to)
+                let mut j = len(out) - 2
+                while j > k + 2 { out[j] = out[j - 2]  out[j + 1] = out[j - 1]  j = j - 2 }
+                if j >= 0 { out[j] = from  out[j + 1] = to }
+            }
+        }
+        r = r + MSE_R
+    }
+    return out
+}
+fn mse_both(a: [i64], b: [i64]) -> [i64] {
+    let out: [i64] = []
+    let mut x = 0
+    while x + 1 < len(a) {
+        let mut y = 0
+        while y + 1 < len(b) {
+            let from = max(a[x], b[y])
+            let to = min(a[x + 1], b[y + 1])
+            if to > from { push(out, from)  push(out, to) }
+            y = y + 2
+        }
+        x = x + 2
+    }
+    return out
+}
+fn mse_buffered(b: i64) -> [i64] {
+    if MSB[b].vt >= 0 and MSB[b].at >= 0 { let v = mse_spans(b, 1)  let a = mse_spans(b, 2)  return mse_both(v, a) }
+    return mse_spans(b, if MSB[b].vt >= 0 { 1 } else { 2 })
+}
+// What the element has: where every buffer of the source has something.
+fn mse_all(s: i64) -> [i64] {
+    let mut out: [i64] = []
+    let mut first = true
+    let mut b = 0
+    while b < len(MSB) {
+        if MSB[b].src == s {
+            let one = mse_buffered(b)
+            out = if first { one } else { mse_both(out, one) }
+            first = false
+        }
+        b = b + 1
+    }
+    return out
+}
+// The end of the stretch that holds t (or starts just after it), -1 nothing is there.
+fn mse_reach(s: i64, t: i64) -> i64 {
+    let l = mse_all(s)
+    let mut i = 0
+    while i + 1 < len(l) {
+        if t >= l[i] - 150000 and t < l[i + 1] { return l[i + 1] }
+        i = i + 2
+    }
+    return -1
+}
+fn mse_highest(s: i64) -> i64 {
+    let mut top = 0
+    let mut b = 0
+    while b < len(MSB) {
+        if MSB[b].src == s { let l = mse_buffered(b)  if len(l) > 0 { top = max(top, l[len(l) - 1]) } }
+        b = b + 1
+    }
+    return top
+}
+
+// --- units ----------------------------------------------------------------------
+
+// Takes units out of buffer b: those of `kind` (0 all) that begin in from..to; and what follows one of them up to
+// the next key picture, which could not be decoded without it.
+fn mse_cut(b: i64, kind: i64, from: i64, to: i64) {
+    let rest: [i64] = []
+    let mut hole = 0
+    let mut r = 0
+    let n = len(MSR[b])
+    while r + MSE_R <= n {
+        let k = MSR[b][r]
+        let p = MSR[b][r + 2]
+        let mine = kind == 0 or k == kind
+        let mut gone = mine and p >= from and p < to
+        if mine and not gone and (hole & k) != 0 { if MSR[b][r + 4] == 1 { hole = hole & ~k } else { gone = true } }
+        if gone {
+            hole = hole | k
+            MSB[b].bytes = MSB[b].bytes - MSR[b][r + 6]
+            mse_drop(MSR[b][r + 5])
+        } else {
+            let mut j = 0
+            while j < MSE_R { push(rest, MSR[b][r + j])  j = j + 1 }
+        }
+        r = r + MSE_R
+    }
+    MSR[b] = rest
+}
+// One unit more, in its place by the time to decode.
+fn mse_put(b: i64, kind: i64, dts: i64, pts: i64, dur: i64, key: i64, bytes: [i64], size: i64) {
+    let n = len(MSR[b])
+    // what it overlaps goes: the same stretch appended again, or another quality of it
+    let mut r = n - MSE_R
+    let mut over = false
+    while r >= 0 and MSR[b][r + 1] >= dts - 2000000 {
+        if MSR[b][r] == kind { let p = MSR[b][r + 2]  if p >= pts - 1000 and p < pts + max(1000, dur) - 1000 { over = true } }
+        r = r - MSE_R
+    }
+    if over { mse_cut(b, kind, pts - 1000, pts + max(1000, dur) - 1000) }
+    let slot = mse_slot(bytes)
+    for v in [kind, dts, pts, dur, key, slot, size, 0] { push(MSR[b], v) }
+    MSB[b].bytes = MSB[b].bytes + size
+    let mut j = len(MSR[b]) - MSE_R
+    while j >= MSE_R and MSR[b][j - MSE_R + 1] > dts {
+        let mut k = 0
+        while k < MSE_R { let x = MSR[b][j + k]  MSR[b][j + k] = MSR[b][j + k - MSE_R]  MSR[b][j + k - MSE_R] = x  k = k + 1 }
+        j = j - MSE_R
+    }
+}
+
+// --- appending ------------------------------------------------------------------
+
+fn mse_reset(b: i64) {
+    MSD[b] = mm_new()
+    MSB[b].pos = 0
+    MSB[b].cursor = 0
+    MSB[b].vt = -1
+    MSB[b].at = -1
+    mv_freeall(16 + b)
+}
+// The samples the demux knows and whose bytes are here become units.
+fn mse_take(b: i64) {
+    let d = MSD[b]
+    if not d[0].ready { return }
+    let mut t = 0
+    while t + MM_T <= len(d[0].tracks) {
+        if d[0].tracks[t + MM_CODEC] != MM_UNKNOWN {
+            if d[0].tracks[t + MM_KIND] == 1 and MSB[b].vt < 0 { MSB[b].vt = t }
+            if d[0].tracks[t + MM_KIND] == 2 and MSB[b].at < 0 { MSB[b].at = t }
+        }
+        t = t + MM_T
+    }
+    let mut s = MSB[b].cursor
+    while s + MM_S <= len(d[0].samples) {
+        let trk = d[0].samples[s + MM_STRACK] * MM_T
+        let kind = if trk == MSB[b].vt { 1 } elif trk == MSB[b].at { 2 } else { 0 }
+        if kind != 0 {
+            let off = d[0].samples[s + MM_SOFF]
+            let size = d[0].samples[s + MM_SSIZE]
+            if off >= 0 and size > 0 and size <= 8388608 {
+                if not mv_present(16 + b, off, size) { break }
+                let dur = max(0, d[0].samples[s + MM_SDUR])
+                let key = d[0].samples[s + MM_SKEY]
+                let mut pts = d[0].samples[s + MM_SPTS]
+                let mut dts = d[0].samples[s + MM_SDTS]
+                if MSB[b].sequence == 1 and MSB[b].fresh == 1 { MSB[b].offset = MSB[b].groupend - pts  MSB[b].fresh = 0 }
+                pts = pts + MSB[b].offset
+                dts = dts + MSB[b].offset
+                let inside = pts >= MSB[b].wstart - 1000 and (MSB[b].wend < 0 or pts + dur <= MSB[b].wend + 1000)
+                if not inside { MSB[b].needkey = MSB[b].needkey | kind }
+                elif (MSB[b].needkey & kind) == 0 or key == 1 {
+                    MSB[b].needkey = MSB[b].needkey & ~kind
+                    let raw = mv_bytes(16 + b, off, size)
+                    let out: [i64] = []
+                    let n = mm_unit(d, trk, key == 1, raw, 0, size, out)
+                    if MSB[b].bytes + n <= MSE_MOSTBYTES and n > 0 {
+                        mse_put(b, kind, dts, pts, dur, key, out, n)
+                        MSB[b].groupend = max(MSB[b].groupend, pts + dur)
+                    }
+                }
+            }
+        }
+        s = s + MM_S
+    }
+    MSB[b].cursor = s
+}
+fn mse_append(b: i64) {
+    let data = MSP[b]
+    let none_: [i64] = []
+    MSP[b] = none_
+    let n = if len(data) > 0 { data[len(data) - 1] } else { 0 }
+    if n <= 0 { return }
+    // a new beginning (another quality, another codec): read anew
+    let first = mm_be(data, 0, 4)
+    let second = mm_be(data, 4, 4)
+    if MSD[b][0].ready and (second == 0x66747970 or second == 0x6d6f6f76 or first == 0x1A45DFA3) { mse_reset(b) }
+    let pos = MSB[b].pos
+    mv_keep(16 + b, pos, data, n)
+    MSB[b].pos = pos + n
+    let d = MSD[b]
+    mm_feed(d, data, 0, n, 0)
+    MSD[b] = d
+    if MSD[b][0].bad != "" { return }
+    mse_take(b)
+    // what every unit has been taken from is let go
+    let samples = len(MSD[b][0].samples)
+    let need = if MSB[b].cursor + MM_S <= samples { MSD[b][0].samples[MSB[b].cursor + MM_SOFF] } else { min(MSB[b].pos, mm_want(MSD[b])) }
+    mv_freebelow(16 + b, need)
+}
+// The task of an append or a remove.
+fn mse_run(h: [i64], w: World, b: i64) {
+    if b < 0 or b >= len(MSB) or MSB[b].updating == 0 or MSB[b].src < 0 { return }
+    let o = MSB[b].obj
+    let op = MSB[b].op
+    MSB[b].op = 0
+    MSB[b].updating = 0
+    let s = MSB[b].src
+    if op == 1 {
+        mse_append(b)
+        if MSD[b][0].bad != "" {
+            mse_fire(h, o, h[K_error])
+            mse_fire(h, o, h[K_updateend])
+            mse_over(h, w, s, "decode")
+            return
+        }
+    } elif op == 2 {
+        mse_cut(b, 0, MSB[b].rs, MSB[b].re)
+    }
+    mse_fire(h, o, h[K_update])
+    mse_fire(h, o, h[K_updateend])
+    let top = mse_highest(s)
+    if top > MSS[s].dur and MSS[s].dur >= 0 { mse_length(h, w, s, top) }
+    mse_tell(h, w, s)
+}
+// The player of the source learns what is new.
+fn mse_tell(h: [i64], w: World, s: i64) {
+    if MSS[s].el != 0 { mv_source(h, w, MSS[s].el) }
+}
+fn mse_length(h: [i64], w: World, s: i64, us: i64) {
+    MSS[s].dur = us
+    if MSS[s].el != 0 { mv_length(h, w, MSS[s].el, us) }
+}
+// endOfStream, also with an error.
+fn mse_over(h: [i64], w: World, s: i64, why: str) {
+    MSS[s].state = 2
+    mse_fire(h, MSS[s].obj, h[K_sourceended])
+    if why == "" {
+        let top = mse_highest(s)
+        if top > 0 { mse_length(h, w, s, top) }
+        mse_tell(h, w, s)
+    } elif MSS[s].el != 0 {
+        mv_broken(h, w, MSS[s].el, if why == "network" { 2 } else { 3 })
+    }
+}
+fn mse_opened(h: [i64], s: i64) {
+    if MSS[s].state == 2 { MSS[s].state = 1  mse_fire(h, MSS[s].obj, h[K_sourceopen]) }
+}
+
+// --- what the element does ------------------------------------------------------
+
+// The source a blob address stands for, -1 none.
+fn mse_at(h: [i64], w: World, url: str) -> i64 {
+    if not starts_with(url, "blob:") or bl_pg(h, PG_MSURL) == 0 { return -1 }
+    let v = jp_get(h, w, bl_pg(h, PG_MSURL), js_atomof(h, url), UNDEF)
+    return if v == UNDEF { -1 } else { mse_source(v >> 3) }
+}
+fn mse_attach(h: [i64], s: i64, e: i64) {
+    MSS[s].el = e
+    MSS[s].state = 1
+    mse_fire(h, MSS[s].obj, h[K_sourceopen])
+}
+fn mse_detach(h: [i64], s: i64) {
+    if s < 0 or s >= len(MSS) or MSS[s].el == 0 { return }
+    MSS[s].el = 0
+    MSS[s].state = 0
+    MSS[s].dur = -1
+    let mut b = 0
+    while b < len(MSB) { if MSB[b].src == s { mse_gone(b) }  b = b + 1 }
+    mse_fire(h, MSS[s].obj, h[K_sourceclose])
+}
+fn mse_gone(b: i64) {
+    mse_cut(b, 0, -4000000000000000, 4000000000000000)
+    mse_reset(b)
+    MSB[b].src = -1
+    MSB[b].updating = 0
+    MSB[b].obj = 0
+}
+// A buffer of source s that has a track of the kind, -1 none.
+fn mse_of(s: i64, kind: i64) -> i64 {
+    let mut b = 0
+    while b < len(MSB) {
+        if MSB[b].src == s and (kind == 1 and MSB[b].vt >= 0 or kind == 2 and MSB[b].at >= 0) { return b }
+        b = b + 1
+    }
+    return -1
+}
+// Have all buffers been told what is in them?
+fn mse_known(s: i64) -> bool {
+    let mut any = false
+    let mut b = 0
+    while b < len(MSB) {
+        if MSB[b].src == s { if not MSD[b][0].ready or MSB[b].vt < 0 and MSB[b].at < 0 { return false }  any = true }
+        b = b + 1
+    }
+    return any
+}
+// Where to begin decoding for time t: the time to decode of the last key unit at or before it, or -1 when nothing
+// is there.
+fn mse_keyat(b: i64, kind: i64, t: i64) -> i64 {
+    let mut best = -4000000000000000
+    let mut r = 0
+    while r + MSE_R <= len(MSR[b]) {
+        if MSR[b][r] == kind and MSR[b][r + 4] == 1 and MSR[b][r + 2] <= t + 150000 {
+            // the key must reach t through what follows it
+            best = MSR[b][r + 1]
+        }
+        r = r + MSE_R
+    }
+    return best
+}
+
+// --- what scripts see -----------------------------------------------------------
+
+//web new MediaSource
+fn b_newMediaSource(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let o = bx_made(h, w, at, IF_MediaSource, 8)
+    if len(MSS) < MSE_MOST {
+        push(MSS, MsS { obj: o, el: 0, state: 0, dur: -1 })
+        mse_keep(h, o)
+    }
+    return o * 8 + 1
+}
+fn mse_thisS(h: [i64], at: i64) -> i64 { return mse_source(h[at - 5] >> 3) }
+fn mse_list(h: [i64], at: i64) -> i64 {
+    let s = mse_thisS(h, at)
+    let a = ja_new(h, 4)
+    let mut b = 0
+    while b < len(MSB) { if s >= 0 and MSB[b].src == s { ja_push(h, a, MSB[b].obj * 8 + 1) }  b = b + 1 }
+    return a * 8 + 1
+}
+// (an array where the standard has a SourceBufferList)
+//web get MediaSource.sourceBuffers
+//web get MediaSource.activeSourceBuffers
+fn b_msBuffers(h: [i64], w: World, at: i64, n: i64) -> i64 { return mse_list(h, at) }
+//web get MediaSource.readyState
+fn b_msState(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let s = mse_thisS(h, at)
+    let st = if s < 0 { 0 } else { MSS[s].state }
+    return js_text(h, if st == 0 { "closed" } elif st == 1 { "open" } else { "ended" })
+}
+//web get MediaSource.duration
+fn b_msDuration(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let s = mse_thisS(h, at)
+    if s < 0 or MSS[s].state == 0 or MSS[s].dur < 0 { return j_num(jn_nan()) }
+    return j_num((MSS[s].dur as f64) / 1000000.0)
+}
+//web set MediaSource.duration
+fn b_msSetDuration(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let s = mse_thisS(h, at)
+    let v = jr_f64(h, w, h[at])
+    if not (v >= 0.0) { return bx_type(h, at, "The provided value is not a duration.") }
+    if s < 0 or MSS[s].state != 1 { return bx_error(h, at, "InvalidStateError", "The MediaSource's readyState is not 'open'.") }
+    mse_length(h, w, s, if v > 1000000000.0 { 1000000000000000 } else { (v * 1000000.0) as i64 })
+    return UNDEF
+}
+//web get MediaSource.canConstructInDedicatedWorker
+fn b_msWorker(h: [i64], w: World, at: i64, n: i64) -> i64 { return FALSE }
+//web static MediaSource.isTypeSupported
+fn b_msIsType(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let t = js_str(h, jr_str(h, w, h[at]))
+    return if mse_takes(t) { TRUE } else { FALSE }
+}
+// Containers a SourceBuffer reads, with codecs this computer decodes.
+fn mse_takes(t: str) -> bool {
+    let base = trim(split(to_lower(t), ";")[0])
+    if not (base == "video/mp4" or base == "audio/mp4" or base == "video/webm" or base == "audio/webm") { return false }
+    return mv_cantype(t) == "probably"
+}
+//web MediaSource.addSourceBuffer
+fn b_msAdd(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let s = mse_thisS(h, at)
+    let t = js_str(h, jr_str(h, w, h[at]))
+    if t == "" { return bx_type(h, at, "The type provided is empty.") }
+    if not mse_takes(t) { return bx_error(h, at, "NotSupportedError", "The type provided ('" + t + "') is unsupported.") }
+    if s < 0 or MSS[s].state != 1 { return bx_error(h, at, "InvalidStateError", "The MediaSource's readyState is not 'open'.") }
+    let mut b = 0
+    while b < len(MSB) and MSB[b].src >= 0 { b = b + 1 }
+    if b >= MSE_MOSTBUFFERS { return bx_error(h, at, "QuotaExceededError", "This MediaSource has reached the limit of SourceBuffer objects it can handle.") }
+    let o = bx_new(h, IF_SourceBuffer, 8)
+    let fresh = MsB { obj: o, src: s, updating: 0, sequence: 0, offset: 0, wstart: 0, wend: -1, pos: 0, op: 0, rs: 0, re: 0, needkey: 3, cursor: 0, groupend: 0, fresh: 0, bytes: 0, vt: -1, at: -1 }
+    let none_: [i64] = []
+    if b == len(MSB) { push(MSB, fresh)  push(MSD, mm_new())  push(MSR, none_)  push(MSP, none_) }
+    else { MSB[b] = fresh  MSD[b] = mm_new() }
+    mse_keep(h, o)
+    return o * 8 + 1
+}
+//web MediaSource.removeSourceBuffer
+fn b_msRemove(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let s = mse_thisS(h, at)
+    let b = if j_isobj(h[at]) { mse_buffer(h[at] >> 3) } else { -1 }
+    if b < 0 or s < 0 or MSB[b].src != s { return bx_error(h, at, "NotFoundError", "The SourceBuffer provided is not contained in this MediaSource.") }
+    mse_gone(b)
+    return UNDEF
+}
+//web MediaSource.endOfStream
+fn b_msEnd(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let s = mse_thisS(h, at)
+    if s < 0 or MSS[s].state != 1 { return bx_error(h, at, "InvalidStateError", "The MediaSource's readyState is not 'open'.") }
+    let mut b = 0
+    while b < len(MSB) {
+        if MSB[b].src == s and MSB[b].updating == 1 { return bx_error(h, at, "InvalidStateError", "The 'updating' attribute is true on one or more of this MediaSource's SourceBuffers.") }
+        b = b + 1
+    }
+    let why = if h[at] == UNDEF { "" } else { js_str(h, jr_str(h, w, h[at])) }
+    mse_over(h, w, s, why)
+    return UNDEF
+}
+//web MediaSource.setLiveSeekableRange
+//web MediaSource.clearLiveSeekableRange
+fn b_msLive(h: [i64], w: World, at: i64, n: i64) -> i64 { return UNDEF }
+
+// this SourceBuffer, -1 removed
+fn mse_thisB(h: [i64], at: i64) -> i64 { let b = mse_buffer(h[at - 5] >> 3)  return if b >= 0 and MSB[b].src >= 0 { b } else { -1 } }
+// May it be changed? -1 and an exception when not.
+fn mse_free(h: [i64], at: i64) -> i64 {
+    let b = mse_thisB(h, at)
+    if b < 0 { let x = bx_error(h, at, "InvalidStateError", "This SourceBuffer has been removed from the parent media source.")  return -1 }
+    if MSB[b].updating == 1 { let x = bx_error(h, at, "InvalidStateError", "This SourceBuffer is still processing an 'appendBuffer' or 'remove' operation.")  return -1 }
+    return b
+}
+//web SourceBuffer.appendBuffer
+fn b_sbAppend(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let src = jt_bytes(h, h[at])
+    if len(src) == 0 { return bx_type(h, at, "Overload resolution failed.") }
+    let b = mse_free(h, at)
+    if b < 0 { return UNDEF }
+    let size = max(0, src[2])
+    if size > MSE_MOSTAPPEND or MSB[b].bytes + size > MSE_MOSTBYTES { return bx_error(h, at, "QuotaExceededError", "The SourceBuffer is full, and cannot free space to append additional buffers.") }
+    let l = by_list(h, src[0], src[1], size)
+    let data = mm_pack(l)
+    // the length rides at the end
+    push(data, size)
+    MSP[b] = data
+    MSB[b].op = 1
+    MSB[b].updating = 1
+    mse_opened(h, MSB[b].src)
+    mse_fire(h, MSB[b].obj, h[K_updatestart])
+    bl_task(h, TK_INTERNAL, BT_MEDIA * 8, b * 8 + 1, MV_APPEND * 8)
+    return UNDEF
+}
+//web SourceBuffer.remove
+fn b_sbRemove(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let from = jr_f64(h, w, h[at])
+    let to = jr_f64(h, w, h[at + 1])
+    let b = mse_free(h, at)
+    if b < 0 { return UNDEF }
+    let s = MSB[b].src
+    if MSS[s].dur < 0 or not (from >= 0.0) or from > (MSS[s].dur as f64) / 1000000.0 or not (to > from) { return bx_type(h, at, "The range provided is invalid.") }
+    MSB[b].rs = (from * 1000000.0) as i64
+    MSB[b].re = if to > 1000000000.0 { 1000000000000000 } else { (to * 1000000.0) as i64 }
+    MSB[b].op = 2
+    MSB[b].updating = 1
+    mse_opened(h, s)
+    mse_fire(h, MSB[b].obj, h[K_updatestart])
+    bl_task(h, TK_INTERNAL, BT_MEDIA * 8, b * 8 + 1, MV_APPEND * 8)
+    return UNDEF
+}
+//web SourceBuffer.abort
+fn b_sbAbort(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let b = mse_thisB(h, at)
+    if b < 0 or MSS[MSB[b].src].state != 1 { return bx_error(h, at, "InvalidStateError", "The parent media source's readyState is not 'open'.") }
+    if MSB[b].updating == 1 {
+        MSB[b].updating = 0
+        MSB[b].op = 0
+        let none_: [i64] = []
+        MSP[b] = none_
+        mse_fire(h, MSB[b].obj, h[K_abort])
+        mse_fire(h, MSB[b].obj, h[K_updateend])
+    }
+    // what is half read is forgotten; the beginning of the stream is kept
+    mm_restart(MSD[b], MSB[b].pos)
+    mv_freeall(16 + b)
+    MSB[b].cursor = len(MSD[b][0].samples)
+    MSB[b].needkey = 3
+    MSB[b].wstart = 0
+    MSB[b].wend = -1
+    return UNDEF
+}
+//web SourceBuffer.changeType
+fn b_sbType(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let t = js_str(h, jr_str(h, w, h[at]))
+    if t == "" { return bx_type(h, at, "The type provided is empty.") }
+    let b = mse_free(h, at)
+    if b < 0 { return UNDEF }
+    if not mse_takes(t) { return bx_error(h, at, "NotSupportedError", "The type provided ('" + t + "') is unsupported.") }
+    mse_opened(h, MSB[b].src)
+    mse_reset(b)
+    MSB[b].needkey = 3
+    return UNDEF
+}
+//web get SourceBuffer.updating
+fn b_sbUpdating(h: [i64], w: World, at: i64, n: i64) -> i64 { let b = mse_thisB(h, at)  return if b >= 0 and MSB[b].updating == 1 { TRUE } else { FALSE } }
+//web get SourceBuffer.mode
+fn b_sbMode(h: [i64], w: World, at: i64, n: i64) -> i64 { let b = mse_thisB(h, at)  return js_text(h, if b >= 0 and MSB[b].sequence == 1 { "sequence" } else { "segments" }) }
+//web set SourceBuffer.mode
+fn b_sbSetMode(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let v = js_str(h, jr_str(h, w, h[at]))
+    if v != "segments" and v != "sequence" { return UNDEF }
+    let b = mse_free(h, at)
+    if b < 0 { return UNDEF }
+    MSB[b].sequence = if v == "sequence" { 1 } else { 0 }
+    MSB[b].fresh = MSB[b].sequence
+    return UNDEF
+}
+//web get SourceBuffer.timestampOffset
+fn b_sbOffset(h: [i64], w: World, at: i64, n: i64) -> i64 { let b = mse_thisB(h, at)  return j_num(if b >= 0 { (MSB[b].offset as f64) / 1000000.0 } else { 0.0 }) }
+//web set SourceBuffer.timestampOffset
+fn b_sbSetOffset(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let v = jr_f64(h, w, h[at])
+    if not (v > -1000000000.0 and v < 1000000000.0) { return bx_type(h, at, "The value provided is not finite.") }
+    let b = mse_free(h, at)
+    if b < 0 { return UNDEF }
+    mse_opened(h, MSB[b].src)
+    MSB[b].offset = (v * 1000000.0) as i64
+    if MSB[b].sequence == 1 { MSB[b].groupend = MSB[b].offset  MSB[b].fresh = 1 }
+    return UNDEF
+}
+//web get SourceBuffer.appendWindowStart
+fn b_sbWs(h: [i64], w: World, at: i64, n: i64) -> i64 { let b = mse_thisB(h, at)  return j_num(if b >= 0 { (MSB[b].wstart as f64) / 1000000.0 } else { 0.0 }) }
+//web get SourceBuffer.appendWindowEnd
+fn b_sbWe(h: [i64], w: World, at: i64, n: i64) -> i64 { let b = mse_thisB(h, at)  return j_num(if b >= 0 and MSB[b].wend >= 0 { (MSB[b].wend as f64) / 1000000.0 } else { jn_inf() }) }
+//web set SourceBuffer.appendWindowStart
+fn b_sbSetWs(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let v = jr_f64(h, w, h[at])
+    let b = mse_free(h, at)
+    if b < 0 { return UNDEF }
+    if not (v >= 0.0 and v < 1000000000.0) or MSB[b].wend >= 0 and (v * 1000000.0) as i64 >= MSB[b].wend { return bx_type(h, at, "The value provided is outside the range.") }
+    MSB[b].wstart = (v * 1000000.0) as i64
+    return UNDEF
+}
+//web set SourceBuffer.appendWindowEnd
+fn b_sbSetWe(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let v = jr_f64(h, w, h[at])
+    let b = mse_free(h, at)
+    if b < 0 { return UNDEF }
+    if not (v > (MSB[b].wstart as f64) / 1000000.0) { return bx_type(h, at, "The value provided is outside the range.") }
+    MSB[b].wend = if v < 1000000000.0 { (v * 1000000.0) as i64 } else { -1 }
+    return UNDEF
+}
+//web get SourceBuffer.buffered
+fn b_sbBuffered(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let b = mse_thisB(h, at)
+    if b < 0 { return bx_error(h, at, "InvalidStateError", "This SourceBuffer has been removed from the parent media source.") }
+    let l = mse_buffered(b)
+    return bi_ranges(h, l)
+}
+
+// --- what the computer can play -------------------------------------------------
+
+//web get Navigator.mediaCapabilities
+fn b_capabilities(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    if bl_pg(h, PG_MSCAPS) == 0 { bl_put(h, PG_MSCAPS, bx_new(h, IF_MediaCapabilities, 7) * 8 + 1) }
+    return bl_pg(h, PG_MSCAPS)
+}
+//web MediaCapabilities.decodingInfo
+fn b_decodingInfo(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let c = h[at]
+    if not j_isobj(c) { return bx_type(h, at, "The provided value is not of type 'MediaDecodingConfiguration'.") }
+    let kind = bd_get(h, w, c, h[K_type])
+    let v = bd_get(h, w, c, h[K_video])
+    let a = bd_get(h, w, c, h[K_audio])
+    if kind == UNDEF or v == UNDEF and a == UNDEF { return bx_type(h, at, "The configuration dictionary has neither |video| nor |audio| specified or lacks |type|.") }
+    let source = js_str(h, jr_str(h, w, kind)) == "media-source"
+    let mut good = true
+    for part in [v, a] {
+        if part != UNDEF {
+            let t = bd_get(h, w, part, h[K_contentType])
+            if t == UNDEF { return bx_type(h, at, "Failed to read the 'contentType' property: it is required.") }
+            let s = js_str(h, jr_str(h, w, t))
+            if not (if source { mse_takes(s) } else { mv_cantype(s) != "" }) { good = false }
+        }
+    }
+    // smooth: what the converter and the page manage without dropping pictures
+    let mut light = good
+    if good and v != UNDEF {
+        let wd = jr_f64(h, w, bd_get(h, w, v, h[K_width]))
+        let hg = jr_f64(h, w, bd_get(h, w, v, h[K_height]))
+        light = wd * hg <= 2100000.0
+    }
+    let o = jo_new(h, h[P_ObjectPrototype])
+    jo_add(h, o, h[K_supported], if good { TRUE } else { FALSE }, A_ALL)
+    jo_add(h, o, h[K_smooth], if light { TRUE } else { FALSE }, A_ALL)
+    jo_add(h, o, h[K_powerEfficient], FALSE, A_ALL)
+    jo_add(h, o, h[K_keySystemAccess], NULL, A_ALL)
+    let p = jq_new(h)
+    jq_resolve(h, w, p, o * 8 + 1)
+    return p * 8 + 1
+}

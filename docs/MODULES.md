@@ -196,6 +196,7 @@ Made by `python tools/modules.py` from the first comment of each file in `src/`.
 - `bmisc`: Geolocation (always refused), ClipboardItem and Clipboard.write/read, TrustedTypes without enforcement, Highlight and CSS.highlights (kept, not painted), and the fullscreen API.
 - `bmod`: Modules of a page: scripts with type=module, import maps, where import() finds things; links that load something early; pages that say after which time another one follows.
 - `bmouse`: The web platform for scripts
+- `bmse`: Media Source Extensions
 - `bnode`: The web platform for scripts, part 2
 - `bobs`: The web platform for scripts
 - `bolder`: Names from older browsers that sites still ask for, and answers of the browser to questions about itself that never change here.

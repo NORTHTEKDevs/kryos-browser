@@ -18,6 +18,21 @@ def longfilm(times=40):
     return mux.mp4([v, a])[0]
 made = {}
 
+def pieces(kind, times=10):
+    """The film as a page's own script appends it: [beginning, a second, a second, ...] of pictures ("v") or sound ("a")."""
+    import sys
+    sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "media"))
+    import mux
+    here = pathlib.Path(__file__).resolve().parent / "pages"
+    if kind == "v":
+        avcc, pics = mux.avc(here / "h264.au")
+        t = mux.Track("video", "h264", pics * times, 30000, 1000, width=320, height=240, conf=avcc)
+    else:
+        aac = mux.units(here / "aac.au")
+        t = mux.Track("audio", "aac", [(x, True) for x in aac] * times, 48000, 1024, rate=48000, chans=2, conf=bytes([0x11, 0x90]))
+    init, segs, _ = mux.fmp4([t])
+    return [init] + segs
+
 def ws_frame(op, data=b"", fin=True, rsv=0, mask=False, length=None):
     n = len(data) if length is None else length
     b = bytes([(128 if fin else 0) | rsv | op])
@@ -209,6 +224,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 while True: self.wfile.write(b"<p>more and more " * 4000); time.sleep(0.005)
             except OSError: return
         f = here / p.lstrip("/")
+        if p.startswith("/seg/"):
+            _, _, kind, k = p.split("/")
+            if "seg" + kind not in made: made["seg" + kind] = pieces(kind)
+            l = made["seg" + kind]
+            return self.give(l[int(k)], type_="video/mp4") if int(k) < len(l) else self.give("", 404)
         if p == "/long.mp4":
             if "long" not in made: made["long"] = longfilm()
         elif ".." in p or not f.is_file(): return self.give("<!doctype html><title>Not found</title>No such page.", 404)
