@@ -87,6 +87,9 @@ struct MvP {
     tries: i64,
     far: i64,              // 1: the file is of another origin: a canvas it is drawn on cannot be read
     fed: i64,              // the demux has the bytes up to here
+    ran: i64,              // it was played: its decoders stay
+    lifted: i64,           // play, a seek or #t= took the poster away
+    rest: i64,             // the media process let the decoders go and keeps the picture
 }
 
 let MVS: [MvP] = []
@@ -101,7 +104,7 @@ fn mv_m() { while len(MVM) < 12 { push(MVM, 0) } }
 fn mv_find(e: i64) -> i64 { let mut i = 0  while i < len(MVS) { if MVS[i].e == e { return i }  i = i + 1 }  return -1 }
 fn mv_video(h: [i64], e: i64) -> bool { return ((h[e + 1] >> 19) & 65535) == IF_HTMLVideoElement }
 fn mv_new(e: i64) -> MvP {
-    return MvP { e: e, serial: 0, url: "", state: 0, n: 0, ready: 0, net: 0, vt: -1, at: -1, paused: 1, ended: 0, seeking: 0, autod: 0, time: 0, dur: 0, seek: 1, next: 0, nexta: 0, eos: 0, open: 0, vw: 0, vh: 0, frame: -1, fw: 0, fh: 0, fresh: 0, took: -1, x0: 0, y0: 0, x1: 0, y1: 0, shw: -1, shh: -1, seen: -1, stale: 0, moved: 0, tick: 0, total: -1, asked: -1, came: 0, prog: 0, stall: 0, waits: 0, until: 0, jump: -1, tries: 0, far: 0, fed: 0 }
+    return MvP { e: e, serial: 0, url: "", state: 0, n: 0, ready: 0, net: 0, vt: -1, at: -1, paused: 1, ended: 0, seeking: 0, autod: 0, time: 0, dur: 0, seek: 1, next: 0, nexta: 0, eos: 0, open: 0, vw: 0, vh: 0, frame: -1, fw: 0, fh: 0, fresh: 0, took: -1, x0: 0, y0: 0, x1: 0, y1: 0, shw: -1, shh: -1, seen: -1, stale: 0, moved: 0, tick: 0, total: -1, asked: -1, came: 0, prog: 0, stall: 0, waits: 0, until: 0, jump: -1, tries: 0, far: 0, fed: 0, ran: 0, lifted: 0, rest: 0 }
 }
 // The player of an element, made when there is none; -1 when all are taken.
 fn mv_of(h: [i64], e: i64) -> i64 {
@@ -148,6 +151,7 @@ fn mv_close(i: i64) {
     if MVS[i].open == 1 { mv_tell(AM_CLOSE, [i]) }
     MVS[i].open = 0
     MVS[i].frame = -1
+    MVS[i].rest = 0
 }
 fn mv_need(h: [i64], w: World) {
     mv_m()
@@ -230,17 +234,35 @@ fn mv_open(h: [i64], w: World, i: i64) {
     MVS[i].open = 1
     MVS[i].shw = -1
     MVS[i].seen = -1
+    MVS[i].rest = 0
     mv_tell(AM_VOL, [i, mv_loudness(h, MVS[i].e)])
-    mv_show(i, 1, 0, 0)
+    // in its own size until it is painted: a film that is nowhere on the screen has a first picture too
+    mv_show(i, 1, MVS[i].vw, MVS[i].vh)
     mv_jump(i, MVS[i].time)
     if MVS[i].paused == 0 { mv_tell(AM_PLAY, [i, 1, mv_speed(h, MVS[i].e)]) }
 }
-fn mv_show(i: i64, seen: i64, wide: i64, high: i64) {
+fn mv_show(i: i64, seen: i64, w: i64, v: i64) {
+    // never converted larger than the film is: the page's painting does that as well and for less
+    let wide = if MVS[i].vw > 0 { min(w, MVS[i].vw) } else { w }
+    let high = if MVS[i].vh > 0 { min(v, MVS[i].vh) } else { v }
     if MVS[i].open == 0 or (MVS[i].seen == seen and MVS[i].shw == wide and MVS[i].shh == high) { return }
+    // at rest the picture held is scaled by the painting; only a much larger one is made anew
+    let grown = wide * 4 > MVS[i].shw * 5 or high * 4 > MVS[i].shh * 5
+    if MVS[i].rest == 1 and not grown { return }
     MVS[i].seen = seen
     MVS[i].shw = wide
     MVS[i].shh = high
+    let woke = MVS[i].rest == 1
+    MVS[i].rest = 0
+    if woke { mv_jump(i, MVS[i].time) }
     mv_tell(AM_SHOW, [i, seen, wide, high])
+}
+// A film that stands where it was never played from: with its picture there the decoders can go.
+fn mv_rest(i: i64) {
+    if MVS[i].open == 0 or MVS[i].ran == 1 or MVS[i].paused == 0 or MVS[i].seeking == 1 or MVS[i].ready < 4 or MVS[i].jump >= 0 { return }
+    if MVS[i].vt >= 0 and MVS[i].frame < 0 { return }
+    MVS[i].rest = 1
+    mv_tell(AM_REST, [i, MVS[i].frame])
 }
 // The next samples to send are from the last key picture (or piece of sound) at or before t.
 fn mv_jump(i: i64, t: i64) {
@@ -263,6 +285,7 @@ fn mv_jump(i: i64, t: i64) {
     MVS[i].nexta = as_
     MVS[i].eos = 0
     MVS[i].until = -1
+    MVS[i].rest = 0
     MVS[i].seek = MVS[i].seek + 1
     // a place the file has not been read up to: said again when it is
     MVS[i].jump = if not mm_done(d) and t > last { t } else { -1 }
@@ -298,7 +321,7 @@ fn mv_feedtrack(i: i64, trk: i64, which: i64, from: i64) -> i64 {
     return s
 }
 fn mv_feed(i: i64) {
-    if MVS[i].open == 0 or MVS[i].eos == 1 or MVS[i].jump >= 0 { return }
+    if MVS[i].open == 0 or MVS[i].rest == 1 or MVS[i].eos == 1 or MVS[i].jump >= 0 { return }
     MVS[i].until = -1
     let end = len(MVD[i][0].samples)
     let mut over = mm_done(MVD[i])
@@ -538,6 +561,35 @@ fn mv_pump(h: [i64], w: World, i: i64) {
         bl_fire(h, e, h[K_suspend])
     }
 }
+// The start an address asks for with #t=seconds, #t=from,to or #t=hours:minutes:seconds, in us; 0 none.
+fn mv_fragment(url: str) -> i64 {
+    let n = len(url)
+    let mut p = 0
+    while p < n and byte_at(url, p) != 35 { p = p + 1 }
+    let mut at = -1
+    while p + 2 < n {
+        let c = byte_at(url, p)
+        if (c == 35 or c == 38) and byte_at(url, p + 1) == 116 and byte_at(url, p + 2) == 61 { at = p + 3 }
+        p = p + 1
+    }
+    if at < 0 { return 0 }
+    if at + 4 <= n and byte_at(url, at) == 110 and byte_at(url, at + 1) == 112 and byte_at(url, at + 2) == 116 and byte_at(url, at + 3) == 58 { at = at + 4 }
+    let mut whole = 0
+    let mut part = 0
+    let mut frac = 0
+    let mut unit = 0
+    while at < n and whole < 1000000 {
+        let c = byte_at(url, at)
+        if c >= 48 and c <= 57 {
+            if unit == 0 { part = min(1000000, part * 10 + c - 48) } else { frac = frac + (c - 48) * unit  unit = unit / 10 }
+        }
+        elif c == 58 and unit == 0 { whole = (whole + part) * 60  part = 0 }
+        elif c == 46 and unit == 0 { unit = 100000 }
+        else { break }
+        at = at + 1
+    }
+    return min(1000000, whole + part) * 1000000 + frac
+}
 // The tracks and the length, when the demux first knows them.
 fn mv_known(h: [i64], w: World, i: i64) {
     let e = MVS[i].e
@@ -560,6 +612,11 @@ fn mv_known(h: [i64], w: World, i: i64) {
         while s < len(d[0].samples) { dur = max(dur, d[0].samples[s + MM_SPTS] + d[0].samples[s + MM_SDUR])  s = s + MM_S }
     }
     MVS[i].dur = dur
+    let start = mv_fragment(MVS[i].url)
+    if start > 0 and MVS[i].time == 0 {
+        MVS[i].time = if dur > 0 { min(start, dur) } else { start }
+        MVS[i].lifted = 1
+    }
     MVS[i].state = 2
     MVS[i].ready = 1
     let v = MVS[i].vt
@@ -699,6 +756,8 @@ fn mv_reject(h: [i64], w: World, e: i64, name: str, msg: str) { mv_settle(h, w, 
 fn mv_start(h: [i64], w: World, i: i64) {
     let e = MVS[i].e
     if MVS[i].ended == 1 { mv_seek(h, i, 0) }
+    MVS[i].ran = 1
+    MVS[i].lifted = 1
     if MVS[i].paused == 1 {
         MVS[i].paused = 0
         MVS[i].stale = 1
@@ -706,7 +765,12 @@ fn mv_start(h: [i64], w: World, i: i64) {
         if MVS[i].ready >= 3 { bl_fire(h, e, h[K_playing]) } else { bl_fire(h, e, h[K_waiting]) }
     }
     if MVS[i].ready >= 3 { bl_task(h, TK_INTERNAL, BT_MEDIA * 8, e * 8 + 1, MV_RESOLVE * 8) }
-    if MVS[i].state == 2 { mv_need(h, w)  mv_open(h, w, i)  mv_tell(AM_PLAY, [i, 1, mv_speed(h, e)]) }
+    if MVS[i].state == 2 {
+        mv_need(h, w)
+        mv_open(h, w, i)
+        if MVS[i].rest == 1 { mv_jump(i, MVS[i].time) }
+        mv_tell(AM_PLAY, [i, 1, mv_speed(h, e)])
+    }
 }
 fn mv_play(h: [i64], w: World, e: i64) -> i64 {
     let p = jq_new(h)
@@ -735,6 +799,7 @@ fn mv_pause(h: [i64], w: World, e: i64) {
 }
 fn mv_seek(h: [i64], i: i64, t: i64) {
     let to = if t < 0 { 0 } elif t > MVS[i].dur and MVS[i].dur > 0 { MVS[i].dur } else { t }
+    MVS[i].lifted = 1
     MVS[i].time = to
     MVS[i].ended = 0
     MVS[i].stale = 1
@@ -782,6 +847,7 @@ fn mv_gone(h: [i64], w: World, asked: bool) {
     while i < len(MVS) {
         MVS[i].open = 0
         MVS[i].frame = -1
+        MVS[i].rest = 0
         if not asked and MVS[i].paused == 0 { mv_pause(h, w, MVS[i].e) }
         i = i + 1
     }
@@ -797,10 +863,17 @@ fn mv_got(h: [i64], w: World, m: i64) {
         let fw = ms_at(m, 2)
         let fh = ms_at(m, 3)
         if ms_at(m, 5) != MVS[i].seek or off < 0 or fw <= 0 or fh <= 0 or fw > 4096 or fh > 4096 or off + fw * fh * 4 > AV_POOL { return }
+        // a place given to another film is no longer this one's: its pixels must not be painted or read as this film
+        let mut j = 0
+        while j < len(MVS) {
+            if j != i and MVS[j].frame >= 0 and off < MVS[j].frame + MVS[j].fw * MVS[j].fh * 4 and off + fw * fh * 4 > MVS[j].frame { MVS[j].frame = -1  MVS[j].stale = 1 }
+            j = j + 1
+        }
         MVS[i].frame = off
         MVS[i].fw = fw
         MVS[i].fh = fh
         MVS[i].fresh = 1
+        mv_rest(i)
     } elif k == MA_SEEKED {
         if ms_at(m, 1) != MVS[i].seek { return }
         if MVS[i].seeking == 1 { MVS[i].seeking = 0  bl_fire(h, e, h[K_timeupdate])  bl_fire(h, e, h[K_seeked]) }
@@ -812,6 +885,7 @@ fn mv_got(h: [i64], w: World, m: i64) {
             bl_fire(h, e, h[K_canplaythrough])
             if MVS[i].paused == 1 and MVS[i].autod == 0 and dm_hasattr(h, e, h[K_autoplay]) and mv_muted(h, e) { MVS[i].autod = 1  mv_start(h, w, i) }
         }
+        mv_rest(i)
     } elif k == MA_TIME {
         if ms_at(m, 3) != MVS[i].seek { return }
         if MVS[i].seeking == 1 { return }
@@ -852,8 +926,10 @@ fn mv_turn(h: [i64], w: World, hidden: bool) -> i64 {
         m = wr_next(MVW)
     }
     let mut playing = false
+    let mut held = false       // a picture is on: it lives in the process's memory
     let mut i = 0
     while i < len(MVS) {
+        if MVS[i].frame >= 0 { held = true }
         if MVS[i].open == 1 {
             if MVS[i].paused == 0 { playing = true }
             // nobody sees it: nothing is converted or painted, the sound goes on
@@ -865,22 +941,24 @@ fn mv_turn(h: [i64], w: World, hidden: bool) -> i64 {
     }
     let now = raw_ms()
     if playing { MVM[4] = now }
-    elif now - MVM[4] > 30000 {
+    elif now - MVM[4] > 30000 and not held {
         bq_say(h, w, 71, [], 0)
         mv_gone(h, w, true)
         return -1
     }
-    return if playing { 20 } elif fetching { 100 } else { 200 }
+    return if playing { 20 } elif fetching { 100 } elif held { 1000 } else { 200 }
 }
 
 // --- painting ----------------------------------------------------------------
 
 // The picture that is on, at the film's own size, for drawImage: its pixels, [] when there is none.
 @capabilities(ffi, crypto, compute)
-fn mv_still(e: i64) -> [i64] {
+fn mv_still(h: [i64], e: i64) -> [i64] {
     let px: [i64] = []
     let i = mv_find(e)
     if i < 0 or MVS[i].frame < 0 or MVM[1] == 0 { return px }
+    // while the poster is up there is no current picture for a script, as in Edge
+    if MVS[i].lifted == 0 and dm_hasattr(h, e, h[K_poster]) { return px }
     let wide = MVS[i].vw
     let high = MVS[i].vh
     let fw = MVS[i].fw
@@ -969,7 +1047,7 @@ fn mv_paint(h: [i64], w: World, g: [Gfx], px: [i64], e: i64, x0: i64, y0: i64, c
         let dh = (fit[3] + 0.5) as i64
         mv_show(i, 1, min(4096, dw), min(4096, dh))
         // the poster stays until the film is played or moved
-        let poster = dm_hasattr(h, e, h[K_poster]) and MVS[i].paused == 1 and MVS[i].time == 0
+        let poster = MVS[i].lifted == 0 and dm_hasattr(h, e, h[K_poster])
         if MVS[i].frame >= 0 and not poster {
             mv_blit(g, px, i, x0 + ((fit[0] + 0.5) as i64), y0 + ((fit[1] + 0.5) as i64), dw, dh)
             painted = true
