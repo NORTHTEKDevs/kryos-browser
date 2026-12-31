@@ -63,7 +63,11 @@ def run(p):
     return p, tests, state, other, time.time() - t0
 def main():
     put(gen / "resources/testharnessreport.js", REPORT); put(gen / "resources/testdriver-vendor.js", (here / "driver.js").read_text(encoding="utf8"))
-    together(); todo = pages([a.rstrip("/") for a in sys.argv[1:]] or ["dom"]); full = os.environ.get("SHOW"); known = here / "known.txt"
+    together(); args = [a.rstrip("/") for a in sys.argv[1:]] or ["dom"]; todo = []
+    for a in args:
+        some = pages([a]); todo += some
+        if not some: print(f"FAILED: {a}: no pages there, nothing was tried"); return 1      # (nothing tried is not good)
+    full = os.environ.get("SHOW"); known = here / "known.txt"
     old = set(known.read_text(encoding="utf8").split("\n")) if known.exists() else set()
     good = total = 0; bad = []; lost = []; slow = []; t0 = time.time()
     with cf.ThreadPoolExecutor(N) as ex:

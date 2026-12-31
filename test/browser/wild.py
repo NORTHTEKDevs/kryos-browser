@@ -15,8 +15,9 @@ with tempfile.TemporaryDirectory() as d:
     def one(n):
         f = pathlib.Path(d) / f"{n}.list"; f.write_text(f"window 900 700\ngo http://localhost:{port}/shuffle.html?{n},40\nseek 60000 !!window.done\nwait 100\n", encoding="utf8")
         o = subprocess.run([str(exe), "--home", str(root / "out/browser"), "--folder", "none", "--test", str(f), "--log", "1000000"], capture_output=True, timeout=120, creationflags=0x08000000).stdout.decode("utf8", "replace")
-        return n, o.count("layout good"), o.count("WRONG"), len(re.findall("panic|page ended|Uncaught|never", o))
+        # "layout WRONG", "proof WRONG" (the picture put together from parts), "styles WRONG"
+        return n, o.count("layout good"), re.findall(r"\w+ WRONG.*", o), len(re.findall("panic|page ended|Uncaught|never", o))
     with cf.ThreadPoolExecutor(2) as p:
         for n, good, wrong, stopped in p.map(one, range(1, 41)):
-            if wrong or stopped or good < 10: bad += 1; print(f"FAILED page {n}: {good} right, {wrong} wrong layouts, stopped {stopped}")
+            if wrong or stopped or good < 10: bad += 1; print(f"FAILED page {n}: {good} layouts right, stopped {stopped}, {len(wrong)} times wrong: {wrong[0][:160] if wrong else ''}")
 print("ALL GOOD" if not bad else f"{bad} FAILED"); sys.exit(bool(bad))
