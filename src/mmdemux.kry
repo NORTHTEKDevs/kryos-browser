@@ -1,0 +1,169 @@
+// Sound and film containers, part 5: which kind a stream is, and feeding it to its reader. Whoever
+// reads the stream gives the bytes from mm_want on; readers ask for places further on by skipping.
+// Prefix mm_.
+use mmbase
+use mmmp4
+use mmwebm
+use mmaudio
+
+// The kind of file the first bytes say, 0 when they say none, -1 when more are needed.
+@capabilities(compute)
+fn mm_sniff(b: [i64], n: i64) -> i64 {
+    if n < 12 { return -1 }
+    let k = mm_be(b, 4, 4)
+    if k == mm_four("ftyp") or k == mm_four("styp") or k == mm_four("moov") or k == mm_four("moof") or k == mm_four("sidx") { return MM_MP4 }
+    if mm_be(b, 0, 4) == MM_EB_HEADER or mm_be(b, 0, 4) == MM_EB_CLUSTER { return MM_WEBM }
+    if mm_be(b, 0, 4) == 1380533830 and mm_be(b, 8, 4) == 1463899717 { return MM_WAV }
+    if mm_be(b, 0, 3) == 4801587 { return MM_MP3FILE }
+    let a = mm_adtshead(b, 0)
+    if a[0] > 0 { return MM_ADTS }
+    let m = mm_mp3head(b, 0)
+    if m[0] > 0 { return MM_MP3FILE }
+    return 0
+}
+// The place in the stream of the byte the reader wants next.
+@capabilities(compute)
+fn mm_want(d: [Demux]) -> i64 { return d[0].pos + d[0].n + d[0].skip }
+// Nothing more is to be read: every sample is known, or the stream is broken.
+@capabilities(compute)
+fn mm_done(d: [Demux]) -> bool { return d[0].whole or d[0].bad != "" }
+// A reader of a file can jump over what nobody has to read: after this the next bytes wanted are those at mm_want.
+@capabilities(compute)
+fn mm_leap(d: [Demux]) {
+    d[0].pos = d[0].pos + d[0].skip
+    d[0].skip = 0
+}
+// The next k bytes of the stream (after those given before), from byte `from` of src. total: length of the whole stream, 0 unknown.
+@capabilities(compute)
+fn mm_feed(d: [Demux], src: [i64], from: i64, k: i64, total: i64) {
+    if d[0].bad != "" or k <= 0 { return }
+    let mut start = from
+    let mut left = k
+    if d[0].skip > 0 {
+        let s = if d[0].skip > left { left } else { d[0].skip }
+        d[0].skip = d[0].skip - s
+        d[0].pos = d[0].pos + s
+        start = start + s
+        left = left - s
+    }
+    if left > 0 { let now = mm_add(d[0].buf, d[0].n, src, start, left)  d[0].n = now }
+    mm_run(d, total)
+}
+@capabilities(compute)
+fn mm_run(d: [Demux], total: i64) {
+    if d[0].format == 0 {
+        let f = mm_sniff(d[0].buf, d[0].n)
+        if f < 0 { return }
+        if f == 0 { d[0].bad = "not a sound or film file"  return }
+        d[0].format = f
+    }
+    let had = len(d[0].samples)
+    let mut at = 0
+    while at < d[0].n and d[0].bad == "" and not d[0].whole {
+        let f = d[0].format
+        let go = if f == MM_MP4 { mm_step_mp4(d, d[0].buf, at, d[0].n) }
+            elif f == MM_WEBM { mm_step_webm(d, d[0].buf, at, d[0].n) }
+            elif f == MM_WAV { mm_step_wav(d, d[0].buf, at, d[0].n) }
+            else { mm_step_frames(d, d[0].buf, at, d[0].n, total) }
+        if go <= 0 {
+            if go < 0 and d[0].bad == "" { d[0].bad = "broken" }
+            break
+        }
+        if go > d[0].n - at {
+            d[0].skip = go - (d[0].n - at)
+            at = d[0].n
+        } else { at = at + go }
+    }
+    if d[0].pos > 1125899906842624 { d[0].bad = "a stream without end" }
+    if d[0].format == MM_WEBM and len(d[0].samples) > had { mm_durations(d, had) }
+    // what is read is let go
+    if at > 0 {
+        let rest = d[0].n - at
+        d[0].buf = mm_cut(d[0].buf, at, rest)
+        d[0].pos = d[0].pos + at
+        d[0].n = rest
+    }
+    if d[0].n > MM_MOSTHEAD + 1048576 { d[0].bad = "a header too large" }
+}
+// The reader starts again at another place of the stream (a jump, or a broken off append). The tracks stay.
+@capabilities(compute)
+fn mm_restart(d: [Demux], place: i64) {
+    d[0].pos = place
+    d[0].buf = []
+    d[0].n = 0
+    d[0].skip = 0
+}
+
+// --- what a decoder gets ------------------------------------------------------
+
+@capabilities(compute)
+fn mm_startcode(out: [i64], n: i64) -> i64 {
+    let mut at = n
+    at = mm_put(out, at, 0)
+    at = mm_put(out, at, 0)
+    at = mm_put(out, at, 0)
+    return mm_put(out, at, 1)
+}
+// The sets of parameters of the track (avcC, hvcC: each NAL unit with a start code; av1C: as they are) onto out.
+@capabilities(compute)
+fn mm_params(d: [Demux], t: i64, out: [i64], n: i64) -> i64 {
+    let c = d[0].tracks[t + MM_CONF]
+    let size = d[0].tracks[t + MM_CONFLEN]
+    let b: [i64] = []
+    let mut i = 0
+    while i < size { mm_put(b, i, d[0].conf[c + i])  i = i + 1 }
+    let mut at = n
+    if d[0].tracks[t + MM_CODEC] == MM_H264 {
+        let mut p = 5
+        for kind in 0..2 {
+            let count = if kind == 0 { mm_at(b, p) & 31 } else { mm_at(b, p) }
+            p = p + 1
+            for k in 0..count {
+                let l = mm_be(b, p, 2)
+                p = p + 2
+                if l <= 0 or p + l > size { return at }
+                at = mm_startcode(out, at)
+                at = mm_add(out, at, b, p, l)
+                p = p + l
+            }
+        }
+    } elif d[0].tracks[t + MM_CODEC] == MM_HEVC {
+        let arrays = mm_at(b, 22)
+        let mut p = 23
+        for a in 0..arrays {
+            let count = mm_be(b, p + 1, 2)
+            p = p + 3
+            for k in 0..count {
+                let l = mm_be(b, p, 2)
+                p = p + 2
+                if l <= 0 or p + l > size { return at }
+                at = mm_startcode(out, at)
+                at = mm_add(out, at, b, p, l)
+                p = p + l
+            }
+        }
+    } elif d[0].tracks[t + MM_CODEC] == MM_AV1 { at = mm_add(out, at, b, 0, size) }
+    return at
+}
+// The bytes of one sample (size bytes at `from` of src) the way the decoder of its track reads them: H.264 and
+// HEVC with start codes instead of lengths, and with the sets of parameters in front of a key picture.
+// Writes into the empty block out, returns how many bytes.
+@capabilities(compute)
+fn mm_unit(d: [Demux], t: i64, key: bool, src: [i64], from: i64, size: i64, out: [i64]) -> i64 {
+    let codec = d[0].tracks[t + MM_CODEC]
+    let mut n = 0
+    if key and (codec == MM_H264 or codec == MM_HEVC or codec == MM_AV1) { n = mm_params(d, t, out, n) }
+    let w = d[0].tracks[t + MM_NAL]
+    if (codec != MM_H264 and codec != MM_HEVC) or w <= 0 { return mm_add(out, n, src, from, size) }
+    let mut p = from
+    let end = from + size
+    while p + w <= end {
+        let l = mm_be(src, p, w)
+        p = p + w
+        if l <= 0 or l > end - p { break }
+        n = mm_startcode(out, n)
+        n = mm_add(out, n, src, p, l)
+        p = p + l
+    }
+    return n
+}

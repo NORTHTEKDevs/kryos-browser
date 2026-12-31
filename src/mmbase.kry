@@ -1,0 +1,189 @@
+// Sound and film containers, part 1: bytes and what a container reader finds. Readers only compute: they
+// get bytes and give numbers. A block of bytes is a list with 8 bytes in each number, the first one lowest.
+// Prefix mm_.
+
+// the codecs, the numbers of avmf.kry
+let MM_H264 = 1
+let MM_AAC = 2
+let MM_MP3 = 3
+let MM_VP9 = 4
+let MM_AV1 = 5
+let MM_OPUS = 6
+let MM_HEVC = 7
+let MM_PCM = 8
+let MM_UNKNOWN = 0
+
+// kinds of files
+let MM_MP4 = 1
+let MM_WEBM = 2
+let MM_MP3FILE = 3
+let MM_ADTS = 4
+let MM_WAV = 5
+
+// a track: MM_T numbers in Demux.tracks
+let MM_KIND = 0        // 1 pictures, 2 sound, 0 something else
+let MM_CODEC = 1
+let MM_SCALE = 2       // units of a second
+let MM_WIDTH = 3
+let MM_HEIGHT = 4
+let MM_RATE = 5
+let MM_CHANS = 6
+let MM_CONF = 7        // where its setup bytes are in Demux.conf, and how many
+let MM_CONFLEN = 8
+let MM_ID = 9
+let MM_DUR = 10        // microseconds, 0 unknown
+let MM_NAL = 11        // bytes of a length in front of a NAL unit
+let MM_DDUR = 12       // defaults of fragments: duration, size, flags
+let MM_DSIZE = 13
+let MM_DFLAGS = 14
+let MM_NEXT = 15       // the time the next fragment sample would have, in units of the track
+let MM_BITS = 16       // of PCM samples; 33 means floats
+let MM_PROFILE = 17    // the three bytes of an AVC codec name; VP9 profile; AAC object type
+let MM_SHIFT = 18      // units taken from every time shown (edit list)
+let MM_DELAY = 19      // microseconds of silence in front of the sound
+let MM_T = 20
+
+// a sample: MM_S numbers in Demux.samples
+let MM_STRACK = 0
+let MM_SOFF = 1        // place in the stream
+let MM_SSIZE = 2
+let MM_SDTS = 3        // microseconds
+let MM_SPTS = 4
+let MM_SDUR = 5
+let MM_SKEY = 6
+let MM_S = 7
+
+let MM_MOSTSAMPLES = 4000000
+let MM_MOSTHEAD = 67108864     // no header block (moov, moof, tags) is larger
+let MM_MOSTTRACKS = 16
+
+struct Demux {
+    format: i64,          // 0 not known yet
+    pos: i64,             // place of buf in the stream
+    buf: [i64],
+    n: i64,               // bytes in buf
+    skip: i64,            // bytes still to throw away after buf
+    ready: bool,          // the tracks are known
+    whole: bool,          // the index holds every sample: nothing more needs to be read
+    bad: str,             // why nothing more can be read, "" while it can
+    tracks: [i64],
+    conf: [i64],          // one byte in each
+    samples: [i64],
+    duration: i64,        // microseconds, 0 unknown
+    fragments: bool,
+    // of the reader of the kind of file
+    a: i64,
+    b: i64,
+    c: i64,
+    time: i64,
+    cues: [i64],          // [time, place in the stream] pairs, to jump by
+    segment: i64,         // WebM: where the segment's content begins
+    scale: i64            // WebM: nanoseconds of a tick
+}
+
+@capabilities(compute)
+fn mm_new() -> [Demux] {
+    return [Demux { format: 0, pos: 0, buf: [], n: 0, skip: 0, ready: false, whole: false, bad: "", tracks: [], conf: [], samples: [], duration: 0, fragments: false, a: 0, b: 0, c: 0, time: 0, cues: [], segment: 0, scale: 1000000 }]
+}
+// Byte i of a block, 0 outside it.
+@capabilities(compute)
+fn mm_at(b: [i64], i: i64) -> i64 {
+    if i < 0 or (i >> 3) >= len(b) { return 0 }
+    return b[i >> 3] >> ((i & 7) * 8) & 255
+}
+// k bytes from i, the first one highest.
+@capabilities(compute)
+fn mm_be(b: [i64], i: i64, k: i64) -> i64 {
+    let mut v = 0
+    let mut j = 0
+    while j < k { v = (v & 36028797018963967) << 8 | mm_at(b, i + j)  j = j + 1 }
+    return v
+}
+@capabilities(compute)
+fn mm_le(b: [i64], i: i64, k: i64) -> i64 {
+    let mut v = 0
+    let mut j = 0
+    while j < k { v = v | (mm_at(b, i + j) << (j * 8))  j = j + 1 }
+    return v
+}
+// Adds one byte to a block of n bytes (whose numbers hold nothing past n).
+@capabilities(compute)
+fn mm_put(b: [i64], n: i64, v: i64) -> i64 {
+    if (n >> 3) >= len(b) { push(b, v & 255) }
+    elif (n & 7) == 0 { b[n >> 3] = v & 255 }
+    else { b[n >> 3] = b[n >> 3] | ((v & 255) << ((n & 7) * 8)) }
+    return n + 1
+}
+// Adds k bytes of src, from byte `from`, to the block d of n bytes. Returns the new length.
+@capabilities(compute)
+fn mm_add(d: [i64], n: i64, src: [i64], from: i64, k: i64) -> i64 {
+    let mut at = n
+    let mut s = from
+    let end = from + k
+    while s < end and (at & 7) != 0 { at = mm_put(d, at, mm_at(src, s))  s = s + 1 }
+    let r = (s & 7) * 8
+    while s + 8 <= end and (s >> 3) < len(src) {
+        let w = s >> 3
+        let v = if r == 0 { src[w] } else { ((src[w] >> r) & ((1 << (64 - r)) - 1)) | (if w + 1 < len(src) { src[w + 1] << (64 - r) } else { 0 }) }
+        if (at >> 3) >= len(d) { push(d, v) } else { d[at >> 3] = v }
+        at = at + 8
+        s = s + 8
+    }
+    while s < end { at = mm_put(d, at, mm_at(src, s))  s = s + 1 }
+    return at
+}
+@capabilities(compute)
+fn mm_cut(src: [i64], from: i64, k: i64) -> [i64] {
+    let d: [i64] = []
+    mm_add(d, 0, src, from, k)
+    return d
+}
+// Block of a list of bytes.
+@capabilities(compute)
+fn mm_pack(l: [i64]) -> [i64] {
+    let d: [i64] = []
+    let mut i = 0
+    while i < len(l) { mm_put(d, i, l[i])  i = i + 1 }
+    return d
+}
+// t units of a second/scale as microseconds; 0 when it cannot be.
+@capabilities(compute)
+fn mm_us(t: i64, scale: i64) -> i64 {
+    if scale <= 0 or scale > 1000000000 { return 0 }
+    let neg = t < 0
+    if t < -4611686018427387904 { return 0 }
+    let v = if neg { 0 - t } else { t }
+    let whole = v / scale
+    if whole > 1000000000 { return 0 }
+    let r = whole * 1000000 + (v - whole * scale) * 1000000 / scale
+    return if neg { 0 - r } else { r }
+}
+// A new track, its place in tracks; -1 when there are too many.
+@capabilities(compute)
+fn mm_track(d: [Demux]) -> i64 {
+    let at = len(d[0].tracks)
+    if at >= MM_MOSTTRACKS * MM_T { return -1 }
+    let mut i = 0
+    while i < MM_T { push(d[0].tracks, 0)  i = i + 1 }
+    return at
+}
+@capabilities(compute)
+fn mm_config(d: [Demux], t: i64, b: [i64], from: i64, k: i64) {
+    if k <= 0 or k > 65536 or len(d[0].conf) > 1048576 { return }
+    d[0].tracks[t + MM_CONF] = len(d[0].conf)
+    d[0].tracks[t + MM_CONFLEN] = k
+    let mut i = 0
+    while i < k { push(d[0].conf, mm_at(b, from + i))  i = i + 1 }
+}
+@capabilities(compute)
+fn mm_sample(d: [Demux], track: i64, off: i64, size: i64, dts: i64, pts: i64, dur: i64, key: i64) {
+    if len(d[0].samples) >= MM_MOSTSAMPLES * MM_S { d[0].bad = "too many samples"  return }
+    if size < 0 or size > 33554432 or off < 0 or off > 1125899906842624 { d[0].bad = "a sample of an impossible size"  return }
+    push(d[0].samples, track)
+    push(d[0].samples, off)
+    push(d[0].samples, size)
+    push(d[0].samples, dts)
+    push(d[0].samples, pts)
+    push(d[0].samples, dur)
+    push(d[0].samples, key)
+}

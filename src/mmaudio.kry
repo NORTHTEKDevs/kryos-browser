@@ -1,0 +1,157 @@
+// Sound and film containers, part 4: files that are only sound: MP3, AAC with ADTS heads, WAV. Prefix mm_.
+use mmbase
+
+// An MPEG audio layer III head at p: [bytes of the frame, rate, channels, samples in it]; [0, 0, 0, 0] when there is none.
+@capabilities(compute)
+fn mm_mp3head(b: [i64], p: i64) -> [i64] {
+    let h = mm_be(b, p, 4)
+    if (h >> 21) != 2047 { return [0, 0, 0, 0] }
+    let ver = h >> 19 & 3
+    let layer = h >> 17 & 3
+    let bi = h >> 12 & 15
+    let si = h >> 10 & 3
+    if ver == 1 or layer != 1 or bi == 0 or bi == 15 or si == 3 { return [0, 0, 0, 0] }
+    let rates = [44100, 48000, 32000]
+    let one = ver == 3
+    let rate = rates[si] >> (if one { 0 } elif ver == 2 { 1 } else { 2 })
+    let kbit1 = [0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320]
+    let kbit2 = [0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160]
+    let kbit = if one { kbit1[bi] } else { kbit2[bi] }
+    let samples = if one { 1152 } else { 576 }
+    let size = samples / 8 * kbit * 1000 / rate + (h >> 9 & 1)
+    return [size, rate, if (h >> 6 & 3) == 3 { 1 } else { 2 }, samples]
+}
+// An ADTS head of 7 bytes, the same way.
+@capabilities(compute)
+fn mm_adtshead(b: [i64], p: i64) -> [i64] {
+    let h = mm_be(b, p, 7)
+    if (h >> 44) != 4095 or (h >> 41 & 3) != 0 { return [0, 0, 0, 0] }
+    let si = h >> 34 & 15
+    if si > 12 { return [0, 0, 0, 0] }
+    let rates = [96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350]
+    let size = h >> 13 & 8191
+    let head = if (h >> 40 & 1) == 1 { 7 } else { 9 }
+    if size <= head { return [0, 0, 0, 0] }
+    return [size, rates[si], h >> 30 & 7, 1024 * ((h & 3) + 1)]
+}
+@capabilities(compute)
+fn mm_soundtrack(d: [Demux], codec: i64, rate: i64, chans: i64, scale: i64) -> i64 {
+    let t = mm_track(d)
+    if t < 0 { return -1 }
+    d[0].tracks[t + MM_KIND] = 2
+    d[0].tracks[t + MM_CODEC] = codec
+    d[0].tracks[t + MM_RATE] = rate
+    d[0].tracks[t + MM_CHANS] = chans
+    d[0].tracks[t + MM_SCALE] = scale
+    d[0].ready = true
+    d[0].fragments = true
+    return t
+}
+// MP3 and ADTS: frame after frame. a: how many samples of sound came before.
+@capabilities(compute)
+fn mm_step_frames(d: [Demux], b: [i64], at: i64, n: i64, total: i64) -> i64 {
+    let have = n - at
+    if have < 10 { return 0 }
+    let mp3 = d[0].format == MM_MP3FILE
+    // tags with names and pictures
+    if mm_at(b, at) == 73 and mm_at(b, at + 1) == 68 and mm_at(b, at + 2) == 51 {
+        let size = (mm_at(b, at + 6) & 127) << 21 | (mm_at(b, at + 7) & 127) << 14 | (mm_at(b, at + 8) & 127) << 7 | (mm_at(b, at + 9) & 127)
+        return 10 + size + (if (mm_at(b, at + 5) & 16) != 0 { 10 } else { 0 })
+    }
+    if mm_be(b, at, 3) == 5521735 { return 128 }    // "TAG", the old tag at the end
+    let h = if mp3 { mm_mp3head(b, at) } else { mm_adtshead(b, at) }
+    if h[0] == 0 {
+        // rubbish between frames is stepped over, but not for ever
+        d[0].b = d[0].b + 1
+        if d[0].b > 65536 and len(d[0].samples) == 0 { d[0].bad = "no sound found"  return -1 }
+        return 1
+    }
+    let rate = h[1]
+    if not d[0].ready {
+        let t = mm_soundtrack(d, if mp3 { MM_MP3 } else { MM_AAC }, rate, h[2], rate)
+        if not mp3 and t >= 0 {
+            // the AudioSpecificConfig the head says
+            let v = mm_be(b, at, 7)
+            let asc = ((v >> 38 & 3) + 1) << 11 | (v >> 34 & 15) << 7 | h[2] << 3
+            let c = mm_pack([asc >> 8, asc & 255])
+            mm_config(d, t, c, 0, 2)
+            d[0].tracks[t + MM_PROFILE] = (v >> 38 & 3) + 1
+        }
+    }
+    if have < h[0] { return 0 }
+    if mp3 and len(d[0].samples) == 0 {
+        // a first frame that only tells how long the file is
+        let side = if h[3] == 1152 { if h[2] == 1 { 17 } else { 32 } } else { if h[2] == 1 { 9 } else { 17 } }
+        let tag = mm_be(b, at + 4 + side, 4)
+        if tag == 1483304551 or tag == 1231971951 {
+            if (mm_at(b, at + 4 + side + 7) & 1) != 0 {
+                let frames = mm_be(b, at + 4 + side + 8, 4)
+                if frames < 4000000 { d[0].duration = mm_us(frames * h[3], rate) }
+            }
+            return h[0]
+        }
+    }
+    let when = mm_us(d[0].a, rate)
+    let lasts = mm_us(d[0].a + h[3], rate) - when
+    let skip = if mp3 { 0 } else { if (mm_at(b, at + 1) & 1) == 1 { 7 } else { 9 } }
+    mm_sample(d, 0, d[0].pos + at + skip, h[0] - skip, when, when, lasts, 1)
+    d[0].a = d[0].a + h[3]
+    // how long it all is, going by the frames so far (c: it is such a guess)
+    if total > 0 and total < 1099511627776 and (d[0].duration == 0 or d[0].c == 1) {
+        let done = d[0].pos + at + h[0]
+        d[0].duration = mm_us(d[0].a, rate) / (done / 1024 + 1) * (total / 1024 + 1)
+        d[0].c = 1
+    }
+    return h[0]
+}
+// WAV: the description, then the samples in pieces of 4096. b: bytes of one sample of all channels. c: end of the
+// data. time: samples before.
+@capabilities(compute)
+fn mm_step_wav(d: [Demux], b: [i64], at: i64, n: i64) -> i64 {
+    let have = n - at
+    if d[0].a == 1 {
+        // inside the data
+        let here = d[0].pos + at
+        let rest = d[0].c - here
+        if rest < d[0].b { return 1099511627776 }
+        let rate = d[0].tracks[MM_RATE]
+        let mut size = 4096 * d[0].b
+        if size > rest { size = rest - rest % d[0].b }
+        let index = d[0].time
+        let when = mm_us(index, rate)
+        mm_sample(d, 0, here, size, when, when, mm_us(index + size / d[0].b, rate) - when, 1)
+        d[0].time = index + size / d[0].b
+        return size
+    }
+    if d[0].pos + at == 0 {
+        if have < 12 { return 0 }
+        if mm_be(b, at, 4) != 1380533830 or mm_be(b, at + 8, 4) != 1463899717 { d[0].bad = "not WAV"  return -1 }
+        return 12
+    }
+    if have < 8 { return 0 }
+    let kind = mm_be(b, at, 4)
+    let size = mm_le(b, at + 4, 4)
+    if kind == 1718449184 {      // "fmt "
+        if size < 16 or size > 65536 or d[0].b != 0 { d[0].bad = "a WAV description that cannot be"  return -1 }
+        if have < 8 + size { return 0 }
+        let mut format = mm_le(b, at + 8, 2)
+        let chans = mm_le(b, at + 10, 2)
+        let rate = mm_le(b, at + 12, 4)
+        let bits = mm_le(b, at + 22, 2)
+        if format == 65534 and size >= 40 { format = mm_le(b, at + 32, 2) }
+        let good = (format == 1 and (bits == 8 or bits == 16 or bits == 24 or bits == 32)) or (format == 3 and bits == 32)
+        if not good or chans < 1 or chans > 8 or rate < 3000 or rate > 768000 { d[0].bad = "a kind of WAV that cannot be played"  return -1 }
+        d[0].b = chans * bits / 8
+        let t = mm_soundtrack(d, MM_PCM, rate, chans, rate)
+        if t >= 0 { d[0].tracks[t + MM_BITS] = if format == 3 { 33 } else { bits } }
+        return 8 + size + (size & 1)
+    }
+    if kind == 1684108385 {      // "data"
+        if d[0].b == 0 { d[0].bad = "WAV data before its description"  return -1 }
+        d[0].a = 1
+        d[0].c = d[0].pos + at + 8 + size
+        d[0].duration = mm_us(size / d[0].b, d[0].tracks[MM_RATE])
+        return 8
+    }
+    return 8 + size + (size & 1)
+}
