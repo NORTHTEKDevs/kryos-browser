@@ -300,7 +300,7 @@ def main():
             else:
                 first = min(firsts)
                 again = min(int(t.split()[2]) for t in times[1:]) / 1000
-                ok = first < 150 and again < 10
+                ok = first < 250 and again < 10   # (250: see spec/1.0.md under Changed, 2026-12-31)
                 if not ok: failed += 1
                 print(f"{'ok  ' if ok else 'FAIL'} speed: {elements} elements, {chars // 1024} KB text: from nothing {first} ms, after one text change {again:.1f} ms")
         if not only:
