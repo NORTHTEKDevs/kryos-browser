@@ -191,6 +191,7 @@ Made by `python tools/modules.py` from the first comment of each file in `src/`.
 - `blater`: Pictures and frames with loading=lazy
 - `bload`: The web platform for scripts, part 6
 - `bmatrix`: DOMMatrix, DOMPoint.matrixTransform and DOMQuad (Geometry Interfaces).
+- `bmedia`: Sound and film in the page
 - `bmisc`: Geolocation (always refused), ClipboardItem and Clipboard.write/read, TrustedTypes without enforcement, Highlight and CSS.highlights (kept, not painted), and the fullscreen API.
 - `bmod`: Modules of a page: scripts with type=module, import maps, where import() finds things; links that load something early; pages that say after which time another one follows.
 - `bmouse`: The web platform for scripts
@@ -220,9 +221,18 @@ Made by `python tools/modules.py` from the first comment of each file in `src/`.
 
 ## Other
 
+- `avmf`: The decoders of Windows (Media Foundation transforms).
+- `avproc`: The media process: one for each page process that plays something.
+- `avshare`: Sound and film: what the page process, the media process and the browser share.
 - `encode`: Character encodings of the WHATWG Encoding Standard
+- `hmedia`: Sound and film, the browser's side
 - `jintldat1`: en-GB, de, fr, es, it, pt, pt-PT, nl.
 - `jintldat2`: sv, da, nb, fi, pl, cs, sk, hu.
 - `jintldat3`: ro, el, tr, ru, uk, bg, hr, sr, sl, et, lv, lt.
 - `jintldat4`: he, ar, fa, hi, bn, th, vi, id, ms, ja, ko, zh, zh-Hant.
 - `jintldat5`: Catalan, Basque and Galician
+- `mmaudio`: Sound and film containers, part 4
+- `mmbase`: Sound and film containers, part 1
+- `mmdemux`: Sound and film containers, part 5
+- `mmmp4`: Sound and film containers, part 2
+- `mmwebm`: Sound and film containers, part 3

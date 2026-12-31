@@ -1,7 +1,7 @@
 """The sites the browser checks visit: a.localhost, b.localhost ... are different sites on one local server."""
 import base64, hashlib, http.server, json, pathlib, socket, socketserver, struct, threading, time, zlib, urllib.parse as up
 here = pathlib.Path(__file__).parent / "pages"
-types = {".html": "text/html; charset=utf-8", ".css": "text/css", ".js": "text/javascript", ".png": "image/png", ".svg": "image/svg+xml", ".json": "application/json", ".txt": "text/plain", ".woff2": "font/woff2", ".ttf": "font/ttf"}
+types = {".html": "text/html; charset=utf-8", ".css": "text/css", ".js": "text/javascript", ".png": "image/png", ".svg": "image/svg+xml", ".json": "application/json", ".mp4": "video/mp4", ".webm": "video/webm", ".mp3": "audio/mpeg", ".txt": "text/plain", ".woff2": "font/woff2", ".ttf": "font/ttf"}
 
 
 # --- WebSocket (RFC 6455), as a server must and, on demand, as it must not
