@@ -5,6 +5,7 @@
 // A code word: operation | a << 16 | b << 32 | c << 48. a is mostly where the
 // result goes. Some operations read more words behind it.
 use wabin
+use wasimd
 
 // --- the operations of the code ----------------------------------------------
 let WA_MOV = 1       // a = b
@@ -78,6 +79,10 @@ let WA_K_LOOP = 3
 let WA_K_IF = 4
 let WA_K_ELSE = 5
 let WA_K_TRY = 6
+// the older form: try ... catch ... catch_all ... end, or delegate
+let WA_K_LTRY = 7    // its body; words 7: was it reached, 9: where the body starts
+let WA_K_CATCH = 8   // one of its clauses; word 8: where the body ends. The caught
+                     // exception is held in an operand under the clause's own.
 
 fn wa_emit(c: [i64], st: [i64], w: i64) {
     if st[WA_LIVE] != 0 { push(c, w) }
@@ -124,13 +129,14 @@ fn wa_drop(vs: [i64], cs: [i64], want: i64) -> i64 {
     if t != want and t != 0 and want != 0 { wa_fail("type mismatch") }
     return if t == 0 { want } else { t }
 }
+fn wa_movop(t: i64) -> i64 { return if t == WA_V128 { WA_MOVV } else { WA_MOV } }
 // Makes operand i be in its own place.
 fn wa_settle(c: [i64], vs: [i64], st: [i64], i: i64) {
     let how = vs[i * 3 + 1]
     if how == WA_SLOT { return }
     let at = st[WA_NLOC] + i
     let what = vs[i * 3 + 2]
-    if how == WA_ALIAS { wa_opd(c, st, WA_MOV, at, what, 0) } else { wa_opd(c, st, WA_CONST, at, 0, 0)  wa_emit(c, st, what) }
+    if how == WA_ALIAS { wa_opd(c, st, wa_movop(vs[i * 3]), at, what, 0) } else { wa_opd(c, st, WA_CONST, at, 0, 0)  wa_emit(c, st, what) }
     vs[i * 3 + 1] = WA_SLOT
 }
 fn wa_settleall(c: [i64], vs: [i64], st: [i64]) {
@@ -207,19 +213,21 @@ fn wa_checklabel(m: [i64], vs: [i64], cs: [i64], f: i64) {
         i = i + 1
     }
 }
+// The height a branch to f carries to: below the exception a clause holds.
+fn wa_dest(cs: [i64], f: i64) -> i64 { return if cs[f] == WA_K_CATCH { cs[f + 2] - 1 } else { cs[f + 2] } }
 // Writes what a branch to f carries into the places of f.
 fn wa_carry(m: [i64], c: [i64], vs: [i64], cs: [i64], st: [i64], f: i64) {
     let n = wa_ln(m, cs, f)
     let h = len(vs) / 3
-    let to = st[WA_NLOC] + cs[f + 2]
+    let to = st[WA_NLOC] + wa_dest(cs, f)
     let mut i = 0
     while i < n {
         let at = h - n + i
         if at >= 0 {
             let how = vs[at * 3 + 1]
             let what = vs[at * 3 + 2]
-            if how == WA_SLOT { if st[WA_NLOC] + at != to + i { wa_op(c, st, WA_MOV, to + i, st[WA_NLOC] + at, 0) } }
-            elif how == WA_ALIAS { wa_op(c, st, WA_MOV, to + i, what, 0) }
+            if how == WA_SLOT { if st[WA_NLOC] + at != to + i { wa_op(c, st, wa_movop(vs[at * 3]), to + i, st[WA_NLOC] + at, 0) } }
+            elif how == WA_ALIAS { wa_op(c, st, wa_movop(vs[at * 3]), to + i, what, 0) }
             else { wa_op(c, st, WA_CONST, to + i, 0, 0)  wa_emit(c, st, what) }
         }
         i = i + 1
@@ -231,7 +239,7 @@ fn wa_needsmove(m: [i64], vs: [i64], cs: [i64], f: i64) -> bool {
     let mut i = 0
     while i < n {
         let at = h - n + i
-        if at >= 0 and (vs[at * 3 + 1] != WA_SLOT or at != cs[f + 2] + i) { return true }
+        if at >= 0 and (vs[at * 3 + 1] != WA_SLOT or at != wa_dest(cs, f) + i) { return true }
         i = i + 1
     }
     return false
@@ -262,14 +270,22 @@ fn wa_jump(c: [i64], hnd: [i64], pat: [i64], cs: [i64], st: [i64], f: i64, op: i
     st[WA_LAST] = -1
     wa_target(c, hnd, pat, cs, f, len(c) - 1, 0)
 }
+// the return that fits the function's results
+fn wa_retop(m: [i64], cs: [i64]) -> i64 {
+    let ty = cs[1]
+    let n = wa_nr(m, ty)
+    let mut i = 0
+    while i < n { if wa_rt(m, ty, i) == WA_V128 { return WA_RETV }  i = i + 1 }
+    return WA_RET
+}
 // Return: the results go to the first places of the frame.
 fn wa_return(m: [i64], c: [i64], vs: [i64], cs: [i64], st: [i64]) {
     let n = wa_ln(m, cs, 0)
     let h = len(vs) / 3
-    if n == 1 and h > 0 and vs[(h - 1) * 3 + 1] == WA_ALIAS { wa_op(c, st, WA_RET, vs[(h - 1) * 3 + 2], 1, 0)  return }
+    if n == 1 and h > 0 and vs[(h - 1) * 3 + 1] == WA_ALIAS { wa_op(c, st, wa_retop(m, cs), vs[(h - 1) * 3 + 2], 1, 0)  return }
     let mut i = 0
     while i < n { let at = h - n + i  if at >= 0 { wa_settle(c, vs, st, at) }  i = i + 1 }
-    wa_op(c, st, WA_RET, st[WA_NLOC] + h - n, n, 0)
+    wa_op(c, st, wa_retop(m, cs), st[WA_NLOC] + h - n, n, 0)
 }
 
 // --- conditions --------------------------------------------------------------
@@ -550,6 +566,9 @@ fn wa_compile(b: [i64], m: [i64], c: [i64], f: i64, keep: bool) {
             i = j
         }
     }
+    // vectors have a second half to clear
+    i = np
+    while i < nl { if lt[i] == WA_V128 { wa_op(c, st, WA_ZEROV, i, 1, 0) }  i = i + 1 }
     let vs: [i64] = []
     let cs: [i64] = [WA_K_FUNC, ty, 0, 0, -1, -1, 0, 0, 0, 0]
     let pat: [i64] = []
@@ -608,11 +627,13 @@ fn wa_compile(b: [i64], m: [i64], c: [i64], f: i64, keep: bool) {
                     while k < n { let at = h - n + k  if at >= 0 { wa_settle(c, vs, st, at) }  k = k + 1 }
                     wa_results(m, vs, cs)
                     // jumps to the end of the function are returns already
-                    if st[WA_LIVE] != 0 { wa_op(c, st, WA_RET, nl + h - n, n, 0) }
+                    if st[WA_LIVE] != 0 { wa_op(c, st, wa_retop(m, cs), nl + h - n, n, 0) }
                     while len(cs) > 0 { pop(cs) }
                 } else {
                     wa_settleall(c, vs, st)
+                    if kind == WA_K_CATCH { wa_carry(m, c, vs, cs, st, fr) }
                     wa_results(m, vs, cs)
+                    if kind == WA_K_CATCH { pop(vs)  pop(vs)  pop(vs) }
                     let mut reach = st[WA_LIVE]
                     if kind == WA_K_IF {
                         // without else the parameters are the results
@@ -632,10 +653,10 @@ fn wa_compile(b: [i64], m: [i64], c: [i64], f: i64, keep: bool) {
                             let target = pend[k + 2]
                             push(hnd, cs[fr + 9])
                             push(hnd, len(c))
-                            push(hnd, ck)
+                            push(hnd, ck | ((fr / WA_CS) << 8))
                             push(hnd, tag)
                             push(hnd, 0)
-                            push(hnd, nl + cs[target + 2])
+                            push(hnd, nl + wa_dest(cs, target))
                             wa_target(c, hnd, pat, cs, target, len(hnd) - 2, 3)
                             k = k + 3
                         }
@@ -756,6 +777,83 @@ fn wa_compile(b: [i64], m: [i64], c: [i64], f: i64, keep: bool) {
                 let idx = wa_take(c, vs, cs, st, WA_I32)
                 wa_call_(m, c, vs, cs, st, lt, ty2, t, idx, table, op == 19)
             }
+            6 => {
+                let bt = wa_blocktype(b, m, st)
+                wa_settleall(c, vs, st)
+                wa_open(m, c, vs, cs, st, WA_K_LTRY, bt)
+                let fr = len(cs) - WA_CS
+                cs[fr + 7] = st[WA_LIVE]
+                cs[fr + 9] = len(c)
+                wa_label(st)
+            }
+            7 | 25 => {
+                let tag = if op == 7 { wa_u32(b, st) } else { -1 }
+                let fr = len(cs) - WA_CS
+                let kind = cs[fr]
+                if kind != WA_K_LTRY and (kind != WA_K_CATCH or cs[fr + 5] == 1) { wa_fail("catch without try") }
+                let ty2 = cs[fr + 1]
+                wa_settleall(c, vs, st)
+                if kind == WA_K_CATCH { wa_carry(m, c, vs, cs, st, fr) }
+                wa_results(m, vs, cs)
+                wa_jump(c, hnd, pat, cs, st, fr, WA_JMP, 0)
+                if kind == WA_K_LTRY { cs[fr] = WA_K_CATCH  cs[fr + 8] = len(c)  cs[fr + 2] = cs[fr + 2] + 1 }
+                else { pop(vs)  pop(vs)  pop(vs) }
+                if op == 25 { cs[fr + 5] = 1 }
+                st[WA_LIVE] = cs[fr + 7]
+                cs[fr + 6] = 0
+                let h = len(vs) / 3
+                wa_push(vs, st, WA_EXNREF)
+                if tag >= 0 {
+                    let tt = wa_tagtype(m, tag)
+                    let n = wa_np(m, tt)
+                    let mut k = 0
+                    while k < n { wa_push(vs, st, wa_pt(m, tt, k))  k = k + 1 }
+                }
+                wa_label(st)
+                if st[WA_LIVE] != 0 {
+                    push(hnd, cs[fr + 9])
+                    push(hnd, cs[fr + 8])
+                    push(hnd, (if op == 7 { 4 } else { 6 }) | ((fr / WA_CS) << 8))
+                    push(hnd, tag)
+                    push(hnd, len(c))
+                    push(hnd, nl + h)
+                }
+            }
+            9 => {
+                let l = wa_u32(b, st)
+                let fr = len(cs) - (l + 1) * WA_CS
+                if fr < 0 or cs[fr] != WA_K_CATCH { wa_fail("invalid rethrow label") }
+                wa_op(c, st, WA_THROWREF, 0, nl + cs[fr + 2] - 1, 0)
+                wa_stop(vs, cs, st)
+            }
+            24 => {
+                let l = wa_u32(b, st)
+                let fr = len(cs) - WA_CS
+                if cs[fr] != WA_K_LTRY { wa_fail("delegate without try") }
+                let target = fr - (l + 1) * WA_CS
+                if target < 0 { wa_fail("unknown label") }
+                let ty2 = cs[fr + 1]
+                wa_settleall(c, vs, st)
+                wa_results(m, vs, cs)
+                let mut reach = st[WA_LIVE]
+                if cs[fr + 7] != 0 {
+                    push(hnd, cs[fr + 9])
+                    push(hnd, len(c))
+                    push(hnd, 8 | ((fr / WA_CS) << 8))
+                    push(hnd, target / WA_CS)
+                    push(hnd, 0)
+                    push(hnd, 0)
+                }
+                let mut q = cs[fr + 4]
+                while q >= 0 { wa_write(c, hnd, pat[q], pat[q + 1], len(c))  reach = 1  q = pat[q + 2] }
+                let n = wa_nr(m, ty2)
+                let mut k = 0
+                while k < WA_CS { pop(cs)  k = k + 1 }
+                st[WA_LIVE] = reach
+                wa_label(st)
+                k = 0
+                while k < n { wa_push(vs, st, wa_rt(m, ty2, k))  k = k + 1 }
+            }
             8 => {
                 let tag = wa_u32(b, st)
                 let ty2 = wa_tagtype(m, tag)
@@ -794,7 +892,7 @@ fn wa_compile(b: [i64], m: [i64], c: [i64], f: i64, keep: bool) {
                     let mut j = 0
                     while j < tn { if wa_lt(m, cs, target, j) != wa_pt(m, wa_tagtype(m, tag), j) { wa_fail("type mismatch") }  j = j + 1 }
                     if extra == 1 and wa_lt(m, cs, target, tn) != WA_EXNREF { wa_fail("type mismatch") }
-                    let top = nl + cs[target + 2] + tn + extra
+                    let top = nl + wa_dest(cs, target) + tn + extra
                     if top - nl > st[WA_HIGH] { st[WA_HIGH] = top - nl }
                     push(pend, ck)
                     push(pend, tag)
@@ -825,7 +923,7 @@ fn wa_compile(b: [i64], m: [i64], c: [i64], f: i64, keep: bool) {
                 let t = if want != 0 { want } elif x != 0 { x } else { y }
                 if op == 27 and wa_isref(t) { wa_fail("type mismatch") }
                 let at = nl + wa_height(vs)
-                wa_opd(c, st, WA_SELECT, at, at, at + 1)
+                wa_opd(c, st, if t == WA_V128 { WA_SELECTV } else { WA_SELECT }, at, at, at + 1)
                 wa_emit(c, st, cond)
                 wa_push(vs, st, t)
             }
@@ -844,7 +942,7 @@ fn wa_compile(b: [i64], m: [i64], c: [i64], f: i64, keep: bool) {
                 let tab = m[WA_M_GLOBALS]
                 if g >= m[tab] { wa_fail("unknown global") }
                 let t = m[tab + 1 + g * 4]
-                wa_opd(c, st, WA_GGET, nl + wa_height(vs), 0, 0)
+                wa_opd(c, st, if t == WA_V128 { WA_GGETV } else { WA_GGET }, nl + wa_height(vs), 0, 0)
                 wa_emit(c, st, g)
                 wa_push(vs, st, t)
             }
@@ -854,7 +952,7 @@ fn wa_compile(b: [i64], m: [i64], c: [i64], f: i64, keep: bool) {
                 if g >= m[tab] { wa_fail("unknown global") }
                 if m[tab + 2 + g * 4] == 0 { wa_fail("global is immutable") }
                 let r = wa_take(c, vs, cs, st, m[tab + 1 + g * 4])
-                wa_op(c, st, WA_GSET, 0, r, 0)
+                wa_op(c, st, if m[tab + 1 + g * 4] == WA_V128 { WA_GSETV } else { WA_GSET }, 0, r, 0)
                 wa_emit(c, st, g)
             }
             37 => {
@@ -925,6 +1023,7 @@ fn wa_compile(b: [i64], m: [i64], c: [i64], f: i64, keep: bool) {
                 wa_push(vs, st, WA_FUNCREF)
             }
             252 => { wa_prefixed(b, m, c, vs, cs, st) }
+            253 => { wa_vector(b, m, c, vs, cs, st) }
             _ => {
                 if op < 69 or op > 196 { wa_fail("illegal opcode") }
                 wa_number(c, vs, cs, st, op)
@@ -957,7 +1056,7 @@ fn wa_movesbelow(m: [i64], vs: [i64], cs: [i64], f: i64) -> bool {
     let mut i = 0
     while i < n {
         let at = h - n + i
-        if at >= 0 and (vs[at * 3 + 1] != WA_SLOT or at != cs[f + 2] + i) { return true }
+        if at >= 0 and (vs[at * 3 + 1] != WA_SLOT or at != wa_dest(cs, f) + i) { return true }
         i = i + 1
     }
     return false
@@ -992,8 +1091,8 @@ fn wa_setlocal(c: [i64], vs: [i64], cs: [i64], st: [i64], k: i64, t: i64, tee: b
             c[last] = (c[last] & ~(65535 << 16)) | (k << 16)
             st[WA_LAST] = -1
         }
-        elif how == WA_SLOT { wa_op(c, st, WA_MOV, k, at, 0) }
-        elif how == WA_ALIAS { if what != k { wa_op(c, st, WA_MOV, k, what, 0) } }
+        elif how == WA_SLOT { wa_op(c, st, wa_movop(t), k, at, 0) }
+        elif how == WA_ALIAS { if what != k { wa_op(c, st, wa_movop(t), k, what, 0) } }
         else { wa_op(c, st, WA_CONST, k, 0, 0)  wa_emit(c, st, what) }
     }
     if tee { wa_pushheld(vs, st, t, WA_ALIAS, k) }

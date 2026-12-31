@@ -250,3 +250,4 @@ Made by `python tools/modules.py` from the first comment of each file in `src/`.
 - `wabin`: WebAssembly: the binary form of a module, read and checked into one list of numbers.
 - `wacomp`: WebAssembly: checks a function body and translates it into the code warun.kry runs.
 - `warun`: WebAssembly: runs the code wacomp.kry makes.
+- `wasimd`: WebAssembly: the 128 bit vector instructions, checked, translated and run.
