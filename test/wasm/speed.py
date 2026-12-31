@@ -46,6 +46,16 @@ def main():
         rate = total / ours / 1000
         print(f"{name:8}{total // 1000000:>8}M{ours:>7.0f}ms{rate:>11.0f}{js:>10.0f}ms{js / ours:>7.1f}{node:>6.0f}ms")
         if a != c or a != b: print(f"FAIL {name}: results {a} / script {b} / node {c}"); bad += 1
+    # the real program: llhttp parses the same request again and again
+    data = list((here / "real/llhttp.wasm").read_bytes())
+    text = (here / "real/llhttp.js").read_text(encoding="utf8")
+    program = say + f"var BYTES = new Uint8Array({data});\n" + text.split("out(parse(")[0] + (
+        "var req = 'GET /index.html HTTP/1.1\\r\\nHost: example.org\\r\\nAccept: */*\\r\\nUser-Agent: test\\r\\n\\r\\n';\n"
+        "var t = Date.now(), v = ''; for (var j = 0; j < 20000; j++) v = parse(req, 1, 1000); out((Date.now() - t) + ' ' + v.split(' ').join(''));")
+    ours, a = measure([str(exe)], "llhttp-w", program)
+    node, c = measure(["node"], "llhttp-n", program)
+    print(f"llhttp.wasm, 20000 requests with its script around it: ours {ours:.0f} ms, node {node:.0f} ms")
+    if a != c: print(f"FAIL llhttp: {a} / node {c}"); bad += 1
     print("ALL GOOD" if not bad else f"{bad} FAILED")
     return 1 if bad else 0
 sys.exit(main())
