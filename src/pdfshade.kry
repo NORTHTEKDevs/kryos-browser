@@ -1,0 +1,450 @@
+// Shadings of PDF (types 1 to 7), painted pixel by pixel into a layer. Prefix ps_.
+use path
+use pict
+use pdfobj
+use pdfcolor
+
+fn ps_ink(rgb: i64) -> i64 { return 4278190080 | rgb }
+
+// Paints shading v into layer (w x h, see-through where it paints nothing). m takes the
+// shading's space to pixels. box: the pixels that can be seen: x0, y0, x1, y1.
+@capabilities(compute)
+fn ps_paint(d: [Pd], bk: [PqBook], v: i64, res: i64, m: [f64], layer: [i64], w: i64, h: i64, box: [i64]) {
+    let kindof = pd_geti(d, v, "ShadingType", 0)
+    let h1 = pd_get(d, v, "ColorSpace")
+    let space = pq_space(d, bk, h1, res, 0)
+    let fv = pd_get(d, v, "Function")
+    let mut fun = -1
+    if pd_tag(fv) != PD_NULL { fun = pq_fun(d, bk, fv, 0) }
+    if kindof == 1 { ps_field(d, bk, v, space, fun, m, layer, w, box) }
+    elif kindof == 2 or kindof == 3 { ps_line(d, bk, v, kindof, space, fun, m, layer, w, box) }
+    elif kindof >= 4 and kindof <= 7 and pd_tag(v) == PD_STREAM { ps_mesh(d, bk, v, kindof, space, fun, m, layer, w, box) }
+}
+
+fn ps_colour(bk: [PqBook], space: i64, fun: i64, input: [f64]) -> i64 {
+    if fun < 0 { return ps_ink(pq_rgb(bk, space, input)) }
+    let out: [f64] = []
+    pq_eval(bk, fun, input, out)
+    return ps_ink(pq_rgb(bk, space, out))
+}
+
+fn ps_field(d: [Pd], bk: [PqBook], v: i64, space: i64, fun: i64, m: [f64], layer: [i64], w: i64, box: [i64]) {
+    let h2 = pd_get(d, v, "Domain")
+    let dom = pq_numbers(d, h2, 4)
+    if len(dom) < 4 { while len(dom) > 0 { pop(dom) }  push(dom, 0.0)  push(dom, 1.0)  push(dom, 0.0)  push(dom, 1.0) }
+    let h3 = pd_get(d, v, "Matrix")
+    let own = pq_numbers(d, h3, 6)
+    let full = if len(own) == 6 { pa_mul(m, own) } else { m }
+    let inv = pa_invert(full)
+    let dx = dom[1] - dom[0]
+    let dy = dom[3] - dom[2]
+    if not (dx != 0.0 and dy != 0.0) { return }
+    let seen: map<i64, i64> = {}
+    let input: [f64] = [0.0, 0.0]
+    let mut y = box[1]
+    while y < box[3] {
+        let mut x = box[0]
+        while x < box[2] {
+            let px = (x as f64) + 0.5
+            let py = (y as f64) + 0.5
+            let u = inv[0] * px + inv[2] * py + inv[4]
+            let t = inv[1] * px + inv[3] * py + inv[5]
+            if u >= dom[0] and u <= dom[1] and t >= dom[2] and t <= dom[3] {
+                let a = (((u - dom[0]) / dx) * 255.0) as i64
+                let b = (((t - dom[2]) / dy) * 255.0) as i64
+                let key = a * 256 + b
+                if contains(seen, key) { layer[y * w + x] = seen[key] }
+                else {
+                    input[0] = dom[0] + (a as f64) / 255.0 * dx
+                    input[1] = dom[2] + (b as f64) / 255.0 * dy
+                    let c = ps_colour(bk, space, fun, input)
+                    seen[key] = c
+                    layer[y * w + x] = c
+                }
+            }
+            x = x + 1
+        }
+        y = y + 1
+    }
+}
+
+// axial and radial
+fn ps_line(d: [Pd], bk: [PqBook], v: i64, kindof: i64, space: i64, fun: i64, m: [f64], layer: [i64], w: i64, box: [i64]) {
+    let h4 = pd_get(d, v, "Coords")
+    let c = pq_numbers(d, h4, 6)
+    if len(c) < (if kindof == 2 { 4 } else { 6 }) { return }
+    let h5 = pd_get(d, v, "Domain")
+    let dom = pq_numbers(d, h5, 2)
+    let t0 = if len(dom) == 2 { dom[0] } else { 0.0 }
+    let t1 = if len(dom) == 2 { dom[1] } else { 1.0 }
+    let ext = pd_get(d, v, "Extend")
+    let e0 = pd_int(pd_item(d, ext, 0)) == 1
+    let e1 = pd_int(pd_item(d, ext, 1)) == 1
+    let lut: [i64] = []
+    let input: [f64] = [0.0]
+    let mut i = 0
+    while i < 512 {
+        input[0] = t0 + (t1 - t0) * (i as f64) / 511.0
+        push(lut, ps_colour(bk, space, fun, input))
+        i = i + 1
+    }
+    let inv = pa_invert(m)
+    let ax = c[0]
+    let ay = c[1]
+    let bx = if kindof == 2 { c[2] } else { c[3] }
+    let by = if kindof == 2 { c[3] } else { c[4] }
+    let dx = bx - ax
+    let dy = by - ay
+    let r0 = if kindof == 3 { c[2] } else { 0.0 }
+    let dr = if kindof == 3 { c[5] - c[2] } else { 0.0 }
+    let q = dx * dx + dy * dy
+    let a = q - dr * dr
+    if kindof == 2 and not (q > 0.0) { return }
+    let mut y = box[1]
+    while y < box[3] {
+        let mut x = box[0]
+        while x < box[2] {
+            let px = (x as f64) + 0.5
+            let py = (y as f64) + 0.5
+            let u = inv[0] * px + inv[2] * py + inv[4] - ax
+            let s = inv[1] * px + inv[3] * py + inv[5] - ay
+            let mut t = 0.0
+            let mut ok = false
+            if kindof == 2 {
+                t = (u * dx + s * dy) / q
+                ok = true
+            } else {
+                // the circle furthest along that passes through the point
+                let b = u * dx + s * dy + r0 * dr
+                let cc = u * u + s * s - r0 * r0
+                let mut s1 = 0.0
+                let mut s2 = 0.0
+                let mut roots = 0
+                if abs(a) < 0.000001 {
+                    if b != 0.0 { s1 = cc / (2.0 * b)  s2 = s1  roots = 1 }
+                } else {
+                    let disc = b * b - a * cc
+                    if disc >= 0.0 {
+                        let root = sqrt(disc)
+                        s1 = (b + root) / a
+                        s2 = (b - root) / a
+                        if s2 > s1 { let k = s1  s1 = s2  s2 = k }
+                        roots = 2
+                    }
+                }
+                if roots > 0 {
+                    if r0 + s1 * dr >= 0.0 and (s1 >= 0.0 or e0) and (s1 <= 1.0 or e1) { t = s1  ok = true }
+                    elif r0 + s2 * dr >= 0.0 and (s2 >= 0.0 or e0) and (s2 <= 1.0 or e1) { t = s2  ok = true }
+                }
+            }
+            if ok and (t >= 0.0 or e0) and (t <= 1.0 or e1) {
+                let at = if t <= 0.0 { 0 } elif t >= 1.0 { 511 } else { (t * 511.0 + 0.5) as i64 }
+                layer[y * w + x] = lut[at]
+            }
+            x = x + 1
+        }
+        y = y + 1
+    }
+}
+
+// --- meshes ------------------------------------------------------------------
+
+struct PsMesh { data: [i64], at: i64, bpf: i64, bpc: i64, bpp: i64, ncomp: i64, dec: [f64], lut: [i64], fun: i64, space: i64 }
+
+// n bits, -1 past the end
+fn ps_bits(s: [PsMesh], n: i64) -> i64 {
+    if s[0].at + n > len(s[0].data) * 8 { return -1 }
+    let mut v = 0
+    let mut k = 0
+    let at = s[0].at
+    while k < n {
+        v = (v << 1) | ((s[0].data[(at + k) >> 3] >> (7 - ((at + k) & 7))) & 1)
+        k = k + 1
+    }
+    s[0].at = at + n
+    return v
+}
+fn ps_scaled(v: i64, bits: i64, lo: f64, hi: f64) -> f64 { return lo + (v as f64) / (((1 << bits) - 1) as f64) * (hi - lo) }
+// a point in pixels added to out; false past the end
+fn ps_point(s: [PsMesh], m: [f64], out: [f64]) -> bool {
+    let bits = s[0].bpc
+    let a = ps_bits(s, bits)
+    let b = ps_bits(s, bits)
+    if a < 0 or b < 0 { return false }
+    let x = ps_scaled(a, bits, s[0].dec[0], s[0].dec[1])
+    let y = ps_scaled(b, bits, s[0].dec[2], s[0].dec[3])
+    push(out, m[0] * x + m[2] * y + m[4])
+    push(out, m[1] * x + m[3] * y + m[5])
+    return true
+}
+fn ps_parts(s: [PsMesh], out: [f64]) -> bool {
+    let bits = s[0].bpp
+    let mut k = 0
+    while k < s[0].ncomp {
+        let v = ps_bits(s, bits)
+        if v < 0 { return false }
+        push(out, ps_scaled(v, bits, s[0].dec[4 + k * 2], s[0].dec[5 + k * 2]))
+        k = k + 1
+    }
+    return true
+}
+
+fn ps_mesh(d: [Pd], bk: [PqBook], v: i64, kindof: i64, space: i64, fun: i64, m: [f64], layer: [i64], w: i64, box: [i64]) {
+    let bpf = pd_geti(d, v, "BitsPerFlag", 8)
+    let bpc = pd_geti(d, v, "BitsPerCoordinate", 16)
+    let bpp = pd_geti(d, v, "BitsPerComponent", 8)
+    if bpf < 2 or bpf > 8 or bpc < 1 or bpc > 32 or bpp < 1 or bpp > 16 { return }
+    let ncomp = if fun >= 0 { 1 } else { pq_ncomp(bk, space) }
+    if ncomp < 1 or ncomp > 32 { return }
+    let h6 = pd_get(d, v, "Decode")
+    let dec = pq_numbers(d, h6, 68)
+    if len(dec) < 4 + ncomp * 2 { return }
+    let lut: [i64] = []
+    if fun >= 0 {
+        let input: [f64] = [0.0]
+        let mut i = 0
+        while i < 512 {
+            input[0] = dec[4] + (dec[5] - dec[4]) * (i as f64) / 511.0
+            push(lut, ps_colour(bk, space, fun, input))
+            i = i + 1
+        }
+    }
+    let s = [PsMesh { data: pd_stream(d, v), at: 0, bpf: bpf, bpc: bpc, bpp: bpp, ncomp: ncomp, dec: dec, lut: lut, fun: fun, space: space }]
+    // pixels that may still be painted
+    let left: [i64] = [40000000]
+    if kindof == 4 {
+        // corners and their parts, the last three
+        let pts: [f64] = []
+        let cols: [[f64]] = []
+        let mut tri = 0
+        while tri < 200000 and left[0] > 0 {
+            tri = tri + 1
+            let flag = ps_bits(s, bpf)
+            if flag < 0 { break }
+            let count = if len(cols) == 0 or (flag & 3) == 0 { 3 } else { 1 }
+            let np: [f64] = []
+            let nc: [[f64]] = []
+            let mut k = 0
+            let mut good = true
+            while k < count and good {
+                if k > 0 { let f2 = ps_bits(s, bpf) }
+                let c: [f64] = []
+                good = ps_point(s, m, np) and ps_parts(s, c)
+                push(nc, c)
+                s[0].at = (s[0].at + 7) & -8
+                k = k + 1
+            }
+            if not good { break }
+            if count == 1 {
+                if len(cols) < 3 { break }
+                // flag 1 keeps the last two corners, flag 2 the first and the last
+                let a = if (flag & 3) == 1 { 1 } else { 0 }
+                let p2: [f64] = [pts[a * 2], pts[a * 2 + 1], pts[4], pts[5], np[0], np[1]]
+                let c2: [[f64]] = [cols[a], cols[2], nc[0]]
+                while len(pts) > 0 { pop(pts) }
+                for x in p2 { push(pts, x) }
+                while len(cols) > 0 { pop(cols) }
+                for x in c2 { push(cols, x) }
+            } else {
+                while len(pts) > 0 { pop(pts) }
+                for x in np { push(pts, x) }
+                while len(cols) > 0 { pop(cols) }
+                for x in nc { push(cols, x) }
+            }
+            ps_triangle(bk, s, pts, cols[0], cols[1], cols[2], layer, w, box, left)
+        }
+    } elif kindof == 5 {
+        let per = pd_geti(d, v, "VerticesPerRow", 0)
+        if per < 2 or per > 10000 { return }
+        let mut prev: [f64] = []
+        let mut pcol: [[f64]] = []
+        let mut rows = 0
+        while rows < 10000 and left[0] > 0 {
+            rows = rows + 1
+            let row: [f64] = []
+            let col: [[f64]] = []
+            let mut k = 0
+            while k < per {
+                let c: [f64] = []
+                if not (ps_point(s, m, row) and ps_parts(s, c)) { return }
+                push(col, c)
+                s[0].at = (s[0].at + 7) & -8
+                k = k + 1
+            }
+            if len(prev) > 0 {
+                k = 0
+                while k + 1 < per {
+                    let a: [f64] = [prev[k * 2], prev[k * 2 + 1], prev[k * 2 + 2], prev[k * 2 + 3], row[k * 2], row[k * 2 + 1]]
+                    ps_triangle(bk, s, a, pcol[k], pcol[k + 1], col[k], layer, w, box, left)
+                    let b: [f64] = [prev[k * 2 + 2], prev[k * 2 + 3], row[k * 2 + 2], row[k * 2 + 3], row[k * 2], row[k * 2 + 1]]
+                    ps_triangle(bk, s, b, pcol[k + 1], col[k + 1], col[k], layer, w, box, left)
+                    k = k + 1
+                }
+            }
+            prev = row
+            pcol = col
+        }
+    } else {
+        // patches: 12 points round the edge (kindof 6), 16 with the inner ones (kindof 7)
+        let mut pts: [f64] = []
+        let mut cols: [[f64]] = []
+        let mut n = 0
+        while n < 20000 and left[0] > 0 {
+            n = n + 1
+            let flag = ps_bits(s, bpf) & 3
+            if s[0].at >= len(s[0].data) * 8 { break }
+            let np: [f64] = []
+            let nc: [[f64]] = []
+            if flag != 0 {
+                if len(cols) < 4 { break }
+                // four points and two colours of one edge of the last patch
+                let from = flag * 3
+                let mut k = 0
+                while k < 4 {
+                    let at = (from + k) % 12
+                    push(np, pts[at * 2])
+                    push(np, pts[at * 2 + 1])
+                    k = k + 1
+                }
+                push(nc, cols[flag])
+                push(nc, cols[(flag + 1) % 4])
+            }
+            let want = if kindof == 6 { 12 } else { 16 }
+            let mut good = true
+            while len(np) < want * 2 and good { good = ps_point(s, m, np) }
+            while len(nc) < 4 and good {
+                let c: [f64] = []
+                good = ps_parts(s, c)
+                push(nc, c)
+            }
+            if not good { break }
+            s[0].at = (s[0].at + 7) & -8
+            pts = np
+            cols = nc
+            ps_patch(bk, s, np, nc, layer, w, box, left)
+        }
+    }
+}
+
+fn ps_bez(p0: f64, p1: f64, p2: f64, p3: f64, t: f64) -> f64 {
+    let q = 1.0 - t
+    return q * q * q * p0 + 3.0 * q * q * t * p1 + 3.0 * q * t * t * p2 + t * t * t * p3
+}
+
+// The boundary runs 0..3 (u = 0, v up), 3..6 (v = 1, u up), 6..9 (u = 1, v down), 9..0 (v = 0).
+fn ps_patch(bk: [PqBook], s: [PsMesh], p: [f64], c: [[f64]], layer: [i64], w: i64, box: [i64], left: [i64]) {
+    // the net g[u][v]: 16 points, u * 4 + v
+    let gx: [f64] = []
+    let gy: [f64] = []
+    let mut i = 0
+    while i < 16 { push(gx, 0.0)  push(gy, 0.0)  i = i + 1 }
+    let where = [0, 1, 2, 3, 7, 11, 15, 14, 13, 12, 8, 4]
+    i = 0
+    while i < 12 { gx[where[i]] = p[i * 2]  gy[where[i]] = p[i * 2 + 1]  i = i + 1 }
+    if len(p) >= 32 {
+        let inner = [5, 6, 10, 9]
+        i = 0
+        while i < 4 { gx[inner[i]] = p[24 + i * 2]  gy[inner[i]] = p[25 + i * 2]  i = i + 1 }
+    } else {
+        ps_coons(gx)
+        ps_coons(gy)
+    }
+    // corner colours in (u, v): 0 (0,0), 1 (0,1), 2 (1,1), 3 (1,0)
+    let steps = 12
+    let nx: [f64] = []
+    let ny: [f64] = []
+    let nc: [[f64]] = []
+    let mut a = 0
+    while a <= steps {
+        let u = (a as f64) / (steps as f64)
+        let mut b = 0
+        while b <= steps {
+            let v = (b as f64) / (steps as f64)
+            let mut xs: [f64] = []
+            let mut ys: [f64] = []
+            let mut k = 0
+            while k < 4 {
+                push(xs, ps_bez(gx[k * 4], gx[k * 4 + 1], gx[k * 4 + 2], gx[k * 4 + 3], v))
+                push(ys, ps_bez(gy[k * 4], gy[k * 4 + 1], gy[k * 4 + 2], gy[k * 4 + 3], v))
+                k = k + 1
+            }
+            push(nx, ps_bez(xs[0], xs[1], xs[2], xs[3], u))
+            push(ny, ps_bez(ys[0], ys[1], ys[2], ys[3], u))
+            let col: [f64] = []
+            k = 0
+            while k < s[0].ncomp {
+                push(col, (1.0 - u) * ((1.0 - v) * c[0][k] + v * c[1][k]) + u * ((1.0 - v) * c[3][k] + v * c[2][k]))
+                k = k + 1
+            }
+            push(nc, col)
+            b = b + 1
+        }
+        a = a + 1
+    }
+    a = 0
+    while a < steps and left[0] > 0 {
+        let mut b = 0
+        while b < steps {
+            let i00 = a * (steps + 1) + b
+            let i01 = i00 + 1
+            let i10 = i00 + steps + 1
+            let i11 = i10 + 1
+            let t1: [f64] = [nx[i00], ny[i00], nx[i01], ny[i01], nx[i10], ny[i10]]
+            ps_triangle(bk, s, t1, nc[i00], nc[i01], nc[i10], layer, w, box, left)
+            let t2: [f64] = [nx[i01], ny[i01], nx[i11], ny[i11], nx[i10], ny[i10]]
+            ps_triangle(bk, s, t2, nc[i01], nc[i11], nc[i10], layer, w, box, left)
+            b = b + 1
+        }
+        a = a + 1
+    }
+}
+// the four inner points a Coons patch has by its edges
+fn ps_coons(g: [f64]) {
+    g[5] = (-4.0 * g[0] + 6.0 * (g[1] + g[4]) - 2.0 * (g[3] + g[12]) + 3.0 * (g[13] + g[7]) - g[15]) / 9.0
+    g[6] = (-4.0 * g[3] + 6.0 * (g[2] + g[7]) - 2.0 * (g[0] + g[15]) + 3.0 * (g[14] + g[4]) - g[12]) / 9.0
+    g[9] = (-4.0 * g[12] + 6.0 * (g[13] + g[8]) - 2.0 * (g[15] + g[0]) + 3.0 * (g[1] + g[11]) - g[3]) / 9.0
+    g[10] = (-4.0 * g[15] + 6.0 * (g[14] + g[11]) - 2.0 * (g[12] + g[3]) + 3.0 * (g[2] + g[8]) - g[0]) / 9.0
+}
+
+// A triangle p (three points in pixels) with the parts a, b, c at its corners.
+fn ps_triangle(bk: [PqBook], s: [PsMesh], p: [f64], a: [f64], b: [f64], c: [f64], layer: [i64], w: i64, box: [i64], left: [i64]) {
+    let area = (p[2] - p[0]) * (p[5] - p[1]) - (p[4] - p[0]) * (p[3] - p[1])
+    if not (abs(area) > 0.000001 and abs(area) < 1000000000000.0) { return }
+    let lx = ps_clip(min(p[0], min(p[2], p[4])) - 1.0, box[0], box[2])
+    let hx = ps_clip(max(p[0], max(p[2], p[4])) + 2.0, box[0], box[2])
+    let ly = ps_clip(min(p[1], min(p[3], p[5])) - 1.0, box[1], box[3])
+    let hy = ps_clip(max(p[1], max(p[3], p[5])) + 2.0, box[1], box[3])
+    left[0] = left[0] - (hx - lx) * (hy - ly) - 16
+    let parts: [f64] = []
+    let mut k = 0
+    while k < s[0].ncomp { push(parts, 0.0)  k = k + 1 }
+    let n = s[0].ncomp
+    let space = s[0].space
+    // a little over the edges, so that neighbours leave no seam
+    let slack = -0.001
+    let mut y = ly
+    while y < hy {
+        let py = (y as f64) + 0.5
+        let mut x = lx
+        while x < hx {
+            let px = (x as f64) + 0.5
+            let u = ((px - p[0]) * (p[5] - p[1]) - (p[4] - p[0]) * (py - p[1])) / area
+            let v = ((p[2] - p[0]) * (py - p[1]) - (px - p[0]) * (p[3] - p[1])) / area
+            if u >= slack and v >= slack and u + v <= 1.0 - slack {
+                k = 0
+                while k < n { parts[k] = a[k] + u * (b[k] - a[k]) + v * (c[k] - a[k])  k = k + 1 }
+                if s[0].fun >= 0 {
+                    let t = (parts[0] - s[0].dec[4]) / (s[0].dec[5] - s[0].dec[4])
+                    layer[y * w + x] = s[0].lut[if t <= 0.0 { 0 } elif t >= 1.0 { 511 } else { (t * 511.0) as i64 }]
+                } else { layer[y * w + x] = ps_ink(pq_rgb(bk, space, parts)) }
+            }
+            x = x + 1
+        }
+        y = y + 1
+    }
+}
+fn ps_clip(v: f64, lo: i64, hi: i64) -> i64 {
+    if not (v > (lo as f64)) { return lo }
+    if v >= (hi as f64) { return hi }
+    return v as i64
+}

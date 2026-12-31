@@ -1,0 +1,1150 @@
+// Reading a PDF file: values, the table of objects (plain, packed in streams, hybrid,
+// or found again by looking through a damaged file), streams and the tree of pages.
+// The file is a stranger's: every loop has an end, broken parts give null.
+//
+// A value is one number: what it is in the low 4 bits. Whole numbers and reals carry
+// themselves (a real loses its lowest 4 bits), names their number, strings, arrays,
+// dictionaries and streams a place in one of two arenas: o holds what belongs to the
+// file, t what a content stream being read makes and may be thrown away.
+use pdffilt
+use pdfcrypt
+use pict
+use std::bits::{f64_to_bits, f64_from_bits}
+
+let PD_NULL = 0
+let PD_BOOL = 1
+let PD_INT = 2
+let PD_REAL = 3
+let PD_NAME = 4
+let PD_STR = 5
+let PD_ARR = 6
+let PD_DICT = 7
+let PD_STREAM = 8
+let PD_REF = 9
+let PD_WORD = 10       // a keyword or operator, its first 7 bytes packed
+
+let PD_DEPTH = 64
+let PD_MOSTOBJ = 1000000
+let PD_MOSTSTREAM = 134217728
+let PD_MOSTPAGES = 50000
+
+// st
+let PDS_CRYPT = 0      // 0 none, 1 RC4, 2 AES 128, 3 AES 256
+let PDS_REV = 1
+let PDS_SHIFT = 2      // bytes before %PDF
+let PDS_REBUILT = 3
+let PDS_SPENT = 4      // bytes unpacked so far
+let PDS_ENCNUM = 5     // the object that describes the encryption is not itself encrypted
+let PDS_STRCRYPT = 6   // strings and streams may use different ones
+let PDS_META = 7       // 1: metadata is encrypted too
+let PDS_TEMP = 8       // 1: new values go to t
+let PDS_BUDGET = 9     // bytes that may still be unpacked
+
+struct Pd { b: [i64], o: [i64], t: [i64], names: [str], ids: map<str, i64>, xr: [i64], cache: [i64], st: [i64], key: [i64], aes: [i64], trailer: [i64], packs: map<i64, i64>, pdata: [[i64]], pindex: [[i64]], pages: [i64] }
+
+fn pd_new(b: [i64]) -> [Pd] {
+    let empty: [i64] = []
+    let names: [str] = []
+    let pdata: [[i64]] = []
+    let pindex: [[i64]] = []
+    let ids: map<str, i64> = {}
+    let packs: map<i64, i64> = {}
+    let st: [i64] = [0, 0, 0, 0, 0, -1, 0, 1, 0, 402653184]
+    return [Pd { b: b, o: [], t: [], names: names, ids: ids, xr: [], cache: [], st: st, key: [], aes: [], trailer: [0, 0, 0], packs: packs, pdata: pdata, pindex: pindex, pages: empty }]
+}
+
+// --- values ------------------------------------------------------------------
+
+fn pd_tag(v: i64) -> i64 { return v & 15 }
+fn pd_int(v: i64) -> i64 { return (v >> 4) }
+fn pd_mkint(n: i64) -> i64 { return (max(-9007199254740992, min(9007199254740992, n)) << 4) | PD_INT }
+fn pd_mkreal(x: f64) -> i64 { return (f64_to_bits(x) & -16) | PD_REAL }
+// a number as f64; 0 for anything else. Never infinite.
+fn pd_num(v: i64) -> f64 {
+    let t = v & 15
+    if t == PD_INT { return (v >> 4) as f64 }
+    if t != PD_REAL { return 0.0 }
+    let x = f64_from_bits(v & -16)
+    if x - x != 0.0 { return 0.0 }
+    return x
+}
+fn pd_isnum(v: i64) -> bool { return (v & 15) == PD_INT or (v & 15) == PD_REAL }
+// a whole number from either kind, kept within 2^31
+fn pd_whole(v: i64) -> i64 {
+    if (v & 15) == PD_INT { return max(-2147483648, min(2147483647, v >> 4)) }
+    let x = pd_num(v)
+    if x > 2147483647.0 { return 2147483647 }
+    if x < -2147483648.0 { return -2147483648 }
+    return x as i64
+}
+
+fn pd_name(d: [Pd], s: str) -> i64 {
+    if contains(d[0].ids, s) { return d[0].ids[s] }
+    let n = len(d[0].names)
+    push(d[0].names, s)
+    d[0].ids[s] = n
+    return n
+}
+fn pd_nametext(d: [Pd], v: i64) -> str {
+    if (v & 15) != PD_NAME { return "" }
+    let n = v >> 4
+    if n < 0 or n >= len(d[0].names) { return "" }
+    return d[0].names[n]
+}
+fn pd_isname(d: [Pd], v: i64, s: str) -> bool { return (v & 15) == PD_NAME and pd_nametext(d, v) == s }
+
+// appends a block [n, items...] to the arena in use and gives its value
+fn pd_block(d: [Pd], tag: i64, count: i64, items: [i64]) -> i64 {
+    let which = d[0].st[PDS_TEMP]
+    let at = if which == 0 { len(d[0].o) } else { len(d[0].t) }
+    if at > 40000000 { return PD_NULL }
+    let n = len(items)
+    let mut i = 0
+    if which == 0 {
+        push(d[0].o, count)
+        while i < n { push(d[0].o, items[i])  i = i + 1 }
+    } else {
+        push(d[0].t, count)
+        while i < n { push(d[0].t, items[i])  i = i + 1 }
+    }
+    return ((at * 2 + which) << 4) | tag
+}
+// word k of the block of v
+fn pd_word(d: [Pd], v: i64, k: i64) -> i64 {
+    let p = v >> 4
+    let at = (p >> 1) + k
+    if (p & 1) == 0 {
+        if at < 0 or at >= len(d[0].o) { return 0 }
+        return d[0].o[at]
+    }
+    if at < 0 or at >= len(d[0].t) { return 0 }
+    return d[0].t[at]
+}
+// elements of an array, pairs of a dictionary, bytes of a string
+fn pd_count(d: [Pd], v: i64) -> i64 {
+    let t = v & 15
+    if t != PD_ARR and t != PD_DICT and t != PD_STR { return 0 }
+    return pd_word(d, v, 0)
+}
+fn pd_item(d: [Pd], v: i64, i: i64) -> i64 {
+    if (v & 15) != PD_ARR or i < 0 or i >= pd_word(d, v, 0) { return PD_NULL }
+    return pd_word(d, v, 1 + i)
+}
+// element i with references followed
+fn pd_at(d: [Pd], v: i64, i: i64) -> i64 {
+    let x = pd_item(d, v, i)
+    return pd_res(d, x)
+}
+fn pd_bytes(d: [Pd], v: i64) -> [i64] {
+    let out: [i64] = []
+    if (v & 15) != PD_STR { return out }
+    let n = pd_word(d, v, 0)
+    let mut i = 0
+    while i < n { push(out, pd_word(d, v, 1 + i))  i = i + 1 }
+    return out
+}
+// the dictionary of a stream, or v itself
+fn pd_dictof(d: [Pd], v: i64) -> i64 {
+    if (v & 15) == PD_STREAM { return pd_word(d, v, 0) }
+    return v
+}
+// the value of a key, not followed; null when there is none
+fn pd_raw(d: [Pd], dict: i64, key: str) -> i64 {
+    let v = pd_dictof(d, dict)
+    if (v & 15) != PD_DICT { return PD_NULL }
+    if not contains(d[0].ids, key) { return PD_NULL }
+    let want = (d[0].ids[key] << 4) | PD_NAME
+    let n = pd_word(d, v, 0)
+    let mut i = 0
+    while i < n {
+        if pd_word(d, v, 1 + i * 2) == want { return pd_word(d, v, 2 + i * 2) }
+        i = i + 1
+    }
+    return PD_NULL
+}
+fn pd_get(d: [Pd], dict: i64, key: str) -> i64 {
+    let x = pd_raw(d, dict, key)
+    return pd_res(d, x)
+}
+fn pd_getn(d: [Pd], dict: i64, key: str, other: f64) -> f64 {
+    let x = pd_get(d, dict, key)
+    return if pd_isnum(x) { pd_num(x) } else { other }
+}
+fn pd_geti(d: [Pd], dict: i64, key: str, other: i64) -> i64 {
+    let x = pd_get(d, dict, key)
+    return if pd_isnum(x) { pd_whole(x) } else { other }
+}
+// follows references
+fn pd_res(d: [Pd], v0: i64) -> i64 {
+    let mut v = v0
+    let mut k = 0
+    while (v & 15) == PD_REF {
+        if k > 16 { return PD_NULL }
+        v = pd_obj(d, v >> 4)
+        k = k + 1
+    }
+    return v
+}
+
+// --- the words of the file ----------------------------------------------------
+
+fn pd_space(c: i64) -> bool { return c == 32 or c == 10 or c == 13 or c == 9 or c == 12 or c == 0 }
+fn pd_delim(c: i64) -> bool { return c == 40 or c == 41 or c == 60 or c == 62 or c == 91 or c == 93 or c == 123 or c == 125 or c == 47 or c == 37 }
+fn pd_skip(s: [i64], p: [i64]) {
+    let n = len(s)
+    while p[0] < n {
+        let c = s[p[0]]
+        if c == 37 {
+            while p[0] < n and s[p[0]] != 10 and s[p[0]] != 13 { p[0] = p[0] + 1 }
+        } elif pd_space(c) { p[0] = p[0] + 1 }
+        else { break }
+    }
+}
+fn pd_pack(t: str) -> i64 {
+    let mut v = 0
+    let mut i = 0
+    while i < len(t) and i < 7 { v = v | (byte_at(t, i) << (i * 8))  i = i + 1 }
+    return (v << 4) | PD_WORD
+}
+// The next value at p. num, gen: the object it belongs to, for its strings (0: none).
+// Keywords, "]" and ">>" come back as words; past the end it is the word "".
+fn pd_parse(d: [Pd], s: [i64], p: [i64], depth: i64, num: i64, gen: i64) -> i64 {
+    pd_skip(s, p)
+    let n = len(s)
+    if p[0] >= n { return PD_WORD }
+    let c = s[p[0]]
+    if c == 47 {
+        p[0] = p[0] + 1
+        return pd_readname(d, s, p)
+    }
+    if (c >= 48 and c <= 57) or c == 43 or c == 45 or c == 46 {
+        let v = pd_number(s, p)
+        // "12 0 R" is a reference
+        if (v & 15) == PD_INT and c >= 48 and c <= 57 and num >= 0 {
+            let back = p[0]
+            pd_skip(s, p)
+            if p[0] < n and s[p[0]] >= 48 and s[p[0]] <= 57 {
+                let g = pd_number(s, p)
+                pd_skip(s, p)
+                if (g & 15) == PD_INT and p[0] < n and s[p[0]] == 82 and (p[0] + 1 >= n or pd_space(s[p[0] + 1]) or pd_delim(s[p[0] + 1])) {
+                    p[0] = p[0] + 1
+                    let k = v >> 4
+                    return if k > 0 and k < PD_MOSTOBJ { (k << 4) | PD_REF } else { PD_NULL }
+                }
+            }
+            p[0] = back
+        }
+        return v
+    }
+    if c == 40 { return pd_literal(d, s, p, num, gen) }
+    if c == 60 {
+        if p[0] + 1 < n and s[p[0] + 1] == 60 {
+            p[0] = p[0] + 2
+            if depth >= PD_DEPTH { return PD_NULL }
+            let items: [i64] = []
+            let mut pairs = 0
+            while true {
+                pd_skip(s, p)
+                if p[0] >= n { break }
+                let k = pd_parse(d, s, p, depth + 1, num, gen)
+                if k == pd_pack(">>") { break }
+                if (k & 15) == PD_WORD {
+                    if k == pd_pack("endobj") or k == pd_pack("stream") { break }
+                    continue
+                }
+                if (k & 15) != PD_NAME { continue }
+                let v = pd_parse(d, s, p, depth + 1, num, gen)
+                if v == pd_pack(">>") { break }
+                if pairs < 100000 {
+                    push(items, k)
+                    push(items, if (v & 15) == PD_WORD { PD_NULL } else { v })
+                    pairs = pairs + 1
+                }
+            }
+            return pd_block(d, PD_DICT, pairs, items)
+        }
+        return pd_hexstring(d, s, p, num, gen)
+    }
+    if c == 91 {
+        p[0] = p[0] + 1
+        if depth >= PD_DEPTH { return PD_NULL }
+        let items: [i64] = []
+        while len(items) < 2000000 {
+            pd_skip(s, p)
+            if p[0] >= n { break }
+            let v = pd_parse(d, s, p, depth + 1, num, gen)
+            if v == pd_pack("]") { break }
+            if (v & 15) == PD_WORD {
+                if v == pd_pack("endobj") or v == pd_pack(">>") { break }
+                continue
+            }
+            push(items, v)
+        }
+        return pd_block(d, PD_ARR, len(items), items)
+    }
+    if c == 93 { p[0] = p[0] + 1  return pd_pack("]") }
+    if c == 62 {
+        p[0] = p[0] + 1
+        if p[0] < n and s[p[0]] == 62 { p[0] = p[0] + 1  return pd_pack(">>") }
+        return pd_pack(">")
+    }
+    if pd_delim(c) { p[0] = p[0] + 1  return PD_WORD | (c << 4) }
+    // a keyword
+    let mut v = 0
+    let mut k = 0
+    while p[0] < n {
+        let x = s[p[0]]
+        if pd_space(x) or pd_delim(x) { break }
+        if k < 7 { v = v | (x << (k * 8)) }
+        k = k + 1
+        p[0] = p[0] + 1
+    }
+    let w = (v << 4) | PD_WORD
+    if w == pd_pack("true") { return 16 | PD_BOOL }
+    if w == pd_pack("false") { return PD_BOOL }
+    if w == pd_pack("null") { return PD_NULL }
+    return w
+}
+fn pd_number(s: [i64], p: [i64]) -> i64 {
+    let n = len(s)
+    let mut at = p[0]
+    let mut neg = false
+    while at < n and (s[at] == 43 or s[at] == 45) { if s[at] == 45 { neg = true }  at = at + 1 }
+    let mut whole = 0
+    while at < n and s[at] >= 48 and s[at] <= 57 {
+        if whole < 1000000000000000 { whole = whole * 10 + s[at] - 48 }
+        at = at + 1
+    }
+    let mut frac = 0
+    let mut scale = 1
+    let mut real = false
+    if at < n and s[at] == 46 {
+        real = true
+        at = at + 1
+        while at < n and ((s[at] >= 48 and s[at] <= 57) or s[at] == 45) {
+            if s[at] != 45 and scale < 1000000000000 { frac = frac * 10 + s[at] - 48  scale = scale * 10 }
+            at = at + 1
+        }
+    }
+    // exponents are not in the standard but in some files
+    let mut power = 0
+    if at + 1 < n and (s[at] == 101 or s[at] == 69) and (s[at + 1] == 45 or s[at + 1] == 43 or (s[at + 1] >= 48 and s[at + 1] <= 57)) {
+        let mut down = false
+        at = at + 1
+        if s[at] == 45 or s[at] == 43 { down = s[at] == 45  at = at + 1 }
+        while at < n and s[at] >= 48 and s[at] <= 57 { if power < 400 { power = power * 10 + s[at] - 48 }  at = at + 1 }
+        if down { power = 0 - power }
+        real = true
+    }
+    p[0] = max(at, p[0] + 1)
+    if not real { return pd_mkint(if neg { 0 - whole } else { whole }) }
+    let mut x = whole as f64 + (frac as f64) / (scale as f64)
+    let mut k = min(40, abs(power))
+    while k > 0 { x = if power < 0 { x / 10.0 } else { x * 10.0 }  k = k - 1 }
+    return pd_mkreal(if neg { 0.0 - x } else { x })
+}
+fn pd_readname(d: [Pd], s: [i64], p: [i64]) -> i64 {
+    let n = len(s)
+    let raw: [i64] = []
+    while p[0] < n {
+        let c = s[p[0]]
+        if pd_space(c) or pd_delim(c) { break }
+        p[0] = p[0] + 1
+        if c == 35 and p[0] + 1 < n and pz_hexval(s[p[0]]) >= 0 and pz_hexval(s[p[0] + 1]) >= 0 {
+            if len(raw) < 256 { push(raw, pz_hexval(s[p[0]]) * 16 + pz_hexval(s[p[0] + 1])) }
+            p[0] = p[0] + 2
+        } elif len(raw) < 256 { push(raw, c) }
+    }
+    let mut t = ""
+    let mut i = 0
+    while i < len(raw) {
+        let c = raw[i]
+        // names are compared, never shown: bytes past ASCII stand as they are
+        t = t + chr(if c == 0 { 63 } else { c })
+        i = i + 1
+    }
+    // a file may not make names without end
+    if len(d[0].names) > 100000 and not contains(d[0].ids, t) { return PD_NULL }
+    return (pd_name(d, t) << 4) | PD_NAME
+}
+fn pd_string(d: [Pd], raw: [i64], num: i64, gen: i64) -> i64 {
+    if num > 0 and d[0].st[PDS_STRCRYPT] != 0 and num != d[0].st[PDS_ENCNUM] {
+        let plain = pd_decrypt(d, raw, num, gen, d[0].st[PDS_STRCRYPT])
+        return pd_block(d, PD_STR, len(plain), plain)
+    }
+    return pd_block(d, PD_STR, len(raw), raw)
+}
+fn pd_literal(d: [Pd], s: [i64], p: [i64], num: i64, gen: i64) -> i64 {
+    let n = len(s)
+    let raw: [i64] = []
+    p[0] = p[0] + 1
+    let mut open = 1
+    while p[0] < n {
+        let mut c = s[p[0]]
+        p[0] = p[0] + 1
+        if c == 40 { open = open + 1 }
+        elif c == 41 { open = open - 1  if open == 0 { break } }
+        elif c == 13 {
+            if p[0] < n and s[p[0]] == 10 { p[0] = p[0] + 1 }
+            c = 10
+        } elif c == 92 {
+            if p[0] >= n { break }
+            c = s[p[0]]
+            p[0] = p[0] + 1
+            if c == 110 { c = 10 }
+            elif c == 114 { c = 13 }
+            elif c == 116 { c = 9 }
+            elif c == 98 { c = 8 }
+            elif c == 102 { c = 12 }
+            elif c >= 48 and c <= 55 {
+                let mut v = c - 48
+                let mut k = 1
+                while k < 3 and p[0] < n and s[p[0]] >= 48 and s[p[0]] <= 55 { v = v * 8 + s[p[0]] - 48  p[0] = p[0] + 1  k = k + 1 }
+                c = v & 255
+            } elif c == 13 {
+                if p[0] < n and s[p[0]] == 10 { p[0] = p[0] + 1 }
+                continue
+            } elif c == 10 { continue }
+        }
+        if len(raw) < 4194304 { push(raw, c) }
+    }
+    return pd_string(d, raw, num, gen)
+}
+fn pd_hexstring(d: [Pd], s: [i64], p: [i64], num: i64, gen: i64) -> i64 {
+    let n = len(s)
+    let raw: [i64] = []
+    p[0] = p[0] + 1
+    let mut half = -1
+    while p[0] < n {
+        let c = s[p[0]]
+        p[0] = p[0] + 1
+        if c == 62 { break }
+        let v = pz_hexval(c)
+        if v < 0 { continue }
+        if half < 0 { half = v } else { if len(raw) < 4194304 { push(raw, half * 16 + v) }  half = -1 }
+    }
+    if half >= 0 { push(raw, half * 16) }
+    return pd_string(d, raw, num, gen)
+}
+
+// --- decryption --------------------------------------------------------------
+
+fn pd_objkey(d: [Pd], num: i64, gen: i64, how: i64) -> [i64] {
+    if how == 3 { return pk_slice(d[0].key, 0, 32) }
+    let x: [i64] = []
+    let n = len(d[0].key)
+    pk_add(x, d[0].key, n)
+    push(x, num & 255)
+    push(x, (num >> 8) & 255)
+    push(x, (num >> 16) & 255)
+    push(x, gen & 255)
+    push(x, (gen >> 8) & 255)
+    if how == 2 { push(x, 115)  push(x, 65)  push(x, 108)  push(x, 84) }
+    let h = pk_md5(x)
+    return pk_slice(h, 0, min(16, n + 5))
+}
+fn pd_decrypt(d: [Pd], data: [i64], num: i64, gen: i64, how: i64) -> [i64] {
+    let key = pd_objkey(d, num, gen, how)
+    if how == 1 { return pk_rc4(key, data) }
+    if len(data) < 32 or (len(key) != 16 and len(key) != 32) { return [] }
+    let rk = pk_expand(d[0].aes, key)
+    let out = pk_cbc_open(d[0].aes, rk, data, 16, data)
+    let n = len(out)
+    if n == 0 { return out }
+    let pad = out[n - 1]
+    if pad < 1 or pad > 16 or pad > n { return out }
+    let mut i = 0
+    while i < pad { pop(out)  i = i + 1 }
+    return out
+}
+
+// --- the table of objects ------------------------------------------------------
+
+fn pd_find(b: [i64], from: i64, to: i64, t: str) -> i64 {
+    let n = len(t)
+    let first = byte_at(t, 0)
+    let mut i = max(0, from)
+    let end = min(to, len(b) - n + 1)
+    while i < end {
+        if b[i] == first {
+            let mut k = 1
+            while k < n and b[i + k] == byte_at(t, k) { k = k + 1 }
+            if k == n { return i }
+        }
+        i = i + 1
+    }
+    return -1
+}
+fn pd_slot(d: [Pd], num: i64) {
+    while len(d[0].cache) <= num {
+        push(d[0].cache, -2)
+        push(d[0].xr, 0)
+        push(d[0].xr, 0)
+        push(d[0].xr, 0)
+    }
+}
+// an entry; the first one for a number is the newest and stays
+fn pd_entry(d: [Pd], num: i64, kind: i64, a: i64, g: i64, over: bool) {
+    if num <= 0 or num >= PD_MOSTOBJ { return }
+    pd_slot(d, num)
+    if d[0].xr[num * 3] != 0 and not over { return }
+    d[0].xr[num * 3] = kind
+    d[0].xr[num * 3 + 1] = a
+    d[0].xr[num * 3 + 2] = g
+}
+// trailer: root, encrypt, the first ID string
+fn pd_note(d: [Pd], dict: i64) {
+    let root = pd_raw(d, dict, "Root")
+    if d[0].trailer[0] == 0 and root != 0 { d[0].trailer[0] = root }
+    let enc = pd_raw(d, dict, "Encrypt")
+    if d[0].trailer[1] == 0 and enc != 0 { d[0].trailer[1] = enc }
+    let id = pd_raw(d, dict, "ID")
+    if d[0].trailer[2] == 0 and id != 0 { d[0].trailer[2] = id }
+}
+// Reads the table at `at` and the older ones it names. false: there is none there.
+fn pd_table(d: [Pd], at0: i64) -> bool {
+    let n = len(d[0].b)
+    let shift = d[0].st[PDS_SHIFT]
+    let seen: map<i64, i64> = {}
+    let todo: [i64] = [at0]
+    let mut good = false
+    let mut turns = 0
+    while len(todo) > 0 and turns < 200 {
+        turns = turns + 1
+        let mut at = pop(todo)
+        if contains(seen, at) { continue }
+        seen[at] = 1
+        if at < 0 or at >= n { continue }
+        let mut p: [i64] = [at]
+        pd_skip(d[0].b, p)
+        if pd_find(d[0].b, p[0], p[0] + 1, "xref") < 0 and pd_find(d[0].b, p[0], p[0] + 16, " obj") < 0 and shift > 0 {
+            p[0] = at + shift
+            pd_skip(d[0].b, p)
+        }
+        if pd_find(d[0].b, p[0], p[0] + 1, "xref") >= 0 {
+            p[0] = p[0] + 4
+            let mut count = 0
+            while count < PD_MOSTOBJ {
+                pd_skip(d[0].b, p)
+                if p[0] >= n or d[0].b[p[0]] < 48 or d[0].b[p[0]] > 57 { break }
+                let a = pd_number(d[0].b, p)
+                pd_skip(d[0].b, p)
+                let b = pd_number(d[0].b, p)
+                let mut first = pd_whole(a)
+                let size = pd_whole(b)
+                if size < 0 or size > PD_MOSTOBJ { break }
+                let mut i = 0
+                while i < size {
+                    pd_skip(d[0].b, p)
+                    if p[0] >= n { break }
+                    let off = pd_number(d[0].b, p)
+                    pd_skip(d[0].b, p)
+                    let g = pd_number(d[0].b, p)
+                    pd_skip(d[0].b, p)
+                    if p[0] >= n { break }
+                    let used = d[0].b[p[0]]
+                    p[0] = p[0] + 1
+                    // some writers start at 1 where they mean 0
+                    if i == 0 and first == 1 and pd_whole(off) == 0 and pd_whole(g) == 65535 { first = 0 }
+                    if used == 110 and pd_whole(off) > 0 { pd_entry(d, first + i, 1, pd_int(off), pd_whole(g), false) }
+                    elif used == 102 and first + i > 0 { pd_entry(d, first + i, 3, 0, 0, false) }
+                    i = i + 1
+                    count = count + 1
+                }
+            }
+            pd_skip(d[0].b, p)
+            if pd_find(d[0].b, p[0], p[0] + 1, "trailer") >= 0 {
+                p[0] = p[0] + 7
+                let t = pd_parse(d, d[0].b, p, 0, 0, 0)
+                pd_note(d, t)
+                let extra = pd_raw(d, t, "XRefStm")
+                let prev = pd_raw(d, t, "Prev")
+                if pd_isnum(prev) { push(todo, pd_whole(prev)) }
+                // taken first: a hidden object is free in the old kind of table
+                if pd_isnum(extra) { pd_hidden(d, pd_whole(extra), seen) }
+            }
+            good = true
+            continue
+        }
+        let prev = pd_xstream(d, p[0], false)
+        if prev == -2 { continue }
+        good = true
+        if prev >= 0 { push(todo, prev) }
+    }
+    return good
+}
+// the stream of a hybrid file: its entries win over "free" ones of the table beside it
+fn pd_hidden(d: [Pd], at: i64, seen: map<i64, i64>) {
+    if contains(seen, at) or at < 0 or at >= len(d[0].b) { return }
+    seen[at] = 1
+    pd_xstream(d, at, true)
+}
+// An xref stream at `at`. Gives the place of the older one, -1 none, -2 this is not one.
+fn pd_xstream(d: [Pd], at: i64, hybrid: bool) -> i64 {
+    let p: [i64] = [at]
+    let v = pd_header(d, p)
+    if (v & 15) != PD_STREAM { return -2 }
+    let dict = pd_word(d, v, 0)
+    let w = pd_raw(d, dict, "W")
+    if (w & 15) != PD_ARR or pd_count(d, w) < 3 { return -2 }
+    pd_note(d, dict)
+    let w1 = pd_whole(pd_item(d, w, 0))
+    let w2 = pd_whole(pd_item(d, w, 1))
+    let w3 = pd_whole(pd_item(d, w, 2))
+    if w1 < 0 or w1 > 8 or w2 < 0 or w2 > 8 or w3 < 0 or w3 > 8 or w1 + w2 + w3 == 0 { return -2 }
+    let data = pd_stream(d, v)
+    let index = pd_raw(d, dict, "Index")
+    let size = pd_whole(pd_raw(d, dict, "Size"))
+    let parts = if (index & 15) == PD_ARR { pd_count(d, index) / 2 } else { 1 }
+    let mut at2 = 0
+    let row = w1 + w2 + w3
+    let mut k = 0
+    while k < parts and k < 10000 {
+        let first = if (index & 15) == PD_ARR { pd_whole(pd_item(d, index, k * 2)) } else { 0 }
+        let count = if (index & 15) == PD_ARR { pd_whole(pd_item(d, index, k * 2 + 1)) } else { size }
+        let mut i = 0
+        while i < count and at2 + row <= len(data) {
+            let kind = if w1 == 0 { 1 } else { pd_field(data, at2, w1) }
+            let a = pd_field(data, at2 + w1, w2)
+            let b = pd_field(data, at2 + w1 + w2, w3)
+            at2 = at2 + row
+            let num = first + i
+            if num > 0 and num < PD_MOSTOBJ and (kind == 1 or kind == 2) {
+                pd_slot(d, num)
+                if d[0].xr[num * 3] == 0 or (hybrid and d[0].xr[num * 3] == 3) {
+                    d[0].xr[num * 3] = kind
+                    d[0].xr[num * 3 + 1] = a
+                    d[0].xr[num * 3 + 2] = b
+                }
+            } elif num > 0 and kind == 0 { pd_entry(d, num, 3, 0, 0, false) }
+            i = i + 1
+        }
+        k = k + 1
+    }
+    let prev = pd_raw(d, dict, "Prev")
+    return if pd_isnum(prev) { pd_whole(prev) } else { -1 }
+}
+fn pd_field(b: [i64], at: i64, w: i64) -> i64 {
+    let mut v = 0
+    let mut i = 0
+    while i < w { v = ((v << 8) | b[at + i]) & 281474976710655  i = i + 1 }
+    return v
+}
+// Reads "num gen obj value [stream]" at p; null when that is not what is there.
+fn pd_header(d: [Pd], p: [i64]) -> i64 {
+    let n = len(d[0].b)
+    pd_skip(d[0].b, p)
+    if p[0] >= n or d[0].b[p[0]] < 48 or d[0].b[p[0]] > 57 { return PD_NULL }
+    let num = pd_whole(pd_number(d[0].b, p))
+    pd_skip(d[0].b, p)
+    if p[0] >= n or d[0].b[p[0]] < 48 or d[0].b[p[0]] > 57 { return PD_NULL }
+    let gen = pd_whole(pd_number(d[0].b, p))
+    pd_skip(d[0].b, p)
+    if pd_find(d[0].b, p[0], p[0] + 1, "obj") < 0 { return PD_NULL }
+    p[0] = p[0] + 3
+    let v = pd_parse(d, d[0].b, p, 0, num, gen)
+    if (v & 15) != PD_DICT { return if (v & 15) == PD_WORD { PD_NULL } else { v } }
+    pd_skip(d[0].b, p)
+    if pd_find(d[0].b, p[0], p[0] + 1, "stream") < 0 { return v }
+    let mut at = p[0] + 6
+    while at < n and d[0].b[at] == 32 { at = at + 1 }
+    if at < n and d[0].b[at] == 13 { at = at + 1 }
+    if at < n and d[0].b[at] == 10 { at = at + 1 }
+    let l = pd_get(d, v, "Length")
+    let mut size = if pd_isnum(l) { pd_whole(l) } else { -1 }
+    if size >= 0 and at + size <= n {
+        let e: [i64] = [at + size]
+        pd_skip(d[0].b, e)
+        if pd_find(d[0].b, e[0], e[0] + 1, "endstream") < 0 { size = -1 }
+    } else { size = -1 }
+    if size < 0 {
+        // the length is wrong: the word after the data says where it ends
+        let mut e = pd_find(d[0].b, at, n, "endstream")
+        if e < 0 { e = n }
+        if e > at and d[0].b[e - 1] == 10 { e = e - 1 }
+        if e > at and d[0].b[e - 1] == 13 { e = e - 1 }
+        size = e - at
+    }
+    let items: [i64] = [at, size, num, gen]
+    return pd_block(d, PD_STREAM, v, items)
+}
+// The object with this number.
+fn pd_obj(d: [Pd], num: i64) -> i64 {
+    if num <= 0 or num >= len(d[0].cache) { return PD_NULL }
+    let have = d[0].cache[num]
+    if have == -1 { return PD_NULL }
+    if have != -2 { return have }
+    d[0].cache[num] = -1
+    let temp = d[0].st[PDS_TEMP]
+    d[0].st[PDS_TEMP] = 0
+    let v = pd_load(d, num)
+    d[0].st[PDS_TEMP] = temp
+    d[0].cache[num] = v
+    return v
+}
+fn pd_load(d: [Pd], num: i64) -> i64 {
+    let kind = d[0].xr[num * 3]
+    let a = d[0].xr[num * 3 + 1]
+    let g = d[0].xr[num * 3 + 2]
+    if kind == 1 {
+        let shift = d[0].st[PDS_SHIFT]
+        let mut off = a
+        let mut tries = 0
+        while tries < 2 {
+            if off >= 0 and off < len(d[0].b) {
+                let p: [i64] = [off]
+                pd_skip(d[0].b, p)
+                let q: [i64] = [p[0]]
+                if q[0] < len(d[0].b) and d[0].b[q[0]] >= 48 and d[0].b[q[0]] <= 57 and pd_whole(pd_number(d[0].b, q)) == num {
+                    return pd_header(d, p)
+                }
+            }
+            off = a + shift
+            tries = tries + 1
+        }
+        if d[0].st[PDS_REBUILT] == 0 {
+            // the table is wrong: look through the file, then try again
+            pd_rebuild(d)
+            if d[0].xr[num * 3] == kind and d[0].xr[num * 3 + 1] == a { return PD_NULL }
+            return pd_load(d, num)
+        }
+        return PD_NULL
+    }
+    if kind == 2 { return pd_packed(d, a, g, num) }
+    return PD_NULL
+}
+// an object kept inside object stream `stm`
+fn pd_packed(d: [Pd], stm: i64, index: i64, num: i64) -> i64 {
+    if stm <= 0 or stm >= PD_MOSTOBJ or stm == num { return PD_NULL }
+    if not contains(d[0].packs, stm) {
+        let v = pd_obj(d, stm)
+        if (v & 15) != PD_STREAM { return PD_NULL }
+        let data = pd_stream(d, v)
+        let count = pd_geti(d, v, "N", 0)
+        let first = pd_geti(d, v, "First", 0)
+        let idx: [i64] = []
+        let p: [i64] = [0]
+        let mut i = 0
+        while i < count and i < 100000 {
+            pd_skip(data, p)
+            if p[0] >= len(data) { break }
+            let a = pd_whole(pd_number(data, p))
+            pd_skip(data, p)
+            if p[0] >= len(data) { break }
+            let b = pd_whole(pd_number(data, p))
+            push(idx, a)
+            push(idx, first + b)
+            i = i + 1
+        }
+        d[0].packs[stm] = len(d[0].pdata)
+        push(d[0].pdata, data)
+        push(d[0].pindex, idx)
+    }
+    let k = d[0].packs[stm]
+    let count = len(d[0].pindex[k]) / 2
+    let mut i = index
+    if i < 0 or i >= count or d[0].pindex[k][i * 2] != num {
+        i = 0
+        while i < count and d[0].pindex[k][i * 2] != num { i = i + 1 }
+        if i >= count { return PD_NULL }
+    }
+    let p: [i64] = [d[0].pindex[k][i * 2 + 1]]
+    if p[0] < 0 { return PD_NULL }
+    let v = pd_parse(d, d[0].pdata[k], p, 0, 0, 0)
+    return if (v & 15) == PD_WORD { PD_NULL } else { v }
+}
+// Finds every "n g obj" in the file, later ones over earlier ones.
+fn pd_rebuild(d: [Pd]) {
+    d[0].st[PDS_REBUILT] = 1
+    let n = len(d[0].b)
+    let mut i = 0
+    while i < n {
+        let c = d[0].b[i]
+        if c == 111 and i + 2 < n and d[0].b[i + 1] == 98 and d[0].b[i + 2] == 106 and (i + 3 >= n or pd_space(d[0].b[i + 3]) or pd_delim(d[0].b[i + 3])) {
+            let mut j = i - 1
+            while j >= 0 and pd_space(d[0].b[j]) { j = j - 1 }
+            let g_end = j
+            while j >= 0 and d[0].b[j] >= 48 and d[0].b[j] <= 57 and g_end - j < 6 { j = j - 1 }
+            if j < g_end and j >= 0 and pd_space(d[0].b[j]) {
+                let g_start = j + 1
+                while j >= 0 and pd_space(d[0].b[j]) { j = j - 1 }
+                let n_end = j
+                while j >= 0 and d[0].b[j] >= 48 and d[0].b[j] <= 57 and n_end - j < 9 { j = j - 1 }
+                if j < n_end {
+                    let p: [i64] = [j + 1]
+                    let num = pd_whole(pd_number(d[0].b, p))
+                    let q: [i64] = [g_start]
+                    let gen = pd_whole(pd_number(d[0].b, q))
+                    if num > 0 and num < PD_MOSTOBJ {
+                        pd_entry(d, num, 1, j + 1, gen, true)
+                        d[0].cache[num] = -2
+                    }
+                }
+            }
+        } elif c == 116 and pd_find(d[0].b, i, i + 1, "trailer") == i {
+            let p: [i64] = [i + 7]
+            let t = pd_parse(d, d[0].b, p, 0, 0, 0)
+            let root = pd_raw(d, t, "Root")
+            // a later trailer is the newer one
+            if root != 0 { d[0].trailer[0] = root }
+            pd_note(d, t)
+        }
+        i = i + 1
+    }
+}
+// after a rebuild: what only object streams hold, and the root when no trailer names one
+fn pd_recover(d: [Pd]) {
+    let count = len(d[0].cache)
+    let mut num = 1
+    let mut spent = 0
+    while num < count and spent < 100000 {
+        if d[0].xr[num * 3] == 1 {
+            let at = d[0].xr[num * 3 + 1]
+            // only those that look like one of the two kinds are read
+            let stop = min(len(d[0].b), at + 400)
+            let os = pd_find(d[0].b, at, stop, "/ObjStm")
+            let xr = pd_find(d[0].b, at, stop, "/XRef")
+            let cat = pd_find(d[0].b, at, stop, "/Catalog")
+            if os >= 0 {
+                spent = spent + 1
+                let v = pd_obj(d, num)
+                if (v & 15) == PD_STREAM {
+                    pd_packed(d, num, -1, -1)
+                    if contains(d[0].packs, num) {
+                        let k = d[0].packs[num]
+                        let m = len(d[0].pindex[k]) / 2
+                        let mut i = 0
+                        while i < m {
+                            let inner = d[0].pindex[k][i * 2]
+                            if inner > 0 and inner < PD_MOSTOBJ {
+                                pd_entry(d, inner, 2, num, i, false)
+                            }
+                            i = i + 1
+                        }
+                    }
+                }
+            } elif xr >= 0 {
+                let v = pd_obj(d, num)
+                if (v & 15) == PD_STREAM { pd_note(d, pd_word(d, v, 0)) }
+            } elif cat >= 0 and d[0].trailer[0] == 0 { d[0].trailer[0] = (num << 4) | PD_REF }
+        }
+        num = num + 1
+    }
+}
+
+// --- streams ------------------------------------------------------------------
+
+// The bytes of a stream as they are in the file, decrypted.
+fn pd_stored(d: [Pd], v: i64) -> [i64] {
+    let out: [i64] = []
+    if (v & 15) != PD_STREAM { return out }
+    let at = pd_word(d, v, 1)
+    let size = pd_word(d, v, 2)
+    if at < 0 or size < 0 or at + size > len(d[0].b) { return out }
+    let mut i = 0
+    while i < size { push(out, d[0].b[at + i])  i = i + 1 }
+    if d[0].st[PDS_CRYPT] == 0 { return out }
+    let dict = pd_word(d, v, 0)
+    let kind = pd_raw(d, dict, "Type")
+    if pd_isname(d, kind, "XRef") { return out }
+    if pd_isname(d, kind, "Metadata") and d[0].st[PDS_META] == 0 { return out }
+    return pd_decrypt(d, out, pd_word(d, v, 3), pd_word(d, v, 4), d[0].st[PDS_CRYPT])
+}
+// How many filters a stream has, and filter i with its parameters.
+// "F" is short for Filter in a picture written into a page; in a stream it names a file
+fn pd_filtered(d: [Pd], v: i64) -> i64 {
+    let f = pd_get(d, v, "Filter")
+    return if f == PD_NULL and (v & 15) == PD_DICT { pd_get(d, v, "F") } else { f }
+}
+fn pd_filters(d: [Pd], v: i64) -> i64 {
+    let f = pd_filtered(d, v)
+    if (f & 15) == PD_NAME { return 1 }
+    return min(8, pd_count(d, f))
+}
+fn pd_filter(d: [Pd], v: i64, i: i64) -> str {
+    let f = pd_filtered(d, v)
+    let one = if (f & 15) == PD_NAME { f } else { pd_at(d, f, i) }
+    let t = pd_nametext(d, one)
+    return match t { "Fl" => "FlateDecode", "LZW" => "LZWDecode", "A85" => "ASCII85Decode", "AHx" => "ASCIIHexDecode", "RL" => "RunLengthDecode", "CCF" => "CCITTFaxDecode", "DCT" => "DCTDecode", _ => t }
+}
+fn pd_parms(d: [Pd], v: i64, i: i64) -> i64 {
+    let mut p = pd_get(d, v, "DecodeParms")
+    if p == 0 { p = pd_get(d, v, "DP") }
+    if (p & 15) == PD_ARR { return pd_at(d, p, i) }
+    return p
+}
+// Undoes the filters up to (not including) a picture one. stop[0] is set to the filter
+// that was left, or -1.
+fn pd_unfilter(d: [Pd], v: i64, data0: [i64], stop: [i64]) -> [i64] {
+    let mut data = pz_same(data0)
+    stop[0] = -1
+    let n = pd_filters(d, v)
+    let mut i = 0
+    while i < n {
+        let name = pd_filter(d, v, i)
+        let most = max(0, min(PD_MOSTSTREAM, d[0].st[PDS_BUDGET]))
+        let parms = pd_parms(d, v, i)
+        if name == "FlateDecode" or name == "LZWDecode" {
+            let raw = if name == "FlateDecode" { pz_flate(data, most) } else { pz_lzw(data, pd_geti(d, parms, "EarlyChange", 1), most) }
+            let kind = pd_geti(d, parms, "Predictor", 1)
+            if kind > 1 {
+                data = pz_predict(raw, kind, pd_geti(d, parms, "Colors", 1), pd_geti(d, parms, "BitsPerComponent", 8), pd_geti(d, parms, "Columns", 1))
+            } else { data = pz_same(raw) }
+        }
+        elif name == "ASCII85Decode" { data = pz_same(pz_a85(data, most)) }
+        elif name == "ASCIIHexDecode" { data = pz_same(pz_hex(data)) }
+        elif name == "RunLengthDecode" { data = pz_same(pz_runs(data, most)) }
+        elif name != "Crypt" { stop[0] = i  return data }
+        d[0].st[PDS_BUDGET] = d[0].st[PDS_BUDGET] - len(data)
+        i = i + 1
+    }
+    return data
+}
+// The data of a stream with all its filters undone; empty for one that is a picture.
+fn pd_stream(d: [Pd], v: i64) -> [i64] {
+    if (v & 15) != PD_STREAM { return [] }
+    let raw = pd_stored(d, v)
+    let stop: [i64] = [-1]
+    let data = pd_unfilter(d, v, raw, stop)
+    if stop[0] >= 0 { return [] }
+    return data
+}
+
+// --- opening ------------------------------------------------------------------
+
+// Gives 0 ready, 1 not a PDF that can be read, 2 a password is needed, 3 a kind of
+// encryption that is not known. pw: the bytes of a password, empty for none.
+@capabilities(compute)
+fn pd_open(d: [Pd], pw: [i64]) -> i64 {
+    let n = len(d[0].b)
+    let head = pd_find(d[0].b, 0, 1024, "%PDF")
+    if head > 0 { d[0].st[PDS_SHIFT] = head }
+    let mut start = -1
+    let mut i = n - 9
+    let mut back = 0
+    while i >= 0 and back < 4096 {
+        if d[0].b[i] == 115 and pd_find(d[0].b, i, i + 1, "startxref") == i {
+            let p: [i64] = [i + 9]
+            pd_skip(d[0].b, p)
+            if p[0] < n { start = pd_whole(pd_number(d[0].b, p)) }
+            break
+        }
+        i = i - 1
+        back = back + 1
+    }
+    let mut good = start > 0 and pd_table(d, start)
+    if not good or d[0].trailer[0] == 0 {
+        if head < 0 and pd_find(d[0].b, 0, n, " obj") < 0 { return 1 }
+        pd_rebuild(d)
+        pd_recover(d)
+    }
+    let enc = d[0].trailer[1]
+    if enc != 0 {
+        let r = pd_secure(d, pw)
+        if r != 0 { return r }
+    }
+    if not pd_readpages(d) {
+        if d[0].st[PDS_REBUILT] == 1 { return 1 }
+        pd_rebuild(d)
+        pd_recover(d)
+        if not pd_readpages(d) { return 1 }
+    }
+    return 0
+}
+fn pd_secure(d: [Pd], pw: [i64]) -> i64 {
+    let e = d[0].trailer[1]
+    if (e & 15) == PD_REF { d[0].st[PDS_ENCNUM] = e >> 4 }
+    let enc = pd_res(d, e)
+    let filter = pd_get(d, enc, "Filter")
+    if not pd_isname(d, filter, "Standard") { return 3 }
+    let v = pd_geti(d, enc, "V", 0)
+    let rev = pd_geti(d, enc, "R", 0)
+    if v < 1 or v > 5 or v == 3 or rev < 2 or rev > 6 { return 3 }
+    let h1 = pd_get(d, enc, "O")
+    let o = pd_bytes(d, h1)
+    let h2 = pd_get(d, enc, "U")
+    let u = pd_bytes(d, h2)
+    let p = pd_geti(d, enc, "P", 0)
+    let meta = pd_get(d, enc, "EncryptMetadata")
+    d[0].st[PDS_META] = if meta == PD_BOOL { 0 } else { 1 }
+    let mut size = pd_geti(d, enc, "Length", 40) / 8
+    if v == 1 { size = 5 }
+    let mut stm = 1
+    let mut str_ = 1
+    if v >= 4 {
+        size = if v == 5 { 32 } else { 16 }
+        let cf = pd_get(d, enc, "CF")
+        let h3 = pd_get(d, enc, "StmF")
+        stm = pd_cryptkind(d, cf, h3)
+        let h4 = pd_get(d, enc, "StrF")
+        str_ = pd_cryptkind(d, cf, h4)
+        if stm < 0 or str_ < 0 { return 3 }
+    }
+    let t = pk_tables()
+    let mut i = 0
+    while i < len(t) { push(d[0].aes, t[i])  i = i + 1 }
+    let mut id: [i64] = []
+    let ids = pd_res(d, d[0].trailer[2])
+    if (ids & 15) == PD_ARR {
+        let first = pd_bytes(d, pd_at(d, ids, 0))
+        pk_add(id, first, len(first))
+    }
+    let mut key: [i64] = []
+    if rev >= 5 {
+        let h5 = pd_get(d, enc, "OE")
+        let oe = pd_bytes(d, h5)
+        let h6 = pd_get(d, enc, "UE")
+        let ue = pd_bytes(d, h6)
+        let got = pk_new_key(t, rev, pw, o, u, oe, ue)
+        pk_add(key, got, len(got))
+    } else {
+        let got = pk_old_key(pw, rev, size, o, u, p, id, d[0].st[PDS_META] == 0)
+        pk_add(key, got, len(got))
+        if len(key) == 0 and len(pw) > 0 {
+            let user = pk_owner_password(pw, rev, size, o)
+            let again = pk_old_key(user, rev, size, o, u, p, id, d[0].st[PDS_META] == 0)
+            pk_add(key, again, len(again))
+        }
+    }
+    if len(key) == 0 { return 2 }
+    pk_add(d[0].key, key, len(key))
+    d[0].st[PDS_REV] = rev
+    d[0].st[PDS_CRYPT] = stm
+    d[0].st[PDS_STRCRYPT] = str_
+    // what was read before the key was known is read again
+    i = 0
+    while i < len(d[0].cache) {
+        if i != d[0].st[PDS_ENCNUM] { d[0].cache[i] = -2 }
+        i = i + 1
+    }
+    return 0
+}
+// the cipher a crypt filter names: 0 none, 1 RC4, 2 AES 128, 3 AES 256, -1 unknown
+fn pd_cryptkind(d: [Pd], cf: i64, name: i64) -> i64 {
+    if name == 0 or pd_isname(d, name, "Identity") { return 0 }
+    let one = pd_get(d, cf, pd_nametext(d, name))
+    let m = pd_get(d, one, "CFM")
+    if pd_isname(d, m, "V2") { return 1 }
+    if pd_isname(d, m, "AESV2") { return 2 }
+    if pd_isname(d, m, "AESV3") { return 3 }
+    if m == 0 or pd_isname(d, m, "None") { return 0 }
+    return -1
+}
+
+// --- pages --------------------------------------------------------------------
+
+let PDP_STRIDE = 9     // per page: object number, dictionary, resources, box x0 y0 x1 y1, rotation, spare
+
+fn pd_pagecount(d: [Pd]) -> i64 { return len(d[0].pages) / PDP_STRIDE }
+fn pd_page(d: [Pd], i: i64, k: i64) -> i64 {
+    if i < 0 or i >= pd_pagecount(d) { return 0 }
+    return d[0].pages[i * PDP_STRIDE + k]
+}
+fn pd_root(d: [Pd]) -> i64 { return pd_res(d, d[0].trailer[0]) }
+// Walks the tree of pages; false when there is not one page.
+fn pd_readpages(d: [Pd]) -> bool {
+    while len(d[0].pages) > 0 { pop(d[0].pages) }
+    let root = pd_root(d)
+    let top = pd_raw(d, root, "Pages")
+    let seen: map<i64, i64> = {}
+    let box: [i64] = [0, 0, 0, 0]
+    pd_walk(d, top, 0, 0, box, 0, 0, seen)
+    return pd_pagecount(d) > 0
+}
+// v: a box array; out four numbers in order. false when it is none.
+fn pd_box(d: [Pd], v: i64, out: [i64]) -> bool {
+    if (v & 15) != PD_ARR or pd_count(d, v) < 4 { return false }
+    let a = pd_num(pd_at(d, v, 0))
+    let b = pd_num(pd_at(d, v, 1))
+    let c = pd_num(pd_at(d, v, 2))
+    let e = pd_num(pd_at(d, v, 3))
+    let x0 = if a < c { a } else { c }
+    let x1 = if a < c { c } else { a }
+    let y0 = if b < e { b } else { e }
+    let y1 = if b < e { e } else { b }
+    if x1 - x0 < 1.0 or y1 - y0 < 1.0 or x1 - x0 > 100000.0 or y1 - y0 > 100000.0 { return false }
+    out[0] = f64_to_bits(x0)
+    out[1] = f64_to_bits(y0)
+    out[2] = f64_to_bits(x1)
+    out[3] = f64_to_bits(y1)
+    return true
+}
+// media: the inherited box, crop: the inherited crop box as a value
+fn pd_walk(d: [Pd], v0: i64, res0: i64, crop0: i64, media: [i64], rotate0: i64, depth: i64, seen: map<i64, i64>) {
+    if depth > PD_DEPTH or pd_pagecount(d) >= PD_MOSTPAGES { return }
+    let mut num = 0
+    if (v0 & 15) == PD_REF {
+        num = v0 >> 4
+        if contains(seen, num) { return }
+        seen[num] = 1
+    }
+    let v = pd_res(d, v0)
+    if (v & 15) != PD_DICT { return }
+    let r = pd_raw(d, v, "Resources")
+    let res = if r == 0 { res0 } else { r }
+    let c = pd_raw(d, v, "CropBox")
+    let crop = if c == 0 { crop0 } else { c }
+    let own: [i64] = [media[0], media[1], media[2], media[3]]
+    let m = pd_get(d, v, "MediaBox")
+    pd_box(d, m, own)
+    let rv = pd_get(d, v, "Rotate")
+    let rotate = if pd_isnum(rv) { pd_whole(rv) } else { rotate0 }
+    let kids = pd_get(d, v, "Kids")
+    let h7 = pd_get(d, v, "Type")
+    if (kids & 15) == PD_ARR and not pd_isname(d, h7, "Page") {
+        let n = pd_count(d, kids)
+        let mut i = 0
+        while i < n {
+            pd_walk(d, pd_item(d, kids, i), res, crop, own, rotate, depth + 1, seen)
+            i = i + 1
+        }
+        return
+    }
+    let mut x0 = f64_from_bits(own[0])
+    let mut y0 = f64_from_bits(own[1])
+    let mut x1 = f64_from_bits(own[2])
+    let mut y1 = f64_from_bits(own[3])
+    if x1 - x0 < 1.0 or y1 - y0 < 1.0 { x0 = 0.0  y0 = 0.0  x1 = 612.0  y1 = 792.0 }
+    let cut: [i64] = [0, 0, 0, 0]
+    let h8 = pd_res(d, crop)
+    if crop != 0 and pd_box(d, h8, cut) {
+        let a = f64_from_bits(cut[0])
+        let b = f64_from_bits(cut[1])
+        let c2 = f64_from_bits(cut[2])
+        let e = f64_from_bits(cut[3])
+        let nx0 = if a > x0 { a } else { x0 }
+        let ny0 = if b > y0 { b } else { y0 }
+        let nx1 = if c2 < x1 { c2 } else { x1 }
+        let ny1 = if e < y1 { e } else { y1 }
+        if nx1 - nx0 >= 1.0 and ny1 - ny0 >= 1.0 { x0 = nx0  y0 = ny0  x1 = nx1  y1 = ny1 }
+    }
+    let turn = (((rotate % 360) + 360) % 360) / 90 * 90
+    push(d[0].pages, num)
+    push(d[0].pages, v)
+    push(d[0].pages, pd_res(d, res))
+    push(d[0].pages, f64_to_bits(x0))
+    push(d[0].pages, f64_to_bits(y0))
+    push(d[0].pages, f64_to_bits(x1))
+    push(d[0].pages, f64_to_bits(y1))
+    push(d[0].pages, turn)
+    push(d[0].pages, 0)
+}
+// The content of a page: its streams one after the other, with a space between.
+fn pd_content(d: [Pd], page: i64) -> [i64] {
+    let v = pd_page(d, page, 1)
+    let c = pd_get(d, v, "Contents")
+    if (c & 15) == PD_STREAM { return pd_stream(d, c) }
+    let out: [i64] = []
+    let n = pd_count(d, c)
+    let mut i = 0
+    while i < n and i < 10000 and len(out) < PD_MOSTSTREAM {
+        let one = pd_stream(d, pd_at(d, c, i))
+        let mut k = 0
+        while k < len(one) { push(out, one[k])  k = k + 1 }
+        push(out, 10)
+        i = i + 1
+    }
+    return out
+}
+// box number k (3 to 6) of page i, whole
+fn pd_box4(d: [Pd], i: i64, k: i64) -> i64 { return f64_from_bits(pd_page(d, i, k)) as i64 }

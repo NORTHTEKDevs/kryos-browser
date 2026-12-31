@@ -1,7 +1,7 @@
 """The sites the browser checks visit: a.localhost, b.localhost ... are different sites on one local server."""
 import base64, hashlib, http.server, json, pathlib, socket, socketserver, struct, threading, time, zlib, urllib.parse as up
 here = pathlib.Path(__file__).parent / "pages"
-types = {".html": "text/html; charset=utf-8", ".css": "text/css", ".js": "text/javascript", ".png": "image/png", ".svg": "image/svg+xml", ".json": "application/json", ".mp4": "video/mp4", ".webm": "video/webm", ".mp3": "audio/mpeg", ".txt": "text/plain", ".woff2": "font/woff2", ".ttf": "font/ttf"}
+types = {".html": "text/html; charset=utf-8", ".css": "text/css", ".js": "text/javascript", ".png": "image/png", ".svg": "image/svg+xml", ".json": "application/json", ".mp4": "video/mp4", ".webm": "video/webm", ".mp3": "audio/mpeg", ".txt": "text/plain", ".pdf": "application/pdf", ".woff2": "font/woff2", ".ttf": "font/ttf"}
 
 
 # --- WebSocket (RFC 6455), as a server must and, on demand, as it must not
@@ -197,7 +197,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if p == "/redirect": return self.give("", int(q.get("s", 302)), more=[("Location", q["to"])] + cors)
         if p == "/slow": time.sleep(float(q.get("s", 1))); return self.give("<!doctype html><title>Slow</title>late", more=cors)
         if p == "/status": return self.give("<!doctype html><title>Status " + q["s"] + "</title>Nothing here.", int(q["s"]))
-        if p == "/file": return self.give(b"0123456789" * int(q.get("n", 10)), type_="application/octet-stream", more=[("Content-Disposition", 'attachment; filename="' + q.get("name", "file.bin") + '"')])
+        if p == "/file": return self.give(b"0123456789" * int(q.get("n", 10)), type_=q.get("ct", "application/octet-stream"), more=[("Content-Disposition", 'attachment; filename="' + q.get("name", "file.bin") + '"')])
         if p == "/deny": return self.give("<!doctype html><title>Denied</title>secret", more=[("X-Frame-Options", "DENY")])
         if p == "/csp": return self.give("<!doctype html><title>Csp</title><p id=p>quiet</p><script>p.textContent='inline ran'</script><script src=/title.js></script>", more=[("Content-Security-Policy", q["p"])])
         if p == "/with": return self.give((here / q["f"]).read_bytes().replace(b"$P", str(self.server.server_address[1]).encode()), type_=q.get("ct") or types.get(pathlib.Path(q["f"]).suffix), more=[tuple(x.split(": ", 1)) for x in q["h"].split("|")])   # a file with more header lines

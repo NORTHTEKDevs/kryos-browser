@@ -1,0 +1,587 @@
+// Colour spaces and functions of PDF. Prefix pq_.
+use std::math::{exp, ln}
+use pict
+use pdfobj
+use path
+
+// kind: 0 sampled, 2 exponential, 3 stitched, 4 calculator, 5 several in a row, -1 nothing
+struct PqFun { kind: i64, nin: i64, nout: i64, dom: [f64], rng: [f64], enc: [f64], dec: [f64], size: [i64], data: [f64], c0: [f64], c1: [f64], ex: f64, subs: [i64], bounds: [f64], code: [f64] }
+// kind: 0 grey, 1 RGB, 2 CMYK, 3 Lab, 4 indexed, 5 tints (Separation, DeviceN), 6 pattern
+struct PqSpace { kind: i64, n: i64, base: i64, fun: i64, table: [i64], hi: i64, lab: [f64] }
+struct PqBook { spaces: [PqSpace], funs: [PqFun], seen: map<i64, i64> }
+
+fn pq_new() -> [PqBook] {
+    let nothing: [i64] = []
+    let lab: [f64] = []
+    let spaces: [PqSpace] = []
+    push(spaces, PqSpace { kind: 0, n: 1, base: -1, fun: -1, table: nothing, hi: 0, lab: lab })
+    push(spaces, PqSpace { kind: 1, n: 3, base: -1, fun: -1, table: nothing, hi: 0, lab: lab })
+    push(spaces, PqSpace { kind: 2, n: 4, base: -1, fun: -1, table: nothing, hi: 0, lab: lab })
+    push(spaces, PqSpace { kind: 6, n: 0, base: -1, fun: -1, table: nothing, hi: 0, lab: lab })
+    let funs: [PqFun] = []
+    let seen: map<i64, i64> = {}
+    return [PqBook { spaces: spaces, funs: funs, seen: seen }]
+}
+
+fn pq_kind(bk: [PqBook], s: i64) -> i64 { return bk[0].spaces[s].kind }
+fn pq_ncomp(bk: [PqBook], s: i64) -> i64 { return bk[0].spaces[s].n }
+fn pq_base(bk: [PqBook], s: i64) -> i64 { return bk[0].spaces[s].base }
+
+fn pq_numbers(d: [Pd], v: i64, most: i64) -> [f64] {
+    let out: [f64] = []
+    if pd_tag(v) != PD_ARR { return out }
+    let n = min(pd_count(d, v), most)
+    let mut i = 0
+    while i < n {
+        let x = pd_num(pd_at(d, v, i))
+        push(out, if x > -1000000000.0 and x < 1000000000.0 { x } else { 0.0 })
+        i = i + 1
+    }
+    return out
+}
+
+// --- functions ---------------------------------------------------------------
+
+fn pq_blank(kind: i64) -> PqFun {
+    let a: [f64] = []
+    let b: [f64] = []
+    let c: [f64] = []
+    let e: [f64] = []
+    let f: [f64] = []
+    let g: [f64] = []
+    let h: [f64] = []
+    let k: [f64] = []
+    let l: [f64] = []
+    let s: [i64] = []
+    let t: [i64] = []
+    return PqFun { kind: kind, nin: 1, nout: 0, dom: a, rng: b, enc: c, dec: e, size: s, data: f, c0: g, c1: h, ex: 1.0, subs: t, bounds: k, code: l }
+}
+
+// The function an object describes: its number in the book, -1 when it cannot be used.
+fn pq_fun(d: [Pd], bk: [PqBook], v: i64, depth: i64) -> i64 {
+    if depth > 6 or len(bk[0].funs) > 4000 { return -1 }
+    if pd_tag(v) == PD_ARR {
+        let f = pq_blank(5)
+        let mut i = 0
+        while i < pd_count(d, v) and i < 32 {
+            let h1 = pd_res(d, pd_item(d, v, i))
+            push(f.subs, pq_fun(d, bk, h1, depth + 1))
+            i = i + 1
+        }
+        push(bk[0].funs, f)
+        return len(bk[0].funs) - 1
+    }
+    if pd_tag(v) != PD_DICT and pd_tag(v) != PD_STREAM { return -1 }
+    let kindof = pd_geti(d, v, "FunctionType", -1)
+    let f = pq_blank(kindof)
+    let h2 = pd_get(d, v, "Domain")
+    let dom = pq_numbers(d, h2, 64)
+    let h3 = pd_get(d, v, "Range")
+    let rng = pq_numbers(d, h3, 64)
+    let nin = max(1, len(dom) / 2)
+    let mut nout = len(rng) / 2
+    let mut ex = 1.0
+    if kindof == 2 {
+        let h4 = pd_get(d, v, "C0")
+        let c0 = pq_numbers(d, h4, 32)
+        let h5 = pd_get(d, v, "C1")
+        let c1 = pq_numbers(d, h5, 32)
+        if len(c0) == 0 { push(c0, 0.0) }
+        if len(c1) == 0 { push(c1, 1.0) }
+        nout = min(len(c0), len(c1))
+        for x in c0 { push(f.c0, x) }
+        for x in c1 { push(f.c1, x) }
+        ex = pd_getn(d, v, "N", 1.0)
+    } elif kindof == 3 {
+        let list = pd_get(d, v, "Functions")
+        let mut i = 0
+        while i < pd_count(d, list) and i < 256 {
+            let h6 = pd_res(d, pd_item(d, list, i))
+            push(f.subs, pq_fun(d, bk, h6, depth + 1))
+            i = i + 1
+        }
+        let h7 = pd_get(d, v, "Bounds")
+        for x in pq_numbers(d, h7, 256) { push(f.bounds, x) }
+        let h8 = pd_get(d, v, "Encode")
+        for x in pq_numbers(d, h8, 512) { push(f.enc, x) }
+        if len(f.subs) == 0 or len(f.enc) < len(f.subs) * 2 or len(f.bounds) < len(f.subs) - 1 { return -1 }
+    } elif kindof == 0 {
+        if pd_tag(v) != PD_STREAM or nout < 1 or nout > 32 or nin > 6 { return -1 }
+        let bps = pd_geti(d, v, "BitsPerSample", 8)
+        if bps != 1 and bps != 2 and bps != 4 and bps != 8 and bps != 12 and bps != 16 and bps != 24 and bps != 32 { return -1 }
+        let h9 = pd_get(d, v, "Size")
+        let sizes = pq_numbers(d, h9, 8)
+        if len(sizes) < nin { return -1 }
+        let mut total = nout
+        let mut i = 0
+        while i < nin {
+            let s = sizes[i] as i64
+            if s < 1 or s > 65536 or total * s > 2000000 { return -1 }
+            total = total * s
+            push(f.size, s)
+            i = i + 1
+        }
+        let raw = pd_stream(d, v)
+        let top = ((1 << bps) - 1) as f64
+        let mut bit = 0
+        i = 0
+        while i < total {
+            let mut x = 0
+            let mut k = 0
+            while k < bps {
+                let at = (bit + k) >> 3
+                let one = if at < len(raw) { (raw[at] >> (7 - ((bit + k) & 7))) & 1 } else { 0 }
+                x = (x << 1) | one
+                k = k + 1
+            }
+            bit = bit + bps
+            push(f.data, (x as f64) / top)
+            i = i + 1
+        }
+        let h10 = pd_get(d, v, "Encode")
+        for x in pq_numbers(d, h10, 16) { push(f.enc, x) }
+        if len(f.enc) < nin * 2 {
+            while len(f.enc) > 0 { pop(f.enc) }
+            let mut k = 0
+            while k < nin { push(f.enc, 0.0)  push(f.enc, (f.size[k] - 1) as f64)  k = k + 1 }
+        }
+        let h11 = pd_get(d, v, "Decode")
+        for x in pq_numbers(d, h11, 64) { push(f.dec, x) }
+        if len(f.dec) < nout * 2 {
+            while len(f.dec) > 0 { pop(f.dec) }
+            for x in rng { push(f.dec, x) }
+        }
+    } elif kindof == 4 {
+        if pd_tag(v) != PD_STREAM or nout < 1 or nout > 32 { return -1 }
+        let text = pd_stream(d, v)
+        let p: [i64] = [0]
+        pd_skip(text, p)
+        if p[0] < len(text) and text[p[0]] == 123 { p[0] = p[0] + 1 }
+        pq_compile(text, p, f.code, 0)
+    } else { return -1 }
+    for x in dom { push(f.dom, x) }
+    for x in rng { push(f.rng, x) }
+    let done = PqFun { kind: kindof, nin: nin, nout: nout, dom: f.dom, rng: f.rng, enc: f.enc, dec: f.dec, size: f.size, data: f.data, c0: f.c0, c1: f.c1, ex: ex, subs: f.subs, bounds: f.bounds, code: f.code }
+    push(bk[0].funs, done)
+    return len(bk[0].funs) - 1
+}
+
+fn pq_ops() -> str { return " add sub mul div idiv mod neg abs ceiling floor round truncate sqrt sin cos atan exp ln log cvi cvr eq ne gt ge lt le and or xor not bitshift true false dup exch pop copy index roll " }
+let PQ_OPNAMES = split(trim(pq_ops()), " ")
+
+// The calculator's words from p to the closing brace, as pairs: 0 number, 1 operator,
+// 2 jump if false, 3 jump (both with the place in pairs to go to).
+fn pq_compile(s: [i64], p: [i64], out: [f64], depth: i64) {
+    let n = len(s)
+    let blocks: [[f64]] = []
+    while p[0] < n and len(out) < 20000 {
+        pd_skip(s, p)
+        if p[0] >= n { break }
+        let c = s[p[0]]
+        if c == 125 { p[0] = p[0] + 1  return }
+        if c == 123 {
+            p[0] = p[0] + 1
+            if depth > 12 { return }
+            let inner: [f64] = []
+            pq_compile(s, p, inner, depth + 1)
+            if len(blocks) < 2 { push(blocks, inner) }
+            continue
+        }
+        if (c >= 48 and c <= 57) or c == 45 or c == 46 or c == 43 {
+            let v = pd_number(s, p)
+            push(out, 0.0)
+            push(out, pd_num(v))
+            continue
+        }
+        let mut word = ""
+        while p[0] < n and s[p[0]] >= 97 and s[p[0]] <= 122 and len(word) < 12 { word = word + chr(s[p[0]])  p[0] = p[0] + 1 }
+        if word == "" { p[0] = p[0] + 1  continue }
+        if word == "if" and len(blocks) >= 1 {
+            let a = blocks[0]
+            push(out, 2.0)
+            push(out, ((len(out) + 1 + len(a)) / 2) as f64)
+            pq_append(out, a)
+            while len(blocks) > 0 { pop(blocks) }
+        } elif word == "ifelse" and len(blocks) >= 2 {
+            let a = blocks[0]
+            let b = blocks[1]
+            push(out, 2.0)
+            push(out, ((len(out) + 1 + len(a) + 2) / 2) as f64)
+            pq_append(out, a)
+            push(out, 3.0)
+            push(out, ((len(out) + 1 + len(b)) / 2) as f64)
+            pq_append(out, b)
+            while len(blocks) > 0 { pop(blocks) }
+        } else {
+            let mut k = 0
+            while k < len(PQ_OPNAMES) {
+                if PQ_OPNAMES[k] == word { push(out, 1.0)  push(out, k as f64)  break }
+                k = k + 1
+            }
+        }
+    }
+}
+// b put behind out, its jumps moved along
+fn pq_append(out: [f64], b: [f64]) {
+    let shift = (len(out) / 2) as f64
+    let mut i = 0
+    while i + 1 < len(b) and len(out) < 40000 {
+        push(out, b[i])
+        push(out, if b[i] >= 2.0 { b[i + 1] + shift } else { b[i + 1] })
+        i = i + 2
+    }
+}
+
+fn pq_run(code: [f64], st: [f64]) {
+    let n = len(code) / 2
+    let mut at = 0
+    let mut steps = 0
+    while at < n and steps < 40000 {
+        steps = steps + 1
+        let kind = code[at * 2]
+        let arg = code[at * 2 + 1]
+        at = at + 1
+        if kind == 0.0 { if len(st) < 100 { push(st, arg) } continue }
+        if kind == 2.0 {
+            let c = if len(st) > 0 { pop(st) } else { 0.0 }
+            if c == 0.0 { at = max(at, arg as i64) }
+            continue
+        }
+        if kind == 3.0 { at = max(at, arg as i64)  continue }
+        let name = PQ_OPNAMES[arg as i64]
+        if name == "true" { if len(st) < 100 { push(st, 1.0) } continue }
+        if name == "false" { if len(st) < 100 { push(st, 0.0) } continue }
+        let m = len(st)
+        if m == 0 { continue }
+        let b = st[m - 1]
+        if name == "dup" { if m < 100 { push(st, b) } }
+        elif name == "pop" { let x = pop(st) }
+        elif name == "neg" { st[m - 1] = 0.0 - b }
+        elif name == "abs" { st[m - 1] = abs(b) }
+        elif name == "ceiling" { st[m - 1] = 0.0 - pq_floor(0.0 - b) }
+        elif name == "floor" { st[m - 1] = pq_floor(b) }
+        elif name == "round" { st[m - 1] = pq_floor(b + 0.5) }
+        elif name == "truncate" or name == "cvi" { st[m - 1] = if b < 0.0 { 0.0 - pq_floor(0.0 - b) } else { pq_floor(b) } }
+        elif name == "cvr" { }
+        elif name == "sqrt" { st[m - 1] = if b > 0.0 { sqrt(b) } else { 0.0 } }
+        elif name == "sin" { st[m - 1] = sin(b * 0.017453292519943295) }
+        elif name == "cos" { st[m - 1] = cos(b * 0.017453292519943295) }
+        elif name == "ln" { st[m - 1] = if b > 0.0 { ln(b) } else { 0.0 } }
+        elif name == "log" { st[m - 1] = if b > 0.0 { ln(b) / 2.302585092994046 } else { 0.0 } }
+        elif name == "not" { st[m - 1] = if b == 0.0 { 1.0 } else { 0.0 } }
+        elif name == "copy" {
+            let x = pop(st)
+            let k = if x >= 0.0 and x < 64.0 { x as i64 } else { 0 }
+            let top = len(st)
+            if k <= top and top + k < 100 { let mut i = top - k  while i < top { push(st, st[i])  i = i + 1 } }
+        } elif name == "index" {
+            let x = pop(st)
+            let k = if x >= 0.0 and x < 100.0 { x as i64 } else { 0 }
+            if k < len(st) { push(st, st[len(st) - 1 - k]) }
+        } elif name == "roll" {
+            if m < 2 { continue }
+            let j = pop(st)
+            let x = pop(st)
+            let k = if x >= 0.0 and x < 100.0 { x as i64 } else { 0 }
+            if k > 0 and k <= len(st) and j > -10000.0 and j < 10000.0 {
+                let from = len(st) - k
+                let part: [f64] = []
+                let mut i = 0
+                while i < k { push(part, st[from + i])  i = i + 1 }
+                let shift = (((j as i64) % k) + k) % k
+                i = 0
+                while i < k { st[from + (i + shift) % k] = part[i]  i = i + 1 }
+            }
+        } else {
+            if m < 2 { continue }
+            let x = pop(st)
+            let a = st[m - 2]
+            let mut r = 0.0
+            if name == "exch" { st[m - 2] = x  push(st, a)  continue }
+            if name == "add" { r = a + x }
+            elif name == "sub" { r = a - x }
+            elif name == "mul" { r = a * x }
+            elif name == "div" { r = if x != 0.0 { a / x } else { 0.0 } }
+            elif name == "idiv" { r = if pq_whole(x) != 0 { (pq_whole(a) / pq_whole(x)) as f64 } else { 0.0 } }
+            elif name == "mod" { r = if pq_whole(x) != 0 { (pq_whole(a) % pq_whole(x)) as f64 } else { 0.0 } }
+            elif name == "exp" { r = pq_power(a, x) }
+            elif name == "atan" {
+                r = pa_atan2(a, x) * 57.29577951308232
+                if r < 0.0 { r = r + 360.0 }
+            }
+            elif name == "eq" { r = if a == x { 1.0 } else { 0.0 } }
+            elif name == "ne" { r = if a != x { 1.0 } else { 0.0 } }
+            elif name == "gt" { r = if a > x { 1.0 } else { 0.0 } }
+            elif name == "ge" { r = if a >= x { 1.0 } else { 0.0 } }
+            elif name == "lt" { r = if a < x { 1.0 } else { 0.0 } }
+            elif name == "le" { r = if a <= x { 1.0 } else { 0.0 } }
+            elif name == "and" { r = (pq_whole(a) & pq_whole(x)) as f64 }
+            elif name == "or" { r = (pq_whole(a) | pq_whole(x)) as f64 }
+            elif name == "xor" { r = (pq_whole(a) ^ pq_whole(x)) as f64 }
+            elif name == "bitshift" {
+                let k = pq_whole(x)
+                r = if k >= 0 { (pq_whole(a) << min(k, 31)) as f64 } else { (pq_whole(a) >> min(0 - k, 63)) as f64 }
+            }
+            st[m - 2] = if r > -1000000000000.0 and r < 1000000000000.0 { r } else { 0.0 }
+        }
+    }
+}
+fn pq_whole(x: f64) -> i64 { return if x > -2000000000.0 and x < 2000000000.0 { x as i64 } else { 0 } }
+fn pq_floor(x: f64) -> f64 {
+    if not (x > -1000000000000.0 and x < 1000000000000.0) { return 0.0 }
+    let t = (x as i64) as f64
+    return if t > x { t - 1.0 } else { t }
+}
+fn pq_power(a: f64, b: f64) -> f64 {
+    if a == 0.0 { return if b == 0.0 { 1.0 } else { 0.0 } }
+    if a > 0.0 { return exp(b * ln(a)) }
+    if pq_floor(b) != b { return 0.0 }
+    let r = exp(b * ln(0.0 - a))
+    return if (pq_whole(b) & 1) != 0 { 0.0 - r } else { r }
+}
+fn pq_clamp(x: f64, lo: f64, hi: f64) -> f64 { return if not (x > lo) { lo } elif x > hi { hi } else { x } }
+
+// The values of function k at `input`, added to out.
+fn pq_eval(bk: [PqBook], k: i64, input: [f64], out: [f64]) {
+    if k < 0 or k >= len(bk[0].funs) { return }
+    pq_apply(bk, bk[0].funs[k], k, input, out)
+}
+// a function handed over as it is in the book: a name for it would copy its samples
+fn pq_apply(bk: [PqBook], f: PqFun, k: i64, input: [f64], out: [f64]) {
+    if f.kind == 5 {
+        for s in f.subs { pq_eval(bk, s, input, out) }
+        return
+    }
+    let x: [f64] = []
+    let mut i = 0
+    while i < f.nin {
+        let mut v = if i < len(input) { input[i] } else { 0.0 }
+        if len(f.dom) >= (i + 1) * 2 { v = pq_clamp(v, f.dom[i * 2], f.dom[i * 2 + 1]) }
+        push(x, v)
+        i = i + 1
+    }
+    let y: [f64] = []
+    if f.kind == 2 {
+        let t = if f.ex == 1.0 { x[0] } elif x[0] <= 0.0 { 0.0 } else { exp(f.ex * ln(x[0])) }
+        i = 0
+        while i < f.nout { push(y, f.c0[i] + t * (f.c1[i] - f.c0[i]))  i = i + 1 }
+    } elif f.kind == 3 {
+        let n = len(f.subs)
+        let mut s = 0
+        while s < n - 1 and x[0] >= f.bounds[s] { s = s + 1 }
+        let lo = if s == 0 { if len(f.dom) > 0 { f.dom[0] } else { 0.0 } } else { f.bounds[s - 1] }
+        let hi = if s == n - 1 { if len(f.dom) > 1 { f.dom[1] } else { 1.0 } } else { f.bounds[s] }
+        let a = f.enc[s * 2]
+        let b = f.enc[s * 2 + 1]
+        let t = if hi > lo { a + (x[0] - lo) * (b - a) / (hi - lo) } else { a }
+        let one: [f64] = [t]
+        if f.subs[s] < k { pq_eval(bk, f.subs[s], one, y) }
+    } elif f.kind == 0 {
+        // the corners around the place, weighted
+        let base: [i64] = []
+        let part: [f64] = []
+        i = 0
+        while i < f.nin {
+            let lo = if len(f.dom) >= (i + 1) * 2 { f.dom[i * 2] } else { 0.0 }
+            let hi = if len(f.dom) >= (i + 1) * 2 { f.dom[i * 2 + 1] } else { 1.0 }
+            let mut e = if hi > lo { f.enc[i * 2] + (x[i] - lo) * (f.enc[i * 2 + 1] - f.enc[i * 2]) / (hi - lo) } else { f.enc[i * 2] }
+            e = pq_clamp(e, 0.0, (f.size[i] - 1) as f64)
+            let b = min(e as i64, max(0, f.size[i] - 2))
+            push(base, b)
+            push(part, e - (b as f64))
+            i = i + 1
+        }
+        let mut o = 0
+        while o < f.nout { push(y, 0.0)  o = o + 1 }
+        let mut corner = 0
+        while corner < (1 << f.nin) {
+            let mut weight = 1.0
+            let mut at = 0
+            let mut step = f.nout
+            i = 0
+            while i < f.nin {
+                let up = (corner >> i) & 1
+                weight = weight * (if up == 1 { part[i] } else { 1.0 - part[i] })
+                at = at + min(base[i] + up, f.size[i] - 1) * step
+                step = step * f.size[i]
+                i = i + 1
+            }
+            if weight > 0.0 {
+                o = 0
+                while o < f.nout { y[o] = y[o] + weight * f.data[at + o]  o = o + 1 }
+            }
+            corner = corner + 1
+        }
+        o = 0
+        while o < f.nout {
+            let a = if len(f.dec) >= (o + 1) * 2 { f.dec[o * 2] } else { 0.0 }
+            let b = if len(f.dec) >= (o + 1) * 2 { f.dec[o * 2 + 1] } else { 1.0 }
+            y[o] = a + y[o] * (b - a)
+            o = o + 1
+        }
+    } elif f.kind == 4 {
+        for v in x { push(y, v) }
+        pq_run(f.code, y)
+        let extra = len(y) - f.nout
+        if extra > 0 {
+            i = 0
+            while i < f.nout { y[i] = y[i + extra]  i = i + 1 }
+            while len(y) > f.nout { pop(y) }
+        }
+        while len(y) < f.nout { push(y, 0.0) }
+    }
+    i = 0
+    while i < len(y) {
+        let mut v = y[i]
+        if len(f.rng) >= (i + 1) * 2 { v = pq_clamp(v, f.rng[i * 2], f.rng[i * 2 + 1]) }
+        push(out, v)
+        i = i + 1
+    }
+}
+
+// --- colour spaces -----------------------------------------------------------
+
+fn pq_add(bk: [PqBook], s: PqSpace) -> i64 {
+    if len(bk[0].spaces) > 4000 { return 0 }
+    push(bk[0].spaces, s)
+    return len(bk[0].spaces) - 1
+}
+
+// The space an object or a name stands for. res: the resources a name is looked up in.
+fn pq_space(d: [Pd], bk: [PqBook], v: i64, res: i64, depth: i64) -> i64 {
+    if depth > 6 { return 0 }
+    if pd_tag(v) == PD_NAME {
+        let name = pd_nametext(d, v)
+        if name == "DeviceGray" or name == "G" or name == "CalGray" { return 0 }
+        if name == "DeviceRGB" or name == "RGB" or name == "CalRGB" { return 1 }
+        if name == "DeviceCMYK" or name == "CMYK" { return 2 }
+        if name == "Pattern" { return 3 }
+        let h12 = pd_get(d, res, "ColorSpace")
+        let named = pd_get(d, h12, name)
+        return if pd_tag(named) == PD_NULL { 0 } else { pq_space(d, bk, named, res, depth + 1) }
+    }
+    if pd_tag(v) != PD_ARR or pd_count(d, v) < 1 { return 0 }
+    if contains(bk[0].seen, v) { return bk[0].seen[v] }
+    let h13 = pd_res(d, pd_item(d, v, 0))
+    let what = pd_nametext(d, h13)
+    let second = pd_res(d, pd_item(d, v, 1))
+    let nothing: [i64] = []
+    let lab: [f64] = []
+    let mut out = 0
+    if what == "ICCBased" {
+        let n = pd_geti(d, second, "N", 3)
+        out = if n == 1 { 0 } elif n == 4 { 2 } else { 1 }
+    } elif what == "CalGray" { out = 0 }
+    elif what == "CalRGB" { out = 1 }
+    elif what == "DeviceGray" or what == "DeviceRGB" or what == "DeviceCMYK" { let same = pd_res(d, pd_item(d, v, 0))  out = pq_space(d, bk, same, res, depth + 1) }
+    elif what == "Lab" {
+        let h14 = pd_get(d, second, "WhitePoint")
+        let white = pq_numbers(d, h14, 3)
+        let h15 = pd_get(d, second, "Range")
+        let range = pq_numbers(d, h15, 4)
+        while len(white) < 3 { push(white, 1.0) }
+        while len(range) < 4 { push(range, if (len(range) & 1) == 0 { -100.0 } else { 100.0 }) }
+        for x in white { push(lab, x) }
+        for x in range { push(lab, x) }
+        out = pq_add(bk, PqSpace { kind: 3, n: 3, base: -1, fun: -1, table: nothing, hi: 0, lab: lab })
+    } elif what == "Indexed" or what == "I" {
+        let base = pq_space(d, bk, second, res, depth + 1)
+        let hi = max(0, min(255, pd_whole(pd_res(d, pd_item(d, v, 2)))))
+        let look = pd_res(d, pd_item(d, v, 3))
+        let table = if pd_tag(look) == PD_STREAM { pd_stream(d, look) } else { pd_bytes(d, look) }
+        out = pq_add(bk, PqSpace { kind: 4, n: 1, base: base, fun: -1, table: table, hi: hi, lab: lab })
+    } elif what == "Separation" or what == "DeviceN" {
+        let n = if what == "Separation" { 1 } else { max(1, min(32, pd_count(d, second))) }
+        let h16 = pd_res(d, pd_item(d, v, 2))
+        let base = pq_space(d, bk, h16, res, depth + 1)
+        let h17 = pd_res(d, pd_item(d, v, 3))
+        let fun = pq_fun(d, bk, h17, 0)
+        // Separation /None paints nothing; /All is the darkness of every ink
+        let all = what == "Separation" and pd_isname(d, second, "All")
+        out = pq_add(bk, PqSpace { kind: 5, n: n, base: base, fun: if all { -2 } else { fun }, table: nothing, hi: 0, lab: lab })
+    } elif what == "Pattern" {
+        let base = if pd_count(d, v) > 1 { pq_space(d, bk, second, res, depth + 1) } else { -1 }
+        out = pq_add(bk, PqSpace { kind: 6, n: 0, base: base, fun: -1, table: nothing, hi: 0, lab: lab })
+    }
+    bk[0].seen[v] = out
+    return out
+}
+
+fn pq_byte(x: f64) -> i64 { return if not (x > 0.0) { 0 } elif x >= 1.0 { 255 } else { (x * 255.0 + 0.5) as i64 } }
+fn pq_gamma(x: f64) -> f64 {
+    if not (x > 0.0) { return 0.0 }
+    if x <= 0.0031308 { return x * 12.92 }
+    return 1.055 * exp(ln(x) / 2.4) - 0.055
+}
+
+// The colour a space makes of its parts, as 0xRRGGBB.
+fn pq_rgb(bk: [PqBook], s: i64, c: [f64]) -> i64 {
+    if s < 0 or s >= len(bk[0].spaces) { return 0 }
+    return pq_mix(bk, bk[0].spaces[s], s, c)
+}
+fn pq_mix(bk: [PqBook], sp: PqSpace, s: i64, c: [f64]) -> i64 {
+    let c0 = if len(c) > 0 { c[0] } else { 0.0 }
+    if sp.kind == 0 { let v = pq_byte(c0)  return (v << 16) | (v << 8) | v }
+    if sp.kind == 1 {
+        return (pq_byte(c0) << 16) | (pq_byte(if len(c) > 1 { c[1] } else { 0.0 }) << 8) | pq_byte(if len(c) > 2 { c[2] } else { 0.0 })
+    }
+    if sp.kind == 2 {
+        if len(c) < 4 { return 0 }
+        return pq_cmyk(pq_clamp(c[0], 0.0, 1.0), pq_clamp(c[1], 0.0, 1.0), pq_clamp(c[2], 0.0, 1.0), pq_clamp(c[3], 0.0, 1.0))
+    }
+    if sp.kind == 3 {
+        if len(c) < 3 { return 0 }
+        let fy = (c[0] + 16.0) / 116.0
+        let fx = fy + c[1] / 500.0
+        let fz = fy - c[2] / 200.0
+        let x = 0.9505 * pq_cube(fx)
+        let y = pq_cube(fy)
+        let z = 1.089 * pq_cube(fz)
+        let r = 3.2406 * x - 1.5372 * y - 0.4986 * z
+        let g = -0.9689 * x + 1.8758 * y + 0.0415 * z
+        let b = 0.0557 * x - 0.204 * y + 1.057 * z
+        return (pq_byte(pq_gamma(r)) << 16) | (pq_byte(pq_gamma(g)) << 8) | pq_byte(pq_gamma(b))
+    }
+    if sp.kind == 4 {
+        let i = max(0, min(sp.hi, pq_whole(c0 + 0.5)))
+        let n = bk[0].spaces[sp.base].n
+        let parts: [f64] = []
+        let lab = bk[0].spaces[sp.base].kind == 3
+        let mut k = 0
+        while k < n {
+            let at = i * n + k
+            let mut v = if at < len(sp.table) { (sp.table[at] as f64) / 255.0 } else { 0.0 }
+            if lab {
+                let l = bk[0].spaces[sp.base].lab
+                v = if k == 0 { v * 100.0 } else { l[1 + k * 2] + v * (l[2 + k * 2] - l[1 + k * 2]) }
+            }
+            push(parts, v)
+            k = k + 1
+        }
+        return if sp.base < s { pq_rgb(bk, sp.base, parts) } else { 0 }
+    }
+    if sp.kind == 5 {
+        if sp.fun == -2 { let v = pq_byte(1.0 - c0)  return (v << 16) | (v << 8) | v }
+        let out: [f64] = []
+        pq_eval(bk, sp.fun, c, out)
+        if sp.fun < 0 { let v = pq_byte(1.0 - c0)  return (v << 16) | (v << 8) | v }
+        return if sp.base < s { pq_rgb(bk, sp.base, out) } else { 0 }
+    }
+    return 0
+}
+fn pq_cube(t: f64) -> f64 { return if t > 0.20689655172413793 { t * t * t } else { 0.12841854934601665 * (t - 0.13793103448275862) } }
+fn pq_cmyk(c: f64, m: f64, y: f64, k: f64) -> i64 {
+    let w = 1.0 - k
+    return (pq_byte((1.0 - c) * w) << 16) | (pq_byte((1.0 - m) * w) << 8) | pq_byte((1.0 - y) * w)
+}
+
+// The parts a fresh colour of the space has, added to out.
+fn pq_start(bk: [PqBook], s: i64, out: [f64]) {
+    let kind = bk[0].spaces[s].kind
+    let n = bk[0].spaces[s].n
+    let mut i = 0
+    while i < n {
+        push(out, if kind == 5 { 1.0 } elif kind == 2 and i == 3 { 1.0 } else { 0.0 })
+        i = i + 1
+    }
+}

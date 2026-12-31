@@ -248,6 +248,17 @@ Made by `python tools/modules.py` from the first comment of each file in `src/`.
 - `mmdemux`: Sound and film containers, part 5
 - `mmmp4`: Sound and film containers, part 2
 - `mmwebm`: Sound and film containers, part 3
+- `pdfcolor`: Colour spaces and functions of PDF.
+- `pdfcrypt`: PDF encryption, the standard security handler
+- `pdfdraw`: Draws a page of a PDF
+- `pdfenc`: Made by tools/pdfenc.py.
+- `pdffilt`: PDF stream filters: Flate, LZW, ASCII85, ASCIIHex, RunLength and the predictors.
+- `pdffont`: Fonts of PDF: TrueType, CFF, Type 1, Type 0 with its character maps, Type 3, and stand-ins for those a file does not bring.
+- `pdfimage`: Pictures of PDF: samples of every depth, masks, and the fax codes (CCITT).
+- `pdfobj`: Reading a PDF file: values, the table of objects (plain, packed in streams, hybrid, or found again by looking through a damaged file), streams and the tree of pages.
+- `pdfres`: Written by tools/pdfres.py from res/pdf.
+- `pdfshade`: Shadings of PDF (types 1 to 7), painted pixel by pixel into a layer.
+- `pdfview`: The PDF viewer inside the page process
 - `wabin`: WebAssembly: the binary form of a module, read and checked into one list of numbers.
 - `wacomp`: WebAssembly: checks a function body and translates it into the code warun.kry runs.
 - `warun`: WebAssembly: runs the code wacomp.kry makes.

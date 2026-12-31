@@ -1,0 +1,394 @@
+// Pictures of PDF: samples of every depth, masks, and the fax codes (CCITT). Prefix pu_.
+use pict
+use pdfobj
+use pdfcolor
+
+fn pu_key(d: [Pd], v: i64, long: str, short: str) -> i64 {
+    let a = pd_get(d, v, long)
+    return if pd_tag(a) == PD_NULL { pd_get(d, v, short) } else { a }
+}
+
+// The picture of an image dictionary or stream v whose stored bytes are raw. ink:
+// the colour a stencil paints. A picture of no size: it cannot be read.
+@capabilities(compute)
+fn pu_image(d: [Pd], bk: [PqBook], v: i64, raw: [i64], res: i64, ink: i64) -> Pict {
+    let p = pu_plain(d, bk, v, raw, res, ink)
+    if p.w == 0 { return p }
+    let soft = pd_get(d, v, "SMask")
+    if pd_tag(soft) == PD_STREAM {
+        let m = pu_plain(d, bk, soft, pd_stored(d, soft), res, 0)
+        if m.w > 0 { return pu_cover(p, m, false) }
+    }
+    let mask = pd_get(d, v, "Mask")
+    if pd_tag(mask) == PD_STREAM {
+        let m = pu_plain(d, bk, mask, pd_stored(d, mask), res, 0)
+        if m.w > 0 { return pu_cover(p, m, true) }
+    }
+    return p
+}
+
+// p cut by m: by m's grey, or (stencil) by where m paints. The result has the finer size.
+fn pu_cover(p: Pict, m: Pict, stencil: bool) -> Pict {
+    let mut w = max(p.w, m.w)
+    let mut h = max(p.h, m.h)
+    if w * h > 16777216 { w = p.w  h = p.h }
+    let out: [i64] = []
+    let mut y = 0
+    while y < h {
+        let py = y * p.h / h
+        let my = y * m.h / h
+        let mut x = 0
+        while x < w {
+            let c = p.px[py * p.w + x * p.w / w]
+            let g = m.px[my * m.w + x * m.w / w]
+            let a = if stencil { g >> 24 } else { g & 255 }
+            if a == 255 { push(out, c) }
+            elif a == 0 { push(out, 0) }
+            else {
+                let ca = c >> 24
+                push(out, ((ca * a + 127) / 255 << 24) | ((((c >> 16) & 255) * a + 127) / 255 << 16) | ((((c >> 8) & 255) * a + 127) / 255 << 8) | (((c & 255) * a + 127) / 255))
+            }
+            x = x + 1
+        }
+        y = y + 1
+    }
+    return Pict { w: w, h: h, px: out, clear: true }
+}
+
+// The picture without its masks.
+fn pu_plain(d: [Pd], bk: [PqBook], v: i64, raw: [i64], res: i64, ink: i64) -> Pict {
+    let mut w = pd_whole(pu_key(d, v, "Width", "W"))
+    let mut h = pd_whole(pu_key(d, v, "Height", "H"))
+    if not pc_fits(w, h) { return pc_none() }
+    let stop: [i64] = [-1]
+    let mut data = pd_unfilter(d, v, raw, stop)
+    let stencil = pd_whole(pu_key(d, v, "ImageMask", "IM")) == 1 or pu_true(pu_key(d, v, "ImageMask", "IM"))
+    let mut bpc = pd_whole(pu_key(d, v, "BitsPerComponent", "BPC"))
+    let csv = pu_key(d, v, "ColorSpace", "CS")
+    let decode = pq_numbers(d, pu_key(d, v, "Decode", "D"), 64)
+    if stop[0] >= 0 {
+        let name = pd_filter(d, v, stop[0])
+        if name == "DCTDecode" {
+            let pic = jp_read(data)
+            if pic.w == 0 { return pc_none() }
+            return pu_after(d, bk, pic, csv, res, decode)
+        }
+        if name != "CCITTFaxDecode" { return pc_none() }
+        data = pu_fax(d, pd_parms(d, v, stop[0]), data, w, h)
+        bpc = 1
+    }
+    if stencil { bpc = 1 }
+    if bpc != 1 and bpc != 2 and bpc != 4 and bpc != 8 and bpc != 16 { return pc_none() }
+    let mut space = 0
+    if not stencil { space = pq_space(d, bk, csv, res, 0) }
+    let kind = pq_kind(bk, space)
+    let n = if stencil { 1 } else { pq_ncomp(bk, space) }
+    if n < 1 or n > 32 { return pc_none() }
+    let top = (1 << bpc) - 1
+    // how raw numbers map to colour parts
+    let lo: [f64] = []
+    let by: [f64] = []
+    let mut i = 0
+    while i < n {
+        let mut a = 0.0
+        let mut b = 1.0
+        if kind == 4 { b = top as f64 }
+        if kind == 3 and not stencil {
+            if i == 0 { b = 100.0 } else { a = -100.0  b = 100.0 }
+        }
+        if len(decode) >= (i + 1) * 2 { a = decode[i * 2]  b = decode[i * 2 + 1] }
+        push(lo, a)
+        push(by, (b - a) / (top as f64))
+        i = i + 1
+    }
+    let rowbytes = (w * n * bpc + 7) / 8
+    // short data gives a short picture
+    let rows = min(h, (len(data) + rowbytes - 1) / max(1, rowbytes))
+    if rows <= 0 { return pc_none() }
+    let h1 = pd_get(d, v, "Mask")
+    let key = pq_numbers(d, h1, 64)
+    let keyed = len(key) >= n * 2 and not stencil
+    let out: [i64] = []
+    let parts: [f64] = []
+    i = 0
+    while i < n { push(parts, 0.0)  i = i + 1 }
+    let table: [i64] = []
+    if n == 1 and bpc <= 8 {
+        i = 0
+        while i <= top {
+            parts[0] = lo[0] + (i as f64) * by[0]
+            let mut c = 0
+            if stencil { c = if parts[0] < 0.5 { 4278190080 | ink } else { 0 } }
+            elif keyed and i >= (key[0] as i64) and i <= (key[1] as i64) { c = 0 }
+            else { c = 4278190080 | pq_rgb(bk, space, parts) }
+            push(table, c)
+            i = i + 1
+        }
+    }
+    let straight = kind == 1 and n == 3 and bpc == 8 and len(decode) == 0 and not keyed
+    let seen: map<i64, i64> = {}
+    let size = len(data)
+    let mut clear = stencil or keyed
+    let ints: [i64] = []
+    i = 0
+    while i < n { push(ints, 0)  i = i + 1 }
+    let mut y = 0
+    while y < rows {
+        let from = y * rowbytes
+        if len(table) > 0 {
+            let mut x = 0
+            while x < w {
+                let at = from + ((x * bpc) >> 3)
+                let byte = if at < size { data[at] } else { 0 }
+                let s = if bpc == 8 { byte } else { (byte >> (8 - bpc - ((x * bpc) & 7))) & top }
+                push(out, table[s])
+                x = x + 1
+            }
+        } elif straight and from + w * 3 <= size {
+            let mut x = 0
+            while x < w {
+                push(out, 4278190080 | (data[from + x * 3] << 16) | (data[from + x * 3 + 1] << 8) | data[from + x * 3 + 2])
+                x = x + 1
+            }
+        } else {
+            let mut x = 0
+            let mut bit = 0
+            while x < w {
+                let mut memo = 0
+                let mut masked = keyed
+                let mut k = 0
+                while k < n {
+                    let at = from + (bit >> 3)
+                    let mut s = 0
+                    if bpc == 16 { s = (if at < size { data[at] * 256 } else { 0 }) + (if at + 1 < size { data[at + 1] } else { 0 }) }
+                    else { s = ((if at < size { data[at] } else { 0 }) >> (8 - bpc - (bit & 7))) & top }
+                    bit = bit + bpc
+                    ints[k] = s
+                    if k < 6 { memo = (memo << 8) | (s & 255) }
+                    if masked and (s < (key[k * 2] as i64) or s > (key[k * 2 + 1] as i64)) { masked = false }
+                    k = k + 1
+                }
+                if masked { push(out, 0) }
+                else {
+                    let small = bpc <= 8 and n <= 6
+                    if small and contains(seen, memo) { push(out, seen[memo]) }
+                    else {
+                        k = 0
+                        while k < n { parts[k] = lo[k] + (ints[k] as f64) * by[k]  k = k + 1 }
+                        let c = 4278190080 | pq_rgb(bk, space, parts)
+                        if small and len(seen) < 65536 { seen[memo] = c }
+                        push(out, c)
+                    }
+                }
+                x = x + 1
+            }
+        }
+        y = y + 1
+    }
+    return Pict { w: w, h: rows, px: out, clear: clear }
+}
+fn pu_true(v: i64) -> bool { return pd_tag(v) == PD_BOOL and pd_int(v) == 1 }
+
+// A JPEG has made colours of its own; where the dictionary says they mean something else, turn them.
+fn pu_after(d: [Pd], bk: [PqBook], pic: Pict, csv: i64, res: i64, decode: [f64]) -> Pict {
+    let space = pq_space(d, bk, csv, res, 0)
+    let kind = pq_kind(bk, space)
+    if kind != 4 and kind != 5 { return pic }
+    if pq_ncomp(bk, space) != 1 { return pic }
+    let parts: [f64] = [0.0]
+    let table: [i64] = []
+    let mut i = 0
+    while i < 256 {
+        let t = (i as f64) / 255.0
+        parts[0] = if kind == 4 { i as f64 } else { t }
+        if len(decode) >= 2 { parts[0] = (if kind == 4 { decode[0] + t * (decode[1] - decode[0]) } else { decode[0] + t * (decode[1] - decode[0]) }) }
+        push(table, 4278190080 | pq_rgb(bk, space, parts))
+        i = i + 1
+    }
+    let out: [i64] = []
+    for c in pic.px { push(out, table[c & 255]) }
+    return Pict { w: pic.w, h: pic.h, px: out, clear: false }
+}
+
+// --- the fax codes (T.4, T.6) ------------------------------------------------
+
+fn pu_white() -> str {
+    return "00110101 000111 0111 1000 1011 1100 1110 1111 10011 10100 00111 01000 001000 000011 110100 110101 101010 101011 0100111 0001100 0001000 0010111 0000011 0000100 0101000 0101011 0010011 0100100 0011000 00000010 00000011 00011010 00011011 00010010 00010011 00010100 00010101 00010110 00010111 00101000 00101001 00101010 00101011 00101100 00101101 00000100 00000101 00001010 00001011 01010010 01010011 01010100 01010101 00100100 00100101 01011000 01011001 01011010 01011011 01001010 01001011 00110010 00110011 00110100"
+}
+fn pu_black() -> str {
+    return "0000110111 010 11 10 011 0011 0010 00011 000101 000100 0000100 0000101 0000111 00000100 00000111 000011000 0000010111 0000011000 0000001000 00001100111 00001101000 00001101100 00000110111 00000101000 00000010111 00000011000 000011001010 000011001011 000011001100 000011001101 000001101000 000001101001 000001101010 000001101011 000011010010 000011010011 000011010100 000011010101 000011010110 000011010111 000001101100 000001101101 000011011010 000011011011 000001010100 000001010101 000001010110 000001010111 000001100100 000001100101 000001010010 000001010011 000000100100 000000110111 000000111000 000000100111 000000101000 000001011000 000001011001 000000101011 000000101100 000001011010 000001100110 000001100111"
+}
+// lengths 64, 128, ... 1728
+fn pu_whitemore() -> str {
+    return "11011 10010 010111 0110111 00110110 00110111 01100100 01100101 01101000 01100111 011001100 011001101 011010010 011010011 011010100 011010101 011010110 011010111 011011000 011011001 011011010 011011011 010011000 010011001 010011010 011000 010011011"
+}
+fn pu_blackmore() -> str {
+    return "0000001111 000011001000 000011001001 000001011011 000000110011 000000110100 000000110101 0000001101100 0000001101101 0000001001010 0000001001011 0000001001100 0000001001101 0000001110010 0000001110011 0000001110100 0000001110101 0000001110110 0000001110111 0000001010010 0000001010011 0000001010100 0000001010101 0000001011010 0000001011011 0000001100100 0000001100101"
+}
+// lengths 1792, 1856, ... 2560, the same for both colours
+fn pu_longest() -> str {
+    return "00000001000 00000001100 00000001101 000000010010 000000010011 000000010100 000000010101 000000010110 000000010111 000000011100 000000011101 000000011110 000000011111"
+}
+// code -> run length, keyed by the bits with a 1 before them
+fn pu_table(out: map<i64, i64>, codes: str, first: i64, step: i64) {
+    let mut run = first
+    for c in split(codes, " ") {
+        let mut v = 1
+        let mut i = 0
+        while i < len(c) { v = v * 2 + (byte_at(c, i) - 48)  i = i + 1 }
+        out[v] = run
+        run = run + step
+    }
+}
+
+// st: [0 the next bit]
+fn pu_bit(b: [i64], st: [i64]) -> i64 {
+    let at = st[0]
+    st[0] = at + 1
+    return if (at >> 3) < len(b) { (b[at >> 3] >> (7 - (at & 7))) & 1 } else { 0 }
+}
+// One run length of the colour of `t`, -1 broken.
+fn pu_run(b: [i64], st: [i64], t: map<i64, i64>) -> i64 {
+    let mut total = 0
+    let mut turns = 0
+    while turns < 2000 {
+        turns = turns + 1
+        let mut v = 1
+        let mut n = 0
+        let mut run = -1
+        while n < 14 {
+            v = v * 2 + pu_bit(b, st)
+            n = n + 1
+            if contains(t, v) { run = t[v]  break }
+        }
+        if run < 0 { return -1 }
+        total = total + run
+        if run < 64 { return total }
+    }
+    return -1
+}
+
+// The rows a fax stream holds, one bit a pixel, lines padded to bytes. Stops at the first broken line.
+fn pu_fax(d: [Pd], parms: i64, b: [i64], wide: i64, high: i64) -> [i64] {
+    let k = pd_geti(d, parms, "K", 0)
+    let columns = max(1, min(100000, pd_geti(d, parms, "Columns", 1728)))
+    let h2 = pd_get(d, parms, "EncodedByteAlign")
+    let align = pu_true(h2)
+    let h3 = pd_get(d, parms, "BlackIs1")
+    let ones = pu_true(h3)
+    let white: map<i64, i64> = {}
+    let black: map<i64, i64> = {}
+    pu_table(white, pu_white(), 0, 1)
+    pu_table(white, pu_whitemore(), 64, 64)
+    pu_table(white, pu_longest(), 1792, 64)
+    pu_table(black, pu_black(), 0, 1)
+    pu_table(black, pu_blackmore(), 64, 64)
+    pu_table(black, pu_longest(), 1792, 64)
+    let out: [i64] = []
+    let rowbytes = (columns + 7) / 8
+    let st: [i64] = [0]
+    let bits = len(b) * 8
+    let mut ref: [i64] = [columns, columns, columns]
+    let mut y = 0
+    let rows = min(high, 16777216 / columns + 1)
+    while y < rows and st[0] < bits {
+        // an end-of-line mark: eleven zeros or more, then a one
+        let mut zeros = 0
+        let start = st[0]
+        while st[0] < bits and zeros < 64 and pu_bit(b, st) == 0 { zeros = zeros + 1 }
+        let mut marked = zeros >= 11
+        if not marked { st[0] = start }
+        let mut two = k < 0
+        if k > 0 { two = pu_bit(b, st) == 0 }
+        let line: [i64] = []
+        let mut broken = false
+        let mut a0 = -1
+        let mut color = 0
+        let mut ri = 0
+        let mut steps = 0
+        while a0 < columns and st[0] < bits {
+            steps = steps + 1
+            if steps > columns * 2 + 8 { broken = true  break }
+            let at = max(a0, 0)
+            if not two {
+                let run = pu_run(b, st, if color == 0 { white } else { black })
+                if run < 0 { broken = true  break }
+                a0 = min(columns, at + run)
+                push(line, a0)
+                color = 1 - color
+                continue
+            }
+            // b1: the first change on the line above, right of a0, to the other colour
+            while ri > 0 and ref[ri - 1] > a0 { ri = ri - 1 }
+            while ri < len(ref) and ref[ri] <= a0 { ri = ri + 1 }
+            let mut j = ri
+            if (j & 1) != color { j = j + 1 }
+            let b1 = if j < len(ref) { ref[j] } else { columns }
+            let b2 = if j + 1 < len(ref) { ref[j + 1] } else { columns }
+            let mut n = 1
+            while n < 8 and pu_bit(b, st) == 0 { n = n + 1 }
+            let mut delta = 99
+            if n == 1 { delta = 0 }
+            elif n == 2 { delta = if pu_bit(b, st) == 1 { 1 } else { -1 } }
+            elif n == 3 {
+                let r1 = pu_run(b, st, if color == 0 { white } else { black })
+                let r2 = pu_run(b, st, if color == 0 { black } else { white })
+                if r1 < 0 or r2 < 0 { broken = true  break }
+                let p1 = min(columns, at + r1)
+                let p2 = min(columns, p1 + r2)
+                push(line, p1)
+                push(line, p2)
+                a0 = p2
+                continue
+            }
+            elif n == 4 { a0 = b2  continue }
+            elif n == 5 or n == 6 {
+                // 00001x, 000001x: two and three to the side
+                let right = pu_bit(b, st) == 1
+                delta = if right { n - 3 } else { 3 - n }
+            }
+            else { broken = true  break }
+            let a1 = b1 + delta
+            if a1 < at or a1 > columns { broken = true  break }
+            push(line, a1)
+            a0 = a1
+            color = 1 - color
+        }
+        if broken or (len(line) == 0 and marked) { break }
+        // paint the line
+        let from = len(out)
+        let mut i = 0
+        while i < rowbytes { push(out, if ones { 0 } else { 255 })  i = i + 1 }
+        i = 0
+        while i < len(line) {
+            let mut x = line[i]
+            let end = if i + 1 < len(line) { line[i + 1] } else { columns }
+            while x < end and x < columns {
+                if (x & 7) == 0 and x + 8 <= end { out[from + (x >> 3)] = if ones { 255 } else { 0 }  x = x + 8 }
+                else {
+                    let m = 128 >> (x & 7)
+                    out[from + (x >> 3)] = if ones { out[from + (x >> 3)] | m } else { out[from + (x >> 3)] & (255 ^ m) }
+                    x = x + 1
+                }
+            }
+            i = i + 2
+        }
+        push(line, columns)
+        push(line, columns)
+        push(line, columns)
+        ref = line
+        y = y + 1
+        if align { st[0] = (st[0] + 7) & -8 }
+    }
+    if columns == wide { return out }
+    // the picture says another width: cut or fill the rows
+    let fit: [i64] = []
+    let need = (wide + 7) / 8
+    let mut row = 0
+    while row < y {
+        let mut i = 0
+        while i < need { push(fit, if i < rowbytes { out[row * rowbytes + i] } else { 255 })  i = i + 1 }
+        row = row + 1
+    }
+    return fit
+}
