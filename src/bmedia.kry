@@ -1,13 +1,12 @@
 // Sound and film in the page: what <video> and <audio> do. The file is read here (mm_*), the media process
 // (avproc) decodes and keeps time, the browser plays its ring. Here are the states and events of the element,
 // the picture painted into the page and the controls we draw ourselves. Prefix mv_.
-use std::ffi::{read_i32, write_i64}
+use std::ffi::{read_i32, read_i64, write_i64}
 use raw
 use prc
 use js
 use jsk
 use jval
-use jnum
 use jgen
 use jworld
 use jbase
@@ -35,7 +34,9 @@ let PG_MVLIST = 170         // list: the elements that have a player
 let PG_MVPLAYS = 171         // list: element, promise of play() pairs that wait
 let MV_LOAD = 12           // b of a BT_MEDIA task: run the load of element a
 let MV_RESOLVE = 4         // b: the waiting promises of a are fulfilled
-let MV_MOSTBYTES = 134217728
+let MV_CHUNK = 524288         // a file is asked for in pieces of this size (Range)
+let MV_AHEAD = 6              // pieces kept read ahead of the place that plays
+let MV_MOSTBLOCKS = 192       // and never more than this many in all
 
 struct MvP {
     e: i64,
@@ -75,20 +76,31 @@ struct MvP {
     stale: i64,            // controls or picture have to be painted again
     moved: i64,            // ms of the last mouse move over it
     tick: i64,             // ms of the last timeupdate
+    total: i64,            // bytes of the file, -1 not known yet
+    asked: i64,            // the piece asked for, -1 none
+    came: i64,             // ms of the last piece
+    prog: i64,             // ms of the last progress event
+    stall: i64,            // stalled was said
+    waits: i64,            // waiting was said
+    until: i64,            // time of the first sample to send that is not there, -1 none
+    jump: i64,             // a place jumped to whose samples are not read yet, -1 none
+    tries: i64,
+    fed: i64,              // the demux has the bytes up to here
 }
 
 let MVS: [MvP] = []
 let MVD: [[Demux]] = []
-let MVF: [[i64]] = []      // the file, 8 bytes in a number
+let MVB: [[i64]] = []      // bytes of files and of appends, 8 in a number
+let MVBI: [i64] = []       // of each block: its source (player, or 16 + source buffer; -1 free), place, length
 let MVW: [Wire] = []       // to the media process
 let MVM: [i64] = []        // 0 asked for the process, 1 pool view, 2 events, 3 codecs known, 4 nothing plays since (ms),
                            // 5 player with the keys + 1, 6 player whose bar is dragged + 1, 7 map of the wire
 
-fn mv_m() { while len(MVM) < 8 { push(MVM, 0) } }
+fn mv_m() { while len(MVM) < 12 { push(MVM, 0) } }
 fn mv_find(e: i64) -> i64 { let mut i = 0  while i < len(MVS) { if MVS[i].e == e { return i }  i = i + 1 }  return -1 }
 fn mv_video(h: [i64], e: i64) -> bool { return ((h[e + 1] >> 19) & 65535) == IF_HTMLVideoElement }
 fn mv_new(e: i64) -> MvP {
-    return MvP { e: e, serial: 0, url: "", state: 0, n: 0, ready: 0, net: 0, vt: -1, at: -1, paused: 1, ended: 0, seeking: 0, autod: 0, time: 0, dur: 0, seek: 1, next: 0, nexta: 0, eos: 0, open: 0, vw: 0, vh: 0, frame: -1, fw: 0, fh: 0, fresh: 0, took: -1, x0: 0, y0: 0, x1: 0, y1: 0, shw: -1, shh: -1, seen: -1, stale: 0, moved: 0, tick: 0 }
+    return MvP { e: e, serial: 0, url: "", state: 0, n: 0, ready: 0, net: 0, vt: -1, at: -1, paused: 1, ended: 0, seeking: 0, autod: 0, time: 0, dur: 0, seek: 1, next: 0, nexta: 0, eos: 0, open: 0, vw: 0, vh: 0, frame: -1, fw: 0, fh: 0, fresh: 0, took: -1, x0: 0, y0: 0, x1: 0, y1: 0, shw: -1, shh: -1, seen: -1, stale: 0, moved: 0, tick: 0, total: -1, asked: -1, came: 0, prog: 0, stall: 0, waits: 0, until: 0, jump: -1, tries: 0, fed: 0 }
 }
 // The player of an element, made when there is none; -1 when all are taken.
 fn mv_of(h: [i64], e: i64) -> i64 {
@@ -99,7 +111,6 @@ fn mv_of(h: [i64], e: i64) -> i64 {
         let p = mv_new(e)
         push(MVS, p)
         push(MVD, mm_new())
-        push(MVF, [])
         let l = jl_push(h, bl_list(h, PG_MVLIST), e * 8 + 1)
         bl_put(h, PG_MVLIST, j_ref(l))
         return len(MVS) - 1
@@ -150,6 +161,51 @@ fn mv_muted(h: [i64], e: i64) -> bool {
     return if v == 0 { dm_hasattr(h, e, h[K_muted]) } else { v == TRUE }
 }
 fn mv_speed(h: [i64], e: i64) -> i64 { return (j_f64(h[bi_media(h, e) + 1]) * 1000.0) as i64 }
+// --- the bytes -----------------------------------------------------------------
+
+fn mv_blockat(src: i64, at: i64) -> i64 {
+    let mut k = 0
+    while k * 3 < len(MVBI) {
+        if MVBI[k * 3] == src and at >= MVBI[k * 3 + 1] and at < MVBI[k * 3 + 1] + MVBI[k * 3 + 2] { return k }
+        k = k + 1
+    }
+    return -1
+}
+// Keeps the n bytes of `block` as those of source src from place `at` on.
+fn mv_keep(src: i64, at: i64, block: [i64], n: i64) {
+    let mut k = 0
+    while k * 3 < len(MVBI) and MVBI[k * 3] >= 0 { k = k + 1 }
+    if k * 3 == len(MVBI) { push(MVB, block)  push(MVBI, src)  push(MVBI, at)  push(MVBI, n)  return }
+    MVB[k] = block
+    MVBI[k * 3] = src
+    MVBI[k * 3 + 1] = at
+    MVBI[k * 3 + 2] = n
+}
+fn mv_free(k: i64) { let none_: [i64] = []  MVB[k] = none_  MVBI[k * 3] = -1 }
+fn mv_freeall(src: i64) { let mut k = 0  while k * 3 < len(MVBI) { if MVBI[k * 3] == src { mv_free(k) }  k = k + 1 } }
+fn mv_present(src: i64, at: i64, size: i64) -> bool {
+    let mut p = at
+    while p < at + size {
+        let k = mv_blockat(src, p)
+        if k < 0 { return false }
+        p = MVBI[k * 3 + 1] + MVBI[k * 3 + 2]
+    }
+    return true
+}
+// The bytes at..at+size as a block of their own, [] when not all are there.
+fn mv_bytes(src: i64, at: i64, size: i64) -> [i64] {
+    let out: [i64] = []
+    let mut n = 0
+    while n < size {
+        let k = mv_blockat(src, at + n)
+        if k < 0 { let none_: [i64] = []  return none_ }
+        let from = at + n - MVBI[k * 3 + 1]
+        let take = min(size - n, MVBI[k * 3 + 2] - from)
+        n = mm_add(out, n, MVB[k], from, take)
+    }
+    return out
+}
+
 // Tells the media process about a player whose file is read, at the time it stands at.
 fn mv_open(h: [i64], w: World, i: i64) {
     if MVS[i].state != 2 or MVS[i].open == 1 or len(MVW) == 0 { return }
@@ -188,17 +244,22 @@ fn mv_jump(i: i64, t: i64) {
     let mut s = 0
     let mut vs = 0
     let mut as_ = 0
+    let mut last = 0
     while s < len(d[0].samples) {
         if d[0].samples[s + MM_SKEY] == 1 and d[0].samples[s + MM_SPTS] <= t {
             if d[0].samples[s + MM_STRACK] == v { vs = s }
             if d[0].samples[s + MM_STRACK] == a { as_ = s }
         }
+        last = max(last, d[0].samples[s + MM_SPTS])
         s = s + MM_S
     }
     MVS[i].next = vs
     MVS[i].nexta = as_
     MVS[i].eos = 0
+    MVS[i].until = -1
     MVS[i].seek = MVS[i].seek + 1
+    // a place the file has not been read up to: said again when it is
+    MVS[i].jump = if not mm_done(d) and t > last { t } else { -1 }
     mv_tell(AM_SEEK, [i, t, MVS[i].seek])
 }
 // Sends the units of one track that are due soon, from sample `from`. Gives where to go on: past the end when the
@@ -213,9 +274,15 @@ fn mv_feedtrack(i: i64, trk: i64, which: i64, from: i64) -> i64 {
             if d[0].samples[s + MM_SDTS] > horizon { break }
             let size = d[0].samples[s + MM_SSIZE]
             let off = d[0].samples[s + MM_SOFF]
-            if off >= 0 and size > 0 and size <= 8388608 and off + size <= MVS[i].n {
+            if off >= 0 and size > 0 and size <= 8388608 {
+                if not mv_present(i, off, size) {
+                    let p = d[0].samples[s + MM_SPTS]
+                    if MVS[i].until < 0 or p < MVS[i].until { MVS[i].until = p }
+                    break
+                }
+                let raw = mv_bytes(i, off, size)
                 let out: [i64] = []
-                let n = mm_unit(d, trk * MM_T, d[0].samples[s + MM_SKEY] == 1, MVF[i], off, size, out)
+                let n = mm_unit(d, trk * MM_T, d[0].samples[s + MM_SKEY] == 1, raw, 0, size, out)
                 mv_send(AM_UNIT, [i, which, d[0].samples[s + MM_SPTS], d[0].samples[s + MM_SDUR], d[0].samples[s + MM_SKEY], MVS[i].seek], out, n)
                 sent = sent + 1
             }
@@ -225,9 +292,10 @@ fn mv_feedtrack(i: i64, trk: i64, which: i64, from: i64) -> i64 {
     return s
 }
 fn mv_feed(i: i64) {
-    if MVS[i].open == 0 or MVS[i].eos == 1 { return }
+    if MVS[i].open == 0 or MVS[i].eos == 1 or MVS[i].jump >= 0 { return }
+    MVS[i].until = -1
     let end = len(MVD[i][0].samples)
-    let mut over = true
+    let mut over = mm_done(MVD[i])
     if MVS[i].vt >= 0 { let s = mv_feedtrack(i, MVS[i].vt / MM_T, 1, MVS[i].next)  MVS[i].next = s  if s + MM_S <= end { over = false } }
     if MVS[i].at >= 0 { let s = mv_feedtrack(i, MVS[i].at / MM_T, 2, MVS[i].nexta)  MVS[i].nexta = s  if s + MM_S <= end { over = false } }
     if over { MVS[i].eos = 1  mv_tell(AM_EOS, [i, MVS[i].seek]) }
@@ -300,7 +368,7 @@ fn mv_load(h: [i64], w: World, e: i64, forced: bool) {
     MVS[i].serial = serial
     MVS[i].paused = if had { 1 } else { was }
     MVD[i] = mm_new()
-    MVF[i] = []
+    mv_freeall(i)
     mv_poster(h, w, e)
     if url == "" {
         MVS[i].net = if dm_hasattr(h, e, h[K_src]) { 3 } else { 0 }
@@ -311,8 +379,13 @@ fn mv_load(h: [i64], w: World, e: i64, forced: bool) {
     MVS[i].state = 1
     MVS[i].net = 2
     bl_fire(h, e, h[K_loadstart])
-    let u = js_text(h, url)
-    let no = bl_ask(h, w, LD_MEDIA, u, e * 8 + 1, serial * 8, 0, 1)
+    if mv_preload(h, e) == 0 and MVS[i].paused == 1 and not forced {
+        // nothing is fetched until it is played
+        MVS[i].net = 1
+        bl_fire(h, e, h[K_suspend])
+        return
+    }
+    mv_ask(h, w, i, 0)
 }
 fn mv_poster(h: [i64], w: World, e: i64) {
     if not mv_video(h, e) { return }
@@ -328,23 +401,141 @@ fn mv_fail(h: [i64], w: World, i: i64) {
     MVS[i].net = 3
     MVS[i].ready = 0
     mv_close(i)
+    mv_freeall(i)
     mv_reject(h, w, e, "NotSupportedError", "The element has no supported sources.")
     bi_unplayable(h, w, e, 0)
 }
-// The file came.
-fn mv_answer(h: [i64], w: World, e: i64, serial: i64, status: i64, bytes: [i64]) {
-    let i = mv_find(e)
-    if i < 0 or MVS[i].serial != serial { return }
-    let n = len(bytes)
-    if status < 200 or status >= 300 or n == 0 or n > MV_MOSTBYTES { mv_fail(h, w, i)  return }
-    let data = mm_pack(bytes)
-    MVF[i] = data
-    MVS[i].n = n
-    let d = mm_new()
-    mm_feed(d, data, 0, n, n)
-    // (a `let` of a list is a copy as soon as it is written: store the reader when it is done)
-    MVD[i] = d
-    if not d[0].ready { mv_fail(h, w, i)  return }
+// 0 none, 1 metadata, 2 auto
+fn mv_preload(h: [i64], e: i64) -> i64 {
+    if dm_hasattr(h, e, h[K_autoplay]) { return 2 }
+    let a = dm_attr(h, e, h[K_preload])
+    if a == 0 { return 2 }
+    let t = to_lower(js_str(h, a))
+    return if t == "none" { 0 } elif t == "metadata" { 1 } else { 2 }
+}
+fn mv_ask(h: [i64], w: World, i: i64, piece: i64) {
+    let e = MVS[i].e
+    MVS[i].asked = piece
+    if MVS[i].net != 2 { MVS[i].net = 2 }
+    MVS[i].came = raw_ms()
+    let u = js_text(h, MVS[i].url)
+    // 1 with cookies, 2 does not delay the load event, 8 only a part, and which
+    let bits = 1 | 8 | (piece << 8) | (if MVS[i].ready > 0 { 2 } else { 0 })
+    let no = bl_ask(h, w, LD_MEDIA, u, e * 8 + 1, MVS[i].serial * 8, piece * 8, bits)
+}
+// Reads as much of the file as is wanted and there, and says which piece is wanted next, -1 none.
+fn mv_read(h: [i64], w: World, i: i64) -> i64 {
+    let mut rounds = 0
+    while rounds < 64 {
+        rounds = rounds + 1
+        if mm_done(MVD[i]) { break }
+        if MVS[i].ready > 0 {
+            // what is known reaches far enough past the place
+            let n = len(MVD[i][0].samples)
+            let reach = if MVS[i].jump >= 0 { MVS[i].jump } else { MVS[i].time } + 10000000
+            if n >= MM_S { if MVD[i][0].samples[n - MM_S + MM_SPTS] > reach { break } }
+        }
+        let want = mm_want(MVD[i])
+        if MVS[i].total >= 0 and want >= MVS[i].total { MVD[i][0].whole = true  break }
+        let k = mv_blockat(i, want)
+        if k < 0 { return want / MV_CHUNK }
+        let from = want - MVBI[k * 3 + 1]
+        mm_feed(MVD[i], MVB[k], from, MVBI[k * 3 + 2] - from, max(0, MVS[i].total))
+        if MVD[i][0].bad != "" { break }
+        mm_leap(MVD[i])
+        if mm_want(MVD[i]) == want { break }
+    }
+    return -1
+}
+// The first piece missing from the next samples on, -1 none. Picture and sound may lie far apart in a file, so each
+// has its own stretch read ahead.
+fn mv_wanted(i: i64, ahead: i64) -> i64 {
+    if MVS[i].total < 0 { return -1 }
+    let n = len(MVD[i][0].samples)
+    let at: [i64] = []
+    if MVS[i].vt >= 0 and MVS[i].next + MM_S <= n { push(at, MVD[i][0].samples[MVS[i].next + MM_SOFF]) }
+    if MVS[i].at >= 0 and MVS[i].nexta + MM_S <= n { push(at, MVD[i][0].samples[MVS[i].nexta + MM_SOFF]) }
+    if len(at) == 2 and at[1] < at[0] { let x = at[0]  at[0] = at[1]  at[1] = x }
+    let mut k = 0
+    while k < ahead {
+        for o in at {
+            let c = o / MV_CHUNK + k
+            if c * MV_CHUNK < MVS[i].total and mv_blockat(i, c * MV_CHUNK) < 0 { return c }
+        }
+        k = k + 1
+    }
+    return -1
+}
+// Lets go of the pieces farthest behind the place when there are too many.
+fn mv_drop(i: i64) {
+    let n = len(MVD[i][0].samples)
+    let at = if MVS[i].next + MM_S <= n { MVD[i][0].samples[MVS[i].next + MM_SOFF] } else { 0 }
+    let mut used = 0
+    let mut far = -1
+    let mut dist = 0
+    let mut k = 0
+    while k * 3 < len(MVBI) {
+        if MVBI[k * 3] == i {
+            used = used + 1
+            let p = MVBI[k * 3 + 1]
+            let d = if p + MVBI[k * 3 + 2] <= at - MV_CHUNK { at - p } elif p > at + 16 * MV_CHUNK { p - at } else { 0 }
+            if d > dist { dist = d  far = k }
+        }
+        k = k + 1
+    }
+    if used > MV_MOSTBLOCKS and far >= 0 { mv_free(far) }
+}
+// Once a turn for a file that is being read: read on, ask for what is missing, say how it goes.
+fn mv_pump(h: [i64], w: World, i: i64) {
+    if MVS[i].state == 0 or MVS[i].url == "" { return }
+    let now = raw_ms()
+    let e = MVS[i].e
+    let mut piece = -1
+    if MVS[i].state == 2 {
+        piece = mv_read(h, w, i)
+        if MVD[i][0].bad != "" { mv_fail(h, w, i)  return }
+        if MVS[i].jump >= 0 {
+            let n = len(MVD[i][0].samples)
+            if mm_done(MVD[i]) or n >= MM_S and MVD[i][0].samples[n - MM_S + MM_SPTS] >= MVS[i].jump {
+                let t = MVS[i].jump
+                mv_jump(i, t)
+                if MVS[i].paused == 0 { mv_tell(AM_PLAY, [i, 1, mv_speed(h, e)]) }
+            }
+        }
+        if piece < 0 {
+            let how = mv_preload(h, e)
+            let ahead = if MVS[i].paused == 0 or how == 2 { MV_AHEAD } else { 1 }
+            piece = mv_wanted(i, ahead)
+        }
+    }
+    // playing and come to the end of what is there
+    if MVS[i].state == 2 and MVS[i].paused == 0 and MVS[i].eos == 0 {
+        let short = MVS[i].jump >= 0 or MVS[i].until >= 0 and MVS[i].time >= MVS[i].until - 300000
+        if short and MVS[i].waits == 0 and MVS[i].ready >= 3 {
+            MVS[i].waits = 1
+            MVS[i].ready = 2
+            bl_fire(h, e, h[K_timeupdate])
+            bl_fire(h, e, h[K_waiting])
+        } elif not short and MVS[i].waits == 1 {
+            MVS[i].waits = 0
+            MVS[i].ready = 4
+            bl_fire(h, e, h[K_canplay])
+            bl_fire(h, e, h[K_playing])
+        }
+    }
+    if piece >= 0 and MVS[i].asked < 0 { mv_ask(h, w, i, piece)  return }
+    if MVS[i].asked >= 0 {
+        if MVS[i].stall == 0 and now - MVS[i].came > 3000 { MVS[i].stall = 1  bl_fire(h, e, h[K_stalled]) }
+    } elif MVS[i].net == 2 and MVS[i].state == 2 {
+        MVS[i].net = 1
+        bl_fire(h, e, h[K_progress])
+        bl_fire(h, e, h[K_suspend])
+    }
+}
+// The tracks and the length, when the demux first knows them.
+fn mv_known(h: [i64], w: World, i: i64) {
+    let e = MVS[i].e
+    let d = MVD[i]
     let mut t = 0
     while t + MM_T <= len(d[0].tracks) {
         let kind = d[0].tracks[t + MM_KIND]
@@ -358,13 +549,12 @@ fn mv_answer(h: [i64], w: World, e: i64, serial: i64, status: i64, bytes: [i64])
     // an <audio> with a film plays its sound
     if MVS[i].vt < 0 and MVS[i].at < 0 { mv_fail(h, w, i)  return }
     let mut dur = d[0].duration
-    let mut s = 0
-    let mut last = 0
-    while s < len(d[0].samples) { last = max(last, d[0].samples[s + MM_SPTS] + d[0].samples[s + MM_SDUR])  s = s + MM_S }
-    if dur <= 0 { dur = last }
+    if dur <= 0 {
+        let mut s = 0
+        while s < len(d[0].samples) { dur = max(dur, d[0].samples[s + MM_SPTS] + d[0].samples[s + MM_SDUR])  s = s + MM_S }
+    }
     MVS[i].dur = dur
     MVS[i].state = 2
-    MVS[i].net = 1
     MVS[i].ready = 1
     let v = MVS[i].vt
     if v >= 0 {
@@ -377,10 +567,101 @@ fn mv_answer(h: [i64], w: World, e: i64, serial: i64, status: i64, bytes: [i64])
     bl_fire(h, e, h[K_loadedmetadata])
     MVS[i].stale = 1
     MVS[i].seeking = 0
+    // nothing may have painted it since there is a player: a box of a set size does not change with the film's
+    MVM[9] = 1
     mv_need(h, w)
     mv_open(h, w, i)
     // play() was called while the file came
     if MVS[i].paused == 0 { mv_tell(AM_PLAY, [i, 1, mv_speed(h, e)]) }
+}
+// A piece of the file came (or, from a server that knows no parts, all of it).
+fn mv_answer(h: [i64], w: World, e: i64, serial: i64, piece: i64, status: i64, total: str, bytes: [i64]) {
+    let i = mv_find(e)
+    if i < 0 or MVS[i].serial != serial or MVS[i].state == 0 { return }
+    let n = len(bytes)
+    MVS[i].asked = -1
+    if (status != 200 and status != 206) or n == 0 or n > 134217728 {
+        MVS[i].tries = MVS[i].tries + 1
+        if MVS[i].tries < 3 { mv_pump(h, w, i)  return }
+        if MVS[i].ready == 0 { mv_fail(h, w, i)  return }
+        let r = bx_new(h, IF_MediaError, 8)
+        h[r + 6] = j_int(2)
+        h[r + 7] = js_text(h, "PIPELINE_ERROR_NETWORK")
+        h[bi_media(h, e) + 5] = r * 8 + 1
+        mv_pause(h, w, e)
+        MVS[i].state = 0
+        bl_fire(h, e, h[K_error])
+        return
+    }
+    MVS[i].tries = 0
+    MVS[i].came = raw_ms()
+    if MVS[i].stall == 1 { MVS[i].stall = 0 }
+    if status == 206 {
+        let mut all = 0
+        let mut k = 0
+        while k < len(total) and k < 15 { let c = byte_at(total, k)  if c >= 48 and c <= 57 { all = all * 10 + c - 48 }  k = k + 1 }
+        if all <= 0 { mv_fail(h, w, i)  return }
+        MVS[i].total = all
+        mv_keep(i, piece * MV_CHUNK, mm_pack(bytes), n)
+    } else {
+        // the whole file
+        MVS[i].total = n
+        mv_freeall(i)
+        mv_keep(i, 0, mm_pack(bytes), n)
+    }
+    if MVS[i].came - MVS[i].prog >= 350 { MVS[i].prog = MVS[i].came  bl_fire(h, e, h[K_progress]) }
+    if MVS[i].state == 1 {
+        let piece2 = mv_read(h, w, i)
+        if MVD[i][0].ready { mv_known(h, w, i)  if MVS[i].state == 0 { return } }
+        elif MVD[i][0].bad != "" or piece2 < 0 { mv_fail(h, w, i)  return }
+        else { mv_ask(h, w, i, piece2)  return }
+    }
+    mv_drop(i)
+    mv_pump(h, w, i)
+}
+// The stretches of one track that are there, as [from, to] pairs of microseconds.
+fn mv_there(i: i64, trk: i64) -> [i64] {
+    let out: [i64] = []
+    let mut s = 0
+    let n = len(MVD[i][0].samples)
+    let mut from = -1
+    let mut to = 0
+    while s + MM_S <= n {
+        if MVD[i][0].samples[s + MM_STRACK] == trk {
+            let there = mv_present(i, MVD[i][0].samples[s + MM_SOFF], MVD[i][0].samples[s + MM_SSIZE])
+            if there {
+                let p = MVD[i][0].samples[s + MM_SPTS]
+                if from < 0 { from = p  to = p }
+                to = max(to, p + MVD[i][0].samples[s + MM_SDUR])
+                from = min(from, p)
+            } elif from >= 0 { push(out, from)  push(out, to)  from = -1 }
+        }
+        s = s + MM_S
+    }
+    if from >= 0 { push(out, from)  push(out, min(to, MVS[i].dur)) }
+    return out
+}
+// What can be played: where all the tracks played are there.
+fn mv_buffered(i: i64) -> [i64] {
+    let none_: [i64] = []
+    if i < 0 or MVS[i].state != 2 { return none_ }
+    if MVS[i].vt < 0 { return mv_there(i, MVS[i].at / MM_T) }
+    let v = mv_there(i, MVS[i].vt / MM_T)
+    if MVS[i].at < 0 { return v }
+    let a = mv_there(i, MVS[i].at / MM_T)
+    let out: [i64] = []
+    let mut x = 0
+    while x + 1 < len(v) {
+        let mut y = 0
+        while y + 1 < len(a) {
+            let from = max(v[x], a[y])
+            let to = min(v[x + 1], a[y + 1])
+            if to > from { push(out, from)  push(out, to) }
+            y = y + 2
+        }
+        x = x + 2
+    }
+    return out
 }
 
 // --- what scripts and the controls ask for -----------------------------------
@@ -430,6 +711,7 @@ fn mv_play(h: [i64], w: World, e: i64) -> i64 {
     }
     mv_wait(h, e, p)
     mv_start(h, w, i)
+    if MVS[i].state == 1 and MVS[i].asked < 0 { mv_ask(h, w, i, 0) }
     return p * 8 + 1
 }
 fn mv_pause(h: [i64], w: World, e: i64) {
@@ -513,17 +795,17 @@ fn mv_got(h: [i64], w: World, m: i64) {
     } elif k == MA_SEEKED {
         if ms_at(m, 1) != MVS[i].seek { return }
         if MVS[i].seeking == 1 { MVS[i].seeking = 0  bl_fire(h, e, h[K_timeupdate])  bl_fire(h, e, h[K_seeked]) }
-        if MVS[i].ready < 4 {
+        if MVS[i].ready < 4 and MVS[i].waits == 0 {
             MVS[i].ready = 4
             bl_fire(h, e, h[K_loadeddata])
             bl_fire(h, e, h[K_canplay])
             if MVS[i].paused == 0 { bl_fire(h, e, h[K_playing])  bl_task(h, TK_INTERNAL, BT_MEDIA * 8, e * 8 + 1, MV_RESOLVE * 8) }
             bl_fire(h, e, h[K_canplaythrough])
-            bl_fire(h, e, h[K_suspend])
             if MVS[i].paused == 1 and MVS[i].autod == 0 and dm_hasattr(h, e, h[K_autoplay]) and mv_muted(h, e) { MVS[i].autod = 1  mv_start(h, w, i) }
         }
     } elif k == MA_TIME {
-        if ms_at(m, 3) != MVS[i].seek or MVS[i].seeking == 1 { return }
+        if ms_at(m, 3) != MVS[i].seek { return }
+        if MVS[i].seeking == 1 { return }
         let t = ms_at(m, 1)
         if t == MVS[i].time { return }
         MVS[i].time = max(0, if MVS[i].dur > 0 and t > MVS[i].dur { MVS[i].dur } else { t })
@@ -548,7 +830,10 @@ fn mv_got(h: [i64], w: World, m: i64) {
 // Once in every turn of the page. Gives the longest the page may sleep, -1 for ever.
 @capabilities(ffi, crypto, compute)
 fn mv_turn(h: [i64], w: World, hidden: bool) -> i64 {
-    if len(MVW) == 0 { return -1 }
+    let mut fetching = false
+    let mut f = 0
+    while f < len(MVS) { mv_pump(h, w, f)  if MVS[f].asked >= 0 { fetching = true }  f = f + 1 }
+    if len(MVW) == 0 { return if fetching { 500 } else { -1 } }
     wr_pump(MVW)
     let mut m = wr_next(MVW)
     while m != 0 {
@@ -575,10 +860,32 @@ fn mv_turn(h: [i64], w: World, hidden: bool) -> i64 {
         mv_gone(h, w, true)
         return -1
     }
-    return if playing { 20 } else { 200 }
+    return if playing { 20 } elif fetching { 100 } else { 200 }
 }
 
 // --- painting ----------------------------------------------------------------
+
+// The picture that is on, at the film's own size, for drawImage: its pixels, [] when there is none.
+@capabilities(ffi, crypto, compute)
+fn mv_still(e: i64) -> [i64] {
+    let px: [i64] = []
+    let i = mv_find(e)
+    if i < 0 or MVS[i].frame < 0 or MVM[1] == 0 { return px }
+    let wide = MVS[i].vw
+    let high = MVS[i].vh
+    let fw = MVS[i].fw
+    let fh = MVS[i].fh
+    if wide <= 0 or high <= 0 or wide * high > 8847360 { return px }
+    let base = MVM[1] + MVS[i].frame
+    let mut y = 0
+    while y < high {
+        let row = base + (y * fh / high) * fw * 4
+        let mut x = 0
+        while x < wide { push(px, (read_i32(row + (x * fw / wide) * 4) & 16777215) | 4278190080)  x = x + 1 }
+        y = y + 1
+    }
+    return px
+}
 
 // The rectangles of films that have a new picture or new controls.
 fn mv_rects(h: [i64], rects: [i64], dy: i64) {
@@ -592,6 +899,7 @@ fn mv_rects(h: [i64], rects: [i64], dy: i64) {
         i = i + 1
     }
 }
+fn mv_whole() -> bool { if len(MVM) < 10 or MVM[9] == 0 { return false }  MVM[9] = 0  return true }
 fn mv_dirty() -> bool {
     let mut i = 0
     while i < len(MVS) { if (MVS[i].fresh == 1 or MVS[i].stale == 1) and MVS[i].x1 > MVS[i].x0 { return true }  i = i + 1 }
@@ -609,14 +917,29 @@ fn mv_blit(g: [Gfx], px: [i64], i: i64, dx: i64, dy: i64, dw: i64, dh: i64) {
     let x1 = min(min(dx + dw, g[0].x1), wide)
     let y0 = max(max(dy, g[0].y0), 0)
     let y1 = min(min(dy + dh, g[0].y1), g[0].h)
+    // where each column comes from, worked out once
+    let xs: [i64] = []
+    let same = dw == fw and dh == fh
+    if not same { let mut x = x0  while x < x1 { push(xs, (x - dx) * fw / dw * 4)  x = x + 1 } }
     let mut y = y0
     while y < y1 {
-        let sy = (y - dy) * fh / dh
+        let sy = if same { y - dy } else { (y - dy) * fh / dh }
         let row = base + sy * fw * 4
+        let at = y * wide
         let mut x = x0
-        while x < x1 {
-            px[y * wide + x] = (read_i32(row + ((x - dx) * fw / dw) * 4) & 16777215) | 4278190080
-            x = x + 1
+        if same {
+            while x + 1 < x1 {
+                let v = read_i64(row + (x - dx) * 4)
+                px[at + x] = (v & 16777215) | 4278190080
+                px[at + x + 1] = ((v >> 32) & 16777215) | 4278190080
+                x = x + 2
+            }
+            if x < x1 { px[at + x] = (read_i32(row + (x - dx) * 4) & 16777215) | 4278190080 }
+        } else {
+            while x < x1 {
+                px[at + x] = (read_i32(row + xs[x - x0]) & 16777215) | 4278190080
+                x = x + 1
+            }
         }
         y = y + 1
     }

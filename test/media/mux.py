@@ -109,7 +109,7 @@ def mp4(tracks, moov_last=False, co64=False, per_chunk=7):
     """A plain file, chunks of the tracks by turns. Returns (bytes, [[(offset, size)] per track])."""
     ftyp = box("ftyp", b"isom", u32(512), b"isomiso2avc1mp41")
     def lay(start):
-        body = b""; chunks = [[] for _ in tracks]; offs = [[] for _ in tracks]; where = [[] for _ in tracks]; at = [0] * len(tracks)
+        body = bytearray(); chunks = [[] for _ in tracks]; offs = [[] for _ in tracks]; where = [[] for _ in tracks]; at = [0] * len(tracks)
         while any(at[i] < len(t.samples) for i, t in enumerate(tracks)):
             for i, t in enumerate(tracks):
                 part = t.samples[at[i]:at[i] + per_chunk]
