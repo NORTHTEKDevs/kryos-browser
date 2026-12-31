@@ -32,6 +32,9 @@ Made by `python tools/modules.py` from the first comment of each file in `src/`.
 - `consts`: Written by test/crypto/consts.py.
 - `cook`: Cookies after RFC 6265bis, and the public suffix list.
 - `csp`: Content-Security-Policy
+- `h2`: HTTP/2 (RFC 9113), one connection as a machine: bytes in, bytes and events out.
+- `h2_hpack`: HPACK header packing with the dynamic table and Huffman (RFC 7541).
+- `h2_net`: A network thread that serves one h2 connection with all requests to its site.
 - `hash`: SHA-256, SHA-384, SHA-512, HMAC, HKDF and the TLS 1.2 PRF.
 - `hnet`: What pages want from the network, checked and fetched here
 - `http`: HTTP messages: building requests, reading answers, pieces, dates, unpacking.
