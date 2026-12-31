@@ -307,6 +307,7 @@ def style(values):
         put("font_features", ["[", f"i{len(parts)}"] + [t for w in parts for t in (f"i{int.from_bytes(w[0][1:5].encode(), 'big')}", f"i{w[1] if len(w) > 1 else 1}")] + ["]"])
     for p in ("break-inside", "break-before", "break-after", "column-fill"):
         if v.get(p): put(p.replace("-", "_"), [kw(v[p])])
+    if v.get("appearance"): put("appearance", [kw(v["appearance"])])
     if v.get("box-decoration-break"): put("box_decoration_break", [kw(v["box-decoration-break"])])
     put("font_family", font_family(v["font-family"]))
     for p in ("align-items", "align-self", "align-content", "justify-content", "justify-items", "justify-self"):

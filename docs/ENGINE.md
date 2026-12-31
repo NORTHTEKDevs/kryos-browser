@@ -104,6 +104,25 @@ its outlines are kept in the module list `FW` under that number.
 `appearance: auto` check boxes, radio buttons and sliders do not paint the background or border of the page. With `appearance: none` nothing of ours is
 drawn for check boxes and radio buttons, and only the thumb for sliders.
 
+A check box or radio button is a replaced box until something can be in it: with `appearance: none`, or with a `::before` or `::after`, it becomes a box
+like any other (`BF_TICK`). One we still draw keeps 13 x 13 whatever it holds (`BX_AUX`, `BX_AUX2`) and stands on the baseline with its border box; one of
+the page is as large as its content, 0 x 0 when empty, and stands there with its margin. Most on/off switches on the web are made this way.
+
+Borders and faces of our own controls (`pt_native`) are recognised by the exact colours in `res/ua.css`: change one there and `pt_native` must know it too.
+
+## Colours that follow the text
+Slot 0 of a style holds bits for "this colour is the text's": 1 caret, 2 text fill, 4 text stroke, 8 emphasis, 16 << side the border of that side. Comparing
+the two colours instead is wrong: a black border on black text may have been given. Only the low four bits are inherited. A 3D border (`inset`, `ridge` ...)
+without a colour of its own is shaded from #eee as in Edge, but not in tables.
+
+## Container queries and cqw
+The layout tells the styles how large the containers are (`bv_containers`), and only if `R_HASCQ` is set: by a sheet with `@container`, or by the first
+style that used `cqw` or the like. Such a style also says that it must not be shared with elements that look alike (`CX_FLAGS` bit 1); `attr()` does so too.
+
+## Declarations as scripts see them
+`cs_decl_parse` makes the list of a rule or a style attribute: normal ones first, the important ones after them. The list of a rule is kept in
+`bc_keep` until `DL_AGE` changes. **Whatever frees or replaces the declarations of a rule must raise `DL_AGE`**, or scripts read the old ones.
+
 ## Tools for layout and paint
 - `python -X utf8 tools/lay.py build | fails PREFIX | show NAME | try FILE`: single layout pages without the whole suite. Pages found by hand stand in
   `test/layout/probes.txt`, one per line.

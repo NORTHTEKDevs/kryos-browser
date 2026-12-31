@@ -642,3 +642,33 @@ for _l in open(_os.path.join(_os.path.dirname(_os.path.abspath(__file__)), "prob
     _l = _l.rstrip("\n")
     if _l.startswith("= "): _group = _l[2:]
     elif _l: add(_group, _l, ".f{float:left;width:20px;height:9px;margin:2px}p{margin:0}")
+
+# check boxes and radio buttons that pages draw themselves
+for body in [
+    '<p><input type=checkbox class="n t"> <input type=checkbox class="n b">  <input type=radio class="n b"></p><p>x</p>',
+    '<p><input type=checkbox class="n b"> x</p><p>x</p>',
+    '<p><input type=checkbox class="n t"> x</p><p>x</p>',
+    '<p><input type=checkbox class="n t"></p><p>x</p>',
+    '<p><input type=checkbox class="t"> x</p><p>x</p>',
+    '<p><input type=checkbox class="n q"> x</p><p>x</p>',
+    '<p><input type=checkbox class="q"> x</p><p>x</p>',
+    '<p><input type=checkbox class="n r"> x <input type=checkbox class="r"> <input type=radio class="n r"></p><p>x</p>',
+    '<p><input type=checkbox class="n"> x <input type=radio class="n"></p><p>x</p>',
+    '<p><input type=checkbox class="n g"> x <input type=checkbox class="g"></p><p>x</p>',
+    '<p><input type=checkbox class="n t d"><input type=checkbox class="r d"></p><p>x</p>',
+    '<div style="display:flex"><input type=checkbox class="n t"><input type=checkbox class="n r"><input type=checkbox class="n g"></div><p>x</p>',
+    '<p><input type=range class="n t"> <input type=text class=t></p>',
+    '<p><input type=checkbox class="n b" style="vertical-align:middle"> <input type=checkbox class="n t" style="float:left"></p><p>x</p>',
+]:
+    add("tick", body, css='body{margin:8px;font-size:14px}input{margin:4px}.n{appearance:none}.t{width:36px;height:20px;background:#bbb;position:relative}.t::before{content:"";position:absolute;left:2px;top:2px;width:16px;height:16px}.b{width:18px;height:18px;border:2px solid #c03}.q{width:36px;height:20px}.q::before{content:"ab"}.r::before{content:"";display:inline-block;width:9px;height:9px}.d{display:block}.g{display:grid;place-content:center;width:30px;height:30px}.g::before{content:"";width:10px;height:10px}')
+for body in [
+    '<input type=checkbox class="n d r"><input type=radio class="n d k"><input type=checkbox class="d k"><p>x</p>',
+    '<div style="display:flex"><input type=checkbox class="n"><input type=checkbox class="n k"><input type=checkbox class="k"></div><p>x</p>',
+    '<div style="display:grid;width:200px"><input type=checkbox class="n"><input type=checkbox class="n k"><input type=checkbox class="k"></div><p>x</p>',
+    '<input type=checkbox class="n k" style="float:left"><input type=checkbox class="n k" style="position:absolute;top:50px"><p>x</p>',
+    '<p><input type=checkbox class="n k"> x <input type=checkbox class="k"> <input type=checkbox class="k" style="width:30px;height:30px"></p><p>x</p>',
+    '<p><input type=checkbox class="n k" style="padding:3px;border:1px solid"> x <input type=checkbox class="k" style="padding:3px;border:1px solid"></p><p>x</p>',
+    '<p><input type=checkbox class="n" style="width:20px"> x <input type=checkbox class="n" style="height:20px"> <input type=checkbox class="n" style="aspect-ratio:1;height:20px"></p><p>x</p>',
+    '<p><input type=checkbox class="n k" style="min-width:20px;overflow:hidden"> x <input type=checkbox class="n k" style="display:inline-flex;align-items:center;height:30px"> y</p><p>x</p>',
+]:
+    add("tick", body, css='body{margin:8px;font-size:14px}input{margin:4px}.n{appearance:none}.d{display:block}.r::before{content:"";display:inline-block;width:9px;height:9px}.k::before{content:"";display:block;width:10px;height:10px}')
