@@ -19,10 +19,13 @@ SEEN = ("eval (() => { let t = '', f = '', n = 0; const r = document.createRange
         "if (b.bottom > 0 && b.top < innerHeight && b.right > 0 && b.left < innerWidth) f += ' ' + c.data } } } "
         "else if (c.nodeType == 1 && !/^(script|style|noscript|template)$/.test(c.localName)) { if (c.shadowRoot) go(c.shadowRoot); go(c) } } }; if (document.body) go(document.body); "
         "const w = s => s.trim() ? s.trim().split(/\\s+/).length : 0; return 'SEE ' + JSON.stringify([document.title, w(f), w(t), %s, document.querySelectorAll('*').length]) })()")
+# Some sites bring what counts a few seconds after the rest: the look above is taken when the text is there, at the latest after 9 s.
+LOOK = ("(() => { const w = %s; if ((document.title + ' ' + location.href).toLowerCase().includes(w)) return true; const go = p => { for (let c = p.firstChild; c; c = c.nextSibling) { if (c.nodeType == 3) { if (c.data.toLowerCase().includes(w)) return true } "
+        "else if (c.nodeType == 1 && !/^(script|style|noscript|template)$/.test(c.localName)) { if (c.shadowRoot && go(c.shadowRoot)) return true; if (go(c)) return true } } return false }; return !!document.body && go(document.body) })()")
 def one(s):
     name, url, text, act = s; steps, _, want = act.partition("=>"); want = want.strip()
     has = lambda t: "(document.title + ' ' + t + ' ' + location.href).toLowerCase().includes(" + repr(t.lower()) + ")"
-    L = ["window 1280 800", "go " + url, "idle 25000", "time idle", "wait 1500", SEEN % has(text).replace("+ t +", "+ t +"), "wait 200", f"shot {out.as_posix()}/{name}.bmp"]
+    L = ["window 1280 800", "go " + url, "idle 25000", "time idle", "wait 1500", "seek 9000 " + LOOK % repr(text.lower()), SEEN % has(text).replace("+ t +", "+ t +"), "wait 200", f"shot {out.as_posix()}/{name}.bmp"]
     if steps.strip(): L += [x.strip() for x in steps.split(";")] + ["wait 1500", "idle 15000", "eval (() => { const t = document.body.innerText; return 'ACT ' + " + has(want) + " })()", "wait 200", f"shot {out.as_posix()}/{name}-2.bmp"]
     f = work / (name + ".txt"); f.write_text("\n".join(L), encoding="utf-8"); t = time.time()
     try: r = subprocess.run([str(prog), "--home", str(root / "out/browser"), "--folder", "none", "--test", str(f)], capture_output=True, timeout=120, creationflags=0x08000000); o = r.stdout.decode("utf-8", "replace"); end = r.returncode
