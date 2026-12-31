@@ -1,0 +1,210 @@
+// Makes the streams of the test films with the encoders of Windows: no film is downloaded.
+//   enc.exe <folder>    writes there h264.au, aac.au, mp3.au (and vp9.au, hevc.au where Windows can):
+//                       each a row of units, 4 bytes of length in front of each
+// Every picture carries its number as 16 black and white fields across the upper half; below it grey that changes.
+use std::ffi::{open, sym, call1, call2, call3, call4, read_i16, read_i32, read_i64, write_i16, write_i32, write_i64}
+use raw
+use prc
+use avmf
+
+let MK_W = 320
+let MK_H = 240
+let MK_FRAMES = 90
+let MK_RATE = 48000
+
+@capabilities(all)
+fn mk_write(path: str, b: [i64]) {
+    let n = len(b)
+    let p = alloc(n + 8)
+    let mut i = 0
+    while i < n { ptr_set_byte(p, i, b[i])  i = i + 1 }
+    let fd = kryos_file_open(str_to_ptr(path), len(path), 1)
+    kryos_file_write(fd, p, n)
+    kryos_file_close(fd)
+    free_bytes(p, n + 8)
+}
+@capabilities(all)
+fn mk_collect(e: [i64], out: [i64]) -> bool {
+    let at = [0, 0, 0]
+    while true {
+        let r = av_pull(e, at)
+        if r == 0 { return true }
+        if r < 0 { return false }
+        let n = at[1]
+        for k in [0, 8, 16, 24] { push(out, n >> k & 255) }
+        let mut i = 0
+        while i < n { push(out, ptr_byte_at(at[0], i) & 255)  i = i + 1 }
+        av_done(e)
+    }
+    return true
+}
+// The activation objects Windows has for a category and an output format. They must be released.
+@capabilities(all)
+fn mk_enum(category: str, video: bool, outsub: i64) -> [i64] {
+    let cat = av_guid(category)
+    let info = wn_zero(32)
+    let a = av_major(video)
+    let b = av_fourcc(outsub)
+    wn_copy(info, a, 16)
+    wn_copy(info + 16, b, 16)
+    let pp = wn_zero(8)
+    let num = wn_zero(8)
+    // synchronous ones, the ones of this process too, best first
+    raw_calln(av_dll(0, "MFTEnumEx"), [cat, 1 | 16 | 64, 0, info, pp, num])
+    let r: [i64] = []
+    let arr = read_i64(pp)
+    let mut i = 0
+    while i < read_i32(num) { push(r, read_i64(arr + i * 8))  i = i + 1 }
+    return r
+}
+@capabilities(all)
+fn mk_name(activate: i64) -> str {
+    let k = av_guid("314ffbae-5b41-4c95-9c19-4e7d586face3")
+    let buf = wn_zero(512)
+    return if av_c(activate, 12, [k, buf, 250, 0]) == 0 { wn_text(buf, -1) } else { "" }
+}
+// An encoder of Windows for the format, 0 when there is none.
+@capabilities(all)
+fn mk_encoder(video: bool, sub: i64) -> [i64] {
+    let cat = if video { "f79eac7d-e545-4387-bdee-d647d7bde42a" } else { "91c64bd0-f91e-4d8c-9276-db248279d975" }
+    let found = mk_enum(cat, video, sub)
+    let d: [i64] = []
+    for a in found {
+        if len(d) == 0 {
+            println("     encoder: {mk_name(a)}")
+            let iid = av_guid("bf94c121-5b05-4e6f-8000-ba598961414d")
+            let out = wn_zero(8)
+            if av_c(a, 33, [iid, out]) == 0 {
+                while len(d) < AV_SIZE { push(d, 0) }
+                d[AV_T] = read_i64(out)
+            }
+        }
+        av_release(a)
+    }
+    return d
+}
+@capabilities(all)
+fn mk_vtype(sub: i64) -> i64 {
+    let t = av_newtype(true, sub)
+    av_set64(t, "1652c33d-d6b2-4012-b834-72030849a37d", MK_W << 32 | MK_H)
+    av_set64(t, "c459a2e8-3d2c-4e44-b132-fee5156c7bb0", 30 << 32 | 1)
+    av_set32(t, "e2724bb8-e676-4806-b4b2-a8d6efb44ccd", 2)
+    return t
+}
+@capabilities(all)
+fn mk_video(folder: str, name: str, sub: i64) {
+    let e = mk_encoder(true, sub)
+    if len(e) == 0 { println("{name}: no encoder")  return }
+    let ot = mk_vtype(sub)
+    av_set32(ot, "20332624-fb0d-4d9e-bd0d-cbf6786c102e", 600000)
+    if sub == av_four("H264") { av_set32(ot, "ad76a80b-2d5c-4e0b-b375-64e520137036", 77) }
+    av_set32(ot, "95f31b26-95a4-41aa-9303-246a7fc6eef1", 30)
+    let a = av_c(e[AV_T], 16, [0, ot, 0])
+    let it = mk_vtype(av_four("NV12"))
+    let b = av_c(e[AV_T], 15, [0, it, 0])
+    if a != 0 or b != 0 { println("{name}: types refused {a} {b}")  return }
+    av_streaminfo(e)
+    av_c(e[AV_T], 23, [268435456, 0])
+    av_c(e[AV_T], 23, [268435459, 0])
+    let size = MK_W * MK_H * 3 / 2
+    let pic = alloc(size + 8)
+    let out: [i64] = []
+    let mut f = 0
+    while f < MK_FRAMES {
+        let mut y = 0
+        while y < MK_H {
+            let mut x = 0
+            while x < MK_W {
+                let v = if y < MK_H / 2 { if (f >> (x * 16 / MK_W) & 1) == 1 { 235 } else { 16 } } else { 60 + f }
+                ptr_set_byte(pic, y * MK_W + x, v)
+                x = x + 1
+            }
+            y = y + 1
+        }
+        let mut i = MK_W * MK_H
+        while i < size { ptr_set_byte(pic, i, 128)  i = i + 1 }
+        let mut fed = av_feed(e, pic, size, f * 10000000 / 30, 333333)
+        if fed == 0 { mk_collect(e, out)  fed = av_feed(e, pic, size, f * 10000000 / 30, 333333) }
+        if fed != 1 { println("{name}: picture {f} refused")  return }
+        mk_collect(e, out)
+        f = f + 1
+    }
+    av_drain(e)
+    mk_collect(e, out)
+    mk_write(folder + "\\" + name + ".au", out)
+    println("{name}: {len(out)} bytes")
+}
+@capabilities(all)
+fn mk_atype(sub: i64, bytes: i64) -> i64 {
+    let t = av_newtype(false, sub)
+    av_set32(t, "5faeeae7-0290-4c31-9e8a-c534f68d9dba", MK_RATE)
+    av_set32(t, "37e48bf5-645e-4c5b-89de-ada9e29b696a", 2)
+    av_set32(t, "f2deb57f-40fa-4764-aa33-ed4f2d1ff669", 16)
+    av_set32(t, "1aab75c8-cfef-451c-ab95-ac034b8e1731", bytes)
+    return t
+}
+// Three seconds of a tone: 440 on the left, 880 on the right.
+@capabilities(all)
+fn mk_audio(folder: str, name: str, sub: i64) {
+    let e = mk_encoder(false, sub)
+    if len(e) == 0 { println("{name}: no encoder")  return }
+    let ot = mk_atype(sub, 16000)
+    let mut a = av_c(e[AV_T], 16, [0, ot, 0])
+    if a != 0 {
+        // the MP3 encoder wants one of its own offers
+        let out = wn_zero(8)
+        let mut i = 0
+        while i < 200 and a != 0 {
+            write_i64(out, 0)
+            if av_c(e[AV_T], 14, [0, i, out]) != 0 { break }
+            let t = read_i64(out)
+            if av_get32(t, "5faeeae7-0290-4c31-9e8a-c534f68d9dba", 0) == MK_RATE and av_get32(t, "37e48bf5-645e-4c5b-89de-ada9e29b696a", 0) == 2 and av_get32(t, "1aab75c8-cfef-451c-ab95-ac034b8e1731", 0) == 16000 { a = av_c(e[AV_T], 16, [0, t, 0]) }
+            av_release(t)
+            i = i + 1
+        }
+        free_bytes(out, 8)
+    }
+    let it = mk_atype(1, MK_RATE * 4)
+    av_set32(it, "322de230-9eeb-43bd-ab7a-ff412251541d", 4)
+    let b = av_c(e[AV_T], 15, [0, it, 0])
+    if a != 0 or b != 0 { println("{name}: types refused {a} {b}")  return }
+    av_streaminfo(e)
+    av_c(e[AV_T], 23, [268435456, 0])
+    av_c(e[AV_T], 23, [268435459, 0])
+    let n = 1024
+    let buf = alloc(n * 4 + 8)
+    let out: [i64] = []
+    let step = 2.0 * 3.141592653589793 / (MK_RATE as f64)
+    let mut at = 0
+    while at < MK_RATE * 3 {
+        let mut i = 0
+        while i < n {
+            let t = ((at + i) as f64) * step
+            write_i16(buf + i * 4, (sin(t * 440.0) * 12000.0) as i64)
+            write_i16(buf + i * 4 + 2, (sin(t * 880.0) * 12000.0) as i64)
+            i = i + 1
+        }
+        let mut fed = av_feed(e, buf, n * 4, at * 10000000 / MK_RATE, n * 10000000 / MK_RATE)
+        if fed == 0 { mk_collect(e, out)  fed = av_feed(e, buf, n * 4, at * 10000000 / MK_RATE, n * 10000000 / MK_RATE) }
+        if fed != 1 { println("{name}: samples refused at {at}")  return }
+        mk_collect(e, out)
+        at = at + n
+    }
+    av_drain(e)
+    mk_collect(e, out)
+    mk_write(folder + "\\" + name + ".au", out)
+    println("{name}: {len(out)} bytes")
+}
+@capabilities(all)
+fn main() {
+    let a = args()
+    if len(a) < 2 { println("enc.exe <folder>")  exit(2) }
+    if not av_start() { println("no Media Foundation")  exit(1) }
+    mk_video(a[1], "h264", av_four("H264"))
+    mk_video(a[1], "vp9", av_four("VP90"))
+    mk_video(a[1], "av1", av_four("AV01"))
+    mk_video(a[1], "hevc", av_four("HEVC"))
+    mk_audio(a[1], "aac", 5648)
+    mk_audio(a[1], "mp3", 85)
+    mk_audio(a[1], "opus", 28751)
+}

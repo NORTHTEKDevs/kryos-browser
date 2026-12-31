@@ -1,0 +1,162 @@
+// Proves the decoders: they are made before the process locks itself exactly as page processes do, and
+// decode afterwards. The same streams in a locked and in a free process.
+//   probe.exe <folder with the .au files of enc.exe>
+use std::ffi::{open, sym, call1, call2, call3, call4, read_i16, read_i32, read_i64, write_i16, write_i32, write_i64}
+use raw
+use prc
+use avmf
+
+let PV_NAMES = ["", "h264", "aac", "mp3", "vp9", "av1", "opus", "hevc"]
+
+// Decodes a whole stream. One line about what came out.
+@capabilities(ffi, crypto, compute)
+fn pv_decode(codec: i64, data: i64, n: i64) -> str {
+    let config: [i64] = if codec == AV_AAC { [17, 144] } elif codec == AV_OPUS { [79, 112, 117, 115, 72, 101, 97, 100, 1, 2, 56, 1, 128, 187, 0, 0, 0, 0, 0] } else { [] }
+    let video = av_isvideo(codec)
+    let d = av_new(codec, if video { 320 } else { 48000 }, if video { 240 } else { 2 }, config)
+    if len(d) == 0 { return "no decoder" }
+    let at = [0, 0, 0]
+    let mut p = 0
+    let mut units = 0
+    let mut out = 0
+    let mut bytes = 0
+    let mut numbers = 0     // pictures that show their own number
+    let mut peak = 0
+    let mut bad = ""
+    let t0 = raw_us()
+    let mut ended = false
+    while bad == "" {
+        let mut r = av_pull(d, at)
+        while r == 1 {
+            bytes = bytes + at[1]
+            if d[AV_VIDEO] == 1 {
+                let stride = d[AV_STRIDE]
+                let mut v = 0
+                let mut k = 0
+                while k < 16 {
+                    let x = d[AV_CX] + k * d[AV_CW] / 16 + d[AV_CW] / 32
+                    let y = d[AV_CY] + d[AV_CH] / 4
+                    if y * stride + x < at[1] and (ptr_byte_at(at[0], y * stride + x) & 255) > 128 { v = v | (1 << k) }
+                    k = k + 1
+                }
+                if v == out { numbers = numbers + 1 }
+            } else {
+                let size = if d[AV_FLOAT] == 1 { 4 } else { 2 }
+                let mut i = 0
+                while i + size <= at[1] {
+                    let s = if size == 2 { read_i16(at[0] + i) } else { (f32_at(at[0] + i) * 32767.0) as i64 }
+                    if s > peak { peak = s }
+                    i = i + size * 7
+                }
+            }
+            out = out + 1
+            av_done(d)
+            r = av_pull(d, at)
+        }
+        if r < 0 { bad = "the decoder gave up after {units} units, {d[AV_ERR]}" }
+        if ended or bad != "" { break }
+        if p + 4 > n { av_drain(d)  ended = true  continue }
+        let len_ = read_i32(data + p) & 4294967295
+        if len_ > n - p - 4 { bad = "broken file"  break }
+        let fed = av_feed(d, data + p + 4, len_, units * 100000, 0)
+        if fed < 0 { bad = "unit {units} refused {d[AV_ERR]}" }
+        if fed == 1 { p = p + 4 + len_  units = units + 1 }
+    }
+    let us = raw_us() - t0
+    let what = if d[AV_VIDEO] == 1 { "{out} pictures {d[AV_CW]}x{d[AV_CH]} (coded {d[AV_W]}x{d[AV_H]}), {numbers} with their number" }
+        else { "{out} blocks, {bytes} bytes, {d[AV_RATE]} Hz {d[AV_CHANS]} ch float {d[AV_FLOAT]}, peak {peak}" }
+    av_free(d)
+    return "{units} units, " + what + ", {us / 1000} ms" + (if bad == "" { "" } else { ", " + bad })
+}
+@capabilities(ffi, crypto, compute)
+fn f32_at(p: i64) -> f64 {
+    let v = read_i32(p) & 4294967295
+    if v == 0 { return 0.0 }
+    let e = (v >> 23 & 255) - 127
+    let mut x = ((v & 8388607 | 8388608) as f64) / 8388608.0
+    let mut i = 0
+    while i < e and i < 20 { x = x * 2.0  i = i + 1 }
+    while i > e and i > -40 { x = x / 2.0  i = i - 1 }
+    return if (v >> 31) != 0 { 0.0 - x } else { x }
+}
+@capabilities(all)
+fn pv_inside(a: [str], locked: bool) {
+    let map = parse_int(a[2])
+    let w = wr_new(pr_view(map), parse_int(a[3]), parse_int(a[4]), true)
+    let t0 = raw_us()
+    let started = av_start()
+    let made = raw_us() - t0
+    let ok = if locked { pr_lock() } else { true }
+    let head: [i64] = [if ok { 1 } else { 0 }, if started { 1 } else { 0 }, made]
+    for c in 1..AV_CODECS { push(head, if av_has(c) { 1 } else { 0 })  ms_puttext(head, if c < len(AVN) { AVN[c] } else { "" }) }
+    wr_say(w, 2, head)
+    while true {
+        let m = wr_next(w)
+        if m == 0 { wr_wait(w, 5000)  continue }
+        if ms_kind(m) != 1 { ms_free(m)  break }
+        let u: [i64] = []
+        ms_puttext(u, pv_decode(ms_at(m, 0), ms_data(m), ms_size(m)))
+        ms_free(m)
+        wr_say(w, 3, u)
+        wr_flush(w)
+    }
+}
+@capabilities(all)
+fn pv_next(w: [Wire], p: Proc) -> i64 {
+    let mut m = 0
+    let t = raw_us()
+    while m == 0 and raw_us() - t < 20000000 {
+        wr_pump(w)
+        m = wr_next(w)
+        if m == 0 { if not pr_alive(p) { return wr_next(w) }  wr_wait(w, 100) }
+    }
+    return m
+}
+@capabilities(all)
+fn pv_run(a: [str], kind: str) {
+    let map = pr_memory(WR_ALL, true)
+    let mine = pr_event(true)
+    let theirs = pr_event(true)
+    let w = wr_new(pr_view(map), theirs, mine, false)
+    let std = raw_calln(wn_k("GetStdHandle"), [0 - 11])
+    call3(wn_k("SetHandleInformation"), std, 1, 1)
+    let p = pr_start(a[0], "{kind} {map} {mine} {theirs}", map, [map, mine, theirs], theirs, std, kind == "--free")
+    if p.process == 0 { println("{kind}: no process, error {p.pid}")  return }
+    let m = pv_next(w, p)
+    if m == 0 { println("{kind}: ended with {pr_code(p)} before it was ready")  return }
+    println("--- {kind}: locked {ms_at(m, 0)}, Media Foundation {ms_at(m, 1)}, ready in {ms_at(m, 2) / 1000} ms")
+    let at = [3]
+    for c in 1..AV_CODECS {
+        let has = ms_at(m, at[0])
+        at[0] = at[0] + 1
+        let name = ms_text(m, at)
+        println("     {PV_NAMES[c]}: {if has == 1 { name } else { "no decoder" }}")
+    }
+    ms_free(m)
+    // twice: a second decoder made after the lock
+    for round in 0..2 {
+        for c in 1..AV_CODECS {
+            let d = raw_load(a[1] + "\\" + PV_NAMES[c] + ".au")
+            if len(d) == 0 { continue }
+            let b = alloc(len(d) + 8)
+            let mut i = 0
+            while i < len(d) { ptr_set_byte(b, i, d[i])  i = i + 1 }
+            wr_send(w, ms_new(1, [c], b, len(d)))
+            free_bytes(b, len(d) + 8)
+            let r = pv_next(w, p)
+            if r == 0 { println("{kind}: {PV_NAMES[c]}: ended with {pr_code(p)}")  return }
+            println("{kind} {PV_NAMES[c]} (decoder {round + 1}): {ms_text(r, [0])}")
+            ms_free(r)
+        }
+    }
+    wr_say(w, 9, [])
+    wr_flush(w)
+    pr_kill(p)
+}
+@capabilities(all)
+fn main() {
+    let a = args()
+    if len(a) > 4 and (a[1] == "--locked" or a[1] == "--free") { pv_inside(a, a[1] == "--locked")  return }
+    pv_run(a, "--free")
+    pv_run(a, "--locked")
+}
