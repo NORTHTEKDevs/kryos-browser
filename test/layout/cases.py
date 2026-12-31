@@ -452,5 +452,28 @@ def big(n_blocks):
 import sites
 sites.pages(add, words)
 
+# Found with the random pages (tools/shuffle.py).
+F = ".f{float:left;width:50px;height:30px}.w{width:300px;height:30px;float:left}.c{clear:both}.t{width:200px}td{padding:0}"
+for k, (extra, cell) in enumerate([("class=t", "<div class=f></div>"), ("class=t", "x<div class=f></div>"), ("class=t", "some words of text here that<div class=f></div>"),
+        ("class=t", "some<div class=f></div><td>x<tr><td>x<td>x"), ('style="width:47%"', "some words of text here that<div class=f></div><td>x<tr><td>x<td>x"), ("", "some words of text <div class=f></div>")]):
+    add("found-cell", f"<table {extra}><tr><td>{cell}</table>", F)
+U = "unbelievably_long_words_exist"
+for st in ["overflow:hidden", "display:grid", "display:flex", "display:flow-root", "display:table", "overflow:hidden;padding:0 60px", "overflow:hidden;min-width:110px", "overflow:hidden;width:110px", "display:flow-root;min-width:min-content",
+           "display:grid;grid-template-columns:200px", "overflow:hidden;margin-left:310px", "overflow:hidden;margin-left:50px;width:100%", "display:grid;margin:0 20px", "display:flow-root;max-width:60px"]:
+    add("found-beside", f'<div style="width:400px"><div class=w></div><div style="{st}">{U}</div><div class=c></div><div class=w></div><div style="{st}">a few short words</div></div>', F)
+add("found-beside", f'<div style="width:400px"><div class=w style="width:400px"></div><div style="overflow:hidden">unb</div><div class=c></div><div class=w style="width:399px"></div><div style="overflow:hidden">unb</div></div>', F)
+add("found-beside", f"<div style='width:400px'><div class=w></div><fieldset>{U}</fieldset><div class=c></div><div class=w></div><fieldset>a few short words</fieldset></div>", F)
+S = F + ".s{overflow:auto;max-height:40px}.y{overflow-y:scroll;max-height:40px}.x{display:flex}.o{width:600px;flex:none}i{display:block;width:50px;height:60px}.ib{display:inline-block}.g{display:grid;grid-template-columns:auto auto}"
+for b in ["<div class=x><div class=s><i></i></div><div class=o>x</div></div>", "<div class=x><div class=y><i></i></div><div class=o>x</div></div>", "<div class=x><div class=s><i></i></div></div>",
+          '<div class=x><div class=s style="padding-left:10px">text that wraps because the other one is so wide<i></i></div><div class=o>x</div></div>', '<div class="s ib"><i></i></div><div class="y ib"><i></i></div><div class="s ib">some words<i></i></div>',
+          '<div class=s style="float:left"><i></i></div><div class=s style="float:left"><u>some words<i></i></u></div>', "<table><td><div class=s>some words<i></i></div><td>x</table>", '<table style="width:100%"><td><div class=s>some words<i></i></div><td>x</table>',
+          "<div class=g><div class=s>some words<i></i></div><div class=o>x</div></div>", '<div class=g style="grid-template-columns:max-content 1fr"><div class=s>some words<i></i></div><div>x</div></div>', "<div class=ib><div class=s>some words<i></i></div></div>",
+          '<div class="s ib" style="width:80px"><i></i></div><div class="s ib" style="max-width:40px"><i></i></div>', '<div style="position:relative"><div class=s style="position:absolute">some words<i></i></div><div class=y style="position:absolute;left:200px">some words<i></i></div></div>',
+          '<div style="position:relative"><div class=s style="position:absolute;width:max-content">some words<i></i></div><div class=s style="position:absolute;left:200px;min-width:90px">some words<i></i></div></div>']:
+    add("found-bar", b, S)
+add("found-clear", "<div>text <b>and</b><br><div class=f></div><div class='f c'></div><div class=f></div> more <div class='f' style='clear:left;float:right'></div> text <div class=f style='clear:right'></div></div>", F)
+add("found-empty", "<div style='overflow:hidden'><div class=f></div><span></span></div><div style='overflow:hidden'><span><div class=f></div></span></div>", F)
+add("found-collapsed", "<div style='display:table;border-collapse:collapse;border:10px solid;width:100px'></div><div style='display:table;border-collapse:collapse;border:10px solid;min-width:100px'><div style='display:table-caption'>x</div></div><table style='border-collapse:collapse;border:10px solid;width:100px'><tr></table>")
+
 # check.py repeats this page's cards to make the speed page.
 CASES["speed-001"] = big(3)
