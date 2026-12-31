@@ -61,6 +61,7 @@ Made by `python tools/modules.py` from the first comment of each file in `src/`.
 - `csprop`: Longhand values: from tokens to what a style holds.
 - `csquery`: querySelector and matches, with compiled selectors kept for the next time.
 - `cssel`: Selectors: reading them into y and matching them against elements.
+- `csser`: Declared values and declaration blocks as CSSOM writes them.
 - `cssheet`: Sheets and rules: reading them, the environment's questions (media, supports) and the index the cascade looks rules up in.
 - `csshort`: Shorthands: split into longhands.
 - `cstab`: The properties: names, kinds, keywords and initial values.
