@@ -165,6 +165,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
         u = up.urlsplit(self.path); q = dict(up.parse_qsl(u.query, keep_blank_values=True)); p = u.path
         host = (self.headers.get("Host") or "").split(":")[0]
         with self.server.lock: self.server.log.append((host, self.command, self.path, dict(self.headers.items()), self.body))
+        if q.get("n") and p.startswith("/ahead/"):    # counted, and only after a while
+            with self.server.lock: self.server.counts[q["n"]] = self.server.counts.get(q["n"], 0) + 1
+            time.sleep(int(q.get("wait", 0)) / 1000)
         origin = self.headers.get("Origin")
         cors = [("Access-Control-Allow-Origin", origin or "*"), ("Access-Control-Allow-Credentials", "true"), ("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE"), ("Access-Control-Allow-Headers", "content-type, x-own")] if q.get("cors") else []
         if p == "/ws": return self.websocket(q)
