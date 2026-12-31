@@ -1,14 +1,16 @@
 """shuffle.py FIRST LAST [CHANGES[,TOP]] [--exe FILE] [--v]: the random pages of test/browser/pages/shuffle.html in Edge and here: every element's
-place at the end must be the same (2 px). Prints the outermost element that differs of each page. Needs the local server on 8156."""
+place at the end must be the same (2 px). Prints the outermost element that differs of each page. Needs the local server on 8156 (or --port N)."""
 import json, os, pathlib, subprocess, sys, tempfile, time
 root = pathlib.Path(__file__).resolve().parents[1]; sys.path.insert(0, str(root / "test/layout"))
 import edge as E
 a = sys.argv[1:]; exe = str(root / "out/browser/u.exe"); v = "--v" in a
 if "--exe" in a: i = a.index("--exe"); exe = os.path.abspath(a[i + 1]); del a[i:i + 2]
+port = 8156
+if "--port" in a: i = a.index("--port"); port = int(a[i + 1]); del a[i:i + 2]
 a = [x for x in a if x != "--v"]; first, last = int(a[0]), int(a[1]); n = a[2] if len(a) > 2 else "0"
 JS = ("JSON.stringify([...page.querySelectorAll('*')].map(e=>{const r=e.getBoundingClientRect();let d=0,p=e;while(p!=page){d++;p=p.parentElement}"
       "return [d,e.tagName.toLowerCase()+(e.className?'.'+e.className.replace(/ /g,'.'):'')+(e.slot?'@'+e.slot:'')+(e.getAttribute('style')?'{'+e.getAttribute('style')+'}':''),r.x,r.y,r.width,r.height,[...e.childNodes].map(c=>c.nodeType==3?c.data:'*').join('')+(e.shadowRoot?' ##'+e.shadowRoot.innerHTML.slice(98):'')]}))")
-url = lambda k: f"http://localhost:8156/shuffle.html?{k},{n}"
+url = lambda k: f"http://localhost:{port}/shuffle.html?{k},{n}"
 e = E.Edge(900, 700); want = {}
 for k in range(first, last + 1):
     e.call("Page.navigate", url=url(k)); t = time.time(); time.sleep(.15)

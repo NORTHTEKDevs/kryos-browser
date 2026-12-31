@@ -474,6 +474,15 @@ for b in ["<div class=x><div class=s><i></i></div><div class=o>x</div></div>", "
 add("found-clear", "<div>text <b>and</b><br><div class=f></div><div class='f c'></div><div class=f></div> more <div class='f' style='clear:left;float:right'></div> text <div class=f style='clear:right'></div></div>", F)
 add("found-empty", "<div style='overflow:hidden'><div class=f></div><span></span></div><div style='overflow:hidden'><span><div class=f></div></span></div>", F)
 add("found-collapsed", "<div style='display:table;border-collapse:collapse;border:10px solid;width:100px'></div><div style='display:table;border-collapse:collapse;border:10px solid;min-width:100px'><div style='display:table-caption'>x</div></div><table style='border-collapse:collapse;border:10px solid;width:100px'><tr></table>")
+# table parts that are positioned are no parts any more; tables in a flex row are never narrower than their words
+A = "<style>.a{position:absolute;right:9px;top:5px}td{padding:2px 5px}.f{display:flex;width:300px}table{width:200px}</style>"
+for t in ["<table><tbody class=a><tr><td>one two<td>three<tr><td>x</table>", "<table><tr class=a><td>one two</table>", "<table><tr><td class=a>one two<td>b</table>", "<table><tr><td>b<td class=a>one<td>c<tr><td>1<td>2<td>3</table>",
+          "<table><tr class=a><td>one<tr><td>two</table>", "<table><tr><td style=position:fixed;left:5px>b<td>c</table>", "<table><caption class=a>cap<tr><td>c</table>", "<table style=border-collapse:collapse><tbody class=a><tr><td>one<tbody><tr><td>two</table>"]:
+    add("found-oof", t, A)
+for t in ["<table style=width:20px><td>unbelievably_long_words</table><span>x</span>", "<div style='display:table;white-space:nowrap'>unbelievably_long_words exist here and there and</div><span>x</span>",
+          "<table style=width:20px;min-width:0;overflow:hidden><td>unbelievably_long_words</table><span>x</span>", "<table style=max-width:50px;width:auto><td>unbelievably_long_words</table><span>x</span>",
+          "<table style=width:auto;flex:1><td>unbelievably_long_words</table><span style=flex:1>x</span>"]:
+    add("found-flextable", f"<div class=f>{t}</div>", A)
 
 # check.py repeats this page's cards to make the speed page.
 CASES["speed-001"] = big(3)
