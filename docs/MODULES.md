@@ -192,6 +192,7 @@ Made by `python tools/modules.py` from the first comment of each file in `src/`.
 - `bkey`: The web platform for scripts
 - `blater`: Pictures and frames with loading=lazy
 - `bload`: The web platform for scripts, part 6
+- `blogin`: Signing in, seen from the page
 - `bmatrix`: DOMMatrix, DOMPoint.matrixTransform and DOMQuad (Geometry Interfaces).
 - `bmedia`: Sound and film in the page
 - `bmisc`: Geolocation (always refused), ClipboardItem and Clipboard.write/read, TrustedTypes without enforcement, Highlight and CSS.highlights (kept, not painted), and the fullscreen API.
@@ -231,9 +232,12 @@ Made by `python tools/modules.py` from the first comment of each file in `src/`.
 - `h2`: HTTP/2 (RFC 9113): one connection, as a machine that takes the bytes that came and gives the bytes to send and what happened.
 - `h2_hpack`: HPACK (RFC 7541): how HTTP/2 packs header lines.
 - `h2_net`: HTTP/2 on the wire: a network thread whose connection agreed on h2 stays with that site and carries all requests to it at once.
+- `hbits`: Small things several parts of the browser itself need
 - `hheld`: What Windows itself says about a page process of ours
 - `hidb`: indexedDB, the side of the browser process.
+- `hlogin`: Saved logins in use: the list under a field, "Save this password?", the page kryos:passwords.
 - `hmedia`: Sound and film, the browser's side
+- `hpass`: Saved logins: on disk only as Windows seals it for this account, in memory of the browser itself, never in a page before the person picks one.
 - `idbwords`: indexedDB: the numbers page and browser talk in (bidb.kry is the side of the page, hidb.kry that of the browser).
 - `jintldat1`: en-GB, de, fr, es, it, pt, pt-PT, nl.
 - `jintldat2`: sv, da, nb, fi, pl, cs, sk, hu.

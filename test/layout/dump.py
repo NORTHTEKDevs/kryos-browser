@@ -64,7 +64,8 @@ for (const o of nodes) {
   if (CSS.includes('::placeholder') && e.hasAttribute('placeholder')) pseudo[3] = of(e, '::placeholder');
   // only elements a rule names: the style system gives 0 for the others
   if ([...CSS.matchAll(/([^{}]+)::first-line/g)].some(m => e.matches(m[1].trim()))) pseudo[4] = of(e, '::first-line');
-  if (CSS.includes('::first-letter')) {
+  // (Edge answers for every element, also where no rule names it: then it is the element's own style without its box)
+  if ([...CSS.matchAll(/([^{}]+)::first-letter/g)].some(m => e.matches(m[1].trim()))) {
     const f = of(e, '::first-letter');
     if (f.join('|') !== o.s.join('|')) pseudo[5] = f;
   }

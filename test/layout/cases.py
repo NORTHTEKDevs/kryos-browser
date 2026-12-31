@@ -164,8 +164,13 @@ for css in ["width:100px;overflow:hidden;white-space:nowrap;text-overflow:ellips
             "width:100px;white-space:nowrap;text-overflow:ellipsis"]:
     add("clamp", box(css, words(9)))
     add("clamp", box(css, f"<b>{words(2)}</b> <span style='padding:0 10px'>{words(5)}</span>"))
+# (not here, because we get it wrong: a first letter with a size in % or em whose text stands in a box with another font size.
+# Edge counts from that box, we from the element the rule names.)
 for css in ["font-size:40px;float:left;line-height:30px;padding-right:4px", "font-size:200%", "text-transform:uppercase"]:
     add("pseudo", box("width:250px", f"<p>{words(20)}</p>"), "p::first-letter{" + css + "}")
+    add("pseudo", box("width:250px", f"<p><b>{words(3)}</b> {words(12)}</p>"), "p::first-letter{" + css + "}")
+    add("pseudo", box("width:250px", f"<div class=f>\n<div><p>{words(3)}</p></div><p>{words(12)}</p></div>"), ".f::first-letter{" + css + "}")
+    add("pseudo", box("width:250px", f"<div class=f>{words(4)}<p>{words(9)}</p></div><p class=f>\u201c(A.) {words(8)}</p>"), ".f::first-letter{" + css + "}")
 for css in ["font-size:28px", "font-weight:bold;letter-spacing:2px", "font-family:Georgia", "color:red;word-spacing:8px", "line-height:40px", "font-size:11px"]:
     add("firstline", box("width:250px", f"<p>{words(30)}</p>"), "p::first-line{" + css + "}")
     add("firstline", box("width:200px", f"<div class=f><p>{words(12)}</p><p>{words(9)}</p></div>"), ".f::first-line{" + css + "}")
