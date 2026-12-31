@@ -10,6 +10,9 @@ FOLDERS = ["cssom", "css-backgrounds/parsing", "css-box/parsing", "css-animation
 
 # written by hand: what was seen wrong on real sites, and the corners of the rules
 HAND_DECLS = [
+    # a shorthand with var(): whole while its longhands come from it, else ""
+    "border: 1px solid var(--c,#c8ccd1); border-bottom: 0", "border: 1px solid var(--c)", "border: var(--b); border-top-color: red", "margin: var(--a); margin-left: 2px", "padding: var(--p); padding-top: var(--q)",
+    "background: var(--bg); background-color: red", "border-top: 1px solid var(--c); border-top-width: 3px", "border-width: var(--w); border-left-width: 0", "font: var(--f); line-height: 2", "flex: var(--x); flex-grow: 1", "gap: var(--g); row-gap: 1px",
     "margin: 0", "padding: 0 0", "margin: 0 auto", "margin: 1px 2px 1px 2px", "margin-top: 0; margin-right: 0; margin-bottom: 0; margin-left: 0",
     "margin: 0 !important", "margin: 1px; margin-left: 2px !important", "padding: var(--a)", "padding: var(--a) 2px", "margin-top: var(--x); margin-bottom: 2px",
     "color: rgba(0,0,0,0.6)", "color: #abc", "color: #11223344", "color: hsl(120, 50%, 50%)", "color: RGB(1 2 3 / 50%)", "color: Red", "color: currentColor", "color: transparent",

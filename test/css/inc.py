@@ -190,6 +190,8 @@ def script(rng, steps):
             styles.append(True)
         elif r < 0.86:
             lines.append("dis %d %d" % (rng.randrange(len(styles)), rng.randrange(2)))
+        elif r < 0.97 and counts[0] > 1:
+            lines.append("swap %s %d %d" % (rng.choice("ds"), rng.randrange(counts[0]), rng.randrange(counts[0])))
         else:
             continue
         if rng.random() < 0.6: lines.append("check")

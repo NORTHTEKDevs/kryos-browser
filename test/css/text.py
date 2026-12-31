@@ -53,6 +53,12 @@ def names_of(text):
         for a in ALONG:
             if n.startswith(a + "-") and a not in names:
                 names.append(a)
+    if "var(" in text:
+        # what a longhand of such a shorthand says, and the shorthands round it
+        more = {"border": ["border-top-width", "border-top", "border-bottom", "border-width", "border-style"], "margin": ["margin-top", "margin-left"], "padding": ["padding-top", "padding-left"],
+                "background": ["background-color", "background-image"], "font": ["font-size", "line-height"], "flex": ["flex-grow", "flex-basis"], "gap": ["row-gap", "column-gap"]}
+        for n in list(names):
+            names += [m for m in more.get(n.split("-")[0], []) if m not in names]
     return names[:12]
 
 
