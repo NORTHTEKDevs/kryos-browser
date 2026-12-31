@@ -1,0 +1,454 @@
+// Sound and film containers, part 2: MP4, plain and in fragments. Prefix mm_.
+use mmbase
+
+fn mm_four(s: str) -> i64 { return byte_at(s, 0) << 24 | byte_at(s, 1) << 16 | byte_at(s, 2) << 8 | byte_at(s, 3) }
+
+// The box at p inside [p, end): [type, where its content begins, where it ends]; [0, end, end] when there is none.
+@capabilities(compute)
+fn mm_box(b: [i64], p: i64, end: i64) -> [i64] {
+    if p < 0 or p + 8 > end { return [0, end, end] }
+    let mut size = mm_be(b, p, 4)
+    let kind = mm_be(b, p + 4, 4)
+    let mut head = 8
+    if size == 1 {
+        if p + 16 > end { return [0, end, end] }
+        size = mm_be(b, p + 8, 8)
+        head = 16
+    } elif size == 0 { size = end - p }
+    if size < head or size > end - p { return [0, end, end] }
+    return [kind, p + head, p + size]
+}
+// The first child of this type: [from, to], [0, 0] when there is none.
+@capabilities(compute)
+fn mm_child(b: [i64], from: i64, to: i64, kind: str) -> [i64] {
+    let want = mm_four(kind)
+    let mut p = from
+    let mut k = 0
+    while p + 8 <= to and k < 10000 {
+        let x = mm_box(b, p, to)
+        if x[0] == want { return [x[1], x[2]] }
+        p = x[2]
+        k = k + 1
+    }
+    return [0, 0]
+}
+// How many of the n entries of size `each` a table says it has really fit into `room`.
+@capabilities(compute)
+fn mm_count(n: i64, room: i64, each: i64) -> i64 {
+    if n < 0 or room <= 0 { return 0 }
+    let most = room / each
+    let k = if n > most { most } else { n }
+    return if k > MM_MOSTSAMPLES { MM_MOSTSAMPLES } else { k }
+}
+
+// --- the description of the tracks -------------------------------------------
+
+// The length of a descriptor of esds: up to four bytes with 7 bits each. [length, where it goes on]
+@capabilities(compute)
+fn mm_desc(b: [i64], p: i64) -> [i64] {
+    let mut n = 0
+    let mut q = p
+    let mut k = 0
+    while k < 4 {
+        let v = mm_at(b, q)
+        n = n << 7 | (v & 127)
+        q = q + 1
+        k = k + 1
+        if v < 128 { break }
+    }
+    return [n, q]
+}
+@capabilities(compute)
+fn mm_esds(d: [Demux], t: i64, b: [i64], from: i64, to: i64) {
+    let mut p = from + 4
+    if mm_at(b, p) != 3 { return }
+    let es = mm_desc(b, p + 1)
+    p = es[1]
+    let flags = mm_at(b, p + 2)
+    p = p + 3
+    if (flags & 128) != 0 { p = p + 2 }
+    if (flags & 64) != 0 { p = p + 1 + mm_at(b, p) }
+    if (flags & 32) != 0 { p = p + 2 }
+    if mm_at(b, p) != 4 or p >= to { return }
+    let dc = mm_desc(b, p + 1)
+    p = dc[1]
+    let object = mm_at(b, p)
+    if object == 107 or object == 105 { d[0].tracks[t + MM_CODEC] = MM_MP3 }
+    elif object == 64 or object == 102 or object == 103 or object == 104 { d[0].tracks[t + MM_CODEC] = MM_AAC }
+    else { d[0].tracks[t + MM_CODEC] = MM_UNKNOWN }
+    p = p + 13
+    if mm_at(b, p) != 5 or p >= to { return }
+    let si = mm_desc(b, p + 1)
+    let k = if si[0] > to - si[1] { to - si[1] } else { si[0] }
+    mm_config(d, t, b, si[1], k)
+    d[0].tracks[t + MM_PROFILE] = mm_at(b, si[1]) >> 3
+}
+// The OpusHead (little endian) of what dOps says (big endian).
+@capabilities(compute)
+fn mm_dops(d: [Demux], t: i64, b: [i64], from: i64, to: i64) {
+    if to - from < 11 { return }
+    let h: [i64] = [79, 112, 117, 115, 72, 101, 97, 100, 1]
+    push(h, mm_at(b, from + 1))
+    push(h, mm_at(b, from + 3))
+    push(h, mm_at(b, from + 2))
+    push(h, mm_at(b, from + 7))
+    push(h, mm_at(b, from + 6))
+    push(h, mm_at(b, from + 5))
+    push(h, mm_at(b, from + 4))
+    push(h, mm_at(b, from + 9))
+    push(h, mm_at(b, from + 8))
+    let mut i = from + 10
+    while i < to and len(h) < 64 { push(h, mm_at(b, i))  i = i + 1 }
+    let p = mm_pack(h)
+    mm_config(d, t, p, 0, len(h))
+}
+// The entry of the sample description: codec, size, setup.
+@capabilities(compute)
+fn mm_entry(d: [Demux], t: i64, b: [i64], from: i64, to: i64) {
+    let x = mm_box(b, from, to)
+    let kind = x[0]
+    let p = x[1]
+    let end = x[2]
+    if d[0].tracks[t + MM_KIND] == 1 {
+        d[0].tracks[t + MM_WIDTH] = mm_be(b, p + 24, 2)
+        d[0].tracks[t + MM_HEIGHT] = mm_be(b, p + 26, 2)
+        let inner = p + 78
+        if kind == mm_four("avc1") or kind == mm_four("avc3") {
+            d[0].tracks[t + MM_CODEC] = MM_H264
+            let c = mm_child(b, inner, end, "avcC")
+            if c[1] > c[0] {
+                mm_config(d, t, b, c[0], c[1] - c[0])
+                d[0].tracks[t + MM_PROFILE] = mm_be(b, c[0] + 1, 3)
+                d[0].tracks[t + MM_NAL] = (mm_at(b, c[0] + 4) & 3) + 1
+            }
+        } elif kind == mm_four("hvc1") or kind == mm_four("hev1") {
+            d[0].tracks[t + MM_CODEC] = MM_HEVC
+            let c = mm_child(b, inner, end, "hvcC")
+            if c[1] > c[0] + 22 {
+                mm_config(d, t, b, c[0], c[1] - c[0])
+                d[0].tracks[t + MM_NAL] = (mm_at(b, c[0] + 21) & 3) + 1
+            }
+        } elif kind == mm_four("vp09") {
+            d[0].tracks[t + MM_CODEC] = MM_VP9
+            let c = mm_child(b, inner, end, "vpcC")
+            if c[1] > c[0] + 5 { d[0].tracks[t + MM_PROFILE] = mm_at(b, c[0] + 4) }
+        } elif kind == mm_four("av01") {
+            d[0].tracks[t + MM_CODEC] = MM_AV1
+            let c = mm_child(b, inner, end, "av1C")
+            if c[1] > c[0] + 4 { mm_config(d, t, b, c[0] + 4, c[1] - c[0] - 4) }
+        }
+    } elif d[0].tracks[t + MM_KIND] == 2 {
+        let version = mm_be(b, p + 8, 2)
+        d[0].tracks[t + MM_CHANS] = mm_be(b, p + 16, 2)
+        d[0].tracks[t + MM_BITS] = mm_be(b, p + 18, 2)
+        d[0].tracks[t + MM_RATE] = mm_be(b, p + 24, 2)
+        let inner = p + 28 + (if version == 1 { 16 } elif version == 2 { 36 } else { 0 })
+        if kind == mm_four("mp4a") {
+            let mut c = mm_child(b, inner, end, "esds")
+            // QuickTime wraps it once more
+            if c[1] == 0 { let w = mm_child(b, inner, end, "wave")  c = mm_child(b, w[0], w[1], "esds") }
+            if c[1] > c[0] { mm_esds(d, t, b, c[0], c[1]) }
+        } elif kind == mm_four(".mp3") { d[0].tracks[t + MM_CODEC] = MM_MP3 }
+        elif kind == mm_four("Opus") {
+            d[0].tracks[t + MM_CODEC] = MM_OPUS
+            d[0].tracks[t + MM_RATE] = 48000
+            let c = mm_child(b, inner, end, "dOps")
+            if c[1] > c[0] { mm_dops(d, t, b, c[0], c[1]) }
+        }
+    }
+}
+// The sample tables of a plain file: every sample of the track, with its place and times.
+@capabilities(compute)
+fn mm_tables(d: [Demux], t: i64, b: [i64], from: i64, to: i64) {
+    let sizes = mm_child(b, from, to, "stsz")
+    let small = mm_child(b, from, to, "stz2")
+    let mut n = 0
+    let mut same = 0
+    let mut field = 32
+    if sizes[1] > sizes[0] {
+        same = mm_be(b, sizes[0] + 4, 4)
+        n = mm_be(b, sizes[0] + 8, 4)
+        if same == 0 { n = mm_count(n, sizes[1] - sizes[0] - 12, 4) } else { n = mm_count(n, 4000000000, 1) }
+    } elif small[1] > small[0] {
+        field = mm_at(b, small[0] + 7)
+        if field != 4 and field != 8 and field != 16 { return }
+        n = mm_count(mm_be(b, small[0] + 8, 4), (small[1] - small[0] - 12) * 8, field)
+    }
+    if n <= 0 { return }
+    let mut co = mm_child(b, from, to, "stco")
+    let mut wide = 4
+    if co[1] == 0 { co = mm_child(b, from, to, "co64")  wide = 8 }
+    let chunks = mm_count(mm_be(b, co[0] + 4, 4), co[1] - co[0] - 8, wide)
+    let sc = mm_child(b, from, to, "stsc")
+    let runs = mm_count(mm_be(b, sc[0] + 4, 4), sc[1] - sc[0] - 8, 12)
+    let tt = mm_child(b, from, to, "stts")
+    let times = mm_count(mm_be(b, tt[0] + 4, 4), tt[1] - tt[0] - 8, 8)
+    let ct = mm_child(b, from, to, "ctts")
+    let comps = mm_count(mm_be(b, ct[0] + 4, 4), ct[1] - ct[0] - 8, 8)
+    let ss = mm_child(b, from, to, "stss")
+    let syncs = mm_count(mm_be(b, ss[0] + 4, 4), ss[1] - ss[0] - 8, 4)
+    let scale = d[0].tracks[t + MM_SCALE]
+    let shift = d[0].tracks[t + MM_SHIFT]
+    let track = t / MM_T
+    let mut run = 0
+    let mut chunk = 0
+    let mut s = 0
+    let mut dts = 0
+    let mut ti = 0
+    let mut tleft = 0
+    let mut delta = 0
+    let mut ci = 0
+    let mut cleft = 0
+    let mut comp = 0
+    let mut si = 0
+    while chunk < chunks and s < n and d[0].bad == "" {
+        while run + 1 < runs and mm_be(b, sc[0] + 8 + (run + 1) * 12, 4) <= chunk + 1 { run = run + 1 }
+        let per = if runs > 0 { mm_be(b, sc[0] + 8 + run * 12 + 4, 4) } else { 0 }
+        let mut off = mm_be(b, co[0] + 8 + chunk * wide, wide)
+        let mut k = 0
+        while k < per and s < n and d[0].bad == "" {
+            let size = if same != 0 { same }
+                elif field == 32 { mm_be(b, sizes[0] + 12 + s * 4, 4) }
+                elif field == 16 { mm_be(b, small[0] + 12 + s * 2, 2) }
+                elif field == 8 { mm_at(b, small[0] + 12 + s) }
+                else { mm_at(b, small[0] + 12 + s / 2) >> (if (s & 1) == 0 { 4 } else { 0 }) & 15 }
+            if tleft == 0 and ti < times {
+                tleft = mm_be(b, tt[0] + 8 + ti * 8, 4)
+                delta = mm_be(b, tt[0] + 8 + ti * 8 + 4, 4)
+                ti = ti + 1
+            }
+            if cleft == 0 {
+                if ci < comps {
+                    cleft = mm_be(b, ct[0] + 8 + ci * 8, 4)
+                    comp = mm_be(b, ct[0] + 8 + ci * 8 + 4, 4)
+                    // signed, whatever the version says
+                    if comp >= 2147483648 { comp = comp - 4294967296 }
+                    ci = ci + 1
+                } else { comp = 0 }
+            }
+            let mut key = if syncs > 0 { 0 } else { 1 }
+            while si < syncs and mm_be(b, ss[0] + 8 + si * 4, 4) < s + 1 { si = si + 1 }
+            if si < syncs and mm_be(b, ss[0] + 8 + si * 4, 4) == s + 1 { key = 1 }
+            mm_sample(d, track, off, size, mm_us(dts - shift, scale), mm_us(dts + comp - shift, scale), mm_us(delta, scale), key)
+            if off < 1125899906842624 { off = off + size }
+            if dts < 1125899906842624 { dts = dts + delta }
+            if tleft > 0 { tleft = tleft - 1 }
+            if cleft > 0 { cleft = cleft - 1 }
+            s = s + 1
+            k = k + 1
+        }
+        chunk = chunk + 1
+    }
+    d[0].tracks[t + MM_NEXT] = dts
+}
+// The edit list: an empty part in front, and where in the track the showing starts.
+@capabilities(compute)
+fn mm_edits(d: [Demux], t: i64, b: [i64], from: i64, to: i64, movie: i64) {
+    let e = mm_child(b, from, to, "edts")
+    let l = mm_child(b, e[0], e[1], "elst")
+    if l[1] == 0 { return }
+    let version = mm_at(b, l[0])
+    let each = if version == 1 { 20 } else { 12 }
+    let n = mm_count(mm_be(b, l[0] + 4, 4), l[1] - l[0] - 8, each)
+    let mut i = 0
+    let mut empty = 0
+    while i < n and i < 8 {
+        let p = l[0] + 8 + i * each
+        let span = if version == 1 { mm_be(b, p, 8) } else { mm_be(b, p, 4) }
+        let mut at = if version == 1 { mm_be(b, p + 8, 8) } else { mm_be(b, p + 4, 4) }
+        if version != 1 and at >= 2147483648 { at = at - 4294967296 }
+        if at < 0 { if empty < 1000000000000 { empty = empty + mm_us(span, movie) } }
+        else {
+            let scale = d[0].tracks[t + MM_SCALE]
+            if at < 1125899906842624 and scale > 0 and scale <= 1000000000 { d[0].tracks[t + MM_SHIFT] = at - empty / 1000 * scale / 1000 }
+            break
+        }
+        i = i + 1
+    }
+}
+@capabilities(compute)
+fn mm_trak(d: [Demux], b: [i64], from: i64, to: i64, movie: i64) {
+    let t = mm_track(d)
+    if t < 0 { return }
+    let tk = mm_child(b, from, to, "tkhd")
+    let v1 = mm_at(b, tk[0]) == 1
+    d[0].tracks[t + MM_ID] = mm_be(b, tk[0] + (if v1 { 20 } else { 12 }), 4)
+    let mdia = mm_child(b, from, to, "mdia")
+    let mh = mm_child(b, mdia[0], mdia[1], "mdhd")
+    let m1 = mm_at(b, mh[0]) == 1
+    let scale = mm_be(b, mh[0] + (if m1 { 20 } else { 12 }), 4)
+    d[0].tracks[t + MM_SCALE] = scale
+    let dur = if m1 { mm_be(b, mh[0] + 24, 8) } else { mm_be(b, mh[0] + 16, 4) }
+    if dur != 4294967295 { d[0].tracks[t + MM_DUR] = mm_us(dur, scale) }
+    let hd = mm_child(b, mdia[0], mdia[1], "hdlr")
+    let kind = mm_be(b, hd[0] + 8, 4)
+    d[0].tracks[t + MM_KIND] = if kind == mm_four("vide") { 1 } elif kind == mm_four("soun") { 2 } else { 0 }
+    let minf = mm_child(b, mdia[0], mdia[1], "minf")
+    let stbl = mm_child(b, minf[0], minf[1], "stbl")
+    let sd = mm_child(b, stbl[0], stbl[1], "stsd")
+    if sd[1] > sd[0] + 8 { mm_entry(d, t, b, sd[0] + 8, sd[1]) }
+    mm_edits(d, t, b, from, to, movie)
+    if d[0].tracks[t + MM_KIND] != 0 { mm_tables(d, t, b, stbl[0], stbl[1]) }
+}
+@capabilities(compute)
+fn mm_moov(d: [Demux], b: [i64], from: i64, to: i64) {
+    // a second one (a new description in a stream) replaces the first
+    d[0].tracks = []
+    d[0].conf = []
+    let mh = mm_child(b, from, to, "mvhd")
+    let v1 = mm_at(b, mh[0]) == 1
+    let movie = mm_be(b, mh[0] + (if v1 { 20 } else { 12 }), 4)
+    let dur = if v1 { mm_be(b, mh[0] + 24, 8) } else { mm_be(b, mh[0] + 16, 4) }
+    if dur != 4294967295 { d[0].duration = mm_us(dur, movie) }
+    let before = len(d[0].samples)
+    let mut p = from
+    let mut k = 0
+    while p + 8 <= to and k < 200 {
+        let x = mm_box(b, p, to)
+        if x[0] == mm_four("trak") { mm_trak(d, b, x[1], x[2], movie) }
+        p = x[2]
+        k = k + 1
+    }
+    let ex = mm_child(b, from, to, "mvex")
+    d[0].fragments = ex[1] > 0
+    if ex[1] > 0 {
+        let eh = mm_child(b, ex[0], ex[1], "mehd")
+        if eh[1] > 0 { d[0].duration = mm_us(if mm_at(b, eh[0]) == 1 { mm_be(b, eh[0] + 4, 8) } else { mm_be(b, eh[0] + 4, 4) }, movie) }
+        p = ex[0]
+        k = 0
+        while p + 8 <= ex[1] and k < 200 {
+            let x = mm_box(b, p, ex[1])
+            if x[0] == mm_four("trex") {
+                let id = mm_be(b, x[1] + 4, 4)
+                let mut t = 0
+                while t < len(d[0].tracks) {
+                    if d[0].tracks[t + MM_ID] == id {
+                        d[0].tracks[t + MM_DDUR] = mm_be(b, x[1] + 12, 4)
+                        d[0].tracks[t + MM_DSIZE] = mm_be(b, x[1] + 16, 4)
+                        d[0].tracks[t + MM_DFLAGS] = mm_be(b, x[1] + 20, 4)
+                    }
+                    t = t + MM_T
+                }
+            }
+            p = x[2]
+            k = k + 1
+        }
+    }
+    d[0].ready = len(d[0].tracks) > 0
+    d[0].whole = not d[0].fragments and len(d[0].samples) > before
+}
+
+// --- fragments ---------------------------------------------------------------
+
+// One moof that begins at `base` in the stream.
+@capabilities(compute)
+fn mm_moof(d: [Demux], b: [i64], from: i64, to: i64, base: i64) {
+    let mut p = from
+    let mut k = 0
+    // where the data of the fragment before ends, when nothing else is said
+    let mut after = base
+    while p + 8 <= to and k < 200 and d[0].bad == "" {
+        let x = mm_box(b, p, to)
+        p = x[2]
+        k = k + 1
+        if x[0] != mm_four("traf") { continue }
+        let th = mm_child(b, x[1], x[2], "tfhd")
+        if th[1] == 0 { continue }
+        let flags = mm_be(b, th[0] + 1, 3)
+        let id = mm_be(b, th[0] + 4, 4)
+        let mut t = 0
+        while t < len(d[0].tracks) and d[0].tracks[t + MM_ID] != id { t = t + MM_T }
+        if t >= len(d[0].tracks) { continue }
+        let mut q = th[0] + 8
+        let mut data = if (flags & 131072) != 0 { base } else { after }
+        if (flags & 1) != 0 { data = mm_be(b, q, 8)  q = q + 8 }
+        if (flags & 2) != 0 { q = q + 4 }
+        let mut ddur = d[0].tracks[t + MM_DDUR]
+        let mut dsize = d[0].tracks[t + MM_DSIZE]
+        let mut dflags = d[0].tracks[t + MM_DFLAGS]
+        if (flags & 8) != 0 { ddur = mm_be(b, q, 4)  q = q + 4 }
+        if (flags & 16) != 0 { dsize = mm_be(b, q, 4)  q = q + 4 }
+        if (flags & 32) != 0 { dflags = mm_be(b, q, 4)  q = q + 4 }
+        let td = mm_child(b, x[1], x[2], "tfdt")
+        let mut dts = d[0].tracks[t + MM_NEXT]
+        if td[1] > 0 { dts = if mm_at(b, td[0]) == 1 { mm_be(b, td[0] + 4, 8) } else { mm_be(b, td[0] + 4, 4) } }
+        if dts < 0 or dts > 1125899906842624 { dts = 0 }
+        if data < 0 or data > 1125899906842624 { continue }
+        let scale = d[0].tracks[t + MM_SCALE]
+        let shift = d[0].tracks[t + MM_SHIFT]
+        let mut off = data
+        let mut r = x[1]
+        let mut runs = 0
+        while r + 8 <= x[2] and runs < 10000 and d[0].bad == "" {
+            let y = mm_box(b, r, x[2])
+            r = y[2]
+            runs = runs + 1
+            if y[0] != mm_four("trun") { continue }
+            let f = mm_be(b, y[1] + 1, 3)
+            let version = mm_at(b, y[1])
+            let mut s = y[1] + 8
+            if (f & 1) != 0 {
+                let mut v = mm_be(b, s, 4)
+                if v >= 2147483648 { v = v - 4294967296 }
+                off = data + v
+                s = s + 4
+            }
+            let mut first = dflags
+            if (f & 4) != 0 { first = mm_be(b, s, 4)  s = s + 4 }
+            let each = (if (f & 256) != 0 { 4 } else { 0 }) + (if (f & 512) != 0 { 4 } else { 0 }) + (if (f & 1024) != 0 { 4 } else { 0 }) + (if (f & 2048) != 0 { 4 } else { 0 })
+            let mut n = mm_be(b, y[1] + 4, 4)
+            if each > 0 { n = mm_count(n, y[2] - s, each) } elif n > 100000 { n = 100000 }
+            let mut i = 0
+            while i < n and d[0].bad == "" {
+                let mut dur = ddur
+                let mut size = dsize
+                let mut sf = if i == 0 and (f & 4) != 0 { first } else { dflags }
+                let mut comp = 0
+                if (f & 256) != 0 { dur = mm_be(b, s, 4)  s = s + 4 }
+                if (f & 512) != 0 { size = mm_be(b, s, 4)  s = s + 4 }
+                if (f & 1024) != 0 { sf = mm_be(b, s, 4)  s = s + 4 }
+                if (f & 2048) != 0 {
+                    comp = mm_be(b, s, 4)
+                    if comp >= 2147483648 { comp = comp - 4294967296 }
+                    s = s + 4
+                }
+                // sync unless it says it depends on others or is no sync sample
+                let key = if (sf & 65536) != 0 or (sf >> 24 & 3) == 1 { 0 } else { 1 }
+                mm_sample(d, t / MM_T, off, size, mm_us(dts - shift, scale), mm_us(dts + comp - shift, scale), mm_us(dur, scale), key)
+                if off < 1125899906842624 { off = off + size }
+                if dts < 1125899906842624 { dts = dts + dur }
+                i = i + 1
+            }
+        }
+        after = off
+        d[0].tracks[t + MM_NEXT] = dts
+    }
+}
+
+// One box at the top of the file, at byte `at` of the block of n bytes. How far to go: more than 0 (may be
+// past the block: the rest is thrown away), 0 more bytes are needed, -1 nothing more can be read.
+@capabilities(compute)
+fn mm_step_mp4(d: [Demux], b: [i64], at: i64, n: i64) -> i64 {
+    let have = n - at
+    if have < 8 { return 0 }
+    let mut size = mm_be(b, at, 4)
+    let kind = mm_be(b, at + 4, 4)
+    if size == 1 {
+        if have < 16 { return 0 }
+        size = mm_be(b, at + 8, 8)
+        if size < 16 { d[0].bad = "a box of an impossible size"  return -1 }
+    } elif size == 0 {
+        // to the end of the file
+        if kind == mm_four("mdat") { return 1099511627776 }
+        return 0
+    } elif size < 8 { d[0].bad = "a box of an impossible size"  return -1 }
+    if size > 1099511627776 or size < 0 { d[0].bad = "a box of an impossible size"  return -1 }
+    if kind == mm_four("moov") or kind == mm_four("moof") {
+        if size > MM_MOSTHEAD { d[0].bad = "a header too large"  return -1 }
+        if have < size { return 0 }
+        let x = mm_box(b, at, at + size)
+        if kind == mm_four("moov") { mm_moov(d, b, x[1], x[2]) } elif d[0].ready { mm_moof(d, b, x[1], x[2], d[0].pos + at) }
+        return if d[0].bad == "" { size } else { -1 }
+    }
+    return size
+}
