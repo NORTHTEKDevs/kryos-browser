@@ -71,6 +71,8 @@ def main():
     print(f"{len(todo)} damaged files: {len(died)} stopped or hung, {opened} still opened, slowest {slow:.1f} s")
     if not died and not os.environ.get("KEEP"):
         for f in files.glob("mangled*.pdf"): f.unlink()
+    # the drawn pages against their kept pictures (draw.py has the options)
+    bad += bool(draw.main())
     print("ALL GOOD" if not bad else f"{bad} FAILED")
     return 1 if bad else 0
 sys.exit(main())

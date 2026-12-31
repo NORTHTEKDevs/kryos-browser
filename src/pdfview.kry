@@ -1,0 +1,419 @@
+// The PDF viewer inside the page process: the file stays here, and the viewer's own page
+// (res/pdf, in pdfres.kry) asks for its pages through the functions of window.__pdf.
+// The file is hostile data: nothing in it runs, and every walk through it has a limit.
+use std::bits::{f64_from_bits}
+use bcanvas
+use jrun
+use pgproc
+use js
+use jsk
+use jval
+use pdfobj
+use pdfdraw
+use pdfres
+
+let PDV_BYTES: [[i64]] = []    // the file
+let PDV_D: [[Pd]] = []         // it, opened
+let PDV_W: [[PwDoc]] = []      // fonts and pictures met so far
+
+// At the start of a document of type application/pdf: keeps the file, gives the page to show.
+@capabilities(ffi, crypto, compute)
+fn pdv_start(h: [i64], w: World, bytes: [i64]) -> [i64] {
+    push(PDV_BYTES, bytes)
+    let o = jo_new(h, h[P_ObjectPrototype])
+    jo_add(h, h[H_GLOBAL] >> 3, js_atomof(h, "__pdf"), o * 8 + 1, A_ALL)
+    pdv_give(h, o, "open", NATIVE_pdfopen, 1)
+    pdv_give(h, o, "sizes", NATIVE_pdfsizes, 1)
+    pdv_give(h, o, "title", NATIVE_pdftitle, 0)
+    pdv_give(h, o, "draw", NATIVE_pdfdraw, 4)
+    pdv_give(h, o, "text", NATIVE_pdftext, 2)
+    pdv_give(h, o, "links", NATIVE_pdflinks, 2)
+    pdv_give(h, o, "outline", NATIVE_pdfoutline, 0)
+    let out: [i64] = []
+    let mut i = 0
+    while i < len(PDV_PAGE) { push(out, byte_at(PDV_PAGE, i))  i = i + 1 }
+    return out
+}
+@capabilities(ffi, crypto, compute)
+fn pdv_give(h: [i64], o: i64, name: str, id: i64, length: i64) {
+    let atom = js_atomof(h, name)
+    let f = jr_native(h, id, atom, length, false)
+    jo_add(h, o, atom, f * 8 + 1, A_ALL)
+}
+@capabilities(ffi, crypto, compute)
+fn pdv_ready() -> bool { return len(PDV_D) > 0 }
+@capabilities(ffi, crypto, compute)
+fn pdv_int(h: [i64], w: World, at: i64, n: i64, k: i64) -> i64 {
+    if k >= n { return 0 }
+    let f = jr_f64(h, w, h[at + k])
+    return if f > -1000000000.0 and f < 1000000000.0 { f as i64 } else { 0 }
+}
+
+@capabilities(ffi, crypto, compute)
+// 0 open, 1 cannot be read, 2 a password is needed (or was wrong), 3 unknown encryption
+//js hidden pdfopen/1
+fn n_pdfopen(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    if len(PDV_BYTES) == 0 { return j_int(1) }
+    if pdv_ready() { return j_int(0) }
+    let text = if n > 0 { js_str(h, jr_str(h, w, h[at])) } else { "" }
+    let word: [i64] = []
+    let mut i = 0
+    while i < len(text) and i < 200 {
+        let c = byte_at(text, i)
+        if c < 0 { break }
+        pdv_utf8(word, c)
+        i = i + 1
+    }
+    let d = pd_new(PDV_BYTES[0])
+    let r = pd_open(d, word)
+    if r == 0 {
+        push(PDV_D, d)
+        push(PDV_W, pw_doc())
+    }
+    return j_int(r)
+}
+@capabilities(ffi, crypto, compute)
+fn pdv_utf8(out: [i64], c: i64) {
+    if c < 128 { push(out, c) }
+    elif c < 2048 { push(out, 192 | (c >> 6))  push(out, 128 | (c & 63)) }
+    elif c < 65536 { push(out, 224 | (c >> 12))  push(out, 128 | ((c >> 6) & 63))  push(out, 128 | (c & 63)) }
+    else { push(out, 240 | (c >> 18))  push(out, 128 | ((c >> 12) & 63))  push(out, 128 | ((c >> 6) & 63))  push(out, 128 | (c & 63)) }
+}
+
+@capabilities(ffi, crypto, compute)
+fn pdv_num(f: f64) -> str {
+    if not (f > -10000000.0 and f < 10000000.0) { return "0" }
+    let v = (abs(f) * 1000.0 + 0.5) as i64
+    let sign = if f < 0.0 and v != 0 { "-" } else { "" }
+    let part = v % 1000
+    let zeros = if part < 10 { "00" } elif part < 100 { "0" } else { "" }
+    let whole = v / 1000
+    return "{sign}{whole}.{zeros}{part}"
+}
+@capabilities(ffi, crypto, compute)
+fn pdv_quoted(s: str) -> str {
+    let mut out = "\""
+    let mut i = 0
+    while i < 4000 {
+        let c = byte_at(s, i)
+        if c < 0 { break }
+        if c == 34 { out = out + "\\\"" }
+        elif c == 92 { out = out + "\\\\" }
+        elif c < 32 or c == 8232 or c == 8233 or (c >= 55296 and c < 57344) { out = out + " " }
+        else { out = out + chr(c) }
+        i = i + 1
+    }
+    return out + "\""
+}
+// a text string of the file: UTF-16 or UTF-8 by its mark, otherwise one byte a letter
+@capabilities(ffi, crypto, compute)
+fn pdv_string(d: [Pd], v: i64) -> str {
+    let b = pd_bytes(d, v)
+    let n = min(len(b), 1000)
+    let mut out = ""
+    if n >= 2 and b[0] == 254 and b[1] == 255 {
+        let mut i = 2
+        while i + 1 < n {
+            let mut c = b[i] * 256 + b[i + 1]
+            if c >= 55296 and c < 56320 and i + 3 < n {
+                let low = b[i + 2] * 256 + b[i + 3]
+                if low >= 56320 and low < 57344 { c = 65536 + (c - 55296) * 1024 + (low - 56320)  i = i + 2 }
+            }
+            if c >= 32 and (c < 55296 or c >= 57344) { out = out + chr(c) }
+            i = i + 2
+        }
+        return out
+    }
+    let utf = n >= 3 and b[0] == 239 and b[1] == 187 and b[2] == 191
+    let mut i = if utf { 3 } else { 0 }
+    while i < n {
+        let mut c = b[i]
+        if utf and c >= 192 {
+            let more = if c >= 240 { 3 } elif c >= 224 { 2 } else { 1 }
+            c = c & (63 >> more)
+            let mut k = 0
+            while k < more and i + 1 < n { i = i + 1  c = (c << 6) | (b[i] & 63)  k = k + 1 }
+        }
+        if c >= 32 and c < 1114112 and (c < 55296 or c >= 57344) { out = out + chr(c) }
+        i = i + 1
+    }
+    return out
+}
+
+@capabilities(ffi, crypto, compute)
+//js hidden pdftitle/0
+fn n_pdftitle(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    if not pdv_ready() { return js_text(h, "") }
+    return js_text(h, pdv_titleof(PDV_D[0]))
+}
+@capabilities(ffi, crypto, compute)
+fn pdv_titleof(d: [Pd]) -> str {
+    let info = pd_res(d, d[0].trailer[2])
+    let t = pd_get(d, info, "Title")
+    return pdv_string(d, t)
+}
+
+@capabilities(ffi, crypto, compute)
+// [[width, height], ...] in points, turned as asked
+//js hidden pdfsizes/1
+fn n_pdfsizes(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    if not pdv_ready() { return js_text(h, "[]") }
+    return js_text(h, pdv_sizes(PDV_D[0], pdv_int(h, w, at, n, 0)))
+}
+@capabilities(ffi, crypto, compute)
+fn pdv_sizes(d: [Pd], turn: i64) -> str {
+    let count = pd_pagecount(d)
+    let parts: [str] = []
+    let mut i = 0
+    while i < count {
+        let s = pw_size(d, i, turn)
+        push(parts, "[" + pdv_num(s[0]) + "," + pdv_num(s[1]) + "]")
+        i = i + 1
+    }
+    return "[" + join(parts, ",") + "]"
+}
+
+// One page, with the stand-in fonts it misses fetched first.
+@capabilities(ffi, crypto, compute)
+fn pdv_render(d: [Pd], doc: [PwDoc], i: i64, scale: f64, turn: i64, textonly: bool) -> [PwPage] {
+    let mut pg = pw_render(d, doc, i, scale, turn, textonly)
+    if not pg[0].missing { return pg }
+    let mut k = 0
+    let mut came = false
+    while k < PW_SYS {
+        if doc[0].want[k] == 1 {
+            doc[0].want[k] = 2
+            let bytes = pg_pdffont(k, pw_sysfile(k))
+            if len(bytes) > 0 { pw_sysfont(doc, k, bytes)  came = true }
+        }
+        k = k + 1
+    }
+    if came { pg = pw_render(d, doc, i, scale, turn, textonly) }
+    return pg
+}
+
+@capabilities(ffi, crypto, compute)
+// pdfdraw(canvas, page, scale, turn): the page into the canvas's pixels; gives what could not be shown
+//js hidden pdfdraw/4
+fn n_pdfdraw(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    if not pdv_ready() or n < 4 or not cg_iscanvas(h, h[at]) { return js_text(h, "[]") }
+    let c = cg_of(h, h[at] >> 3)
+    let i = pdv_int(h, w, at, n, 1)
+    if c == 0 or i < 0 or i >= pd_pagecount(PDV_D[0]) { return js_text(h, "[]") }
+    let scale = jr_f64(h, w, h[at + 2])
+    let pg = pdv_render(PDV_D[0], PDV_W[0], i, scale, pdv_int(h, w, at, n, 3), false)
+    let slot = cg_int(h[c + CG_SLOT])
+    let wide = cg_int(h[c + CG_W])
+    let high = cg_int(h[c + CG_H])
+    if len(w[slot]) < wide * high { return js_text(h, "[]") }
+    pdv_copy(w[slot], wide, high, pg[0].px, pg[0].w, pg[0].h)
+    cg_touched(h, c)
+    return js_text(h, pdv_lost(pg))
+}
+// [x, y, width, height, ...] of the pictures that could not be shown
+@capabilities(ffi, crypto, compute)
+fn pdv_lost(pg: [PwPage]) -> str {
+    let parts: [str] = []
+    for v in pg[0].lost { push(parts, pdv_num(v)) }
+    return "[" + join(parts, ",") + "]"
+}
+@capabilities(ffi, crypto, compute)
+fn pdv_copy(to: [i64], wide: i64, high: i64, px: [i64], pw: i64, ph: i64) {
+    let mut y = 0
+    while y < high and y < ph {
+        let mut x = 0
+        while x < wide and x < pw { to[y * wide + x] = px[y * pw + x]  x = x + 1 }
+        y = y + 1
+    }
+}
+
+@capabilities(ffi, crypto, compute)
+// [[x, y, width, size, angle, "text"], ...] in points from the top left of the page
+//js hidden pdftext/2
+fn n_pdftext(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    if not pdv_ready() { return js_text(h, "[]") }
+    let i = pdv_int(h, w, at, n, 0)
+    if i < 0 or i >= pd_pagecount(PDV_D[0]) { return js_text(h, "[]") }
+    let pg = pdv_render(PDV_D[0], PDV_W[0], i, 1.0, pdv_int(h, w, at, n, 1), true)
+    return js_text(h, pdv_runs(pg))
+}
+@capabilities(ffi, crypto, compute)
+fn pdv_runs(pg: [PwPage]) -> str {
+    let parts: [str] = []
+    for r in pg[0].runs {
+        if len(parts) >= 8000 { break }
+        push(parts, "[" + pdv_num(r.x) + "," + pdv_num(r.y) + "," + pdv_num(r.w) + "," + pdv_num(r.size) + "," + pdv_num(r.angle) + "," + pdv_quoted(r.text) + "]")
+    }
+    return "[" + join(parts, ",") + "]"
+}
+
+// --- links and the outline -----------------------------------------------------
+
+// object number of each page -> its index
+@capabilities(ffi, crypto, compute)
+fn pdv_pages(d: [Pd]) -> map<i64, i64> {
+    let m: map<i64, i64> = {}
+    let mut i = 0
+    let n = pd_pagecount(d)
+    while i < n { m[pd_page(d, i, 0)] = i  i = i + 1 }
+    return m
+}
+// looks a name up in a name tree; PD_NULL when it is not there
+@capabilities(ffi, crypto, compute)
+fn pdv_tree(d: [Pd], node: i64, key: str, depth: i64, left: [i64]) -> i64 {
+    if depth > 16 or left[0] <= 0 { return PD_NULL }
+    left[0] = left[0] - 1
+    let names = pd_get(d, node, "Names")
+    let n = min(pd_count(d, names), 4000)
+    let mut i = 0
+    while i + 1 < n {
+        let k = pd_at(d, names, i)
+        if pdv_string(d, k) == key { return pd_at(d, names, i + 1) }
+        i = i + 2
+    }
+    let kids = pd_get(d, node, "Kids")
+    let m = min(pd_count(d, kids), 4000)
+    let mut j = 0
+    while j < m {
+        let kid = pd_at(d, kids, j)
+        j = j + 1
+        let limits = pd_get(d, kid, "Limits")
+        if pd_count(d, limits) == 2 {
+            let low = pd_at(d, limits, 0)
+            let high = pd_at(d, limits, 1)
+            if key < pdv_string(d, low) or key > pdv_string(d, high) { continue }
+        }
+        let got = pdv_tree(d, kid, key, depth + 1, left)
+        if got != PD_NULL { return got }
+    }
+    return PD_NULL
+}
+// "page,downwards" of a destination, or "" when it leads nowhere
+@capabilities(ffi, crypto, compute)
+fn pdv_dest(d: [Pd], pages: map<i64, i64>, v0: i64, turn: i64) -> str {
+    let mut v = pd_res(d, v0)
+    let tag = v & 15
+    if tag == PD_NAME or tag == PD_STR {
+        let key = if tag == PD_NAME { pd_nametext(d, v) } else { pdv_string(d, v) }
+        let root = pd_root(d)
+        let old = pd_get(d, root, "Dests")
+        let mut found = if tag == PD_NAME { pd_get(d, old, key) } else { PD_NULL }
+        if found == PD_NULL {
+            let names = pd_get(d, root, "Names")
+            let tree = pd_get(d, names, "Dests")
+            found = pdv_tree(d, tree, key, 0, [2000])
+        }
+        v = pd_res(d, found)
+    }
+    if (v & 15) == PD_DICT { v = pd_get(d, v, "D") }
+    if (v & 15) != PD_ARR { return "" }
+    let first = pd_item(d, v, 0)
+    let mut page = -1
+    if (first & 15) == PD_REF { if contains(pages, first >> 4) { page = pages[first >> 4] } }
+    elif pd_isnum(first) { page = pd_whole(first) }
+    if page < 0 or page >= pd_pagecount(d) { return "" }
+    let kind = pd_item(d, v, 1)
+    let which = if pd_isname(d, kind, "XYZ") { 3 } elif pd_isname(d, kind, "FitH") or pd_isname(d, kind, "FitBH") { 2 } else { -1 }
+    let mut down = 0.0
+    if which > 0 {
+        let top = pd_at(d, v, which)
+        if pd_isnum(top) {
+            let m = pw_base(d, page, turn, 1.0)
+            let left = f64_from_bits(pd_page(d, page, 3))
+            let y = m[1] * left + m[3] * pd_num(top) + m[5]
+            if y > 0.0 and y < pw_size(d, page, turn)[1] { down = y }
+        }
+    }
+    return "{page}," + pdv_num(down)
+}
+@capabilities(ffi, crypto, compute)
+fn pdv_allowed(u: str) -> bool {
+    let low = to_lower(u)
+    return starts_with(low, "http://") or starts_with(low, "https://") or starts_with(low, "mailto:")
+}
+
+@capabilities(ffi, crypto, compute)
+// [[x, y, width, height, "address"] or [x, y, width, height, page, downwards], ...]
+//js hidden pdflinks/2
+fn n_pdflinks(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    if not pdv_ready() { return js_text(h, "[]") }
+    return js_text(h, pdv_links(PDV_D[0], pdv_int(h, w, at, n, 0), pdv_int(h, w, at, n, 1)))
+}
+@capabilities(ffi, crypto, compute)
+fn pdv_links(d: [Pd], i: i64, turn: i64) -> str {
+    if i < 0 or i >= pd_pagecount(d) { return "[]" }
+    let parts: [str] = []
+    let pages = pdv_pages(d)
+    let list = pd_get(d, pd_page(d, i, 1), "Annots")
+    let n = min(pd_count(d, list), 2000)
+    let m = pw_base(d, i, turn, 1.0)
+    let mut k = 0
+    while k < n {
+        let a = pd_at(d, list, k)
+        k = k + 1
+        let sub = pd_get(d, a, "Subtype")
+        if not pd_isname(d, sub, "Link") { continue }
+        let rect = pd_get(d, a, "Rect")
+        if pd_count(d, rect) < 4 { continue }
+        let x0 = pd_num(pd_at(d, rect, 0))
+        let y0 = pd_num(pd_at(d, rect, 1))
+        let x1 = pd_num(pd_at(d, rect, 2))
+        let y1 = pd_num(pd_at(d, rect, 3))
+        let ax = m[0] * x0 + m[2] * y0 + m[4]
+        let ay = m[1] * x0 + m[3] * y0 + m[5]
+        let bx = m[0] * x1 + m[2] * y1 + m[4]
+        let by = m[1] * x1 + m[3] * y1 + m[5]
+        let place = "[" + pdv_num(min(ax, bx)) + "," + pdv_num(min(ay, by)) + "," + pdv_num(abs(bx - ax)) + "," + pdv_num(abs(by - ay)) + ","
+        let act = pd_get(d, a, "A")
+        let what = pd_get(d, act, "S")
+        if pd_isname(d, what, "URI") {
+            let uri = pd_get(d, act, "URI")
+            let u = pdv_string(d, uri)
+            if pdv_allowed(u) { push(parts, place + pdv_quoted(u) + "]") }
+            continue
+        }
+        let mut dest = pd_get(d, a, "Dest")
+        if pd_isname(d, what, "GoTo") { dest = pd_get(d, act, "D") }
+        if dest == PD_NULL { continue }
+        let to = pdv_dest(d, pages, dest, turn)
+        if to != "" { push(parts, place + to + "]") }
+    }
+    return "[" + join(parts, ",") + "]"
+}
+
+@capabilities(ffi, crypto, compute)
+// [[depth, "title", page or -1, downwards], ...]
+//js hidden pdfoutline/0
+fn n_pdfoutline(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    if not pdv_ready() { return js_text(h, "[]") }
+    return js_text(h, pdv_outline(PDV_D[0]))
+}
+@capabilities(ffi, crypto, compute)
+fn pdv_outline(d: [Pd]) -> str {
+    let parts: [str] = []
+    let seen: map<i64, i64> = {}
+    let pages = pdv_pages(d)
+    let root = pd_root(d)
+    let top = pd_get(d, root, "Outlines")
+    pdv_items(d, pages, pd_raw(d, top, "First"), 0, seen, parts)
+    return "[" + join(parts, ",") + "]"
+}
+@capabilities(ffi, crypto, compute)
+fn pdv_items(d: [Pd], pages: map<i64, i64>, first: i64, depth: i64, seen: map<i64, i64>, parts: [str]) {
+    let mut ref = first
+    while (ref & 15) == PD_REF and len(parts) < 3000 and depth < 12 {
+        if contains(seen, ref >> 4) { return }
+        seen[ref >> 4] = 1
+        let item = pd_res(d, ref)
+        let t = pd_get(d, item, "Title")
+        let act = pd_get(d, item, "A")
+        let what = pd_get(d, act, "S")
+        let mut dest = pd_get(d, item, "Dest")
+        if pd_isname(d, what, "GoTo") { dest = pd_get(d, act, "D") }
+        let mut to = if dest == PD_NULL { "" } else { pdv_dest(d, pages, dest, 0) }
+        if to == "" { to = "-1,0" }
+        push(parts, "[{depth}," + pdv_quoted(pdv_string(d, t)) + "," + to + "]")
+        pdv_items(d, pages, pd_raw(d, item, "First"), depth + 1, seen, parts)
+        ref = pd_raw(d, item, "Next")
+    }
+}
