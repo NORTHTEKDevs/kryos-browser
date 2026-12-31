@@ -1,0 +1,1290 @@
+// WebAssembly: what scripts see (the JS API). Reading is wabin.kry and wacomp.kry,
+// running is warun.kry; the two streaming functions are in the page's bwastream.kry.
+use js
+use jsk
+use jval
+use jprop
+use jrun
+use jbase
+use jworld
+use jhost
+use jgen
+use jgc
+use jbig
+use jtyped
+use wabin
+use wacomp
+use warun
+use std::bits::{f64_to_bits, f64_from_bits}
+
+//js object WebAssembly "WebAssembly"
+//js class Module/1 hide
+fn n_wa_Module(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    if h[at - 2] == UNDEF { return jr_type(h, "WebAssembly.Module must be invoked with 'new'") }
+    let proto = jr_protofrom(h, w, h[at - 2], h[P_ModulePrototype])
+    j_hold(h, proto)
+    jh_wasmallowed(h, w, "WebAssembly.Module()")
+    let bytes = wa_source(h, h[at], "WebAssembly.Module()")
+    return wa_module(h, w, bytes, proto, "WebAssembly.Module()")
+}
+
+//js setup
+fn wa_setup(h: [i64], w: World) {
+    let ns = h[P_WebAssembly] >> 3
+    wa_member(h, ns, h[K_Module], h[P_Module])
+    wa_member(h, ns, h[K_Instance], h[P_Instance])
+    wa_member(h, ns, h[K_Memory], h[P_Memory])
+    wa_member(h, ns, h[K_Table], h[P_Table])
+    wa_member(h, ns, h[K_Global], h[P_Global])
+    wa_member(h, ns, h[K_Tag], h[P_Tag])
+    wa_member(h, ns, h[K_Exception], h[P_Exception])
+    wa_member(h, ns, h[K_CompileError], h[P_CompileError])
+    wa_member(h, ns, h[K_LinkError], h[P_LinkError])
+    wa_member(h, ns, h[K_RuntimeError], h[P_RuntimeError])
+    jb_errproto(h, P_CompileErrorPrototype, h[K_CompileError])
+    jb_errproto(h, P_LinkErrorPrototype, h[K_LinkError])
+    jb_errproto(h, P_RuntimeErrorPrototype, h[K_RuntimeError])
+}
+fn wa_member(h: [i64], o: i64, key: i64, v: i64) { jo_add(h, o, key, v, A_W | A_C) }
+
+//js class CompileError/1 : Error hide
+fn n_wa_CompileError(h: [i64], w: World, at: i64, n: i64) -> i64 { return jb_error(h, w, at, h[P_CompileErrorPrototype], h[at], h[at + 1]) }
+//js class LinkError/1 : Error hide
+fn n_wa_LinkError(h: [i64], w: World, at: i64, n: i64) -> i64 { return jb_error(h, w, at, h[P_LinkErrorPrototype], h[at], h[at + 1]) }
+//js class RuntimeError/1 : Error hide
+fn n_wa_RuntimeError(h: [i64], w: World, at: i64, n: i64) -> i64 { return jb_error(h, w, at, h[P_RuntimeErrorPrototype], h[at], h[at + 1]) }
+
+// --- lists of the world -------------------------------------------------------
+
+// k lists in a row; k is 1 or 3.
+fn wa_newlists(w: World, k: i64) -> i64 {
+    wa_world(w)
+    let free = if k == 1 { WA_FREE } else { WA_FREE - 1 }
+    if len(w[free]) > 0 { return pop(w[free]) }
+    let at = len(w)
+    let mut i = 0
+    while i < k { push(w, [])  i = i + 1 }
+    return at
+}
+fn wa_freelists(w: World, at: i64, k: i64) {
+    let free = if k == 1 { WA_FREE } else { WA_FREE - 1 }
+    let mut i = 0
+    while i < k { w[at + i] = []  i = i + 1 }
+    push(w[free], at)
+}
+// The registry: [0] the JSTag object, then object place, list number, kind.
+fn wa_register(h: [i64], w: World, o: i64, at: i64, kind: i64) {
+    wa_world(w)
+    if len(w[WA_REG]) == 0 { push(w[WA_REG], 0) }
+    push(w[WA_REG], o)
+    push(w[WA_REG], at)
+    push(w[WA_REG], kind)
+}
+// For the cleaner: what must stay, and the lists of what goes.
+fn wa_roots(h: [i64], w: World, todo: [i64]) {
+    if len(w) <= WA_REG { return }
+    if len(w[WA_REG]) > 0 and w[WA_REG][0] != 0 { gc_mark(h, todo, w[WA_REG][0] * 8 + 1) }
+}
+fn wa_dead(h: [i64], w: World) {
+    if len(w) <= WA_REG or len(w[WA_REG]) == 0 { return }
+    let mut i = 1
+    let mut to = 1
+    let n = len(w[WA_REG])
+    while i < n {
+        let o = w[WA_REG][i]
+        let at = w[WA_REG][i + 1]
+        let kind = w[WA_REG][i + 2]
+        if (h[o] & 16) != 0 {
+            w[WA_REG][to] = o
+            w[WA_REG][to + 1] = at
+            w[WA_REG][to + 2] = kind
+            to = to + 3
+        } else { wa_freelists(w, at, if kind == 1 { 3 } else { 1 }) }
+        i = i + 3
+    }
+    while len(w[WA_REG]) > to { pop(w[WA_REG]) }
+}
+
+// --- objects ------------------------------------------------------------------
+
+fn wa_object(h: [i64], proto: i64, kind: i64, fields: i64) -> i64 {
+    let o = jo_make(h, WA_CLASS, sh_root(h, proto), fields + 1, 2)
+    h[o + WO_KIND] = kind * 8
+    return o
+}
+fn wa_this(h: [i64], v: i64, kind: i64, what: str) -> i64 {
+    if wa_kind(h, v) != kind { jr_type(h, what + ": Receiver is not a " + wa_kindname(kind)) }
+    return v >> 3
+}
+fn wa_kindname(k: i64) -> str {
+    return match k { 1 => "WebAssembly.Module", 2 => "WebAssembly.Instance", 3 => "WebAssembly.Memory", 4 => "WebAssembly.Table", 5 => "WebAssembly.Global", 6 => "WebAssembly.Tag", _ => "WebAssembly.Exception" }
+}
+// new.target must be there
+fn wa_new(h: [i64], w: World, at: i64, name: str, proto: i64) -> i64 {
+    if h[at - 2] == UNDEF { jr_type(h, name + " must be invoked with 'new'") }
+    let p = jr_protofrom(h, w, h[at - 2], proto)
+    j_hold(h, p)
+    return p
+}
+
+// The bytes of a buffer source, one to a place.
+fn wa_source(h: [i64], v: i64, what: str) -> [i64] {
+    let part = jt_bytes(h, v)
+    if len(part) == 0 { jr_type(h, what + ": Argument 0 must be a buffer source") }
+    let out: [i64] = []
+    let d = part[0]
+    let off = part[1]
+    let n = part[2]
+    if n > WA_MAXMODULE { wa_throwerr(h, h[P_CompileErrorPrototype], what + ": module too large") }
+    let mut i = 0
+    while i < n { push(out, jt_getbyte(h, d, off + i))  i = i + 1 }
+    return out
+}
+
+// A module object from bytes; throws CompileError.
+fn wa_module(h: [i64], w: World, bytes: [i64], proto: i64, what: str) -> i64 {
+    let s = wa_newlists(w, 3)
+    w[s] = bytes
+    push(w[s + 2], 0)
+    let mut why = ""
+    try { wa_read(w[s], w[s + 1])  wa_checkall(w[s], w[s + 1]) } catch e { why = e }
+    if why != "" {
+        wa_freelists(w, s, 3)
+        if starts_with(why, "wa:") { wa_throwerr(h, h[P_CompileErrorPrototype], what + ": " + substr(why, 3, len(why))) }
+        if why == "memory" { jr_range(h, what + ": Out of memory") }
+        throw why
+    }
+    let o = wa_object(h, proto, WA_OMODULE, 1)
+    h[o + WM_SLOT] = s * 8
+    wa_register(h, w, o, s, 1)
+    return o * 8 + 1
+}
+// A Module as words of a message (structuredClone, postMessage): its bytes, eight to a word.
+fn wa_clonewrite(h: [i64], w: World, o: i64, u: [i64]) {
+    let s = h[o + WM_SLOT] >> 3
+    let n = len(w[s])
+    push(u, n)
+    let mut i = 0
+    while i < n {
+        let mut x = 0
+        let mut k = 0
+        while k < 8 and i + k < n { x = x | (w[s][i + k] << (k * 8))  k = k + 1 }
+        push(u, x)
+        i = i + 8
+    }
+}
+// The words may be from another process: the bytes are checked like any module's.
+fn wa_cloneread(h: [i64], w: World, u: [i64], at: [i64]) -> i64 {
+    if at[0] >= len(u) { throw "damaged" }
+    let n = u[at[0]]
+    at[0] = at[0] + 1
+    if n < 0 or n > (len(u) - at[0]) * 8 { throw "damaged" }
+    let b: [i64] = []
+    let mut i = 0
+    while i < n {
+        push(b, (u[at[0] + i / 8] >> ((i & 7) * 8)) & 255)
+        i = i + 1
+    }
+    at[0] = at[0] + (n + 7) / 8
+    return wa_module(h, w, b, h[P_ModulePrototype], "WebAssembly.Module")
+}
+fn wa_needmodule(h: [i64], v: i64, what: str) -> i64 {
+    if wa_kind(h, v) != WA_OMODULE { jr_type(h, what + ": Argument 0 must be a WebAssembly.Module") }
+    return h[(v >> 3) + WM_SLOT] >> 3
+}
+
+// UTF-8 bytes of the module as a text of scripts.
+fn wa_text(h: [i64], b: [i64], at: i64, n: i64) -> i64 {
+    let u: [i64] = []
+    let mut i = at
+    let end = at + n
+    while i < end {
+        let c = b[i]
+        if c < 128 { push(u, c)  i = i + 1 }
+        elif c < 224 { push(u, ((c & 31) << 6) | (b[i + 1] & 63))  i = i + 2 }
+        elif c < 240 { push(u, ((c & 15) << 12) | ((b[i + 1] & 63) << 6) | (b[i + 2] & 63))  i = i + 3 }
+        else {
+            let p = (((c & 7) << 18) | ((b[i + 1] & 63) << 12) | ((b[i + 2] & 63) << 6) | (b[i + 3] & 63)) - 65536
+            push(u, 55296 + (p >> 10))
+            push(u, 56320 + (p & 1023))
+            i = i + 4
+        }
+    }
+    return js_from(h, u, 0, len(u))
+}
+fn wa_exportkind(h: [i64], k: i64) -> i64 {
+    return js_atomof(h, match k { 0 => "function", 1 => "table", 2 => "memory", 3 => "global", _ => "tag" })
+}
+// an object with text properties in the given order
+fn wa_record(h: [i64], keys: [str], vals: [i64]) -> i64 {
+    let o = jo_new(h, h[P_ObjectPrototype])
+    j_hold(h, o * 8 + 1)
+    let mut i = 0
+    while i < len(keys) { let k = js_atomof(h, keys[i])  jo_add(h, o, k, vals[i], A_ALL)  i = i + 1 }
+    return o * 8 + 1
+}
+
+//js Module.exports/1
+fn n_wa_exports(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let s = wa_needmodule(h, h[at], "WebAssembly.Module.exports()")
+    let list = ja_new(h, 4)
+    j_hold(h, list * 8 + 1)
+    let tab = w[s + 1][WA_M_EXPORTS]
+    let count = w[s + 1][tab]
+    let mut i = 0
+    while i < count {
+        let r = tab + 1 + i * 4
+        let name = wa_text(h, w[s], w[s + 1][r], w[s + 1][r + 1])
+        j_hold(h, name)
+        let kind = wa_exportkind(h, w[s + 1][r + 2])
+        let o = wa_record(h, ["name", "kind"], [name, kind])
+        ja_push(h, list, o)
+        i = i + 1
+    }
+    return list * 8 + 1
+}
+//js Module.imports/1
+fn n_wa_imports(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let s = wa_needmodule(h, h[at], "WebAssembly.Module.imports()")
+    let list = ja_new(h, 4)
+    j_hold(h, list * 8 + 1)
+    let tab = w[s + 1][WA_M_IMPORTS]
+    let count = w[s + 1][tab]
+    let mut i = 0
+    while i < count {
+        let r = tab + 1 + i * 6
+        let imod = wa_text(h, w[s], w[s + 1][r], w[s + 1][r + 1])
+        j_hold(h, imod)
+        let name = wa_text(h, w[s], w[s + 1][r + 2], w[s + 1][r + 3])
+        j_hold(h, name)
+        let kind = wa_exportkind(h, w[s + 1][r + 4])
+        let o = wa_record(h, ["module", "name", "kind"], [imod, name, kind])
+        ja_push(h, list, o)
+        i = i + 1
+    }
+    return list * 8 + 1
+}
+//js Module.customSections/2
+fn n_wa_custom(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let s = wa_needmodule(h, h[at], "WebAssembly.Module.customSections()")
+    if n < 2 { return jr_type(h, "WebAssembly.Module.customSections(): Argument 1 is required") }
+    let want = jr_str(h, w, h[at + 1])
+    j_hold(h, want)
+    let list = ja_new(h, 4)
+    j_hold(h, list * 8 + 1)
+    let tab = w[s + 1][WA_M_CUSTOM]
+    let count = w[s + 1][tab]
+    let mut i = 0
+    while i < count {
+        let r = tab + 1 + i * 4
+        let name = wa_text(h, w[s], w[s + 1][r], w[s + 1][r + 1])
+        if js_same(h, name, want) {
+            let from = w[s + 1][r + 2]
+            let size = w[s + 1][r + 3] - from
+            let buf = jt_newbuffer(h, size)
+            j_hold(h, buf)
+            let d = (h[(buf >> 3) + JAB_DATA] >> 3) + 2
+            wa_bytes(h, d, 0, w[s], from, size)
+            ja_push(h, list, buf)
+        }
+        i = i + 1
+    }
+    return list * 8 + 1
+}
+
+// --- instances ----------------------------------------------------------------
+
+fn wa_linkfail(h: [i64], what: str, imod: i64, name: i64, msg: str) {
+    let a = js_str(h, imod)
+    let b = js_str(h, name)
+    wa_throwerr(h, h[P_LinkErrorPrototype], "{what}: {a}.{b}: {msg}")
+}
+fn wa_newcell(h: [i64], t: i64, bits: i64, more: i64) -> i64 {
+    let c = j_alloc(h, if t == WA_V128 { 3 } else { 2 }, if wa_isref(t) { T_VALS } else { T_RAW })
+    h[c + 1] = bits
+    if t == WA_V128 { h[c + 2] = more }
+    return c
+}
+fn wa_globalobj(h: [i64], cell: i64, t: i64, mu: i64) -> i64 {
+    let o = wa_object(h, h[P_GlobalPrototype], WA_OGLOBAL, 3)
+    h[o + WG_CELL] = j_ref(cell)
+    h[o + WG_TYPE] = t * 8
+    h[o + WG_MUT] = mu * 8
+    return o * 8 + 1
+}
+
+// Reads what the module of list s asks for out of the imports object. Gives an array
+// with one value for each import: a function, or a Global, Memory, Table or Tag object.
+fn wa_readimports(h: [i64], w: World, s: i64, imports: i64, what: str) -> i64 {
+    let tab = w[s + 1][WA_M_IMPORTS]
+    let count = w[s + 1][tab]
+    if imports != UNDEF and not j_isobj(imports) { jr_type(h, what + ": Argument 1 must be an object") }
+    if count > 0 and imports == UNDEF { jr_type(h, what + ": Imports argument must be present and must be an object") }
+    let list = ja_new(h, count + 1)
+    j_hold(h, list * 8 + 1)
+    let mut i = 0
+    while i < count {
+        let sp = h[H_SP]
+        let r = tab + 1 + i * 6
+        let imod = wa_text(h, w[s], w[s + 1][r], w[s + 1][r + 1])
+        j_hold(h, imod)
+        let name = wa_text(h, w[s], w[s + 1][r + 2], w[s + 1][r + 3])
+        j_hold(h, name)
+        let kind = w[s + 1][r + 4]
+        let index = w[s + 1][r + 5]
+        let mk = jr_key(h, w, imod)
+        j_hold(h, mk)
+        let o = jp_get(h, w, imports, mk, imports)
+        if not j_isobj(o) {
+            let a = js_str(h, imod)
+            jr_type(h, "{what}: Imports argument 1: module \"{a}\" is not an object or function")
+        }
+        j_hold(h, o)
+        let nk = jr_key(h, w, name)
+        j_hold(h, nk)
+        let v = jp_get(h, w, o, nk, o)
+        j_hold(h, v)
+        let value = wa_checkimport(h, w, s, kind, index, v, what, imod, name)
+        j_hold(h, value)
+        ja_push(h, list, value)
+        h[H_SP] = sp
+        i = i + 1
+    }
+    return list * 8 + 1
+}
+fn wa_checkimport(h: [i64], w: World, s: i64, kind: i64, index: i64, v: i64, what: str, imod: i64, name: i64) -> i64 {
+    let m = s + 1
+    if kind == 0 {
+        if not jr_callable(h, v) { wa_linkfail(h, what, imod, name, "function import requires a callable") }
+        if wa_isfn(h, v) {
+            // the signature of a function of a module must fit
+            let fo = v >> 3
+            let io = h[fo + NX_A] >> 3
+            let other = h[io + WI_NO] >> 3
+            let os = w[other][WX_MOD]
+            let f = h[fo + NX_B] >> 3
+            let their = w[os + 1][w[os + 1][WA_M_FUNCS] + 1 + f * 8]
+            let a = w[os + 1][wa_typeat(w[os + 1], their)]
+            let mine = w[m][w[m][WA_M_FUNCS] + 1 + index * 8]
+            let b = w[m][wa_typeat(w[m], mine)]
+            if a != b { wa_linkfail(h, what, imod, name, "imported function does not match the expected type") }
+        }
+        return v
+    }
+    if kind == 3 {
+        let r = w[m][WA_M_GLOBALS] + 1 + index * 4
+        let t = w[m][r]
+        let mu = w[m][r + 1]
+        if wa_kind(h, v) == WA_OGLOBAL {
+            let go = v >> 3
+            if (h[go + WG_TYPE] >> 3) != t or (h[go + WG_MUT] >> 3) != mu { wa_linkfail(h, what, imod, name, "imported global does not match the expected type") }
+            return v
+        }
+        if mu != 0 { wa_linkfail(h, what, imod, name, "imported mutable global must be a WebAssembly.Global object") }
+        if t == WA_I64 { if not j_isbig(v) { wa_linkfail(h, what, imod, name, "global import must be a BigInt") } }
+        elif t == WA_I32 or t == WA_F32 or t == WA_F64 { if not j_isnum(v) { wa_linkfail(h, what, imod, name, "global import must be a number") } }
+        elif t == WA_V128 { wa_linkfail(h, what, imod, name, "global import of type v128 must be a WebAssembly.Global object") }
+        elif t == WA_FUNCREF { if v != NULL and not wa_isfn(h, v) { wa_linkfail(h, what, imod, name, "global import must be a WebAssembly function or null") } }
+        let bits = wa_fromjs(h, w, v, t)
+        if wa_isref(t) { j_hold(h, bits) }
+        let cell = wa_newcell(h, t, bits, 0)
+        j_hold(h, j_ref(cell))
+        return wa_globalobj(h, cell, t, 0)
+    }
+    if kind == 2 {
+        if wa_kind(h, v) != WA_OMEMORY { wa_linkfail(h, what, imod, name, "memory import must be a WebAssembly.Memory object") }
+        let mo = v >> 3
+        let r = w[m][WA_M_MEMS] + 1 + index * 2
+        let low = w[m][r]
+        let high = w[m][r + 1]
+        if (h[mo + WMM_LEN] >> 3) / WA_PAGE < low { wa_linkfail(h, what, imod, name, "imported memory is smaller than required") }
+        let max_ = h[mo + WMM_MAX] >> 3
+        if high >= 0 and (max_ < 0 or max_ > high) { wa_linkfail(h, what, imod, name, "imported memory has a larger maximum than allowed") }
+        return v
+    }
+    if kind == 1 {
+        if wa_kind(h, v) != WA_OTABLE { wa_linkfail(h, what, imod, name, "table import requires a WebAssembly.Table") }
+        let t = v >> 3
+        let r = w[m][WA_M_TABLES] + 1 + index * 4
+        if (h[t + WT_TYPE] >> 3) != w[m][r] { wa_linkfail(h, what, imod, name, "imported table has another element type") }
+        if (h[t + WT_LEN] >> 3) < w[m][r + 1] { wa_linkfail(h, what, imod, name, "imported table is smaller than required") }
+        let max_ = h[t + WT_MAX] >> 3
+        let high = w[m][r + 2]
+        if high >= 0 and (max_ < 0 or max_ > high) { wa_linkfail(h, what, imod, name, "imported table has a larger maximum than allowed") }
+        return v
+    }
+    if wa_kind(h, v) != WA_OTAG { wa_linkfail(h, what, imod, name, "tag import requires a WebAssembly.Tag") }
+    let ty = w[m][w[m][WA_M_TAGS] + 1 + index * 2]
+    let want = wa_tagsig(h, w[m], wa_typeat(w[m], ty))
+    if (h[(v >> 3) + WTG_SIG] >> 3) != want { wa_linkfail(h, what, imod, name, "imported tag does not match the expected type") }
+    return v
+}
+// The number of a tag's parameter types; the types themselves are at place ty of m.
+fn wa_tagsig(h: [i64], m: [i64], ty: i64) -> i64 { return m[ty] }
+
+fn wa_newtag(h: [i64], canon: i64, types: [i64]) -> i64 {
+    let p = j_alloc(h, len(types) + 2, T_RAW)
+    h[p + 1] = len(types)
+    let mut i = 0
+    while i < len(types) { h[p + 2 + i] = types[i]  i = i + 1 }
+    let o = wa_object(h, h[P_TagPrototype], WA_OTAG, 2)
+    h[o + WTG_SIG] = canon * 8
+    h[o + WTG_PARAMS] = j_ref(p)
+    return o * 8 + 1
+}
+fn wa_canon(types: [i64]) -> i64 {
+    let m: [i64] = []
+    let nothing: [i64] = []
+    let at = wa_addtype(m, types, nothing)
+    return m[at]
+}
+
+fn wa_newmemory(h: [i64], pages: i64, max_: i64, proto: i64) -> i64 {
+    if pages > WA_MOSTPAGES { jr_range(h, "WebAssembly.Memory(): could not allocate memory") }
+    let a = wa_newdata(h, pages * WA_PAGE, 0)
+    if a == 0 { jr_range(h, "WebAssembly.Memory(): could not allocate memory") }
+    j_hold(h, j_ref(a))
+    let o = wa_object(h, proto, WA_OMEMORY, 4)
+    h[o + WMM_DATA] = j_ref(a)
+    h[o + WMM_LEN] = pages * WA_PAGE * 8
+    h[o + WMM_MAX] = max_ * 8
+    return o * 8 + 1
+}
+fn wa_newtable(h: [i64], type_: i64, size: i64, max_: i64, fill: i64, proto: i64) -> i64 {
+    if size > WA_MAXTABLE or size + h[H_LIVE] > h[H_MOST] { jr_range(h, "WebAssembly.Table(): could not allocate memory") }
+    let a = j_alloc(h, size + 1, T_VALS)
+    let mut i = 0
+    while i < size { h[a + 1 + i] = fill  i = i + 1 }
+    j_hold(h, j_ref(a))
+    let o = wa_object(h, proto, WA_OTABLE, 4)
+    h[o + WT_ELEMS] = j_ref(a)
+    h[o + WT_LEN] = size * 8
+    h[o + WT_MAX] = max_ * 8
+    h[o + WT_TYPE] = type_ * 8
+    return o * 8 + 1
+}
+// A function object for function f of an instance.
+fn wa_funcobj(h: [i64], io: i64, f: i64, params: i64) -> i64 {
+    let name = js_text(h, "{f}")
+    j_hold(h, name)
+    let fo = jr_native(h, NATIVE_wa_fn, name, params, false)
+    h[fo + NX_A] = io * 8 + 1
+    h[fo + NX_B] = f * 8
+    return fo * 8 + 1
+}
+// The value of a constant expression at b[at].
+fn wa_eval(h: [i64], w: World, s: i64, xs: i64, at: i64) -> i64 {
+    let st: [i64] = [at, len(w[s])]
+    let stack: [i64] = []
+    while true {
+        let op = wa_byte(w[s], st)
+        match op {
+            11 => { break }
+            65 => { wa_cpush(stack, wa_sleb(w[s], st, 32)) }
+            66 => { wa_cpush(stack, wa_sleb(w[s], st, 64)) }
+            67 => { wa_cpush(stack, wa_fixed(w[s], st, 4)) }
+            68 => { wa_cpush(stack, wa_fixed(w[s], st, 8)) }
+            35 => { let g = wa_u32(w[s], st)  let cell = w[xs][w[xs][WX_GLOBALS] + g]  wa_cpush(stack, h[cell + 1]) }
+            208 => { wa_byte(w[s], st)  wa_cpush(stack, 16) }
+            210 => { let f = wa_u32(w[s], st)  wa_cpush(stack, w[xs][w[xs][WX_FUNCS] + f]) }
+            253 => { wa_u32(w[s], st)  wa_cpush(stack, wa_fixed(w[s], st, 8))  st[0] = st[0] + 8 }
+            106 => { let y = pop(stack)  let x = pop(stack)  wa_cpush(stack, (wrapping_add(x, y) << 32) >> 32) }
+            107 => { let y = pop(stack)  let x = pop(stack)  wa_cpush(stack, (wrapping_sub(x, y) << 32) >> 32) }
+            108 => { let y = pop(stack)  let x = pop(stack)  wa_cpush(stack, (wrapping_mul(x, y) << 32) >> 32) }
+            124 => { let y = pop(stack)  let x = pop(stack)  wa_cpush(stack, wrapping_add(x, y)) }
+            125 => { let y = pop(stack)  let x = pop(stack)  wa_cpush(stack, wrapping_sub(x, y)) }
+            _ => { let y = pop(stack)  let x = pop(stack)  wa_cpush(stack, wrapping_mul(x, y)) }
+        }
+    }
+    return pop(stack)
+}
+
+// Makes an instance of the module object mobj with the values wa_readimports gave.
+// Runs the start function.
+fn wa_instantiate(h: [i64], w: World, mobj: i64, vals: i64, proto: i64) -> i64 {
+    wa_world(w)
+    wa_jstagobj(h, w)
+    let s = h[(mobj >> 3) + WM_SLOT] >> 3
+    j_hold(h, mobj)
+    j_hold(h, vals)
+    let m = s + 1
+    let ftab = w[m][WA_M_FUNCS]
+    let nf = w[m][ftab]
+    let gtab = w[m][WA_M_GLOBALS]
+    let ng = w[m][gtab]
+    let ttab = w[m][WA_M_TABLES]
+    let nt = w[m][ttab]
+    let tagtab = w[m][WA_M_TAGS]
+    let ntag = w[m][tagtab]
+    let etab = w[m][WA_M_ELEMS]
+    let ne = w[m][etab]
+    let dtab = w[m][WA_M_DATAS]
+    let nd = w[m][dtab]
+    let itab = w[m][WA_M_IMPORTS]
+    let ni = w[m][itab]
+    let nimpf = w[m][WA_M_NIMPF]
+
+    let io = wa_object(h, proto, WA_OINSTANCE, 4)
+    j_hold(h, io * 8 + 1)
+    let total = nf + ng + nt + ntag + ne + ni + nimpf + 2
+    if total + h[H_LIVE] > h[H_MOST] { jr_range(h, "WebAssembly.Instance(): Out of memory") }
+    let keep = j_alloc(h, total + 1, T_VALS)
+    h[io + WI_KEEP] = j_ref(keep)
+    h[io + WI_MODULE] = mobj
+    let xs = wa_newlists(w, 1)
+    h[io + WI_NO] = xs * 8
+    wa_register(h, w, io, xs, 2)
+
+    let mut i = 0
+    while i < WX_HEAD { push(w[xs], 0)  i = i + 1 }
+    w[xs][WX_NO] = xs
+    w[xs][WX_OBJ] = io
+    w[xs][WX_MOD] = s
+    w[xs][WX_NIMPF] = nimpf
+    let areas = [nf, ng, nt, ntag, ne, nd, nimpf]
+    let places = [WX_FUNCS, WX_GLOBALS, WX_TABLES, WX_TAGS, WX_ELEMS, WX_DATAS, WX_IMPS]
+    i = 0
+    while i < 7 {
+        let at = len(w[xs])
+        w[xs][places[i]] = at
+        let count = areas[i]
+        let mut k = 0
+        while k < count { push(w[xs], 0)  k = k + 1 }
+        i = i + 1
+    }
+    let fx = w[xs][WX_FUNCS]
+    let gx = w[xs][WX_GLOBALS]
+    let tx = w[xs][WX_TABLES]
+    let tagx = w[xs][WX_TAGS]
+    let ex = w[xs][WX_ELEMS]
+    let ix = w[xs][WX_IMPS]
+
+    // where in keep each kind lies
+    let kf = 1
+    let kg = kf + nf
+    let kt = kg + ng
+    let ktag = kt + nt
+    let ke = ktag + ntag
+    let ki = ke + ne
+    let kimp = ki + ni
+
+    // the imports
+    i = 0
+    while i < ni {
+        let r = itab + 1 + i * 6
+        let kind = w[m][r + 4]
+        let index = w[m][r + 5]
+        let v = h[(h[(vals >> 3) + 4] >> 3) + 1 + i]
+        h[keep + ki + i] = v
+        match kind {
+            0 => { w[xs][ix + index] = v  h[keep + kimp + index] = v }
+            1 => { w[xs][tx + index] = v >> 3  h[keep + kt + index] = v }
+            2 => { w[xs][WX_MEM] = v >> 3 }
+            3 => { w[xs][gx + index] = h[(v >> 3) + WG_CELL] >> 3  h[keep + kg + index] = v }
+            _ => { w[xs][tagx + index] = v >> 3  h[keep + ktag + index] = v }
+        }
+        i = i + 1
+    }
+    // function objects for the functions something can refer to
+    let decl = w[m][WA_M_DECL]
+    i = 0
+    while i < nf {
+        if w[m][decl + i] != 0 {
+            let mut v = 0
+            if i < nimpf and wa_isfn(h, w[xs][ix + i]) { v = w[xs][ix + i] }
+            else {
+                let ty = wa_typeat(w[m], w[m][ftab + 1 + i * 8])
+                v = wa_funcobj(h, io, i, wa_np(w[m], ty))
+            }
+            w[xs][fx + i] = v
+            h[keep + kf + i] = v
+        }
+        i = i + 1
+    }
+    // tags of the module
+    i = w[m][WA_M_NIMPTAG]
+    while i < ntag {
+        let ty = wa_typeat(w[m], w[m][tagtab + 1 + i * 2])
+        let types: [i64] = []
+        let mut k = 0
+        while k < wa_np(w[m], ty) { push(types, wa_pt(w[m], ty, k))  k = k + 1 }
+        let v = wa_newtag(h, w[m][ty], types)
+        h[keep + ktag + i] = v
+        w[xs][tagx + i] = v >> 3
+        i = i + 1
+    }
+    // globals
+    i = w[m][WA_M_NIMPG]
+    while i < ng {
+        let r = gtab + 1 + i * 4
+        let t = w[m][r]
+        let from = w[m][r + 2]
+        let bits = wa_eval(h, w, s, xs, from)
+        let more = if t == WA_V128 { wa_v128high(w[s], from) } else { 0 }
+        let cell = wa_newcell(h, t, bits, more)
+        h[keep + kg + i] = j_ref(cell)
+        w[xs][gx + i] = cell
+        i = i + 1
+    }
+    // memory
+    let memtab = w[m][WA_M_MEMS]
+    if w[m][memtab] > 0 and w[m][WA_M_NIMPM] == 0 {
+        let v = wa_newmemory(h, w[m][memtab + 1], w[m][memtab + 2], h[P_MemoryPrototype])
+        h[keep + ki + ni + nimpf] = v
+        w[xs][WX_MEM] = v >> 3
+    } elif w[xs][WX_MEM] != 0 {
+        h[keep + ki + ni + nimpf] = w[xs][WX_MEM] * 8 + 1
+    }
+    // tables
+    i = w[m][WA_M_NIMPT]
+    while i < nt {
+        let r = ttab + 1 + i * 4
+        let v = wa_newtable(h, w[m][r], w[m][r + 1], w[m][r + 2], 16, h[P_TablePrototype])
+        h[keep + kt + i] = v
+        w[xs][tx + i] = v >> 3
+        i = i + 1
+    }
+    // element segments: their values
+    i = 0
+    while i < ne {
+        let r = etab + 1 + i * 8
+        let count = w[m][r + 4]
+        let items = w[m][r + 5]
+        let exprs = w[m][r + 6]
+        if count + h[H_LIVE] > h[H_MOST] { jr_range(h, "WebAssembly.Instance(): Out of memory") }
+        let a = j_alloc(h, count + 1, T_VALS)
+        h[keep + ke + i] = j_ref(a)
+        let mut k = 0
+        while k < count {
+            let item = w[m][items + k]
+            let v = if exprs != 0 { wa_eval(h, w, s, xs, item) } else { w[xs][fx + item] }
+            h[a + 1 + k] = v
+            k = k + 1
+        }
+        w[xs][ex + i] = j_ref(a)
+        i = i + 1
+    }
+    // the exports, before anything that may fail after others have seen a part
+    let eo = wa_exportsobj(h, w, s, xs, keep, kf, kg, kt, ktag, keep + ki + ni + nimpf)
+    h[io + WI_EXPORTS] = eo
+    // active segments, in order
+    i = 0
+    while i < ne {
+        let r = etab + 1 + i * 8
+        let mode = w[m][r]
+        if mode == 0 {
+            let to = wa_eval(h, w, s, xs, w[m][r + 2]) & 4294967295
+            let t = w[xs][tx + w[m][r + 1]]
+            let count = w[m][r + 4]
+            if to + count > (h[t + WT_LEN] >> 3) { wa_trap(h, w, 6) }
+            let a = w[xs][ex + i] >> 3
+            let mut k = 0
+            while k < count { let v = h[a + 1 + k]  wa_tset(h, t, to + k, v)  k = k + 1 }
+        }
+        if mode != 1 { w[xs][ex + i] = 0  h[keep + ke + i] = 0 }
+        i = i + 1
+    }
+    i = 0
+    while i < nd {
+        let r = dtab + 1 + i * 4
+        if w[m][r] == 0 {
+            let to = wa_eval(h, w, s, xs, w[m][r + 1]) & 4294967295
+            let count = w[m][r + 3]
+            let mo = w[xs][WX_MEM]
+            if to + count > (h[mo + WMM_LEN] >> 3) { wa_trap(h, w, 2) }
+            let d = (h[mo + WMM_DATA] >> 3) + 2
+            let from = w[m][r + 2]
+            wa_bytes(h, d, to, w[s], from, count)
+            w[xs][w[xs][WX_DATAS] + i] = 1
+        }
+        i = i + 1
+    }
+    let start = w[m][WA_M_START]
+    if start >= 0 {
+        let free = w[WA_FS][WF_FREE]
+        wa_run(h, w, xs, start, free)
+    }
+    return io * 8 + 1
+}
+fn wa_v128high(b: [i64], at: i64) -> i64 {
+    // v128.const: prefix, 12, then 16 bytes
+    if b[at] != 253 { return 0 }
+    let st: [i64] = [at + 2 + 8, len(b)]
+    return wa_fixed(b, st, 8)
+}
+// The frozen object with the exports.
+fn wa_exportsobj(h: [i64], w: World, s: i64, xs: i64, keep: i64, kf: i64, kg: i64, kt: i64, ktag: i64, memslot: i64) -> i64 {
+    let o = jo_new(h, NULL)
+    j_hold(h, o * 8 + 1)
+    let tab = w[s + 1][WA_M_EXPORTS]
+    let n = w[s + 1][tab]
+    let mut i = 0
+    while i < n {
+        let r = tab + 1 + i * 4
+        let sp = h[H_SP]
+        let text = wa_text(h, w[s], w[s + 1][r], w[s + 1][r + 1])
+        j_hold(h, text)
+        let key = jr_key(h, w, text)
+        j_hold(h, key)
+        let kind = w[s + 1][r + 2]
+        let index = w[s + 1][r + 3]
+        let mut v = UNDEF
+        match kind {
+            0 => { v = w[xs][w[xs][WX_FUNCS] + index] }
+            1 => { v = h[keep + kt + index] }
+            2 => { v = h[memslot] }
+            3 => {
+                v = h[keep + kg + index]
+                if wa_kind(h, v) != WA_OGLOBAL {
+                    let g = w[s + 1][WA_M_GLOBALS] + 1 + index * 4
+                    v = wa_globalobj(h, v >> 3, w[s + 1][g], w[s + 1][g + 1])
+                    h[keep + kg + index] = v
+                }
+            }
+            _ => { v = h[keep + ktag + index] }
+        }
+        jp_define(h, w, o, key, 23, v, 0, A_E)
+        h[H_SP] = sp
+        i = i + 1
+    }
+    jo_setflag(h, o, F_FIXED)
+    return o * 8 + 1
+}
+
+//js class Instance/1 hide
+fn n_wa_Instance(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let proto = wa_new(h, w, at, "WebAssembly.Instance", h[P_InstancePrototype])
+    let s = wa_needmodule(h, h[at], "WebAssembly.Instance()")
+    let vals = wa_readimports(h, w, s, h[at + 1], "WebAssembly.Instance()")
+    return wa_instantiate(h, w, h[at], vals, proto)
+}
+//js get Instance.prototype.exports
+fn n_wa_instexports(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let o = wa_this(h, h[at - 5], WA_OINSTANCE, "WebAssembly.Instance.exports")
+    return h[o + WI_EXPORTS]
+}
+
+// --- the functions of the namespace -------------------------------------------
+
+//js WebAssembly.validate/1
+fn n_wa_validate(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    jh_wasmallowed(h, w, "WebAssembly.validate()")
+    let bytes = wa_source(h, h[at], "WebAssembly.validate()")
+    let m: [i64] = []
+    let mut good = true
+    try { wa_read(bytes, m)  wa_checkall(bytes, m) } catch e {
+        if not starts_with(e, "wa:") and e != "memory" { throw e }
+        good = false
+    }
+    return j_bool(good)
+}
+
+// Work that waits for its turn: a hidden function called as a job with its state,
+// an array [promise, stage, module or bytes, imports or values].
+fn wa_later(h: [i64], p: i64, stage: i64, what: i64, more: i64) {
+    let st = ja_new(h, 5)
+    j_hold(h, st * 8 + 1)
+    ja_push(h, st, p * 8 + 1)
+    ja_push(h, st, j_int(stage))
+    ja_push(h, st, what)
+    ja_push(h, st, more)
+    let f = jr_native(h, NATIVE_wa_job, h[H_BASE], 1, false)
+    jq_job(h, 0, f * 8 + 1, 0, st * 8 + 1, 0)
+}
+// The thrown value of an exception that just happened.
+fn wa_taken(h: [i64], e: str) -> i64 {
+    if e != "js" { jr_convert(h, e)  if h[H_STOPPED] != 0 { throw "stop" } }
+    let x = h[H_EXC]
+    h[H_EXC] = 0
+    j_hold(h, x)
+    return x
+}
+//js hidden wa_job/1
+fn n_wa_job(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let st = h[at] >> 3
+    let elems = h[st + 4] >> 3
+    let p = h[elems + 1] >> 3
+    let stage = j_toint(h[elems + 2])
+    let what = h[elems + 3]
+    let more = h[elems + 4]
+    let sp = h[H_SP]
+    try {
+        if stage == 0 {
+            // compile
+            let bytes = wa_source(h, what, "WebAssembly.compile()")
+            let mo = wa_module(h, w, bytes, h[P_ModulePrototype], "WebAssembly.compile()")
+            j_hold(h, mo)
+            jq_resolve(h, w, p, mo)
+        } elif stage == 1 {
+            // compile, then instantiate
+            let bytes = wa_source(h, what, "WebAssembly.instantiate()")
+            let mo = wa_module(h, w, bytes, h[P_ModulePrototype], "WebAssembly.instantiate()")
+            j_hold(h, mo)
+            wa_later(h, p, 2, mo, more)
+        } elif stage == 2 {
+            let s = wa_needmodule(h, what, "WebAssembly.instantiate()")
+            let vals = wa_readimports(h, w, s, more, "WebAssembly.instantiate()")
+            let io = wa_instantiate(h, w, what, vals, h[P_InstancePrototype])
+            j_hold(h, io)
+            let both = wa_record(h, ["module", "instance"], [what, io])
+            jq_resolve(h, w, p, both)
+        } else {
+            // the imports were read at the call
+            let io = wa_instantiate(h, w, what, more, h[P_InstancePrototype])
+            j_hold(h, io)
+            jq_resolve(h, w, p, io)
+        }
+    } catch e {
+        h[H_SP] = sp
+        let x = wa_taken(h, e)
+        jq_reject(h, w, p, x)
+    }
+    return UNDEF
+}
+// A copy of a buffer source as a buffer of its own.
+fn wa_copy(h: [i64], v: i64, what: str) -> i64 {
+    let part = jt_bytes(h, v)
+    if len(part) == 0 { jr_type(h, what + ": Argument 0 must be a buffer source") }
+    let d = part[0]
+    let off = part[1]
+    let n = part[2]
+    let buf = jt_newbuffer(h, n)
+    j_hold(h, buf)
+    jt_copy(h, (h[(buf >> 3) + JAB_DATA] >> 3) + 2, 0, d, off, n)
+    return buf
+}
+
+//js WebAssembly.compile/1
+fn n_wa_compile(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let p = jq_new(h)
+    j_hold(h, p * 8 + 1)
+    let sp = h[H_SP]
+    try {
+        jh_wasmallowed(h, w, "WebAssembly.compile()")
+        let buf = wa_copy(h, h[at], "WebAssembly.compile()")
+        wa_later(h, p, 0, buf, UNDEF)
+    } catch e { h[H_SP] = sp  let x = wa_taken(h, e)  jq_reject(h, w, p, x) }
+    return p * 8 + 1
+}
+//js WebAssembly.instantiate/1
+fn n_wa_instantiate(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let p = jq_new(h)
+    j_hold(h, p * 8 + 1)
+    let sp = h[H_SP]
+    let what = h[at]
+    let imports = h[at + 1]
+    try {
+        jh_wasmallowed(h, w, "WebAssembly.instantiate()")
+        if imports != UNDEF and not j_isobj(imports) { jr_type(h, "WebAssembly.instantiate(): Argument 1 must be an object") }
+        if wa_kind(h, what) == WA_OMODULE {
+            let s = h[(what >> 3) + WM_SLOT] >> 3
+            let vals = wa_readimports(h, w, s, imports, "WebAssembly.instantiate()")
+            wa_later(h, p, 3, what, vals)
+        } else {
+            let buf = wa_copy(h, what, "WebAssembly.instantiate()")
+            wa_later(h, p, 1, buf, imports)
+        }
+    } catch e { h[H_SP] = sp  let x = wa_taken(h, e)  jq_reject(h, w, p, x) }
+    return p * 8 + 1
+}
+
+// compileStreaming and instantiateStreaming: the source may be a promise for the
+// Response; the host takes the body, and then it goes the way of compile and instantiate.
+fn wa_stream(h: [i64], w: World, at: i64, what: str, both: bool) -> i64 {
+    let p = jq_new(h)
+    j_hold(h, p * 8 + 1)
+    let sp = h[H_SP]
+    let source = h[at]
+    let imports = if both { h[at + 1] } else { UNDEF }
+    try {
+        jh_wasmallowed(h, w, what)
+        if imports != UNDEF and not j_isobj(imports) { jr_type(h, what + ": Argument 1 must be an object") }
+        let st = ja_new(h, 4)
+        j_hold(h, st * 8 + 1)
+        ja_push(h, st, p * 8 + 1)
+        ja_push(h, st, j_int(if both { 1 } else { 0 }))
+        ja_push(h, st, imports)
+        let q = jq_new(h)
+        j_hold(h, q * 8 + 1)
+        jq_resolve(h, w, q, source)
+        wa_after(h, q, st, 0)
+    } catch e { h[H_SP] = sp  let x = wa_taken(h, e)  jq_reject(h, w, p, x) }
+    return p * 8 + 1
+}
+// Goes on with a state when a promise of ours has settled.
+fn wa_after(h: [i64], q: i64, st: i64, step: i64) {
+    let yes = jr_native(h, NATIVE_wa_streamed, h[H_BASE], 1, false)
+    h[yes + NX_A] = st * 8 + 1
+    h[yes + NX_B] = j_int(step)
+    j_hold(h, yes * 8 + 1)
+    let no = jr_native(h, NATIVE_wa_streambad, h[H_BASE], 1, false)
+    h[no + NX_A] = st * 8 + 1
+    j_hold(h, no * 8 + 1)
+    jq_wait(h, q, 0, 0, yes * 8 + 1, no * 8 + 1)
+}
+//js hidden wa_streamed/1
+fn n_wa_streamed(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let f = h[at - 6] >> 3
+    let st = h[f + NX_A] >> 3
+    let step = j_toint(h[f + NX_B])
+    let elems = h[st + 4] >> 3
+    let p = h[elems + 1] >> 3
+    let both = j_toint(h[elems + 2])
+    let imports = h[elems + 3]
+    let what = if both == 1 { "WebAssembly.instantiateStreaming()" } else { "WebAssembly.compileStreaming()" }
+    let sp = h[H_SP]
+    let v = h[at]
+    try {
+        if step == 0 {
+            let body = jh_wasmbody(h, w, v, what)
+            j_hold(h, body)
+            let q = jq_new(h)
+            j_hold(h, q * 8 + 1)
+            jq_resolve(h, w, q, body)
+            wa_after(h, q, st, 1)
+        } else {
+            let buf = wa_copy(h, v, what)
+            wa_later(h, p, both, buf, imports)
+        }
+    } catch e { h[H_SP] = sp  let x = wa_taken(h, e)  jq_reject(h, w, p, x) }
+    return UNDEF
+}
+//js hidden wa_streambad/1
+fn n_wa_streambad(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let st = h[(h[at - 6] >> 3) + NX_A] >> 3
+    let p = h[(h[st + 4] >> 3) + 1] >> 3
+    jq_reject(h, w, p, h[at])
+    return UNDEF
+}
+//js WebAssembly.compileStreaming/1
+fn n_wa_compilestreaming(h: [i64], w: World, at: i64, n: i64) -> i64 { return wa_stream(h, w, at, "WebAssembly.compileStreaming()", false) }
+//js WebAssembly.instantiateStreaming/1
+fn n_wa_instantiatestreaming(h: [i64], w: World, at: i64, n: i64) -> i64 { return wa_stream(h, w, at, "WebAssembly.instantiateStreaming()", true) }
+
+// --- descriptors --------------------------------------------------------------
+
+fn wa_dict(h: [i64], v: i64, what: str) -> i64 {
+    if not j_isobj(v) { jr_type(h, what + ": Argument 0 must be an object") }
+    return v
+}
+fn wa_member_(h: [i64], w: World, o: i64, name: str) -> i64 {
+    let k = js_atomof(h, name)
+    let v = jp_get(h, w, o, k, o)
+    j_hold(h, v)
+    return v
+}
+// [EnforceRange] unsigned long
+fn wa_uint(h: [i64], w: World, v: i64, what: str) -> i64 {
+    let f = jr_f64(h, w, v)
+    if f != f or f == 1.0 / 0.0 or f == -1.0 / 0.0 { jr_type(h, what + " must be convertible to a number") }
+    if f <= -1.0 { jr_type(h, what + " must be non-negative") }
+    if f >= 4294967296.0 { jr_type(h, what + " must be in the unsigned long range") }
+    return f as i64
+}
+fn wa_typename(h: [i64], w: World, v: i64) -> i64 {
+    if v == UNDEF { return 0 }
+    let s = js_str(h, jr_str(h, w, v))
+    return match s { "i32" => WA_I32, "i64" => WA_I64, "f32" => WA_F32, "f64" => WA_F64, "v128" => WA_V128, "externref" => WA_EXTERNREF, "anyfunc" => WA_FUNCREF, "funcref" => WA_FUNCREF, "exnref" => WA_EXNREF, _ => 0 }
+}
+// 64-bit addresses are not there. A descriptor that asks for them with BigInts and small
+// numbers gets the ordinary kind: the test harness makes such a table before anything else.
+fn wa_size(h: [i64], w: World, d: i64, v: i64, what: str) -> i64 {
+    if not j_isbig(v) { return wa_uint(h, w, v, what) }
+    let a = wa_member_(h, w, d, "address")
+    if a == UNDEF or js_str(h, jr_str(h, w, a)) != "i64" { return wa_uint(h, w, v, what) }
+    let x = bi_to_i64(h, v)
+    if x < 0 or x >= 4294967296 { jr_type(h, what + " must be in the unsigned long range") }
+    return x
+}
+// initial (or minimum) and maximum of a memory or table: out [initial, maximum or -1]
+fn wa_sizes(h: [i64], w: World, d: i64, what: str, out: [i64]) {
+    let mut first = wa_member_(h, w, d, "initial")
+    let mut low = -1
+    if first != UNDEF { low = wa_size(h, w, d, first, what + ": Property 'initial'") }
+    let most = wa_member_(h, w, d, "maximum")
+    let mut high = -1
+    if most != UNDEF { high = wa_size(h, w, d, most, what + ": Property 'maximum'") }
+    let other = wa_member_(h, w, d, "minimum")
+    if other != UNDEF {
+        if low >= 0 { jr_type(h, what + ": The properties 'initial' and 'minimum' are not allowed at the same time") }
+        low = wa_uint(h, w, other, what + ": Property 'minimum'")
+    }
+    if low < 0 { jr_type(h, what + ": Property 'initial' is required") }
+    push(out, low)
+    push(out, high)
+}
+
+// --- Memory -------------------------------------------------------------------
+
+//js class Memory/1 hide
+fn n_wa_Memory(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let what = "WebAssembly.Memory()"
+    let proto = wa_new(h, w, at, "WebAssembly.Memory", h[P_MemoryPrototype])
+    let d = wa_dict(h, h[at], what)
+    let s: [i64] = []
+    wa_sizes(h, w, d, what, s)
+    let sharing = wa_member_(h, w, d, "shared")
+    if jr_bool(h, sharing) { jr_type(h, what + ": shared memory is not supported") }
+    let low = s[0]
+    let high = s[1]
+    if low > WA_MAXPAGES { jr_range(h, what + ": Property 'initial': value is above the upper bound") }
+    if high > WA_MAXPAGES { jr_range(h, what + ": Property 'maximum': value is above the upper bound") }
+    if high >= 0 and high < low { jr_range(h, what + ": Property 'maximum': value is below the lower bound") }
+    return wa_newmemory(h, low, high, proto)
+}
+//js Memory.prototype.grow/1
+fn n_wa_memgrow(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let o = wa_this(h, h[at - 5], WA_OMEMORY, "WebAssembly.Memory.grow()")
+    let delta = wa_uint(h, w, h[at], "WebAssembly.Memory.grow(): Argument 0")
+    let old = wa_memgrow(h, o, delta)
+    if old < 0 { return jr_range(h, "WebAssembly.Memory.grow(): Maximum memory size exceeded") }
+    return j_numi(old)
+}
+//js get Memory.prototype.buffer
+fn n_wa_membuffer(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let o = wa_this(h, h[at - 5], WA_OMEMORY, "WebAssembly.Memory.buffer")
+    if h[o + WMM_BUF] == 0 {
+        let d = (h[o + WMM_DATA] >> 3) + 2
+        let size = h[o + WMM_LEN] >> 3
+        h[o + WMM_BUF] = jt_bufobj(h, h[P_ArrayBufferPrototype], d, size, -1, JAB_WASM)
+    }
+    return h[o + WMM_BUF]
+}
+
+// --- Table --------------------------------------------------------------------
+
+// the value given for an element, or the usual one of its type
+fn wa_element(h: [i64], w: World, t: i64, given: bool, v: i64) -> i64 {
+    if not given { return if t == WA_EXTERNREF { UNDEF } else { 16 } }
+    return wa_fromjs(h, w, v, t)
+}
+//js class Table/1 hide
+fn n_wa_Table(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let what = "WebAssembly.Table()"
+    let proto = wa_new(h, w, at, "WebAssembly.Table", h[P_TablePrototype])
+    let d = wa_dict(h, h[at], what)
+    let e = wa_member_(h, w, d, "element")
+    let t = wa_typename(h, w, e)
+    if t != WA_EXTERNREF and t != WA_FUNCREF { jr_type(h, what + ": Descriptor property 'element' must be a WebAssembly reference type") }
+    let s: [i64] = []
+    wa_sizes(h, w, d, what, s)
+    let low = s[0]
+    let high = s[1]
+    if high >= 0 and high < low { jr_range(h, what + ": 'maximum' property is below the lower bound") }
+    if low > WA_MAXTABLE { jr_range(h, what + ": Property 'initial': value is above the upper bound") }
+    let v = wa_element(h, w, t, n >= 2, h[at + 1])
+    j_hold(h, v)
+    return wa_newtable(h, t, low, high, v, proto)
+}
+//js get Table.prototype.length
+fn n_wa_tablength(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let o = wa_this(h, h[at - 5], WA_OTABLE, "WebAssembly.Table.length")
+    return j_numi(h[o + WT_LEN] >> 3)
+}
+//js Table.prototype.get/1
+fn n_wa_tabget(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let what = "WebAssembly.Table.get()"
+    let o = wa_this(h, h[at - 5], WA_OTABLE, what)
+    let i = wa_uint(h, w, h[at], what + ": Argument 0")
+    if i >= (h[o + WT_LEN] >> 3) { return jr_range(h, what + ": invalid address") }
+    let v = wa_tget(h, o, i)
+    return if v == 16 { NULL } else { v }
+}
+//js Table.prototype.set/1
+fn n_wa_tabset(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let what = "WebAssembly.Table.set()"
+    let o = wa_this(h, h[at - 5], WA_OTABLE, what)
+    let i = wa_uint(h, w, h[at], what + ": Argument 0")
+    if i >= (h[o + WT_LEN] >> 3) { return jr_range(h, what + ": invalid address") }
+    let v = wa_element(h, w, h[o + WT_TYPE] >> 3, n >= 2, h[at + 1])
+    if i >= (h[o + WT_LEN] >> 3) { return jr_range(h, what + ": invalid address") }
+    wa_tset(h, o, i, v)
+    return UNDEF
+}
+//js Table.prototype.grow/1
+fn n_wa_tabgrow(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let what = "WebAssembly.Table.grow()"
+    let o = wa_this(h, h[at - 5], WA_OTABLE, what)
+    let delta = wa_uint(h, w, h[at], what + ": Argument 0")
+    let v = wa_element(h, w, h[o + WT_TYPE] >> 3, n >= 2, h[at + 1])
+    j_hold(h, v)
+    let old = wa_tgrow(h, o, delta, v)
+    if old < 0 { return jr_range(h, what + ": failed to grow table by {delta}") }
+    return j_numi(old)
+}
+
+// --- Global -------------------------------------------------------------------
+
+//js class Global/1 hide
+fn n_wa_Global(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let what = "WebAssembly.Global()"
+    let proto = wa_new(h, w, at, "WebAssembly.Global", h[P_GlobalPrototype])
+    let d = wa_dict(h, h[at], what)
+    let mu = if jr_bool(h, wa_member_(h, w, d, "mutable")) { 1 } else { 0 }
+    let e = wa_member_(h, w, d, "value")
+    let t = wa_typename(h, w, e)
+    if t == 0 { jr_type(h, what + ": Descriptor property 'value' must be a WebAssembly type") }
+    let v = h[at + 1]
+    let mut bits = 0
+    if t == WA_V128 { if v != UNDEF { jr_type(h, what + ": A global of type v128 cannot be set from JavaScript") } }
+    elif v == UNDEF { bits = if t == WA_FUNCREF or t == WA_EXNREF { 16 } elif t == WA_EXTERNREF { UNDEF } else { 0 } }
+    else { bits = wa_fromjs(h, w, v, t) }
+    if wa_isref(t) { j_hold(h, bits) }
+    let cell = wa_newcell(h, t, bits, 0)
+    j_hold(h, j_ref(cell))
+    let o = wa_object(h, proto, WA_OGLOBAL, 3)
+    h[o + WG_CELL] = j_ref(cell)
+    h[o + WG_TYPE] = t * 8
+    h[o + WG_MUT] = mu * 8
+    return o * 8 + 1
+}
+fn wa_globalvalue(h: [i64], o: i64, what: str) -> i64 {
+    let t = h[o + WG_TYPE] >> 3
+    if t == WA_V128 or t == WA_EXNREF { jr_type(h, what + ": Can't get the value of a global of this type") }
+    return wa_tojs(h, t, h[(h[o + WG_CELL] >> 3) + 1])
+}
+//js get Global.prototype.value
+fn n_wa_getvalue(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let o = wa_this(h, h[at - 5], WA_OGLOBAL, "get WebAssembly.Global.value")
+    return wa_globalvalue(h, o, "get WebAssembly.Global.value")
+}
+//js Global.prototype.valueOf/0
+fn n_wa_valueof(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let o = wa_this(h, h[at - 5], WA_OGLOBAL, "WebAssembly.Global.valueOf()")
+    return wa_globalvalue(h, o, "WebAssembly.Global.valueOf()")
+}
+//js set Global.prototype.value
+fn n_wa_setvalue(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let what = "set WebAssembly.Global.value"
+    let o = wa_this(h, h[at - 5], WA_OGLOBAL, what)
+    if (h[o + WG_MUT] >> 3) == 0 { jr_type(h, what + ": Can't set the value of a immutable global.") }
+    if n == 0 { jr_type(h, what + ": Argument 0 is required") }
+    let t = h[o + WG_TYPE] >> 3
+    if t == WA_V128 or t == WA_EXNREF { jr_type(h, what + ": Can't set the value of a global of this type") }
+    let bits = wa_fromjs(h, w, h[at], t)
+    h[(h[o + WG_CELL] >> 3) + 1] = bits
+    return UNDEF
+}
+
+// --- Tag and Exception --------------------------------------------------------
+
+// The tag every value a script throws has; made once.
+fn wa_jstagobj(h: [i64], w: World) -> i64 {
+    wa_world(w)
+    if len(w[WA_REG]) == 0 { push(w[WA_REG], 0) }
+    if w[WA_REG][0] == 0 {
+        let types: [i64] = [WA_EXTERNREF]
+        let canon = wa_canon(types)
+        let v = wa_newtag(h, canon, types)
+        w[WA_REG][0] = v >> 3
+    }
+    return w[WA_REG][0] * 8 + 1
+}
+//js get WebAssembly.JSTag
+fn n_wa_getjstag(h: [i64], w: World, at: i64, n: i64) -> i64 { return wa_jstagobj(h, w) }
+
+//js class Tag/1 hide
+fn n_wa_Tag(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let what = "WebAssembly.Tag()"
+    let proto = wa_new(h, w, at, "WebAssembly.Tag", h[P_TagPrototype])
+    let d = wa_dict(h, h[at], what)
+    let p = wa_member_(h, w, d, "parameters")
+    if not j_isobj(p) { jr_type(h, what + ": Argument 0 contains a tag type without 'parameters'") }
+    let list = ja_new(h, 4)
+    j_hold(h, list * 8 + 1)
+    ji_spread(h, w, list, p)
+    let count = h[list + 5] >> 3
+    if count > 1000 { jr_type(h, what + ": too many parameters") }
+    let types: [i64] = []
+    let mut i = 0
+    while i < count {
+        let item = h[(h[list + 4] >> 3) + 1 + i]
+        let t = wa_typename(h, w, item)
+        if t == 0 { jr_type(h, what + ": Argument 0 parameter type must be a value type") }
+        push(types, t)
+        i = i + 1
+    }
+    let canon = wa_canon(types)
+    let v = wa_newtag(h, canon, types)
+    h[(v >> 3) + 2] = sh_root(h, proto)
+    return v
+}
+
+//js class Exception/1 hide
+fn n_wa_Exception(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let what = "WebAssembly.Exception()"
+    let proto = wa_new(h, w, at, "WebAssembly.Exception", h[P_ExceptionPrototype])
+    if n < 2 { jr_type(h, what + ": Argument 1 is required") }
+    if wa_kind(h, h[at]) != WA_OTAG { jr_type(h, what + ": Argument 0 must be a WebAssembly tag") }
+    let tag = h[at] >> 3
+    if h[at] == wa_jstagobj(h, w) { jr_type(h, what + ": Argument 0 cannot be WebAssembly.JSTag") }
+    if not j_isobj(h[at + 1]) { jr_type(h, what + ": Argument 1 must be an iterable object") }
+    let list = ja_new(h, 4)
+    j_hold(h, list * 8 + 1)
+    ji_spread(h, w, list, h[at + 1])
+    let count = h[list + 5] >> 3
+    let pt = h[tag + WTG_PARAMS] >> 3
+    let want = h[pt + 1]
+    if count != want { jr_type(h, what + ": Number of exception values does not match signature length") }
+    let options = h[at + 2]
+    let mut trace = false
+    if j_isobj(options) { trace = jr_bool(h, wa_member_(h, w, options, "traceStack")) }
+    let raw = j_alloc(h, want + 2, T_RAW)
+    j_hold(h, j_ref(raw))
+    let refs = j_alloc(h, want + 2, T_VALS)
+    j_hold(h, j_ref(refs))
+    let mut i = 0
+    while i < want {
+        let t = h[pt + 2 + i]
+        if t == WA_V128 or t == WA_EXNREF { jr_type(h, what + ": invalid type in the tag") }
+        let item = h[(h[list + 4] >> 3) + 1 + i]
+        let bits = wa_fromjs(h, w, item, t)
+        if wa_isref(t) { h[refs + 1 + i] = bits } else { h[raw + 1 + i] = bits }
+        i = i + 1
+    }
+    let o = wa_object(h, proto, WA_OEXN, 3)
+    h[o + WE_TAG] = tag * 8 + 1
+    h[o + WE_RAW] = j_ref(raw)
+    h[o + WE_REFS] = j_ref(refs)
+    j_hold(h, o * 8 + 1)
+    if trace {
+        let lines = j_ref(jr_trace(h, h[H_FP], h[H_PC]))
+        j_hold(h, lines)
+        let k = js_atomof(h, "stack")
+        jo_add(h, o, k, js_text(h, "WebAssembly.Exception"), A_W | A_C)
+    }
+    return o * 8 + 1
+}
+// this exception and the tag argument, for getArg and is
+fn wa_exnargs(h: [i64], at: i64, n: i64, what: str, need: i64) -> i64 {
+    let o = wa_this(h, h[at - 5], WA_OEXN, what)
+    if n < need { jr_type(h, what + ": Argument {need - 1} is required") }
+    if wa_kind(h, h[at]) != WA_OTAG { jr_type(h, what + ": Argument 0 must be a WebAssembly.Tag") }
+    return o
+}
+//js Exception.prototype.is/1
+fn n_wa_exnis(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let o = wa_exnargs(h, at, n, "WebAssembly.Exception.is()", 1)
+    return j_bool(h[o + WE_TAG] == h[at])
+}
+//js Exception.prototype.getArg/2
+fn n_wa_getarg(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let what = "WebAssembly.Exception.getArg()"
+    let o = wa_exnargs(h, at, n, what, 2)
+    let i = wa_uint(h, w, h[at + 1], what + ": Argument 1")
+    if h[o + WE_TAG] != h[at] { jr_type(h, what + ": First argument does not match the exception tag") }
+    let tag = h[at] >> 3
+    let pt = h[tag + WTG_PARAMS] >> 3
+    if i >= h[pt + 1] { return jr_range(h, what + ": Index out of range") }
+    let t = h[pt + 2 + i]
+    if t == WA_V128 or t == WA_EXNREF { jr_type(h, what + ": Invalid type") }
+    let bits = if wa_isref(t) { h[(h[o + WE_REFS] >> 3) + 1 + i] } else { h[(h[o + WE_RAW] >> 3) + 1 + i] }
+    return wa_tojs(h, t, bits)
+}
+//js tag Module.prototype "WebAssembly.Module"
+//js tag Instance.prototype "WebAssembly.Instance"
+//js tag Memory.prototype "WebAssembly.Memory"
+//js tag Table.prototype "WebAssembly.Table"
+//js tag Global.prototype "WebAssembly.Global"
+//js tag Tag.prototype "WebAssembly.Tag"
+//js tag Exception.prototype "WebAssembly.Exception"

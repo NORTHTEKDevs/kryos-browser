@@ -33,6 +33,8 @@ use bwork
 use bbytes
 use bform
 use bcrypto
+use bwasm
+use warun
 
 let KT_UNDEF = 0
 let KT_NULL = 1
@@ -59,19 +61,21 @@ let KT_BLOB = 21       // 1 a file, bytes, when it was changed, type, name, the 
 let KT_BITMAP = 22     // width, height, 1 it holds foreign pixels, the pixels
 let KT_FILES = 23      // count, files
 let KT_KEY = 24        // a CryptoKey (kw_clonewrite)
+let KT_WASM = 25       // a WebAssembly.Module: its bytes (wa_clonewrite)
 
 let PG_GIVEN = 44      // list block: what the last bk_write was given to hand over
 let PG_PORTS = 45
 
 fn bk_fail(h: [i64], what: str) { bx_fail(h, "DataCloneError", what) }
-// l: list block of the things to hand over, or 0
+// l: list block of the things to hand over, or 0; -1: the words are to be kept (history,
+// databases), where a WebAssembly.Module may not go
 fn bk_write(h: [i64], w: World, v: i64, l: i64) -> [i64] {
     let u: [i64] = []
     let sp = h[H_SP]
     // object -> number of its appearance; a Map of the script engine
     let seen = jcl_make(h, C_MAP, NULL)
     j_hold(h, seen * 8 + 1)
-    if l != 0 {
+    if l > 0 {
         j_hold(h, j_ref(l))
         let n = jl_len(h, l)
         let mut i = 0
@@ -80,6 +84,7 @@ fn bk_write(h: [i64], w: World, v: i64, l: i64) -> [i64] {
             if not j_isobj(o) { bk_fail(h, "Value at index {i} does not have a transferable type.") }
             let c = (h[(o >> 3) + 1] >> 3) & 255
             if c != C_BUFFER and not bx_is(h, o, IF_MessagePort, IT_MessagePort) and not (bx_iface(h, o >> 3) > 0 and bk_giveable(bx_iface(h, o >> 3))) { bk_fail(h, "Value at index {i} does not have a transferable type.") }
+            if c == C_BUFFER { if ((h[(o >> 3) + JAB_FLAGS] >> 3) & JAB_WASM) != 0 { jr_type(h, "An ArrayBuffer of a WebAssembly memory cannot be transferred.") } }
             if c == C_BUFFER { if jt_isgone(h, o >> 3) { bk_fail(h, "An ArrayBuffer is detached and could not be cloned.") } }
             elif bx_iface(h, o >> 3) == IF_ImageBitmap { if h[(o >> 3) + 8] == 0 { bk_fail(h, "An ImageBitmap is detached and could not be cloned.") } }
             if jcl_lookup(h, seen, o) != 0 { bk_fail(h, "Value at index {i} is a duplicate of an earlier one.") }
@@ -88,8 +93,9 @@ fn bk_write(h: [i64], w: World, v: i64, l: i64) -> [i64] {
         }
     }
     let count: [i64] = [0]
+    if l < 0 { jcl_put(h, seen, TRUE, j_int(-1)) }
     bk_put(h, w, u, v, seen, count, 0)
-    if l != 0 {
+    if l > 0 {
         // buffers leave this page: their content goes on with the message
         let g = jl_new(h, jl_len(h, l))
         let n = jl_len(h, l)
@@ -167,6 +173,13 @@ fn bk_put(h: [i64], w: World, u: [i64], v: i64, seen: i64, count: [i64], depth: 
     if class == C_BOOLEAN or class == C_NUMBER or class == C_STRING or class == C_BIGINT { push(u, KT_WRAP)  bk_put(h, w, u, h[o + O_X], seen, count, depth + 1)  return }
     if class == C_DATE { push(u, KT_DATE)  push(u, h[o + O_X])  return }
     if class == C_REGEXP { push(u, KT_REGEXP)  bk_text(h, u, h[o + 7])  bk_text(h, u, h[o + 8])  return }
+    if class == WA_CLASS {
+        // the mark at TRUE: the words are to be kept
+        if wa_kind(h, v) != WA_OMODULE or jcl_lookup(h, seen, TRUE) != 0 { bk_fail(h, bk_name(h, w, v) + " could not be cloned.") }
+        push(u, KT_WASM)
+        wa_clonewrite(h, w, o, u)
+        return
+    }
     if class == C_BUFFER {
         if jt_isgone(h, o) { bk_fail(h, "An ArrayBuffer is detached and could not be cloned.") }
         if ((h[o + JAB_FLAGS] >> 3) & JAB_SHARED) != 0 { bk_fail(h, "#<SharedArrayBuffer> could not be cloned.") }
@@ -590,6 +603,7 @@ fn bk_getone(h: [i64], w: World, u: [i64], at: [i64], l: i64) -> i64 {
             return bk_fix(h, l, no, bf_filelist(h, j_ref(q)))
         }
         24 => { let v = kw_cloneread(h, u, at)  return bk_new(h, l, v) }
+        25 => { let v = wa_cloneread(h, w, u, at)  return bk_new(h, l, v) }
         _ => { throw "damaged" }
     }
     return UNDEF

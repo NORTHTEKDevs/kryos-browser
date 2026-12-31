@@ -1,0 +1,1097 @@
+// WebAssembly: checks a function body and translates it into the code warun.kry
+// runs. No value stack is left at run time: every value has a numbered place
+// (the locals first, then one for each height of the stack).
+//
+// A code word: operation | a << 16 | b << 32 | c << 48. a is mostly where the
+// result goes. Some operations read more words behind it.
+use wabin
+
+// --- the operations of the code ----------------------------------------------
+let WA_MOV = 1       // a = b
+let WA_CONST = 2     // a = next word
+let WA_JMP = 3       // to the place in bits 16..47
+let WA_JNZ = 4       // the same when c is not 0
+let WA_JZ = 5        // when c is 0
+let WA_BRTABLE = 6   // c chooses; next word: how many; then that many places and one more
+let WA_RET = 7       // b results from a on
+let WA_CALL = 8      // arguments from a on; next word: function
+let WA_CALLIND = 9   // arguments from a on, b: element, c: table; next word: type
+let WA_UNREACH = 11
+let WA_SELECT = 12   // a = next word's place is not 0 ? b : c
+let WA_GGET = 13     // a = global (next word)
+let WA_GSET = 14     // global (next word) = b
+let WA_MSIZE = 15
+let WA_MGROW = 16    // a = grow by b
+let WA_MCOPY = 17    // to a, from b, c bytes
+let WA_MFILL = 18    // at a, byte b, c bytes
+let WA_MINIT = 19    // to a, from b, c bytes; next word: segment
+let WA_DDROP = 20
+let WA_TGET = 21     // a = table (next) at b
+let WA_TSET = 22     // table (next) at a = b
+let WA_TSIZE = 23
+let WA_TGROW = 24    // a = grow by c filled with b
+let WA_TFILL = 25    // at a, value b, c elements
+let WA_TCOPY = 26    // to a, from b, c; next word: table to + table from << 32
+let WA_TINIT = 27    // to a, from b, c; next word: segment + table << 32
+let WA_EDROP = 28
+let WA_ISNULL = 29
+let WA_REFFUNC = 30
+let WA_HOLD = 31     // the cleaner sees the reference in b
+let WA_UNHOLD = 32   // the last b holds end
+let WA_THROW = 33    // values from a on; next word: tag
+let WA_THROWREF = 34
+let WA_RCALL = 35
+let WA_RCALLIND = 36
+let WA_ZERO = 39     // b places from a on become 0
+// 40..62 loads and stores, 69..196 the numbers, as in the binary form
+// 200..207 the saturating conversions
+let WA_ADDI = 256    // a = b + next word, 32 bits
+let WA_ANDI = 257
+let WA_ORI = 258
+let WA_XORI = 259
+let WA_SHLI = 260
+let WA_SHRSI = 261
+let WA_SHRUI = 262
+let WA_MULI = 263
+let WA_ADDL = 264    // a = b + next word, 64 bits
+let WA_JCMP = 270    // to the next word when b <cmp> c; in the order of 70..79
+let WA_JCMPI = 280   // b <cmp> next word, to the place in bits 32..63
+let WA_CMPI = 300    // a = b <cmp> next word
+
+// --- the state of one translation --------------------------------------------
+// st: 0 cursor, 1 end, 2 the code is reachable, 3 place of the last instruction
+// (-1 none), 4 where that wrote, 5 locals, 6 largest height, 7 operands
+// vs: three words for each operand: type, how it is held, what
+// cs: ten words for each open block
+let WA_LIVE = 2
+let WA_LAST = 3
+let WA_DST = 4
+let WA_NLOC = 5
+let WA_HIGH = 6
+let WA_SLOT = 0      // held in its own place
+let WA_ALIAS = 1     // still the local it was read from
+let WA_LIT = 2       // a constant not written yet
+let WA_CS = 10
+let WA_K_FUNC = 1
+let WA_K_BLOCK = 2
+let WA_K_LOOP = 3
+let WA_K_IF = 4
+let WA_K_ELSE = 5
+let WA_K_TRY = 6
+
+fn wa_emit(c: [i64], st: [i64], w: i64) {
+    if st[WA_LIVE] != 0 { push(c, w) }
+}
+// an instruction: it may not be changed afterwards
+fn wa_op(c: [i64], st: [i64], op: i64, a: i64, b: i64, d: i64) {
+    if st[WA_LIVE] == 0 { return }
+    push(c, op | (a << 16) | (b << 32) | (d << 48))
+    st[WA_LAST] = -1
+}
+// an instruction that writes a: a following local.set may let it write the local
+fn wa_opd(c: [i64], st: [i64], op: i64, a: i64, b: i64, d: i64) {
+    if st[WA_LIVE] == 0 { return }
+    st[WA_LAST] = len(c)
+    st[WA_DST] = a
+    push(c, op | (a << 16) | (b << 32) | (d << 48))
+}
+
+fn wa_height(vs: [i64]) -> i64 { return len(vs) / 3 }
+fn wa_push(vs: [i64], st: [i64], t: i64) {
+    push(vs, t)
+    push(vs, WA_SLOT)
+    push(vs, 0)
+    let n = len(vs) / 3
+    if n > st[WA_HIGH] { st[WA_HIGH] = n  if n > 60000 { wa_fail("operand stack too deep") } }
+}
+fn wa_pushheld(vs: [i64], st: [i64], t: i64, how: i64, what: i64) {
+    wa_push(vs, st, t)
+    let n = len(vs)
+    vs[n - 2] = how
+    vs[n - 1] = what
+}
+// Takes the top operand and checks its type (0: any). Gives the type; below the
+// block's height in dead code there is "anything".
+fn wa_drop(vs: [i64], cs: [i64], want: i64) -> i64 {
+    let f = len(cs) - WA_CS
+    if len(vs) / 3 <= cs[f + 2] {
+        if cs[f + 6] == 0 { wa_fail("type mismatch") }
+        return want
+    }
+    pop(vs)
+    pop(vs)
+    let t = pop(vs)
+    if t != want and t != 0 and want != 0 { wa_fail("type mismatch") }
+    return if t == 0 { want } else { t }
+}
+// Makes operand i be in its own place.
+fn wa_settle(c: [i64], vs: [i64], st: [i64], i: i64) {
+    let how = vs[i * 3 + 1]
+    if how == WA_SLOT { return }
+    let at = st[WA_NLOC] + i
+    let what = vs[i * 3 + 2]
+    if how == WA_ALIAS { wa_opd(c, st, WA_MOV, at, what, 0) } else { wa_opd(c, st, WA_CONST, at, 0, 0)  wa_emit(c, st, what) }
+    vs[i * 3 + 1] = WA_SLOT
+}
+fn wa_settleall(c: [i64], vs: [i64], st: [i64]) {
+    let n = len(vs) / 3
+    let mut i = 0
+    while i < n { wa_settle(c, vs, st, i)  i = i + 1 }
+}
+// The place that holds the top operand, and takes it off. Constants are written first.
+fn wa_take(c: [i64], vs: [i64], cs: [i64], st: [i64], want: i64) -> i64 {
+    let n = len(vs) / 3
+    let f = len(cs) - WA_CS
+    if n <= cs[f + 2] { wa_drop(vs, cs, want)  return st[WA_NLOC] + n }
+    if vs[(n - 1) * 3 + 1] == WA_ALIAS {
+        let l = vs[(n - 1) * 3 + 2]
+        wa_drop(vs, cs, want)
+        return l
+    }
+    wa_settle(c, vs, st, n - 1)
+    wa_drop(vs, cs, want)
+    return st[WA_NLOC] + n - 1
+}
+// Code after a jump cannot be reached.
+fn wa_stop(vs: [i64], cs: [i64], st: [i64]) {
+    let f = len(cs) - WA_CS
+    let h = cs[f + 2]
+    while len(vs) / 3 > h { pop(vs)  pop(vs)  pop(vs) }
+    cs[f + 6] = 1
+    st[WA_LIVE] = 0
+}
+// a place others jump to: the instruction before may not be changed any more
+fn wa_label(st: [i64]) { st[WA_LAST] = -1 }
+
+// --- block types -------------------------------------------------------------
+
+fn wa_blocktype(b: [i64], m: [i64], st: [i64]) -> i64 {
+    let at = st[0]
+    if at >= st[1] { wa_fail("unexpected end") }
+    let x = b[at]
+    if x == 64 or wa_isvaltype(x) {
+        st[0] = at + 1
+        let base = m[WA_M_BT]
+        let k = match x { 64 => 0, 127 => 1, 126 => 2, 125 => 3, 124 => 4, 123 => 5, 112 => 6, 111 => 7, _ => 8 }
+        return m[base + k]
+    }
+    let t = wa_sleb(b, st, 33)
+    if t < 0 { wa_fail("unknown type") }
+    return wa_typeat(m, t)
+}
+fn wa_np(m: [i64], ty: i64) -> i64 { return m[ty + 1] }
+fn wa_pt(m: [i64], ty: i64, i: i64) -> i64 { return m[ty + 2 + i] }
+fn wa_nr(m: [i64], ty: i64) -> i64 { return m[ty + 2 + m[ty + 1]] }
+fn wa_rt(m: [i64], ty: i64, i: i64) -> i64 { return m[ty + 3 + m[ty + 1] + i] }
+// what a branch to the block at f carries
+fn wa_ln(m: [i64], cs: [i64], f: i64) -> i64 {
+    let ty = cs[f + 1]
+    return if cs[f] == WA_K_LOOP { wa_np(m, ty) } else { wa_nr(m, ty) }
+}
+fn wa_lt(m: [i64], cs: [i64], f: i64, i: i64) -> i64 {
+    let ty = cs[f + 1]
+    return if cs[f] == WA_K_LOOP { wa_pt(m, ty, i) } else { wa_rt(m, ty, i) }
+}
+
+// The top n operands have the types of the label at f (they stay).
+fn wa_checklabel(m: [i64], vs: [i64], cs: [i64], f: i64) {
+    let n = wa_ln(m, cs, f)
+    let cur = len(cs) - WA_CS
+    let low = cs[cur + 2]
+    let h = len(vs) / 3
+    let mut i = 0
+    while i < n {
+        let at = h - n + i
+        if at < low { if cs[cur + 6] == 0 { wa_fail("type mismatch") } }
+        else { let t = vs[at * 3]  if t != 0 and t != wa_lt(m, cs, f, i) { wa_fail("type mismatch") } }
+        i = i + 1
+    }
+}
+// Writes what a branch to f carries into the places of f.
+fn wa_carry(m: [i64], c: [i64], vs: [i64], cs: [i64], st: [i64], f: i64) {
+    let n = wa_ln(m, cs, f)
+    let h = len(vs) / 3
+    let to = st[WA_NLOC] + cs[f + 2]
+    let mut i = 0
+    while i < n {
+        let at = h - n + i
+        if at >= 0 {
+            let how = vs[at * 3 + 1]
+            let what = vs[at * 3 + 2]
+            if how == WA_SLOT { if st[WA_NLOC] + at != to + i { wa_op(c, st, WA_MOV, to + i, st[WA_NLOC] + at, 0) } }
+            elif how == WA_ALIAS { wa_op(c, st, WA_MOV, to + i, what, 0) }
+            else { wa_op(c, st, WA_CONST, to + i, 0, 0)  wa_emit(c, st, what) }
+        }
+        i = i + 1
+    }
+}
+fn wa_needsmove(m: [i64], vs: [i64], cs: [i64], f: i64) -> bool {
+    let n = wa_ln(m, cs, f)
+    let h = len(vs) / 3
+    let mut i = 0
+    while i < n {
+        let at = h - n + i
+        if at >= 0 and (vs[at * 3 + 1] != WA_SLOT or at != cs[f + 2] + i) { return true }
+        i = i + 1
+    }
+    return false
+}
+// A jump of some form at code place w goes to block f.
+// forms: 0 bits 16..47, 1 the whole word, 2 bits 32..63, 3 a word of the handler list
+fn wa_target(c: [i64], hnd: [i64], pat: [i64], cs: [i64], f: i64, w: i64, form: i64) {
+    if cs[f] == WA_K_LOOP {
+        wa_write(c, hnd, w, form, cs[f + 3])
+        return
+    }
+    push(pat, w)
+    push(pat, form)
+    push(pat, cs[f + 4])
+    cs[f + 4] = len(pat) - 3
+}
+fn wa_write(c: [i64], hnd: [i64], w: i64, form: i64, to: i64) {
+    match form {
+        0 => { c[w] = c[w] | (to << 16) }
+        1 => { c[w] = to }
+        2 => { c[w] = c[w] | (to << 32) }
+        _ => { hnd[w] = to }
+    }
+}
+fn wa_jump(c: [i64], hnd: [i64], pat: [i64], cs: [i64], st: [i64], f: i64, op: i64, cond: i64) {
+    if st[WA_LIVE] == 0 { return }
+    push(c, op | (cond << 48))
+    st[WA_LAST] = -1
+    wa_target(c, hnd, pat, cs, f, len(c) - 1, 0)
+}
+// Return: the results go to the first places of the frame.
+fn wa_return(m: [i64], c: [i64], vs: [i64], cs: [i64], st: [i64]) {
+    let n = wa_ln(m, cs, 0)
+    let h = len(vs) / 3
+    if n == 1 and h > 0 and vs[(h - 1) * 3 + 1] == WA_ALIAS { wa_op(c, st, WA_RET, vs[(h - 1) * 3 + 2], 1, 0)  return }
+    let mut i = 0
+    while i < n { let at = h - n + i  if at >= 0 { wa_settle(c, vs, st, at) }  i = i + 1 }
+    wa_op(c, st, WA_RET, st[WA_NLOC] + h - n, n, 0)
+}
+
+// --- conditions --------------------------------------------------------------
+
+fn wa_inverse(k: i64) -> i64 {
+    return match k { 0 => 1, 1 => 0, 2 => 8, 3 => 9, 4 => 6, 5 => 7, 6 => 4, 7 => 5, 8 => 2, _ => 3 }
+}
+// Takes the condition off and writes a jump that is taken when it is true (or, with
+// `no`, false). The target is filled in by the caller: gives the word and its form
+// as word * 4 + form, or -1 in dead code.
+fn wa_branch(c: [i64], vs: [i64], cs: [i64], st: [i64], no: bool) -> i64 {
+    let h = len(vs) / 3
+    let f = len(cs) - WA_CS
+    let last = st[WA_LAST]
+    if st[WA_LIVE] != 0 and last >= 0 and h > cs[f + 2] and vs[(h - 1) * 3 + 1] == WA_SLOT and st[WA_DST] == st[WA_NLOC] + h - 1 {
+        let w = c[last]
+        let op = w & 65535
+        let x = (w >> 32) & 65535
+        let y = (w >> 48) & 65535
+        if op >= 70 and op <= 79 and last == len(c) - 1 {
+            wa_drop(vs, cs, WA_I32)
+            pop(c)
+            let k = if no { wa_inverse(op - 70) } else { op - 70 }
+            wa_op(c, st, WA_JCMP + k, 0, x, y)
+            push(c, 0)
+            return (len(c) - 1) * 4 + 1
+        }
+        if op >= 300 and op <= 309 and last == len(c) - 2 {
+            wa_drop(vs, cs, WA_I32)
+            let imm = pop(c)
+            pop(c)
+            let k = if no { wa_inverse(op - 300) } else { op - 300 }
+            wa_op(c, st, WA_JCMPI + k, x, 0, 0)
+            push(c, imm)
+            return (len(c) - 2) * 4 + 2
+        }
+        if op == 69 and last == len(c) - 1 {
+            wa_drop(vs, cs, WA_I32)
+            pop(c)
+            wa_op(c, st, if no { WA_JNZ } else { WA_JZ }, 0, 0, x)
+            return (len(c) - 1) * 4
+        }
+    }
+    let r = wa_take(c, vs, cs, st, WA_I32)
+    if st[WA_LIVE] == 0 { return -1 }
+    wa_op(c, st, if no { WA_JZ } else { WA_JNZ }, 0, 0, r)
+    return (len(c) - 1) * 4
+}
+
+// --- numbers -----------------------------------------------------------------
+
+// What an operation takes and gives: in type | second in type << 8 | out type << 16.
+fn wa_numsig(op: i64) -> i64 {
+    let i = WA_I32
+    let l = WA_I64
+    let f = WA_F32
+    let d = WA_F64
+    if op == 69 { return i | (i << 16) }
+    if op <= 79 { return i | (i << 8) | (i << 16) }
+    if op == 80 { return l | (i << 16) }
+    if op <= 90 { return l | (l << 8) | (i << 16) }
+    if op <= 96 { return f | (f << 8) | (i << 16) }
+    if op <= 102 { return d | (d << 8) | (i << 16) }
+    if op <= 105 { return i | (i << 16) }
+    if op <= 120 { return i | (i << 8) | (i << 16) }
+    if op <= 123 { return l | (l << 16) }
+    if op <= 138 { return l | (l << 8) | (l << 16) }
+    if op <= 145 { return f | (f << 16) }
+    if op <= 152 { return f | (f << 8) | (f << 16) }
+    if op <= 159 { return d | (d << 16) }
+    if op <= 166 { return d | (d << 8) | (d << 16) }
+    match op {
+        167 => { return l | (i << 16) }
+        168 | 169 => { return f | (i << 16) }
+        170 | 171 => { return d | (i << 16) }
+        172 | 173 => { return i | (l << 16) }
+        174 | 175 => { return f | (l << 16) }
+        176 | 177 => { return d | (l << 16) }
+        178 | 179 => { return i | (f << 16) }
+        180 | 181 => { return l | (f << 16) }
+        182 => { return d | (f << 16) }
+        183 | 184 => { return i | (d << 16) }
+        185 | 186 => { return l | (d << 16) }
+        187 => { return f | (d << 16) }
+        188 => { return f | (i << 16) }
+        189 => { return d | (l << 16) }
+        190 => { return i | (f << 16) }
+        191 => { return l | (d << 16) }
+        192 | 193 => { return i | (i << 16) }
+        194 | 195 | 196 => { return l | (l << 16) }
+        _ => { wa_fail("illegal opcode") }
+    }
+    return 0
+}
+// Operations on 64 bit values that are the same as on 32 bit ones: values are kept
+// with their sign, so comparing and the bit operations need no second form.
+fn wa_shared(op: i64) -> i64 {
+    if op >= 80 and op <= 90 { return op - 11 }
+    if op >= 131 and op <= 133 { return op - 18 }
+    return op
+}
+fn wa_number(c: [i64], vs: [i64], cs: [i64], st: [i64], op: i64) {
+    let sig = wa_numsig(op)
+    let one = sig & 255
+    let two = (sig >> 8) & 255
+    let out = sig >> 16
+    let run = wa_shared(op)
+    let h = len(vs) / 3
+    if two == 0 {
+        // reinterpret and extend keep the bits as they are
+        let x = wa_take(c, vs, cs, st, one)
+        let at = st[WA_NLOC] + wa_height(vs)
+        if op == 172 or op == 189 or op == 191 {
+            if x != at { wa_opd(c, st, WA_MOV, at, x, 0) }
+        } else { wa_opd(c, st, run, at, x, 0) }
+        wa_push(vs, st, out)
+        return
+    }
+    // a constant on the right goes into the instruction
+    let f = len(cs) - WA_CS
+    if h >= cs[f + 2] + 2 and vs[(h - 1) * 3 + 1] == WA_LIT {
+        let imm = vs[(h - 1) * 3 + 2]
+        let new = match run {
+            106 => WA_ADDI, 107 => WA_ADDI, 108 => WA_MULI, 113 => WA_ANDI, 114 => WA_ORI, 115 => WA_XORI,
+            116 => WA_SHLI, 117 => WA_SHRSI, 118 => WA_SHRUI, 124 => WA_ADDL, 125 => WA_ADDL,
+            _ => if run >= 70 and run <= 79 { WA_CMPI + run - 70 } else { 0 },
+        }
+        if new != 0 {
+            wa_drop(vs, cs, two)
+            let x = wa_take(c, vs, cs, st, one)
+            let at = st[WA_NLOC] + wa_height(vs)
+            wa_opd(c, st, new, at, x, 0)
+            let v = if run == 107 { (wrapping_sub(0, imm) << 32) >> 32 } elif run == 125 { wrapping_sub(0, imm) } else { imm }
+            wa_emit(c, st, v)
+            wa_push(vs, st, out)
+            return
+        }
+    }
+    let y = wa_take(c, vs, cs, st, two)
+    let x = wa_take(c, vs, cs, st, one)
+    wa_opd(c, st, run, st[WA_NLOC] + wa_height(vs), x, y)
+    wa_push(vs, st, out)
+}
+
+fn wa_memarg(b: [i64], m: [i64], st: [i64], size: i64) -> i64 {
+    let align = wa_u32(b, st)
+    if align >= 64 { wa_fail("malformed memop flags") }
+    let off = wa_u32(b, st)
+    if m[m[WA_M_MEMS]] == 0 { wa_fail("unknown memory") }
+    if align > size { wa_fail("alignment must not be larger than natural") }
+    return off
+}
+fn wa_needmem(m: [i64]) { if m[m[WA_M_MEMS]] == 0 { wa_fail("unknown memory") } }
+fn wa_zerobyte(b: [i64], st: [i64]) { if wa_byte(b, st) != 0 { wa_fail("zero byte expected") } }
+fn wa_tabletype(m: [i64], t: i64) -> i64 {
+    let tab = m[WA_M_TABLES]
+    if t >= m[tab] { wa_fail("unknown table") }
+    return m[tab + 1 + t * 4]
+}
+fn wa_elemtype(m: [i64], e: i64) -> i64 {
+    let tab = m[WA_M_ELEMS]
+    if e >= m[tab] { wa_fail("unknown elem segment") }
+    return m[tab + 1 + e * 8 + 3]
+}
+fn wa_needdata(m: [i64], d: i64) {
+    if m[WA_M_DATACOUNT] < 0 { wa_fail("data count section required") }
+    if d >= m[WA_M_DATACOUNT] { wa_fail("unknown data segment") }
+}
+fn wa_tagtype(m: [i64], t: i64) -> i64 {
+    let tab = m[WA_M_TAGS]
+    if t >= m[tab] { wa_fail("unknown tag") }
+    return wa_typeat(m, m[tab + 1 + t * 2])
+}
+
+// --- calls -------------------------------------------------------------------
+
+// The references that live in places below height `low`, held while another function runs.
+fn wa_holds(c: [i64], vs: [i64], st: [i64], lt: [i64], low: i64) -> i64 {
+    let mut n = 0
+    let mut i = 0
+    let nl = st[WA_NLOC]
+    while i < len(lt) { if wa_isref(lt[i]) { wa_op(c, st, WA_HOLD, 0, i, 0)  n = n + 1 }  i = i + 1 }
+    i = 0
+    while i < low and i < len(vs) / 3 {
+        if wa_isref(vs[i * 3]) { wa_settle(c, vs, st, i)  wa_op(c, st, WA_HOLD, 0, nl + i, 0)  n = n + 1 }
+        i = i + 1
+    }
+    return n
+}
+// call, call_indirect and their tail forms. index: the place of the element, -1 for a direct call.
+fn wa_call_(m: [i64], c: [i64], vs: [i64], cs: [i64], st: [i64], lt: [i64], ty: i64, what: i64, index: i64, table: i64, tail: bool) {
+    let np = wa_np(m, ty)
+    let nr = wa_nr(m, ty)
+    let h = len(vs) / 3
+    let mut i = 0
+    while i < np { let at = h - np + i  if at >= 0 { wa_settle(c, vs, st, at) }  i = i + 1 }
+    let holds = if tail { 0 } else { wa_holds(c, vs, st, lt, h - np) }
+    i = np - 1
+    while i >= 0 { wa_drop(vs, cs, wa_pt(m, ty, i))  i = i - 1 }
+    let base = st[WA_NLOC] + wa_height(vs)
+    if base + np >= 65000 { wa_fail("too many locals") }
+    if index < 0 { wa_op(c, st, if tail { WA_RCALL } else { WA_CALL }, base, 0, 0) }
+    else { wa_op(c, st, if tail { WA_RCALLIND } else { WA_CALLIND }, base, index, table) }
+    wa_emit(c, st, what)
+    if holds > 0 { wa_op(c, st, WA_UNHOLD, 0, holds, 0) }
+    if tail {
+        let own = cs[1]
+        if wa_nr(m, own) != nr { wa_fail("type mismatch") }
+        i = 0
+        while i < nr { if wa_rt(m, own, i) != wa_rt(m, ty, i) { wa_fail("type mismatch") }  i = i + 1 }
+        wa_stop(vs, cs, st)
+        return
+    }
+    i = 0
+    while i < nr { wa_push(vs, st, wa_rt(m, ty, i))  i = i + 1 }
+}
+
+// --- one function ------------------------------------------------------------
+
+fn wa_open(m: [i64], c: [i64], vs: [i64], cs: [i64], st: [i64], kind: i64, ty: i64) {
+    let np = wa_np(m, ty)
+    let mut i = np - 1
+    while i >= 0 { wa_drop(vs, cs, wa_pt(m, ty, i))  i = i - 1 }
+    push(cs, kind)
+    push(cs, ty)
+    push(cs, len(vs) / 3)
+    push(cs, len(c))
+    push(cs, -1)
+    push(cs, -1)
+    push(cs, 0)
+    push(cs, 0)
+    push(cs, 0)
+    push(cs, 0)
+    i = 0
+    while i < np { wa_push(vs, st, wa_pt(m, ty, i))  i = i + 1 }
+}
+// The end of a block's part: exactly its results are left.
+fn wa_results(m: [i64], vs: [i64], cs: [i64]) {
+    let f = len(cs) - WA_CS
+    let ty = cs[f + 1]
+    let n = wa_nr(m, ty)
+    let mut i = n - 1
+    while i >= 0 { wa_drop(vs, cs, wa_rt(m, ty, i))  i = i - 1 }
+    if len(vs) / 3 != cs[f + 2] { wa_fail("type mismatch") }
+}
+// Checks and translates function f (not an imported one): appends its code to c and
+// fills in its record. With keep false only the check is done.
+@capabilities(compute)
+fn wa_compile(b: [i64], m: [i64], c: [i64], f: i64, keep: bool) {
+    let rec = m[WA_M_FUNCS] + 1 + f * 8
+    let ty = wa_typeat(m, m[rec])
+    let entry = len(c)
+    let st: [i64] = [m[rec + 1], m[rec + 2], 1, -1, 0, 0, 0, 0]
+    let lt: [i64] = []
+    let np = wa_np(m, ty)
+    let mut i = 0
+    while i < np { push(lt, wa_pt(m, ty, i))  i = i + 1 }
+    let groups = wa_u32(b, st)
+    i = 0
+    while i < groups {
+        let n = wa_u32(b, st)
+        let t = wa_valtype(b, st)
+        if n > WA_MAXLOCALS - len(lt) { wa_fail("too many locals") }
+        let mut k = 0
+        while k < n { push(lt, t)  k = k + 1 }
+        i = i + 1
+    }
+    let nl = len(lt)
+    st[WA_NLOC] = nl
+    // the locals that are not parameters start as zero or null
+    i = np
+    while i < nl {
+        if wa_isref(lt[i]) { wa_op(c, st, WA_CONST, i, 0, 0)  push(c, 16)  i = i + 1 }
+        else {
+            let mut j = i + 1
+            while j < nl and not wa_isref(lt[j]) { j = j + 1 }
+            wa_op(c, st, WA_ZERO, i, j - i, 0)
+            i = j
+        }
+    }
+    let vs: [i64] = []
+    let cs: [i64] = [WA_K_FUNC, ty, 0, 0, -1, -1, 0, 0, 0, 0]
+    let pat: [i64] = []
+    let hnd: [i64] = []
+    let pend: [i64] = []
+    let end = m[rec + 2]
+
+    while len(cs) > 0 {
+        let op = wa_byte(b, st)
+        match op {
+            0 => { wa_op(c, st, WA_UNREACH, 0, 0, 0)  wa_stop(vs, cs, st) }
+            1 => { }
+            2 | 3 => {
+                let bt = wa_blocktype(b, m, st)
+                wa_settleall(c, vs, st)
+                wa_open(m, c, vs, cs, st, if op == 2 { WA_K_BLOCK } else { WA_K_LOOP }, bt)
+                if op == 3 { wa_label(st) }
+            }
+            4 => {
+                let bt = wa_blocktype(b, m, st)
+                // everything under the condition is put in place first
+                let h = len(vs) / 3
+                let mut k = 0
+                while k < h - 1 { wa_settle(c, vs, st, k)  k = k + 1 }
+                let j = wa_branch(c, vs, cs, st, true)
+                wa_settleall(c, vs, st)
+                wa_open(m, c, vs, cs, st, WA_K_IF, bt)
+                cs[len(cs) - WA_CS + 5] = j
+            }
+            5 => {
+                let fr = len(cs) - WA_CS
+                if cs[fr] != WA_K_IF { wa_fail("unexpected else") }
+                let ty2 = cs[fr + 1]
+                wa_settleall(c, vs, st)
+                wa_results(m, vs, cs)
+                wa_jump(c, hnd, pat, cs, st, fr, WA_JMP, 0)
+                let j = cs[fr + 5]
+                // the else part is reachable when the if was
+                st[WA_LIVE] = if j >= 0 { 1 } else { 0 }
+                wa_label(st)
+                if j >= 0 { wa_write(c, hnd, j >> 2, j & 3, len(c)) }
+                cs[fr] = WA_K_ELSE
+                cs[fr + 6] = 0
+                let n = wa_np(m, ty2)
+                let mut k = 0
+                while k < n { wa_push(vs, st, wa_pt(m, ty2, k))  k = k + 1 }
+            }
+            11 => {
+                let fr = len(cs) - WA_CS
+                let kind = cs[fr]
+                let ty2 = cs[fr + 1]
+                if kind == WA_K_FUNC {
+                    let n = wa_nr(m, ty2)
+                    let h = len(vs) / 3
+                    let mut k = 0
+                    while k < n { let at = h - n + k  if at >= 0 { wa_settle(c, vs, st, at) }  k = k + 1 }
+                    wa_results(m, vs, cs)
+                    // jumps to the end of the function are returns already
+                    if st[WA_LIVE] != 0 { wa_op(c, st, WA_RET, nl + h - n, n, 0) }
+                    while len(cs) > 0 { pop(cs) }
+                } else {
+                    wa_settleall(c, vs, st)
+                    wa_results(m, vs, cs)
+                    let mut reach = st[WA_LIVE]
+                    if kind == WA_K_IF {
+                        // without else the parameters are the results
+                        let n = wa_np(m, ty2)
+                        if n != wa_nr(m, ty2) { wa_fail("type mismatch") }
+                        let mut k = 0
+                        while k < n { if wa_pt(m, ty2, k) != wa_rt(m, ty2, k) { wa_fail("type mismatch") }  k = k + 1 }
+                        let j = cs[fr + 5]
+                        if j >= 0 { wa_write(c, hnd, j >> 2, j & 3, len(c))  reach = 1 }
+                    }
+                    if kind == WA_K_TRY {
+                        let mut k = cs[fr + 7]
+                        let stop = k + cs[fr + 8] * 3
+                        while k < stop {
+                            let ck = pend[k]
+                            let tag = pend[k + 1]
+                            let target = pend[k + 2]
+                            push(hnd, cs[fr + 9])
+                            push(hnd, len(c))
+                            push(hnd, ck)
+                            push(hnd, tag)
+                            push(hnd, 0)
+                            push(hnd, nl + cs[target + 2])
+                            wa_target(c, hnd, pat, cs, target, len(hnd) - 2, 3)
+                            k = k + 3
+                        }
+                    }
+                    if kind != WA_K_LOOP {
+                        let mut q = cs[fr + 4]
+                        while q >= 0 { wa_write(c, hnd, pat[q], pat[q + 1], len(c))  reach = 1  q = pat[q + 2] }
+                    }
+                    let n = wa_nr(m, ty2)
+                    let mut k = 0
+                    while k < WA_CS { pop(cs)  k = k + 1 }
+                    st[WA_LIVE] = reach
+                    wa_label(st)
+                    k = 0
+                    while k < n { wa_push(vs, st, wa_rt(m, ty2, k))  k = k + 1 }
+                }
+            }
+            12 => {
+                let l = wa_u32(b, st)
+                let fr = len(cs) - (l + 1) * WA_CS
+                if fr < 0 { wa_fail("unknown label") }
+                wa_checklabel(m, vs, cs, fr)
+                if fr == 0 { wa_return(m, c, vs, cs, st) }
+                else { wa_carry(m, c, vs, cs, st, fr)  wa_jump(c, hnd, pat, cs, st, fr, WA_JMP, 0) }
+                wa_stop(vs, cs, st)
+            }
+            13 => {
+                let l = wa_u32(b, st)
+                let fr = len(cs) - (l + 1) * WA_CS
+                if fr < 0 { wa_fail("unknown label") }
+                // the values below the condition must be settled before anything jumps
+                let h = len(vs) / 3
+                let n = wa_ln(m, cs, fr)
+                if n > 0 {
+                    let mut k = h - 1 - n
+                    while k < h - 1 { if k >= 0 { wa_settle(c, vs, st, k) }  k = k + 1 }
+                }
+                let plain = fr != 0 and not (st[WA_LIVE] != 0 and wa_movesbelow(m, vs, cs, fr))
+                let j = wa_branch(c, vs, cs, st, not plain)
+                wa_checklabel(m, vs, cs, fr)
+                if j >= 0 {
+                    if plain { wa_target(c, hnd, pat, cs, fr, j >> 2, j & 3) }
+                    else {
+                        if fr == 0 { wa_return(m, c, vs, cs, st) }
+                        else { wa_carry(m, c, vs, cs, st, fr)  wa_jump(c, hnd, pat, cs, st, fr, WA_JMP, 0) }
+                        wa_write(c, hnd, j >> 2, j & 3, len(c))
+                        wa_label(st)
+                    }
+                }
+                // what stays has the types of the label
+                let ts: [i64] = []
+                let mut k = 0
+                while k < n { push(ts, wa_lt(m, cs, fr, k))  k = k + 1 }
+                k = n - 1
+                while k >= 0 { wa_drop(vs, cs, ts[k])  k = k - 1 }
+                k = 0
+                while k < n { wa_push(vs, st, ts[k])  k = k + 1 }
+            }
+            14 => {
+                let count = wa_count(b, st)
+                if count > 100000 { wa_fail("br_table too large") }
+                let labels: [i64] = []
+                let mut k = 0
+                while k <= count {
+                    let l = wa_u32(b, st)
+                    let fr = len(cs) - (l + 1) * WA_CS
+                    if fr < 0 { wa_fail("unknown label") }
+                    push(labels, fr)
+                    k = k + 1
+                }
+                let idx = wa_take(c, vs, cs, st, WA_I32)
+                let n = wa_ln(m, cs, labels[count])
+                k = 0
+                while k <= count {
+                    if wa_ln(m, cs, labels[k]) != n { wa_fail("type mismatch") }
+                    wa_checklabel(m, vs, cs, labels[k])
+                    k = k + 1
+                }
+                let h = len(vs) / 3
+                k = h - n
+                while k < h { if k >= 0 { wa_settle(c, vs, st, k) }  k = k + 1 }
+                if st[WA_LIVE] != 0 {
+                    wa_op(c, st, WA_BRTABLE, 0, 0, idx)
+                    push(c, count)
+                    let first = len(c)
+                    k = 0
+                    while k <= count { push(c, 0)  k = k + 1 }
+                    k = 0
+                    while k <= count {
+                        let fr = labels[k]
+                        if fr != 0 and not wa_needsmove(m, vs, cs, fr) { wa_target(c, hnd, pat, cs, fr, first + k, 1) }
+                        else {
+                            c[first + k] = len(c)
+                            if fr == 0 { wa_return(m, c, vs, cs, st) }
+                            else { wa_carry(m, c, vs, cs, st, fr)  wa_jump(c, hnd, pat, cs, st, fr, WA_JMP, 0) }
+                        }
+                        k = k + 1
+                    }
+                }
+                wa_stop(vs, cs, st)
+            }
+            15 => {
+                wa_checklabel(m, vs, cs, 0)
+                wa_return(m, c, vs, cs, st)
+                wa_stop(vs, cs, st)
+            }
+            16 | 18 => {
+                let g = wa_u32(b, st)
+                if g >= m[m[WA_M_FUNCS]] { wa_fail("unknown function") }
+                wa_call_(m, c, vs, cs, st, lt, wa_typeat(m, m[m[WA_M_FUNCS] + 1 + g * 8]), g, -1, 0, op == 18)
+            }
+            17 | 19 => {
+                let t = wa_u32(b, st)
+                let ty2 = wa_typeat(m, t)
+                let table = wa_u32(b, st)
+                if wa_tabletype(m, table) != WA_FUNCREF { wa_fail("type mismatch") }
+                if table > 65535 { wa_fail("too many tables") }
+                let idx = wa_take(c, vs, cs, st, WA_I32)
+                wa_call_(m, c, vs, cs, st, lt, ty2, t, idx, table, op == 19)
+            }
+            8 => {
+                let tag = wa_u32(b, st)
+                let ty2 = wa_tagtype(m, tag)
+                let n = wa_np(m, ty2)
+                let h = len(vs) / 3
+                let mut k = 0
+                while k < n { let at = h - n + k  if at >= 0 { wa_settle(c, vs, st, at) }  k = k + 1 }
+                k = n - 1
+                while k >= 0 { wa_drop(vs, cs, wa_pt(m, ty2, k))  k = k - 1 }
+                wa_op(c, st, WA_THROW, nl + wa_height(vs), 0, 0)
+                wa_emit(c, st, tag)
+                wa_stop(vs, cs, st)
+            }
+            10 => {
+                let r = wa_take(c, vs, cs, st, WA_EXNREF)
+                wa_op(c, st, WA_THROWREF, 0, r, 0)
+                wa_stop(vs, cs, st)
+            }
+            31 => {
+                let bt = wa_blocktype(b, m, st)
+                let count = wa_count(b, st)
+                if count > 10000 { wa_fail("too many catch clauses") }
+                wa_settleall(c, vs, st)
+                let from = len(pend)
+                let mut k = 0
+                while k < count {
+                    let ck = wa_byte(b, st)
+                    if ck > 3 { wa_fail("malformed catch clause") }
+                    let tag = if ck < 2 { wa_u32(b, st) } else { -1 }
+                    let l = wa_u32(b, st)
+                    let target = len(cs) - (l + 1) * WA_CS
+                    if target < 0 { wa_fail("unknown label") }
+                    let extra = if (ck & 1) != 0 { 1 } else { 0 }
+                    let tn = if tag >= 0 { wa_np(m, wa_tagtype(m, tag)) } else { 0 }
+                    if wa_ln(m, cs, target) != tn + extra { wa_fail("type mismatch") }
+                    let mut j = 0
+                    while j < tn { if wa_lt(m, cs, target, j) != wa_pt(m, wa_tagtype(m, tag), j) { wa_fail("type mismatch") }  j = j + 1 }
+                    if extra == 1 and wa_lt(m, cs, target, tn) != WA_EXNREF { wa_fail("type mismatch") }
+                    let top = nl + cs[target + 2] + tn + extra
+                    if top - nl > st[WA_HIGH] { st[WA_HIGH] = top - nl }
+                    push(pend, ck)
+                    push(pend, tag)
+                    push(pend, target)
+                    k = k + 1
+                }
+                wa_open(m, c, vs, cs, st, WA_K_TRY, bt)
+                let fr = len(cs) - WA_CS
+                cs[fr + 7] = from
+                cs[fr + 8] = count
+                cs[fr + 9] = len(c)
+                wa_label(st)
+            }
+            26 => { let gone = wa_drop(vs, cs, 0) }
+            27 | 28 => {
+                let mut want = 0
+                if op == 28 {
+                    if wa_u32(b, st) != 1 { wa_fail("invalid result arity") }
+                    want = wa_valtype(b, st)
+                }
+                let cond = wa_take(c, vs, cs, st, WA_I32)
+                // both values are read after the condition's place is known
+                let h = len(vs) / 3
+                if h - 2 >= 0 { wa_settle(c, vs, st, h - 2) }
+                if h - 1 >= 0 { wa_settle(c, vs, st, h - 1) }
+                let y = wa_drop(vs, cs, want)
+                let x = wa_drop(vs, cs, if want != 0 { want } else { y })
+                let t = if want != 0 { want } elif x != 0 { x } else { y }
+                if op == 27 and wa_isref(t) { wa_fail("type mismatch") }
+                let at = nl + wa_height(vs)
+                wa_opd(c, st, WA_SELECT, at, at, at + 1)
+                wa_emit(c, st, cond)
+                wa_push(vs, st, t)
+            }
+            32 => {
+                let k = wa_u32(b, st)
+                if k >= nl { wa_fail("unknown local") }
+                wa_pushheld(vs, st, lt[k], WA_ALIAS, k)
+            }
+            33 | 34 => {
+                let k = wa_u32(b, st)
+                if k >= nl { wa_fail("unknown local") }
+                wa_setlocal(c, vs, cs, st, k, lt[k], op == 34)
+            }
+            35 => {
+                let g = wa_u32(b, st)
+                let tab = m[WA_M_GLOBALS]
+                if g >= m[tab] { wa_fail("unknown global") }
+                let t = m[tab + 1 + g * 4]
+                wa_opd(c, st, WA_GGET, nl + wa_height(vs), 0, 0)
+                wa_emit(c, st, g)
+                wa_push(vs, st, t)
+            }
+            36 => {
+                let g = wa_u32(b, st)
+                let tab = m[WA_M_GLOBALS]
+                if g >= m[tab] { wa_fail("unknown global") }
+                if m[tab + 2 + g * 4] == 0 { wa_fail("global is immutable") }
+                let r = wa_take(c, vs, cs, st, m[tab + 1 + g * 4])
+                wa_op(c, st, WA_GSET, 0, r, 0)
+                wa_emit(c, st, g)
+            }
+            37 => {
+                let t = wa_u32(b, st)
+                let et = wa_tabletype(m, t)
+                let idx = wa_take(c, vs, cs, st, WA_I32)
+                wa_opd(c, st, WA_TGET, nl + wa_height(vs), idx, 0)
+                wa_emit(c, st, t)
+                wa_push(vs, st, et)
+            }
+            38 => {
+                let t = wa_u32(b, st)
+                let et = wa_tabletype(m, t)
+                let v = wa_take(c, vs, cs, st, et)
+                let idx = wa_take(c, vs, cs, st, WA_I32)
+                wa_op(c, st, WA_TSET, idx, v, 0)
+                wa_emit(c, st, t)
+            }
+            40 | 41 | 42 | 43 | 44 | 45 | 46 | 47 | 48 | 49 | 50 | 51 | 52 | 53 => {
+                let size = match op { 40 => 2, 41 => 3, 42 => 2, 43 => 3, 44 => 0, 45 => 0, 46 => 1, 47 => 1, 48 => 0, 49 => 0, 50 => 1, 51 => 1, _ => 2 }
+                let off = wa_memarg(b, m, st, size)
+                let addr = wa_take(c, vs, cs, st, WA_I32)
+                wa_opd(c, st, op, nl + wa_height(vs), addr, 0)
+                wa_emit(c, st, off)
+                wa_push(vs, st, match op { 40 => WA_I32, 42 => WA_F32, 43 => WA_F64, 44 => WA_I32, 45 => WA_I32, 46 => WA_I32, 47 => WA_I32, _ => WA_I64 })
+            }
+            54 | 55 | 56 | 57 | 58 | 59 | 60 | 61 | 62 => {
+                let size = match op { 54 => 2, 55 => 3, 56 => 2, 57 => 3, 58 => 0, 59 => 1, 60 => 0, 61 => 1, _ => 2 }
+                let off = wa_memarg(b, m, st, size)
+                let t = match op { 54 => WA_I32, 56 => WA_F32, 57 => WA_F64, 58 => WA_I32, 59 => WA_I32, _ => WA_I64 }
+                let v = wa_take(c, vs, cs, st, t)
+                let addr = wa_take(c, vs, cs, st, WA_I32)
+                wa_op(c, st, op, addr, v, 0)
+                wa_emit(c, st, off)
+            }
+            63 => {
+                wa_zerobyte(b, st)
+                wa_needmem(m)
+                wa_opd(c, st, WA_MSIZE, nl + wa_height(vs), 0, 0)
+                wa_push(vs, st, WA_I32)
+            }
+            64 => {
+                wa_zerobyte(b, st)
+                wa_needmem(m)
+                let n = wa_take(c, vs, cs, st, WA_I32)
+                wa_opd(c, st, WA_MGROW, nl + wa_height(vs), n, 0)
+                wa_push(vs, st, WA_I32)
+            }
+            65 => { let v = wa_sleb(b, st, 32)  wa_pushheld(vs, st, WA_I32, WA_LIT, v) }
+            66 => { let v = wa_sleb(b, st, 64)  wa_pushheld(vs, st, WA_I64, WA_LIT, v) }
+            67 => { let v = wa_fixed(b, st, 4)  wa_pushheld(vs, st, WA_F32, WA_LIT, v) }
+            68 => { let v = wa_fixed(b, st, 8)  wa_pushheld(vs, st, WA_F64, WA_LIT, v) }
+            208 => { let t = wa_reftype(b, st)  wa_pushheld(vs, st, t, WA_LIT, 16) }
+            209 => {
+                let h = len(vs) / 3
+                let fr = len(cs) - WA_CS
+                if h > cs[fr + 2] and vs[(h - 1) * 3] != 0 and not wa_isref(vs[(h - 1) * 3]) { wa_fail("type mismatch") }
+                let r = wa_take(c, vs, cs, st, 0)
+                wa_opd(c, st, WA_ISNULL, nl + wa_height(vs), r, 0)
+                wa_push(vs, st, WA_I32)
+            }
+            210 => {
+                let g = wa_u32(b, st)
+                if g >= m[m[WA_M_FUNCS]] { wa_fail("unknown function") }
+                if m[m[WA_M_DECL] + g] == 0 { wa_fail("undeclared function reference") }
+                wa_opd(c, st, WA_REFFUNC, nl + wa_height(vs), 0, 0)
+                wa_emit(c, st, g)
+                wa_push(vs, st, WA_FUNCREF)
+            }
+            252 => { wa_prefixed(b, m, c, vs, cs, st) }
+            _ => {
+                if op < 69 or op > 196 { wa_fail("illegal opcode") }
+                wa_number(c, vs, cs, st, op)
+            }
+        }
+    }
+    if st[0] != end { wa_fail("section size mismatch") }
+    let frame = nl + st[WA_HIGH] + 2
+    if frame > 65000 { wa_fail("too many locals") }
+    let mut table = 0
+    if len(hnd) > 0 {
+        table = len(c)
+        push(c, len(hnd) / 6)
+        i = 0
+        while i < len(hnd) { push(c, hnd[i])  i = i + 1 }
+    }
+    if keep {
+        m[rec + 3] = entry
+        m[rec + 4] = frame
+        m[rec + 6] = nl
+        m[rec + 7] = table
+    } else {
+        while len(c) > entry { pop(c) }
+    }
+}
+// Would the branch of br_if have to move values? (The condition is still on top.)
+fn wa_movesbelow(m: [i64], vs: [i64], cs: [i64], f: i64) -> bool {
+    let n = wa_ln(m, cs, f)
+    let h = len(vs) / 3 - 1
+    let mut i = 0
+    while i < n {
+        let at = h - n + i
+        if at >= 0 and (vs[at * 3 + 1] != WA_SLOT or at != cs[f + 2] + i) { return true }
+        i = i + 1
+    }
+    return false
+}
+fn wa_fixed(b: [i64], st: [i64], n: i64) -> i64 {
+    if st[1] - st[0] < n { wa_fail("unexpected end") }
+    let at = st[0]
+    let mut v = 0
+    let mut i = n - 1
+    while i >= 0 { v = (v << 8) | b[at + i]  i = i - 1 }
+    st[0] = at + n
+    return v
+}
+fn wa_setlocal(c: [i64], vs: [i64], cs: [i64], st: [i64], k: i64, t: i64, tee: bool) {
+    let h = len(vs) / 3
+    let fr = len(cs) - WA_CS
+    // operands that are still this local get their own place first
+    let mut i = 0
+    while i < h - 1 {
+        if vs[i * 3 + 1] == WA_ALIAS and vs[i * 3 + 2] == k { wa_settle(c, vs, st, i) }
+        i = i + 1
+    }
+    if h <= cs[fr + 2] {
+        wa_drop(vs, cs, t)
+    } else {
+        let how = vs[(h - 1) * 3 + 1]
+        let what = vs[(h - 1) * 3 + 2]
+        let at = st[WA_NLOC] + h - 1
+        wa_drop(vs, cs, t)
+        let last = st[WA_LAST]
+        if how == WA_SLOT and last >= 0 and st[WA_DST] == at and st[WA_LIVE] != 0 {
+            c[last] = (c[last] & ~(65535 << 16)) | (k << 16)
+            st[WA_LAST] = -1
+        }
+        elif how == WA_SLOT { wa_op(c, st, WA_MOV, k, at, 0) }
+        elif how == WA_ALIAS { if what != k { wa_op(c, st, WA_MOV, k, what, 0) } }
+        else { wa_op(c, st, WA_CONST, k, 0, 0)  wa_emit(c, st, what) }
+    }
+    if tee { wa_pushheld(vs, st, t, WA_ALIAS, k) }
+}
+fn wa_prefixed(b: [i64], m: [i64], c: [i64], vs: [i64], cs: [i64], st: [i64]) {
+    let sub = wa_u32(b, st)
+    let nl = st[WA_NLOC]
+    if sub <= 7 {
+        let from = if sub == 0 or sub == 1 or sub == 4 or sub == 5 { WA_F32 } else { WA_F64 }
+        let x = wa_take(c, vs, cs, st, from)
+        wa_opd(c, st, 200 + sub, nl + wa_height(vs), x, 0)
+        wa_push(vs, st, if sub < 4 { WA_I32 } else { WA_I64 })
+        return
+    }
+    match sub {
+        8 => {
+            let seg = wa_u32(b, st)
+            wa_zerobyte(b, st)
+            wa_needmem(m)
+            wa_needdata(m, seg)
+            wa_three(c, vs, cs, st, WA_MINIT, WA_I32)
+            wa_emit(c, st, seg)
+        }
+        9 => {
+            let seg = wa_u32(b, st)
+            wa_needdata(m, seg)
+            wa_op(c, st, WA_DDROP, 0, 0, 0)
+            wa_emit(c, st, seg)
+        }
+        10 => {
+            wa_zerobyte(b, st)
+            wa_zerobyte(b, st)
+            wa_needmem(m)
+            wa_three(c, vs, cs, st, WA_MCOPY, WA_I32)
+        }
+        11 => {
+            wa_zerobyte(b, st)
+            wa_needmem(m)
+            wa_three(c, vs, cs, st, WA_MFILL, WA_I32)
+        }
+        12 => {
+            let seg = wa_u32(b, st)
+            let t = wa_u32(b, st)
+            if wa_elemtype(m, seg) != wa_tabletype(m, t) { wa_fail("type mismatch") }
+            wa_three(c, vs, cs, st, WA_TINIT, WA_I32)
+            wa_emit(c, st, seg | (t << 32))
+        }
+        13 => {
+            let seg = wa_u32(b, st)
+            wa_elemtype(m, seg)
+            wa_op(c, st, WA_EDROP, 0, 0, 0)
+            wa_emit(c, st, seg)
+        }
+        14 => {
+            let to = wa_u32(b, st)
+            let from = wa_u32(b, st)
+            if wa_tabletype(m, to) != wa_tabletype(m, from) { wa_fail("type mismatch") }
+            wa_three(c, vs, cs, st, WA_TCOPY, WA_I32)
+            wa_emit(c, st, to | (from << 32))
+        }
+        15 => {
+            let t = wa_u32(b, st)
+            let et = wa_tabletype(m, t)
+            let n = wa_take(c, vs, cs, st, WA_I32)
+            let v = wa_take(c, vs, cs, st, et)
+            wa_opd(c, st, WA_TGROW, nl + wa_height(vs), v, n)
+            wa_emit(c, st, t)
+            wa_push(vs, st, WA_I32)
+        }
+        16 => {
+            let t = wa_u32(b, st)
+            wa_tabletype(m, t)
+            wa_opd(c, st, WA_TSIZE, nl + wa_height(vs), 0, 0)
+            wa_emit(c, st, t)
+            wa_push(vs, st, WA_I32)
+        }
+        17 => {
+            let t = wa_u32(b, st)
+            let et = wa_tabletype(m, t)
+            wa_three(c, vs, cs, st, WA_TFILL, et)
+            wa_emit(c, st, t)
+        }
+        _ => { wa_fail("illegal opcode") }
+    }
+}
+// three operands: i32, `middle`, i32
+fn wa_three(c: [i64], vs: [i64], cs: [i64], st: [i64], op: i64, middle: i64) {
+    let z = wa_take(c, vs, cs, st, WA_I32)
+    let y = wa_take(c, vs, cs, st, middle)
+    let x = wa_take(c, vs, cs, st, WA_I32)
+    wa_op(c, st, op, x, y, z)
+}
+// Checks every function body. Nothing is kept.
+@capabilities(compute)
+fn wa_checkall(b: [i64], m: [i64]) {
+    let tab = m[WA_M_FUNCS]
+    let n = m[tab]
+    let c: [i64] = [0]
+    let mut i = m[WA_M_NIMPF]
+    while i < n { wa_compile(b, m, c, i, false)  i = i + 1 }
+}
