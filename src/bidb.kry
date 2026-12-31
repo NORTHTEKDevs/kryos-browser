@@ -115,6 +115,7 @@ let IBC_LEFT = 19      // * 8: how many are left
 let IBC_STAMP = 20     // the writes of the transaction when they were read
 let IBC_KEYONLY = 21
 let IBC_DIRNAME = 22
+let IBC_BATCH = 23     // * 8: records the next question reads
 let IBC_WORDS = 24
 // what a request does (first word of IBR_OP)
 let IBQ_RAW = 1        // the words stand ready: [what, words]; nobody hears of the answer
@@ -131,7 +132,7 @@ let IBQ_FILL = 11      // [what, store record, index record, words]: reads all r
 let IBQ_CACHED = 12    // [what, cursor]: the next record is already here
 let IBQ_FORCED = 13    // [what, words, error name, error message]: it fails, in its place in the line
 
-let IBCOUNT = 64       // records a cursor reads at a time
+let IBCOUNT = 64       // records a cursor reads at a time, at most: 1 first, then 8
 
 // --- bytes and words -----------------------------------------------------------
 
@@ -859,8 +860,8 @@ fn ib_done(h: [i64], w: World, t: i64, r: i64, result: i64, error: i64) {
     } else {
         let e = be_new(h, w, IF_Event, h[K_error], true, true)
         let threw = ib_sendit(h, w, r, e)
-        if ib_state(h, t) >= 2 { return }
-        if threw { ib_abort(h, w, t, ib_exc(h, "AbortError", "An event handler of the request threw."), true) }
+        if ib_state(h, t) == 3 { return }
+        if threw and ib_state(h, t) != 2 { ib_abort(h, w, t, ib_exc(h, "AbortError", "An event handler of the request threw."), true) }
         elif (h[e + EV_BITS] & 32) == 0 { ib_abort(h, w, t, error, true) }
     }
     ib_deactivate(h, w, t)
@@ -1004,6 +1005,17 @@ fn ib_putmsg(h: [i64], w: World, t: i64, r: i64, op: i64, u: [i64]) {
                 hasgen = 1
                 ib_putnum(key, 16, gen as f64)
                 inject = path != NULL
+                // a number is used up only when the record goes in; an index may refuse it, so what
+                // comes after waits for the answer
+                let mut k = 0
+                while k < ni {
+                    if ib_at(h, h[indexes + 2 + k] >> 3, IBI_UNIQUE) == TRUE {
+                        h[t + IBT_FLAGS] = h[t + IBT_FLAGS] | 16
+                        ib_set(h, h[r + IBR_OP] >> 3, 6, j_numi(gen))
+                        break
+                    }
+                    k = k + 1
+                }
             }
         } elif key[0] == 16 {
             let at: [i64] = [1]
@@ -1108,7 +1120,7 @@ fn ib_store(h: [i64], w: World, at: i64, t: i64, s: i64, source: i64, value: i64
     let kt = if len(kb) == 0 { 0 } else { ib_text(h, kb) }
     j_hold(h, kt)
     h[t + IBT_STAMP] = h[t + IBT_STAMP] + 8
-    return ib_ask(h, w, t, source, ib_list(h, [IBQ_PUT * 8, j_ref(s), raw_, kt, j_ref(idx), if noover { 8 } else { 0 }]))
+    return ib_ask(h, w, t, source, ib_list(h, [IBQ_PUT * 8, j_ref(s), raw_, kt, j_ref(idx), if noover { 8 } else { 0 }, 0]))
 }
 
 // --- object stores ------------------------------------------------------------------------
@@ -1286,6 +1298,7 @@ fn b_ib_open_cursor(h: [i64], w: World, at: i64, n: i64) -> i64 {
     h[c + IBC_VALUE] = UNDEF
     h[c + IBC_GOT] = FALSE
     h[c + IBC_KEYONLY] = j_bool(keyonly)
+    h[c + IBC_BATCH] = 8
     let a = ib_text(h, r[0])
     j_hold(h, a)
     h[c + IBC_FROM] = a
@@ -1309,7 +1322,7 @@ fn ib_cursorwords(h: [i64], c: i64, from: [i64], to: [i64], skip: i64) -> [i64] 
     let store = ib_at(h, h[st + IBO_REC] >> 3, IBS_ID) >> 3
     let idx = if index { ib_at(h, h[source + IBX_REC] >> 3, IBI_ID) >> 3 } else { 0 }
     let bits = (if dir >= 2 { 1 } else { 0 }) | (if dir == 1 or dir == 3 { 2 } else { 0 }) | (if h[c + IBC_KEYONLY] == TRUE { 0 } else { 4 })
-    return ib_querywords(store, idx, from, to, bits, IBCOUNT, skip)
+    return ib_querywords(store, idx, from, to, bits, h[c + IBC_BATCH] >> 3, skip)
 }
 // One record of an answer: [whole key bytes, [index key length], value words]; at moves on.
 fn ib_record(u: [i64], at: [i64], values: bool, value: [i64]) -> [i64] {
@@ -1419,6 +1432,9 @@ fn ib_advance(h: [i64], w: World, c: i64, t: i64, steps: i64) {
         ib_enqueue(h, w, t, r, ib_list(h, [IBQ_CACHED * 8, c * 8 + 1]))
         return
     }
+    // reading ahead pays when nothing is written between the steps
+    let was = h[c + IBC_BATCH] >> 3
+    h[c + IBC_BATCH] = (if h[c + IBC_STAMP] != h[t + IBT_STAMP] { 1 } elif was == 1 { 8 } else { IBCOUNT }) * 8
     let x = ib_after(h, c)
     ib_iterate(h, w, c, t, x[0], x[1], steps - 1)
 }
@@ -2207,6 +2223,14 @@ fn ib_resulted(h: [i64], w: World, u: [i64]) {
         ib_pump(h, w, t)
         ib_settle(h, w, t)
         return
+    }
+    if what == IBQ_PUT and ib_at(h, op, 6) != 0 {
+        h[t + IBT_FLAGS] = h[t + IBT_FLAGS] & ~16
+        if code != 0 {
+            let g = ib_genof(h, t, ib_at(h, ib_at(h, op, 1) >> 3, IBS_ID) >> 3)
+            let gen = j_f64(ib_at(h, op, 6))
+            if j_f64(ib_item(h, t, IBT_GENS, g)) == gen { ib_set(h, h[t + IBT_GENS] >> 3, g, j_numi((gen as i64) - 1)) }
+        }
     }
     let mut result = UNDEF
     if what == IBQ_PUT and ib_at(h, op, 2) == j_int(-1) { error = ib_exc(h, "ConstraintError", "The key generator has run out of numbers.") }
