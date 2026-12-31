@@ -175,3 +175,23 @@ document of its own without a window (`DN_INERT`), so its scripts do not run and
 `pg_paint` collects rectangles (`pg_add`: joined only when that costs hardly more). When the page scrolled, the picture is moved and only the
 strip that came in, the scrollbar and what stays put are painted. `backdrop-filter` reads the picture around each point, so a rectangle that
 touches such a group grows until it holds all of it, and rectangles inside others go (`pg_backs`).
+
+## What holds back the first picture and the reader
+- **The first picture** waits (`bs_waits`, bstyle.kry) for the sheets linked in the head, what they import, and for a body: no
+  style pass, no animation frame and no painting before that. `PG_HEADS` counts the sheets, `PG_BEGUN` says it is over for good.
+  Without this every site flashes bare and starts transitions from the bare look.
+- **The reader** stops at a script that must run now and, once there is a body, at a linked sheet (`hr_head` sets `HR_PENDING`,
+  `bl_parsed` answers 2 for "wait"). `bl_unheld` goes on when something came. A script waits for the sheets before it.
+- **Looking ahead** (bahead.kry): while the reader stands still the rest that is already here is searched for scripts, sheets and
+  pictures. They are asked for at once and handed over in `bl_ask` when the reader gets there.
+- Watch a page come in with a series of pictures of the window (ours and Edge's) before believing that it loads well: end results
+  look right while the way there flashes.
+
+## HTTP/2
+`h2.kry` is a machine without a network: bytes in, bytes and events out, so any bytes can be tried on it. `h2_hpack.kry` packs the
+header lines. `h2_net.kry` is the network thread that stays with one site; `net.kry` hands it requests like those for HTTP/1.1, and
+answers leave the same way. What a page has not used yet is not acknowledged, so a page that stops reading stops the server.
+
+## Smooth scrolling and its events
+`scroll` is told with each picture, `scrollend` once the place has settled. An element whose own way still runs is put back into the
+list (`bv_scrollevents`), else the end is lost when it falls between two pictures.
