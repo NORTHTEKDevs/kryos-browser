@@ -1,0 +1,2284 @@
+// indexedDB as scripts see it. The databases are kept by the browser process (hidb.kry); here are the
+// objects, the keys, the order of requests and events, and when a transaction is active. Prefix ib_.
+// Keys travel as bytes whose order is the order of the keys, values as the words of structuredClone.
+use js
+use std::bits
+use jsk
+use jval
+use jprop
+use jrun
+use jgen
+use jnum
+use jworld
+use jbase
+use jrealm
+use jtyped
+use juni
+use jdateobj
+use dom
+use url
+use bweb
+use btab
+use bnode
+use bevent
+use bload
+use bpage
+use bwin
+use bclone
+use bbytes
+use bwork
+use hidb
+
+//web show IDBFactory IDBRequest IDBOpenDBRequest IDBDatabase IDBTransaction IDBObjectStore IDBIndex IDBKeyRange IDBCursor IDBCursorWithValue IDBRecord IDBVersionChangeEvent
+
+let QM_IDB = 60        // words as hidb.kry reads them
+let BT_IDB = 40        // (the answers come as PM_IDB = 50)        // bp_task: a: what happened, b: the object or the words
+let PG_IDB = 90        // of all windows: list: next number * 8, then key * 8, object, window of each
+let H_IDBTHREW = 383   // number * 8: errors of listeners so far (be_failed)
+let H_IDBNEW = 384     // list block of the transactions made since the last end of microtasks, 0: none
+
+// words of a request
+let IBR_RESULT = 6
+let IBR_ERROR = 7
+let IBR_SOURCE = 8
+let IBR_TXN = 9
+let IBR_DONE = 10
+let IBR_OP = 11        // list block: what, ...
+let IBR_SERIAL = 14
+let IBR_WORDS = 16
+// words of a transaction
+let IBT_DB = 6
+let IBT_MODE = 7       // 0 readonly, 8 readwrite, 16 versionchange
+let IBT_DURA = 8
+let IBT_ERROR = 9
+let IBT_SCOPE = 10     // list block of store records
+let IBT_STATE = 11     // * 8: 0 active, 1 inactive, 2 committing, 3 over
+let IBT_SERIAL = 12
+let IBT_QUEUE = 14     // list block of requests that have no answer yet
+let IBT_SENT = 15      // * 8: how many of them are on their way
+let IBT_FLAGS = 16     // * 8: 1 it may go, 2 nothing more is sent until an index is filled, 4 aborted
+let IBT_STORES = 17    // list block of the IDBObjectStore objects made so far
+let IBT_GENS = 18      // list block: store number * 8, its generator
+let IBT_OPENREQ = 19
+let IBT_UNDO = 20      // list block: block, place, what was there (upgrade)
+let IBT_STAMP = 22     // * 8: writes asked for so far
+let IBT_WORDS = 24
+// words of a connection
+let IBD_CONN = 6       // * 8
+let IBD_NAME = 7
+let IBD_VERSION = 8
+let IBD_SCHEMA = 9     // list block of store records
+let IBD_CLOSING = 10
+let IBD_UPTXN = 11
+let IBD_TXNS = 12      // list block of the transactions that are not over
+let IBD_NEXT = 14      // * 8: the last number given to a store or index
+let IBD_OLD = 15       // version before an upgrade
+let IBD_WORDS = 16
+// object store and index objects
+let IBO_TXN = 6
+let IBO_REC = 7        // list block of the record
+let IBO_PATH = 8       // keyPath as given out
+let IBO_INDEXES = 9    // list block of IDBIndex objects made
+let IBO_GONE = 10      // made by a transaction that was undone
+let IBX_STORE = 6
+let IBX_REC = 7
+let IBX_PATH = 8
+// a store record (list block): name, keyPath, autoIncrement, number, index records, deleted
+let IBS_NAME = 0
+let IBS_PATH = 1
+let IBS_AUTO = 2
+let IBS_ID = 3
+let IBS_IDX = 4
+let IBS_GONE = 5
+// an index record: name, keyPath, unique, multiEntry, number, deleted
+let IBI_NAME = 0
+let IBI_PATH = 1
+let IBI_UNIQUE = 2
+let IBI_MULTI = 3
+let IBI_ID = 4
+let IBI_GONE = 5
+// a cursor
+let IBC_SOURCE = 6     // IDBObjectStore or IDBIndex
+let IBC_DIR = 7        // * 8: 0 next, 1 nextunique, 2 prev, 3 prevunique
+let IBC_KEY = 8
+let IBC_PKEY = 9
+let IBC_REQ = 10
+let IBC_VALUE = 11
+let IBC_GOT = 12       // TRUE: it stands on a record
+let IBC_FROM = 13      // bytes of the range, as text
+let IBC_TO = 14
+let IBC_POS = 15       // bytes of the record it stands on (index key + primary key)
+let IBC_IKLEN = 16     // * 8: how many of them are the index key, -1 none
+let IBC_CACHE = 17     // the answer with records that were read ahead, 0 none
+let IBC_AT = 18        // * 8: where the next record stands in it
+let IBC_LEFT = 19      // * 8: how many are left
+let IBC_STAMP = 20     // the writes of the transaction when they were read
+let IBC_KEYONLY = 21
+let IBC_DIRNAME = 22
+let IBC_WORDS = 24
+// what a request does (first word of IBR_OP)
+let IBQ_RAW = 1        // the words stand ready: [what, words]; nobody hears of the answer
+let IBQ_PUT = 2        // [what, store record, value words, key bytes or 0, index records, no overwrite]
+let IBQ_GET = 3        // [what, words]: the value of the first
+let IBQ_GETKEY = 4
+let IBQ_GETALL = 5
+let IBQ_KEYS = 6
+let IBQ_RECORDS = 7
+let IBQ_COUNT = 8
+let IBQ_VOID = 9       // delete and clear
+let IBQ_CURSOR = 10    // [what, cursor, words]
+let IBQ_FILL = 11      // [what, store record, index record, words]: reads all records to fill a new index
+let IBQ_CACHED = 12    // [what, cursor]: the next record is already here
+let IBQ_FORCED = 13    // [what, words, error name, error message]: it fails, in its place in the line
+
+let IBCOUNT = 64       // records a cursor reads at a time
+
+// --- bytes and words -----------------------------------------------------------
+
+fn ib_rawof(h: [i64], u: [i64]) -> i64 {
+    let n = len(u)
+    let a = j_alloc(h, n + 2, T_RAW)
+    h[a + 1] = n
+    let mut i = 0
+    while i < n { h[a + 2 + i] = u[i]  i = i + 1 }
+    return j_ref(a)
+}
+fn ib_rawlist(h: [i64], r: i64) -> [i64] {
+    let a = r >> 3
+    let out: [i64] = []
+    let mut i = 0
+    while i < h[a + 1] { push(out, h[a + 2 + i])  i = i + 1 }
+    return out
+}
+// Bytes kept in the script memory are a text with one byte in each letter.
+fn ib_text(h: [i64], b: [i64]) -> i64 { return js_from(h, b, 0, len(b)) }
+fn ib_bytes(h: [i64], t: i64) -> [i64] {
+    let out: [i64] = []
+    if t == 0 { return out }
+    let n = js_len(h, t)
+    let f = js_flat(h, t)
+    let mut i = 0
+    while i < n { push(out, js_get(h, f, i))  i = i + 1 }
+    return out
+}
+// [how many, words...], the first byte the highest of its word.
+fn ib_pack(u: [i64], b: [i64]) {
+    let n = len(b)
+    push(u, n)
+    let mut x = 0
+    let mut i = 0
+    while i < n {
+        x = x | (b[i] << (56 - (i & 7) * 8))
+        i = i + 1
+        if (i & 7) == 0 or i == n { push(u, x)  x = 0 }
+    }
+}
+fn ib_unpack(u: [i64], at: [i64]) -> [i64] {
+    let out: [i64] = []
+    let n = u[at[0]]
+    let mut i = 0
+    while i < n { push(out, (u[at[0] + 1 + (i >> 3)] >> (56 - (i & 7) * 8)) & 255)  i = i + 1 }
+    at[0] = at[0] + 1 + ((n + 7) >> 3)
+    return out
+}
+fn ib_cmpb(a: [i64], b: [i64]) -> i64 {
+    let n = min(len(a), len(b))
+    let mut i = 0
+    while i < n { if a[i] != b[i] { return if a[i] < b[i] { -1 } else { 1 } }  i = i + 1 }
+    return if len(a) < len(b) { -1 } elif len(a) > len(b) { 1 } else { 0 }
+}
+fn ib_part(b: [i64], a: i64, z: i64) -> [i64] { let out: [i64] = []  let mut i = a  while i < z { push(out, b[i])  i = i + 1 }  return out }
+fn ib_with(b: [i64], x: i64) -> [i64] { let out: [i64] = []  for y in b { push(out, y) }  push(out, x)  return out }
+
+// --- errors --------------------------------------------------------------------
+
+fn ib_exc(h: [i64], name: str, msg: str) -> i64 {
+    let n = js_text(h, name)
+    j_hold(h, n)
+    let m = js_text(h, msg)
+    j_hold(h, m)
+    let e = bx_exception(h, n, m)
+    j_hold(h, e)
+    return e
+}
+fn ib_fail(h: [i64], at: i64, name: str, msg: str) -> i64 { return bx_error(h, at, name, msg) }
+
+// --- keys ------------------------------------------------------------------------
+// Tags: 0x10 number, 0x20 date, 0x30 text, 0x40 bytes, 0x50 list. So types order as the web says, and no
+// key is the beginning of another: lists and texts end with 0.
+
+fn ib_putnum(out: [i64], tag: i64, f: f64) {
+    push(out, tag)
+    let mut x = f64_to_bits(if f == 0.0 { 0.0 } else { f })
+    x = if x < 0 { ~x } else { x ^ (1 << 63) }
+    let mut i = 56
+    while i >= 0 { push(out, (x >> i) & 255)  i = i - 8 }
+}
+fn ib_puttext(h: [i64], out: [i64], v: i64) {
+    push(out, 48)
+    let n = js_len(h, v)
+    let f = js_flat(h, v)
+    let mut i = 0
+    while i < n {
+        let c = js_get(h, f, i)
+        if c < 127 { push(out, c + 1) }
+        elif c < 16511 { let x = c - 127  push(out, 128 | (x >> 8))  push(out, x & 255) }
+        else { push(out, 192)  push(out, c >> 8)  push(out, c & 255) }
+        i = i + 1
+    }
+    push(out, 0)
+}
+// Appends the key of v to out. false: v is not a key. Getters of lists run.
+fn ib_key(h: [i64], w: World, v: i64, out: [i64], seen: [i64]) -> bool {
+    if len(out) > 4000000 or len(seen) > 2000 { return false }
+    if j_isnum(v) {
+        let f = j_f64(v)
+        if f != f { return false }
+        ib_putnum(out, 16, f)
+        return true
+    }
+    if j_isstr(v) { ib_puttext(h, out, v)  return true }
+    if not j_isobj(v) { return false }
+    let o = v >> 3
+    let class = (h[o + 1] >> 3) & 255
+    if class == C_DATE {
+        let f = j_f64(h[o + O_X])
+        if f != f { return false }
+        ib_putnum(out, 32, f)
+        return true
+    }
+    if class == C_BUFFER or class == C_TYPED or class == C_VIEW {
+        let b = jt_bytes(h, v)
+        if len(b) != 3 or b[0] == 0 { return false }
+        push(out, 64)
+        let mut i = 0
+        while i < b[2] {
+            let x = jt_getbyte(h, b[0], b[1] + i)
+            if x < 2 { push(out, 1)  push(out, x + 1) } else { push(out, x) }
+            i = i + 1
+        }
+        push(out, 0)
+        return true
+    }
+    if class != C_ARRAY { return false }
+    for s in seen { if s == v { return false } }
+    push(seen, v)
+    push(out, 80)
+    let n = h[o + O_LEN] >> 3
+    let mut i = 0
+    let sp = h[H_SP]
+    while i < n {
+        let k = jk_of(h, i)
+        j_hold(h, k)
+        if not jp_own(h, w, o, k) { return false }
+        let x = jp_get(h, w, v, k, v)
+        j_hold(h, x)
+        if not ib_key(h, w, x, out, seen) { return false }
+        h[H_SP] = sp
+        i = i + 1
+    }
+    pop(seen)
+    push(out, 0)
+    return true
+}
+// The bytes of a key, empty: it is none.
+fn ib_keyof(h: [i64], w: World, v: i64) -> [i64] {
+    let out: [i64] = []
+    let seen: [i64] = []
+    if not ib_key(h, w, v, out, seen) { let none_: [i64] = []  return none_ }
+    return out
+}
+fn ib_needkey(h: [i64], w: World, at: i64, v: i64) -> [i64] {
+    let k = ib_keyof(h, w, v)
+    if len(k) == 0 { ib_fail(h, at, "DataError", "The parameter is not a valid key.") }
+    return k
+}
+fn ib_getnum(b: [i64], at: [i64]) -> f64 {
+    let mut x = 0
+    let mut i = 0
+    while i < 8 { x = (x << 8) | (if at[0] < len(b) { b[at[0]] } else { 0 })  at[0] = at[0] + 1  i = i + 1 }
+    x = if x < 0 { x ^ (1 << 63) } else { ~x }
+    return f64_from_bits(x)
+}
+// The value of the key that starts at at[0].
+fn ib_value(h: [i64], w: World, b: [i64], at: [i64], depth: i64) -> i64 {
+    if at[0] >= len(b) or depth > 2000 { return UNDEF }
+    let tag = b[at[0]]
+    at[0] = at[0] + 1
+    if tag == 16 { return j_num(ib_getnum(b, at)) }
+    if tag == 32 {
+        let o = jo_make(h, C_DATE, sh_root(h, h[P_DatePrototype]), 1, 2)
+        h[o + O_X] = j_num(ib_getnum(b, at))
+        return o * 8 + 1
+    }
+    if tag == 48 {
+        let u: [i64] = []
+        while at[0] < len(b) {
+            let c = b[at[0]]
+            at[0] = at[0] + 1
+            if c == 0 { break }
+            if c < 128 { push(u, c - 1) }
+            elif c < 192 { push(u, (((c & 63) << 8) | (if at[0] < len(b) { b[at[0]] } else { 0 })) + 127)  at[0] = at[0] + 1 }
+            else { if at[0] + 1 < len(b) { push(u, (b[at[0]] << 8) | b[at[0] + 1]) }  at[0] = at[0] + 2 }
+        }
+        return js_from(h, u, 0, len(u))
+    }
+    if tag == 64 {
+        let u: [i64] = []
+        while at[0] < len(b) {
+            let c = b[at[0]]
+            at[0] = at[0] + 1
+            if c == 0 { break }
+            if c == 1 { push(u, if at[0] < len(b) { b[at[0]] - 1 } else { 0 })  at[0] = at[0] + 1 } else { push(u, c) }
+        }
+        let d = jt_block(h, len(u), 0)
+        let mut i = 0
+        while i < len(u) { jt_putbyte(h, d, i, u[i])  i = i + 1 }
+        return jt_bufobj(h, h[P_ArrayBufferPrototype], d, len(u), -1, 0)
+    }
+    let a = ja_new(h, 2)
+    j_hold(h, a * 8 + 1)
+    while at[0] < len(b) and b[at[0]] != 0 {
+        let x = ib_value(h, w, b, at, depth + 1)
+        ja_push(h, a, x)
+    }
+    at[0] = at[0] + 1
+    return a * 8 + 1
+}
+fn ib_decode(h: [i64], w: World, b: [i64]) -> i64 {
+    let at: [i64] = [0]
+    let v = ib_value(h, w, b, at, 0)
+    j_hold(h, v)
+    return v
+}
+
+// --- key ranges --------------------------------------------------------------------
+
+//web field IDBKeyRange lower=6 upper=7 lowerOpen=8 upperOpen=9
+fn ib_range(h: [i64], lo: i64, hi: i64, lopen: bool, uopen: bool) -> i64 {
+    let o = bx_new(h, IF_IDBKeyRange, 10)
+    h[o + 6] = lo
+    h[o + 7] = hi
+    h[o + 8] = j_bool(lopen)
+    h[o + 9] = j_bool(uopen)
+    return o * 8 + 1
+}
+//web static IDBKeyRange.only
+fn b_ib_only(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let k = ib_decode(h, w, ib_needkey(h, w, at, h[at]))
+    return ib_range(h, k, k, false, false)
+}
+//web static IDBKeyRange.lowerBound
+fn b_ib_lower(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let k = ib_decode(h, w, ib_needkey(h, w, at, h[at]))
+    return ib_range(h, k, UNDEF, h[at + 1] == TRUE, true)
+}
+//web static IDBKeyRange.upperBound
+fn b_ib_upper(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let k = ib_decode(h, w, ib_needkey(h, w, at, h[at]))
+    return ib_range(h, UNDEF, k, true, h[at + 1] == TRUE)
+}
+//web static IDBKeyRange.bound
+fn b_ib_bound(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let a = ib_needkey(h, w, at, h[at])
+    let b = ib_needkey(h, w, at, h[at + 1])
+    let c = ib_cmpb(a, b)
+    if c > 0 or c == 0 and (h[at + 2] == TRUE or h[at + 3] == TRUE) { ib_fail(h, at, "DataError", "The lower key is greater than the upper key.") }
+    let x = ib_decode(h, w, a)
+    let y = ib_decode(h, w, b)
+    return ib_range(h, x, y, h[at + 2] == TRUE, h[at + 3] == TRUE)
+}
+//web IDBKeyRange.includes
+fn b_ib_includes(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let o = h[at - 5] >> 3
+    let k = ib_needkey(h, w, at, h[at])
+    if h[o + 6] != UNDEF { let c = ib_cmpb(k, ib_keyof(h, w, h[o + 6]))  if c < 0 or c == 0 and h[o + 8] == TRUE { return FALSE } }
+    if h[o + 7] != UNDEF { let c = ib_cmpb(k, ib_keyof(h, w, h[o + 7]))  if c > 0 or c == 0 and h[o + 9] == TRUE { return FALSE } }
+    return TRUE
+}
+// [from, to) in key bytes for a query: a range, a key, or nothing when `open` allows.
+fn ib_bounds(h: [i64], w: World, at: i64, v: i64, open_: bool) -> [[i64]] {
+    let from: [i64] = []
+    let mut to: [i64] = [255]
+    if bx_is(h, v, IF_IDBKeyRange, IT_IDBKeyRange) {
+        let o = v >> 3
+        if h[o + 6] != UNDEF { for x in ib_keyof(h, w, h[o + 6]) { push(from, x) }  if h[o + 8] == TRUE { push(from, 255) } }
+        if h[o + 7] != UNDEF { to = ib_keyof(h, w, h[o + 7])  if h[o + 9] != TRUE { push(to, 255) } }
+    } elif (v == UNDEF or v == NULL) and open_ { } else {
+        let k = ib_needkey(h, w, at, v)
+        for x in k { push(from, x) }
+        to = ib_with(k, 255)
+    }
+    return [from, to]
+}
+//web IDBFactory.cmp
+fn b_ib_cmp(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let a = ib_needkey(h, w, at, h[at])
+    let b = ib_needkey(h, w, at, h[at + 1])
+    return j_int(ib_cmpb(a, b))
+}
+
+// The next target of an event of indexedDB: request, then transaction, then database.
+fn ib_up(h: [i64], t: i64) -> i64 {
+    let v = t * 8 + 1
+    if bx_is(h, v, IF_IDBRequest, IT_IDBRequest) { let x = h[t + IBR_TXN]  return if x == NULL { 0 } else { x >> 3 } }
+    if bx_is(h, v, IF_IDBTransaction, IT_IDBTransaction) { return h[t + IBT_DB] >> 3 }
+    return 0
+}
+
+// --- the registry: who an answer is for --------------------------------------------
+
+let IBK_REQ = 0      // a request to open, delete or list
+let IBK_TXN = 1
+let IBK_CONN = 2
+let IBK_FACTORY = 3
+
+fn ib_reg(h: [i64]) -> i64 {
+    let v = bl_pg(h, PG_IDB)
+    if v != 0 { return v >> 3 }
+    let l = jl_push(h, jl_new(h, 16), 8)
+    bl_put(h, PG_IDB, j_ref(l))
+    return l
+}
+fn ib_serial(h: [i64]) -> i64 {
+    let l = ib_reg(h)
+    let no = h[l + 2] >> 3
+    h[l + 2] = (no + 1) * 8
+    return no
+}
+fn ib_know(h: [i64], key: i64, obj: i64, where_: i64) {
+    let mut l = ib_reg(h)
+    l = jl_push(h, l, key * 8)
+    l = jl_push(h, l, obj)
+    l = jl_push(h, l, where_)
+    bl_put(h, PG_IDB, j_ref(l))
+}
+// The place of the entry in the list, -1 none.
+fn ib_look(h: [i64], key: i64) -> i64 {
+    let l = ib_reg(h)
+    let n = jl_len(h, l)
+    let mut i = 1
+    while i < n { if h[l + 2 + i] == key * 8 { return i }  i = i + 3 }
+    return -1
+}
+fn ib_obj(h: [i64], key: i64) -> i64 {
+    let i = ib_look(h, key)
+    return if i < 0 { 0 } else { h[ib_reg(h) + 3 + i] }
+}
+fn ib_forget(h: [i64], key: i64) {
+    let i = ib_look(h, key)
+    if i >= 0 { bl_cut(h, ib_reg(h), i, 3) }
+}
+fn ib_send(h: [i64], w: World, u: [i64]) { bq_say(h, w, QM_IDB, u, 0) }
+
+// --- lists and records -----------------------------------------------------------
+
+fn ib_at(h: [i64], l: i64, i: i64) -> i64 { return h[l + 2 + i] }
+fn ib_set(h: [i64], l: i64, i: i64, v: i64) { h[l + 2 + i] = v }
+fn ib_list(h: [i64], values: [i64]) -> i64 {
+    let mut l = jl_new(h, len(values))
+    for v in values { l = jl_push(h, l, v) }
+    return l
+}
+// Appends to the list block that stands in word `at` of object o.
+fn ib_push(h: [i64], o: i64, at: i64, v: i64) {
+    let l = if h[o + at] == 0 { jl_new(h, 4) } else { h[o + at] >> 3 }
+    h[o + at] = j_ref(jl_push(h, l, v))
+}
+fn ib_count(h: [i64], o: i64, at: i64) -> i64 { return if h[o + at] == 0 { 0 } else { jl_len(h, h[o + at] >> 3) } }
+fn ib_item(h: [i64], o: i64, at: i64, i: i64) -> i64 { return h[(h[o + at] >> 3) + 2 + i] }
+fn ib_drop(h: [i64], o: i64, at: i64, v: i64) {
+    let n = ib_count(h, o, at)
+    let mut i = 0
+    while i < n { if ib_item(h, o, at, i) == v { bl_cut(h, h[o + at] >> 3, i, 1)  return }  i = i + 1 }
+}
+// The record with this name that is not deleted, 0 none. l: list block of records.
+fn ib_named(h: [i64], l: i64, name: i64) -> i64 {
+    let n = jl_len(h, l)
+    let mut i = 0
+    while i < n {
+        let r = h[l + 2 + i] >> 3
+        if ib_at(h, r, 5) == FALSE and js_same(h, ib_at(h, r, 0), name) { return r }
+        i = i + 1
+    }
+    return 0
+}
+// A DOMStringList of the names of the records, in order.
+fn ib_names(h: [i64], l: i64) -> i64 {
+    let out: [i64] = []
+    let n = jl_len(h, l)
+    let mut i = 0
+    while i < n {
+        let r = h[l + 2 + i] >> 3
+        if ib_at(h, r, 5) == FALSE {
+            let s = ib_at(h, r, 0)
+            push(out, s)
+            let mut k = len(out) - 1
+            while k > 0 { if js_order(h, out[k - 1], s) <= 0 { break }  out[k] = out[k - 1]  k = k - 1 }
+            out[k] = s
+        }
+        i = i + 1
+    }
+    return bn_strings(h, ib_list(h, out))
+}
+
+// --- what the page keeps about its stores, as words ----------------------------------
+
+fn ib_outtext(h: [i64], u: [i64], v: i64) {
+    let n = js_len(h, v)
+    let f = js_flat(h, v)
+    push(u, n)
+    let mut i = 0
+    while i < n { push(u, js_get(h, f, i))  i = i + 1 }
+}
+fn ib_intext(h: [i64], u: [i64], at: [i64]) -> i64 {
+    let n = u[at[0]]
+    let v = js_from(h, u, at[0] + 1, at[0] + 1 + n)
+    at[0] = at[0] + 1 + n
+    return v
+}
+// A key path: NULL none, a text, or a list block of texts.
+fn ib_outpath(h: [i64], u: [i64], p: i64) {
+    if p == NULL { push(u, 0) } elif j_isstr(p) { push(u, 1)  ib_outtext(h, u, p) }
+    else {
+        let l = p >> 3
+        push(u, 2)
+        push(u, jl_len(h, l))
+        let mut i = 0
+        while i < jl_len(h, l) { ib_outtext(h, u, h[l + 2 + i])  i = i + 1 }
+    }
+}
+fn ib_inpath(h: [i64], u: [i64], at: [i64]) -> i64 {
+    let k = u[at[0]]
+    at[0] = at[0] + 1
+    if k == 0 { return NULL }
+    if k == 1 { return ib_intext(h, u, at) }
+    let n = u[at[0]]
+    at[0] = at[0] + 1
+    let mut l = jl_new(h, n)
+    let mut i = 0
+    while i < n { l = jl_push(h, l, ib_intext(h, u, at))  i = i + 1 }
+    return j_ref(l)
+}
+fn ib_meta(h: [i64], d: i64) -> [i64] {
+    let l = h[d + IBD_SCHEMA] >> 3
+    let u: [i64] = [h[d + IBD_NEXT] >> 3, 0]
+    let n = jl_len(h, l)
+    let mut i = 0
+    while i < n {
+        let s = h[l + 2 + i] >> 3
+        i = i + 1
+        if ib_at(h, s, IBS_GONE) != FALSE { continue }
+        u[1] = u[1] + 1
+        push(u, ib_at(h, s, IBS_ID) >> 3)
+        push(u, if ib_at(h, s, IBS_AUTO) == TRUE { 1 } else { 0 })
+        ib_outtext(h, u, ib_at(h, s, IBS_NAME))
+        ib_outpath(h, u, ib_at(h, s, IBS_PATH))
+        let x = ib_at(h, s, IBS_IDX) >> 3
+        let count_at = len(u)
+        push(u, 0)
+        let mut k = 0
+        while k < jl_len(h, x) {
+            let r = h[x + 2 + k] >> 3
+            k = k + 1
+            if ib_at(h, r, IBI_GONE) != FALSE { continue }
+            u[count_at] = u[count_at] + 1
+            push(u, ib_at(h, r, IBI_ID) >> 3)
+            push(u, (if ib_at(h, r, IBI_UNIQUE) == TRUE { 1 } else { 0 }) + (if ib_at(h, r, IBI_MULTI) == TRUE { 2 } else { 0 }))
+            ib_outtext(h, u, ib_at(h, r, IBI_NAME))
+            ib_outpath(h, u, ib_at(h, r, IBI_PATH))
+        }
+    }
+    return u
+}
+// The stores of a connection from those words (from place `from` of u, n of them).
+fn ib_schema(h: [i64], d: i64, u: [i64], from: i64, n: i64) {
+    let mut stores = jl_new(h, 4)
+    h[d + IBD_NEXT] = 0
+    if n >= 2 {
+        h[d + IBD_NEXT] = u[from] * 8
+        let count = u[from + 1]
+        let at: [i64] = [from + 2]
+        let mut i = 0
+        while i < count {
+            let id = u[at[0]]
+            let auto_ = u[at[0] + 1]
+            at[0] = at[0] + 2
+            let name = ib_intext(h, u, at)
+            let path = ib_inpath(h, u, at)
+            let ni = u[at[0]]
+            at[0] = at[0] + 1
+            let mut x = jl_new(h, ni)
+            let mut k = 0
+            while k < ni {
+                let xid = u[at[0]]
+                let bits = u[at[0] + 1]
+                at[0] = at[0] + 2
+                let xn = ib_intext(h, u, at)
+                let xp = ib_inpath(h, u, at)
+                x = jl_push(h, x, j_ref(ib_list(h, [xn, xp, j_bool((bits & 1) != 0), j_bool((bits & 2) != 0), xid * 8, FALSE])))
+                k = k + 1
+            }
+            stores = jl_push(h, stores, j_ref(ib_list(h, [name, path, j_bool(auto_ == 1), id * 8, j_ref(x), FALSE])))
+            i = i + 1
+        }
+    }
+    h[d + IBD_SCHEMA] = j_ref(stores)
+}
+
+// --- requests ----------------------------------------------------------------------
+
+fn ib_request(h: [i64], k: i64, source: i64, txn: i64) -> i64 {
+    let o = bx_new(h, k, IBR_WORDS)
+    h[o + IBR_RESULT] = UNDEF
+    h[o + IBR_ERROR] = NULL
+    h[o + IBR_SOURCE] = source
+    h[o + IBR_TXN] = txn
+    h[o + IBR_DONE] = FALSE
+    j_hold(h, o * 8 + 1)
+    return o
+}
+//web get IDBRequest.result
+fn b_ib_result(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let o = h[at - 5] >> 3
+    if h[o + IBR_DONE] != TRUE { ib_fail(h, at, "InvalidStateError", "The request has not finished.") }
+    return h[o + IBR_RESULT]
+}
+//web get IDBRequest.error
+fn b_ib_error(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let o = h[at - 5] >> 3
+    if h[o + IBR_DONE] != TRUE { ib_fail(h, at, "InvalidStateError", "The request has not finished.") }
+    return h[o + IBR_ERROR]
+}
+//web field IDBRequest source=8 transaction=9
+//web get IDBRequest.readyState
+fn b_ib_ready(h: [i64], w: World, at: i64, n: i64) -> i64 { return js_text(h, if h[(h[at - 5] >> 3) + IBR_DONE] == TRUE { "done" } else { "pending" }) }
+
+// --- transactions --------------------------------------------------------------------
+
+fn ib_state(h: [i64], t: i64) -> i64 { return h[t + IBT_STATE] >> 3 }
+fn ib_mode(h: [i64], t: i64) -> i64 { return h[t + IBT_MODE] >> 3 }
+fn ib_newtxn(h: [i64], w: World, d: i64, mode: i64, scope: i64, serial: i64) -> i64 {
+    let t = bx_new(h, IF_IDBTransaction, IBT_WORDS)
+    h[t + IBT_DB] = d * 8 + 1
+    h[t + IBT_MODE] = mode * 8
+    h[t + IBT_DURA] = js_text(h, "default")
+    h[t + IBT_ERROR] = NULL
+    h[t + IBT_SCOPE] = j_ref(scope)
+    h[t + IBT_SERIAL] = serial * 8
+    j_hold(h, t * 8 + 1)
+    ib_push(h, d, IBD_TXNS, t * 8 + 1)
+    ib_know(h, serial * 4 + IBK_TXN, t * 8 + 1, h[H_HERE])
+    return t
+}
+// It stays active until the running script and its promise jobs are done.
+fn ib_fresh(h: [i64], t: i64) {
+    let l = if h[H_IDBNEW] == 0 { jl_new(h, 4) } else { h[H_IDBNEW] >> 3 }
+    h[H_IDBNEW] = j_ref(jl_push(h, l, t * 8 + 1))
+}
+// Called when the promise jobs are done (be_rest).
+fn ib_rest(h: [i64], w: World) {
+    if w[WN][WN_DEPTH] != 0 or h[H_IDBNEW] == 0 { return }
+    let l = h[H_IDBNEW] >> 3
+    j_hold(h, j_ref(l))
+    h[H_IDBNEW] = 0
+    let mut i = 0
+    while i < jl_len(h, l) {
+        let t = h[l + 2 + i] >> 3
+        if ib_state(h, t) == 0 { h[t + IBT_STATE] = 8 }
+        ib_settle(h, w, t)
+        i = i + 1
+    }
+}
+// Sends what may go now.
+fn ib_pump(h: [i64], w: World, t: i64) {
+    while ib_state(h, t) != 3 and (h[t + IBT_FLAGS] >> 3 & 3) == 1 {
+        let sent = h[t + IBT_SENT] >> 3
+        if sent >= ib_count(h, t, IBT_QUEUE) { break }
+        let r = ib_item(h, t, IBT_QUEUE, sent) >> 3
+        let op = h[r + IBR_OP] >> 3
+        let what = ib_at(h, op, 0) >> 3
+        if what == IBQ_CACHED {
+            // its turn comes when everything before it has been answered
+            if sent > 0 { break }
+            h[t + IBT_SENT] = (sent + 1) * 8
+            bl_task(h, TK_INTERNAL, BT_IDB * 8, 8, r * 8 + 1)
+            break
+        }
+        h[t + IBT_SENT] = (sent + 1) * 8
+        let u: [i64] = [HD_REQUEST, h[t + IBT_SERIAL] >> 3, h[r + IBR_SERIAL] >> 3]
+        if what == IBQ_PUT { ib_putmsg(h, w, t, r, op, u) }
+        else {
+            let at = if what == IBQ_CURSOR { 2 } elif what == IBQ_FILL { 3 } else { 1 }
+            for x in ib_rawlist(h, ib_at(h, op, at)) { push(u, x) }
+        }
+        ib_send(h, w, u)
+        if what == IBQ_FILL { h[t + IBT_FLAGS] = h[t + IBT_FLAGS] | 16 }
+    }
+}
+// Adds a request to the line.
+fn ib_enqueue(h: [i64], w: World, t: i64, r: i64, op: i64) {
+    h[r + IBR_OP] = j_ref(op)
+    h[r + IBR_SERIAL] = ib_serial(h) * 8
+    ib_push(h, t, IBT_QUEUE, r * 8 + 1)
+    ib_pump(h, w, t)
+}
+// A request of a script for transaction t: made and put in the line.
+fn ib_ask(h: [i64], w: World, t: i64, source: i64, op: i64) -> i64 {
+    j_hold(h, j_ref(op))
+    let r = ib_request(h, IF_IDBRequest, source, t * 8 + 1)
+    ib_enqueue(h, w, t, r, op)
+    return r * 8 + 1
+}
+// Something the host has to do that no script hears of.
+fn ib_quiet(h: [i64], w: World, t: i64, words: [i64]) {
+    let op = ib_list(h, [IBQ_RAW * 8, ib_rawof(h, words)])
+    j_hold(h, j_ref(op))
+    let r = ib_request(h, IF_IDBRequest, NULL, t * 8 + 1)
+    ib_enqueue(h, w, t, r, op)
+}
+// Commits when nothing is left to do.
+fn ib_settle(h: [i64], w: World, t: i64) {
+    let s = ib_state(h, t)
+    if s != 1 and s != 2 { return }
+    if (h[t + IBT_FLAGS] >> 3 & 1) == 0 or ib_count(h, t, IBT_QUEUE) > 0 or (h[t + IBT_FLAGS] >> 3 & 8) != 0 { return }
+    h[t + IBT_STATE] = 16
+    h[t + IBT_FLAGS] = h[t + IBT_FLAGS] | 64
+    ib_send(h, w, [HD_COMMIT, h[t + IBT_SERIAL] >> 3])
+}
+// The connection has one transaction less.
+fn ib_over(h: [i64], w: World, t: i64) {
+    let d = h[t + IBT_DB] >> 3
+    ib_drop(h, d, IBD_TXNS, t * 8 + 1)
+    ib_forget(h, (h[t + IBT_SERIAL] >> 3) * 4 + IBK_TXN)
+    if h[d + IBD_UPTXN] == t * 8 + 1 { h[d + IBD_UPTXN] = 0 }
+    ib_shut(h, w, d)
+}
+fn ib_shut(h: [i64], w: World, d: i64) {
+    if h[d + IBD_CLOSING] != TRUE or ib_count(h, d, IBD_TXNS) > 0 { return }
+    let id = h[d + IBD_CONN] >> 3
+    if ib_look(h, id * 4 + IBK_CONN) < 0 { return }
+    ib_forget(h, id * 4 + IBK_CONN)
+    ib_send(h, w, [HD_CLOSE, id])
+}
+// What an upgrade changed in the stores is put back.
+fn ib_note(h: [i64], t: i64, block: i64, place: i64) {
+    ib_push(h, t, IBT_UNDO, j_ref(block))
+    ib_push(h, t, IBT_UNDO, place * 8)
+    ib_push(h, t, IBT_UNDO, ib_at(h, block, place))
+}
+fn ib_change(h: [i64], t: i64, block: i64, place: i64, v: i64) { ib_note(h, t, block, place)  ib_set(h, block, place, v) }
+fn ib_revert(h: [i64], t: i64) {
+    let mut i = ib_count(h, t, IBT_UNDO) - 3
+    while i >= 0 {
+        ib_set(h, ib_item(h, t, IBT_UNDO, i) >> 3, ib_item(h, t, IBT_UNDO, i + 1) >> 3, ib_item(h, t, IBT_UNDO, i + 2))
+        i = i - 3
+    }
+    // stores and indexes made by this transaction are gone; what was deleted or renamed is back
+    let d = h[t + IBT_DB] >> 3
+    h[d + IBD_VERSION] = h[d + IBD_OLD]
+}
+// The end without success. error: a DOMException or NULL (abort()).
+fn ib_abort(h: [i64], w: World, t: i64, error: i64, tell: bool) {
+    if ib_state(h, t) == 3 { return }
+    j_hold(h, t * 8 + 1)
+    j_hold(h, error)
+    h[t + IBT_STATE] = 24
+    h[t + IBT_ERROR] = error
+    if tell { ib_send(h, w, [HD_ABORT, h[t + IBT_SERIAL] >> 3]) }
+    if ib_mode(h, t) == 2 {
+        ib_revert(h, t)
+        let d = h[t + IBT_DB] >> 3
+        h[d + IBD_CLOSING] = TRUE
+    }
+    let n = ib_count(h, t, IBT_QUEUE)
+    let q = if n == 0 { 0 } else { h[t + IBT_QUEUE] >> 3 }
+    if q != 0 { j_hold(h, j_ref(q)) }
+    h[t + IBT_QUEUE] = 0
+    h[t + IBT_SENT] = 0
+    let mut i = 0
+    while i < n {
+        let r = h[q + 2 + i] >> 3
+        i = i + 1
+        let op = h[r + IBR_OP] >> 3
+        let what = ib_at(h, op, 0) >> 3
+        if what == IBQ_RAW or what == IBQ_FILL { continue }
+        let e = ib_exc(h, "AbortError", "The transaction was aborted, so the request cannot be fulfilled.")
+        h[r + IBR_ERROR] = e
+        bl_task(h, TK_INTERNAL, BT_IDB * 8, 16, r * 8 + 1)
+    }
+    bl_task(h, TK_INTERNAL, BT_IDB * 8, 24, t * 8 + 1)
+}
+// Sends an event to a target, with its listeners and then their promise jobs. true: one of them threw.
+fn ib_fire(h: [i64], w: World, o: i64, type_: i64, bubbles: bool, cancelable: bool) -> bool {
+    let e = be_new(h, w, IF_Event, type_, bubbles, cancelable)
+    return ib_sendit(h, w, o, e)
+}
+fn ib_sendit(h: [i64], w: World, o: i64, e: i64) -> bool {
+    j_hold(h, e * 8 + 1)
+    let before = h[H_IDBTHREW]
+    be_send(h, w, e, o)
+    be_rest(h, w)
+    return h[H_IDBTHREW] != before
+}
+fn ib_fireversion(h: [i64], w: World, o: i64, type_: i64, old: i64, new_: i64) -> bool {
+    let e = be_new(h, w, IF_IDBVersionChangeEvent, type_, false, false)
+    j_hold(h, e * 8 + 1)
+    h[e + EF_IDBVersionChangeEvent_oldVersion] = j_numi(old)
+    h[e + EF_IDBVersionChangeEvent_newVersion] = if new_ < 0 { NULL } else { j_numi(new_) }
+    return ib_sendit(h, w, o, e)
+}
+// While a handler runs the transaction is active; after it, it is not, and may commit.
+fn ib_activate(h: [i64], t: i64) { if ib_state(h, t) == 1 { h[t + IBT_STATE] = 0 } }
+fn ib_deactivate(h: [i64], w: World, t: i64) {
+    if ib_state(h, t) == 0 { h[t + IBT_STATE] = 8 }
+    ib_settle(h, w, t)
+}
+// The result of request r of transaction t is there, or its error.
+fn ib_done(h: [i64], w: World, t: i64, r: i64, result: i64, error: i64) {
+    h[r + IBR_DONE] = TRUE
+    h[r + IBR_RESULT] = result
+    h[r + IBR_ERROR] = error
+    ib_activate(h, t)
+    if error == NULL {
+        if ib_fire(h, w, r, h[K_success], false, false) { ib_abort(h, w, t, ib_exc(h, "AbortError", "An event handler of the request threw."), true) }
+    } else {
+        let e = be_new(h, w, IF_Event, h[K_error], true, true)
+        let threw = ib_sendit(h, w, r, e)
+        if ib_state(h, t) == 3 { return }
+        if threw { ib_abort(h, w, t, ib_exc(h, "AbortError", "An event handler of the request threw."), true) }
+        elif (h[e + EV_BITS] & 32) == 0 { ib_abort(h, w, t, error, true) }
+    }
+    ib_deactivate(h, w, t)
+}
+
+// --- putting ---------------------------------------------------------------------------
+
+// The value at one dotted path of a value that came out of the clone. HOLE: it is not there.
+fn ib_walk(h: [i64], w: World, v: i64, path: i64) -> i64 {
+    let s = js_str(h, path)
+    if s == "" { return v }
+    let mut x = v
+    for part in split(s, ".") {
+        let k = js_atomof(h, part)
+        j_hold(h, k)
+        if j_isstr(x) and part == "length" { x = j_int(js_len(h, x))  continue }
+        if not j_isobj(x) { return HOLE }
+        let face = bx_iface(h, x >> 3)
+        if (face == IF_Blob or face == IF_File) and (part == "size" or part == "type" or face == IF_File and (part == "name" or part == "lastModified")) { x = jp_get(h, w, x, k, x) }
+        else {
+            if not jp_own(h, w, x >> 3, k) { return HOLE }
+            x = jp_get(h, w, x, k, x)
+        }
+        j_hold(h, x)
+        if x == UNDEF { return HOLE }
+    }
+    return x
+}
+// The value at a key path: for a list of paths a list of the values.
+fn ib_eval(h: [i64], w: World, v: i64, path: i64) -> i64 {
+    if j_isstr(path) { return ib_walk(h, w, v, path) }
+    let l = path >> 3
+    let a = ja_new(h, jl_len(h, l))
+    j_hold(h, a * 8 + 1)
+    let mut i = 0
+    while i < jl_len(h, l) {
+        let x = ib_walk(h, w, v, h[l + 2 + i])
+        if x == HOLE { return HOLE }
+        ja_push(h, a, x)
+        i = i + 1
+    }
+    return a * 8 + 1
+}
+// Can a generated key be written at the path?
+fn ib_injectable(h: [i64], w: World, v: i64, path: i64) -> bool {
+    let parts = split(js_str(h, path), ".")
+    let mut x = v
+    let mut i = 0
+    while i < len(parts) {
+        if not j_isobj(x) { return false }
+        if i == len(parts) - 1 { return true }
+        let k = js_atomof(h, parts[i])
+        j_hold(h, k)
+        if not jp_own(h, w, x >> 3, k) { return true }
+        x = jp_get(h, w, x, k, x)
+        i = i + 1
+    }
+    return true
+}
+fn ib_inject(h: [i64], w: World, v: i64, path: i64, key: i64) {
+    let parts = split(js_str(h, path), ".")
+    let mut x = v
+    let mut i = 0
+    while i < len(parts) and j_isobj(x) {
+        let k = js_atomof(h, parts[i])
+        j_hold(h, k)
+        if i == len(parts) - 1 { jp_put(h, w, x, k, key)  return }
+        if not jp_own(h, w, x >> 3, k) {
+            let o = jo_new(h, h[P_ObjectPrototype]) * 8 + 1
+            jp_put(h, w, x, k, o)
+        }
+        x = jp_get(h, w, x, k, x)
+        i = i + 1
+    }
+}
+// The index entries of a value for one index: each the whole key bytes (index key then primary key)
+// with the length of the index key in front.
+fn ib_entries(h: [i64], w: World, v: i64, rec: i64, pk: [i64]) -> [[i64]] {
+    let out: [[i64]] = []
+    let x = ib_eval(h, w, v, ib_at(h, rec, IBI_PATH))
+    if x == HOLE { return out }
+    if ib_at(h, rec, IBI_MULTI) == TRUE and j_isobj(x) and ((h[(x >> 3) + 1] >> 3) & 255) == C_ARRAY {
+        let n = h[(x >> 3) + O_LEN] >> 3
+        let seen: [[i64]] = []
+        let mut i = 0
+        while i < n and i < 100000 {
+            let y = jp_get(h, w, x, jk_of(h, i), x)
+            j_hold(h, y)
+            let k = ib_keyof(h, w, y)
+            i = i + 1
+            if len(k) == 0 { continue }
+            let mut twice = false
+            for z in seen { if ib_cmpb(z, k) == 0 { twice = true  break } }
+            if twice { continue }
+            push(seen, k)
+        }
+        for k in seen {
+            let e: [i64] = [len(k)]
+            for b in k { push(e, b) }
+            for b in pk { push(e, b) }
+            push(out, e)
+        }
+        return out
+    }
+    let k = ib_keyof(h, w, x)
+    if len(k) == 0 { return out }
+    let e: [i64] = [len(k)]
+    for b in k { push(e, b) }
+    for b in pk { push(e, b) }
+    push(out, e)
+    return out
+}
+fn ib_genof(h: [i64], t: i64, id: i64) -> i64 {
+    let n = ib_count(h, t, IBT_GENS)
+    let mut i = 0
+    while i < n { if ib_item(h, t, IBT_GENS, i) == id * 8 { return i + 1 }  i = i + 2 }
+    ib_push(h, t, IBT_GENS, id * 8)
+    ib_push(h, t, IBT_GENS, JZERO)
+    return n + 1
+}
+// The message of a put, built when it goes out: then the generator of the store is known.
+fn ib_putmsg(h: [i64], w: World, t: i64, r: i64, op: i64, u: [i64]) {
+    let store = ib_at(h, op, 1) >> 3
+    let id = ib_at(h, store, IBS_ID) >> 3
+    let indexes = ib_at(h, op, 4) >> 3
+    let ni = jl_len(h, indexes)
+    let path = ib_at(h, store, IBS_PATH)
+    let auto_ = ib_at(h, store, IBS_AUTO) == TRUE
+    let mut key = ib_bytes(h, ib_at(h, op, 3))
+    let mut words = ib_rawlist(h, ib_at(h, op, 2))
+    let mut hasgen = 0
+    let mut gen = 0
+    let mut bad = false
+    let mut inject = false
+    if auto_ {
+        let g = ib_genof(h, t, id)
+        let now = j_f64(ib_item(h, t, IBT_GENS, g)) as i64
+        if len(key) == 0 {
+            if now >= 9007199254740992 { bad = true } else {
+                gen = now + 1
+                hasgen = 1
+                ib_putnum(key, 16, gen as f64)
+                inject = path != NULL
+            }
+        } elif key[0] == 16 {
+            let at: [i64] = [1]
+            let f = ib_getnum(key, at)
+            let top = if f >= 9007199254740992.0 { 9007199254740992 } elif f < 1.0 { 0 } else { f as i64 }
+            if top > now { gen = top  hasgen = 1 }
+        }
+        if hasgen == 1 { ib_set(h, h[t + IBT_GENS] >> 3, g, j_numi(gen)) }
+    }
+    let mut v = UNDEF
+    if not bad and (inject or ni > 0) {
+        v = bk_safe(h, w, words)
+        j_hold(h, v)
+        if inject {
+            let k = j_numi(gen)
+            ib_inject(h, w, v, path, k)
+            words = bk_write(h, w, v, 0)
+        }
+    }
+    // a generator that has run out: the request fails in its place
+    if bad {
+        h[(h[r + IBR_OP] >> 3) + 2] = j_int(-1)
+        h[(h[r + IBR_OP] >> 3) + 3] = 0
+        u[0] = HD_REQUEST
+        push(u, HDR_COUNT)
+        push(u, id)
+        push(u, 0)
+        push(u, 0)
+        push(u, 0)
+        return
+    }
+    let kt = ib_text(h, key)
+    ib_set(h, h[r + IBR_OP] >> 3, 3, kt)
+    push(u, HDR_PUT)
+    push(u, id)
+    push(u, ib_at(h, op, 5) >> 3)
+    push(u, hasgen)
+    push(u, gen)
+    ib_pack(u, key)
+    let count_at = len(u)
+    push(u, 0)
+    let mut i = 0
+    while i < ni {
+        let rec = h[indexes + 2 + i] >> 3
+        for e in ib_entries(h, w, v, rec, key) {
+            push(u, ib_at(h, rec, IBI_ID) >> 3)
+            push(u, if ib_at(h, rec, IBI_UNIQUE) == TRUE { 1 } else { 0 })
+            push(u, e[0])
+            ib_pack(u, ib_part(e, 1, len(e)))
+            u[count_at] = u[count_at] + 1
+        }
+        i = i + 1
+    }
+    push(u, len(words))
+    for x in words { push(u, x) }
+}
+// The checks every request of a store or index starts with. Gives the transaction.
+fn ib_usable(h: [i64], at: i64, t: i64, gone: bool) {
+    if gone { ib_fail(h, at, "InvalidStateError", "The object store or index has been deleted.") }
+    if ib_state(h, t) != 0 { ib_fail(h, at, "TransactionInactiveError", "The transaction is not active.") }
+}
+// Puts `value` under `key` (HOLE: none given) into the store of record s.
+fn ib_store(h: [i64], w: World, at: i64, t: i64, s: i64, source: i64, value: i64, key: i64, noover: bool) -> i64 {
+    let path = ib_at(h, s, IBS_PATH)
+    let auto_ = ib_at(h, s, IBS_AUTO) == TRUE
+    if path != NULL and key != HOLE { ib_fail(h, at, "DataError", "The object store uses in-line keys and the key parameter was provided.") }
+    if path == NULL and not auto_ and key == HOLE { ib_fail(h, at, "DataError", "The object store uses out-of-line keys and has no key generator and the key parameter was not provided.") }
+    let mut kb: [i64] = []
+    if key != HOLE { kb = ib_needkey(h, w, at, key) }
+    // the transaction is not active while the value is read: its getters cannot use it
+    h[t + IBT_STATE] = 8
+    let mut words: [i64] = []
+    try { words = bk_write(h, w, value, 0) } catch e {
+        if ib_state(h, t) == 1 { h[t + IBT_STATE] = 0 }
+        throw e
+    }
+    if ib_state(h, t) == 1 { h[t + IBT_STATE] = 0 }
+    if path != NULL {
+        let v = bk_safe(h, w, words)
+        j_hold(h, v)
+        let x = ib_eval(h, w, v, path)
+        if x != HOLE {
+            kb = ib_keyof(h, w, x)
+            if len(kb) == 0 { ib_fail(h, at, "DataError", "Evaluating the object store's key path yielded a value that is not a valid key.") }
+        } else {
+            if not auto_ { ib_fail(h, at, "DataError", "Evaluating the object store's key path did not yield a value.") }
+            if not ib_injectable(h, w, v, path) { ib_fail(h, at, "DataError", "A generated key could not be inserted into the value.") }
+        }
+    }
+    let x = ib_at(h, s, IBS_IDX) >> 3
+    let live: [i64] = []
+    let mut i = 0
+    while i < jl_len(h, x) { if ib_at(h, h[x + 2 + i] >> 3, IBI_GONE) == FALSE { push(live, h[x + 2 + i]) }  i = i + 1 }
+    let idx = ib_list(h, live)
+    j_hold(h, j_ref(idx))
+    let raw_ = ib_rawof(h, words)
+    j_hold(h, raw_)
+    let kt = if len(kb) == 0 { 0 } else { ib_text(h, kb) }
+    j_hold(h, kt)
+    h[t + IBT_STAMP] = h[t + IBT_STAMP] + 8
+    return ib_ask(h, w, t, source, ib_list(h, [IBQ_PUT * 8, j_ref(s), raw_, kt, j_ref(idx), if noover { 8 } else { 0 }]))
+}
+
+// --- object stores ------------------------------------------------------------------------
+
+fn ib_storeobj(h: [i64], t: i64, s: i64) -> i64 {
+    let n = ib_count(h, t, IBT_STORES)
+    let mut i = 0
+    while i < n { let o = ib_item(h, t, IBT_STORES, i)  if h[(o >> 3) + IBO_REC] == j_ref(s) { return o }  i = i + 1 }
+    let o = bx_new(h, IF_IDBObjectStore, 12)
+    h[o + IBO_TXN] = t * 8 + 1
+    h[o + IBO_REC] = j_ref(s)
+    j_hold(h, o * 8 + 1)
+    ib_push(h, t, IBT_STORES, o * 8 + 1)
+    return o * 8 + 1
+}
+// [object, its record, its transaction]; fails when the store can no longer be used.
+fn ib_this(h: [i64], at: i64) -> [i64] {
+    let o = h[at - 5] >> 3
+    return [o, h[o + IBO_REC] >> 3, h[o + IBO_TXN] >> 3]
+}
+fn ib_write(h: [i64], at: i64, x: [i64]) {
+    ib_usable(h, at, x[2], ib_at(h, x[1], IBS_GONE) == TRUE)
+    if ib_mode(h, x[2]) == 0 { ib_fail(h, at, "ReadOnlyError", "The transaction is read-only.") }
+}
+//web IDBObjectStore.put
+//web IDBObjectStore.add #1
+fn b_ib_put(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let x = ib_this(h, at)
+    ib_write(h, at, x)
+    return ib_store(h, w, at, x[2], x[1], h[at - 5], h[at], if n > 1 and h[at + 1] != UNDEF { h[at + 1] } else { HOLE }, bx_k(h, at) == 1)
+}
+// The words of a query: what, store, index, from, to, bits, limit, skip.
+fn ib_querywords(store: i64, index: i64, from: [i64], to: [i64], bits: i64, limit: i64, skip: i64) -> [i64] {
+    let u: [i64] = [HDR_QUERY, store, index]
+    ib_pack(u, from)
+    ib_pack(u, to)
+    push(u, bits)
+    push(u, limit)
+    push(u, skip)
+    return u
+}
+fn ib_askraw(h: [i64], w: World, t: i64, source: i64, what: i64, words: [i64]) -> i64 {
+    let raw_ = ib_rawof(h, words)
+    j_hold(h, raw_)
+    return ib_ask(h, w, t, source, ib_list(h, [what * 8, raw_]))
+}
+fn ib_deletewords(store: i64, from: [i64], to: [i64]) -> [i64] {
+    let u: [i64] = [HDR_DELETE, store]
+    ib_pack(u, from)
+    ib_pack(u, to)
+    return u
+}
+//web IDBObjectStore.delete
+fn b_ib_delete(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let x = ib_this(h, at)
+    ib_write(h, at, x)
+    let r = ib_bounds(h, w, at, h[at], false)
+    ib_usable(h, at, x[2], ib_at(h, x[1], IBS_GONE) == TRUE)
+    h[x[2] + IBT_STAMP] = h[x[2] + IBT_STAMP] + 8
+    return ib_askraw(h, w, x[2], h[at - 5], IBQ_VOID, ib_deletewords(ib_at(h, x[1], IBS_ID) >> 3, r[0], r[1]))
+}
+//web IDBObjectStore.clear
+fn b_ib_clear(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let x = ib_this(h, at)
+    ib_write(h, at, x)
+    let none_: [i64] = []
+    h[x[2] + IBT_STAMP] = h[x[2] + IBT_STAMP] + 8
+    return ib_askraw(h, w, x[2], h[at - 5], IBQ_VOID, ib_deletewords(ib_at(h, x[1], IBS_ID) >> 3, none_, [255]))
+}
+// [store number, index number, record that must live, transaction] of a store or index object.
+fn ib_from(h: [i64], at: i64) -> [i64] {
+    let o = h[at - 5] >> 3
+    if bx_iface(h, o) == IF_IDBIndex {
+        let st = h[o + IBX_STORE] >> 3
+        let s = h[st + IBO_REC] >> 3
+        let r = h[o + IBX_REC] >> 3
+        let gone = ib_at(h, r, IBI_GONE) == TRUE or ib_at(h, s, IBS_GONE) == TRUE
+        return [ib_at(h, s, IBS_ID) >> 3, ib_at(h, r, IBI_ID) >> 3, if gone { 1 } else { 0 }, h[st + IBO_TXN] >> 3]
+    }
+    let s = h[o + IBO_REC] >> 3
+    return [ib_at(h, s, IBS_ID) >> 3, 0, if ib_at(h, s, IBS_GONE) == TRUE { 1 } else { 0 }, h[o + IBO_TXN] >> 3]
+}
+// The query and the checks of get, getKey, count and openCursor.
+fn ib_asked(h: [i64], w: World, at: i64, v: i64, open_: bool) -> [[i64]] {
+    let x = ib_from(h, at)
+    ib_usable(h, at, x[3], x[2] == 1)
+    let r = ib_bounds(h, w, at, v, open_)
+    ib_usable(h, at, x[3], x[2] == 1)
+    return r
+}
+//web IDBObjectStore.get
+//web IDBObjectStore.getKey #1
+//web IDBIndex.get
+//web IDBIndex.getKey #1
+fn b_ib_get(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let r = ib_asked(h, w, at, h[at], false)
+    let x = ib_from(h, at)
+    let key = bx_k(h, at) == 1
+    return ib_askraw(h, w, x[3], h[at - 5], if key { IBQ_GETKEY } else { IBQ_GET }, ib_querywords(x[0], x[1], r[0], r[1], if key { 0 } else { 4 }, 1, 0))
+}
+//web IDBObjectStore.count
+//web IDBIndex.count
+fn b_ib_count(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let r = ib_asked(h, w, at, h[at], true)
+    let x = ib_from(h, at)
+    let u: [i64] = [HDR_COUNT, x[0], x[1]]
+    ib_pack(u, r[0])
+    ib_pack(u, r[1])
+    return ib_askraw(h, w, x[3], h[at - 5], IBQ_COUNT, u)
+}
+fn ib_dirno(h: [i64], v: i64) -> i64 {
+    if v == UNDEF { return 0 }
+    let s = js_str(h, v)
+    return if s == "next" { 0 } elif s == "nextunique" { 1 } elif s == "prev" { 2 } elif s == "prevunique" { 3 } else { -1 }
+}
+// getAll, getAllKeys, getAllRecords
+//web IDBObjectStore.getAll
+//web IDBObjectStore.getAllKeys #1
+//web IDBObjectStore.getAllRecords #2
+//web IDBIndex.getAll
+//web IDBIndex.getAllKeys #1
+//web IDBIndex.getAllRecords #2
+fn b_ib_getall(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let k = bx_k(h, at)
+    let x = ib_from(h, at)
+    ib_usable(h, at, x[3], x[2] == 1)
+    let mut query = h[at]
+    let mut count = if n > 1 { h[at + 1] } else { UNDEF }
+    let mut dir = 0
+    let mut options = k == 2
+    if k != 2 and j_isobj(query) and not bx_is(h, query, IF_IDBKeyRange, IT_IDBKeyRange) {
+        let c = (h[(query >> 3) + 1] >> 3) & 255
+        options = c != C_ARRAY and c != C_DATE and c != C_BUFFER and c != C_TYPED and c != C_VIEW
+    }
+    if options {
+        let d = query
+        query = NULL
+        count = UNDEF
+        if d != UNDEF and d != NULL {
+            if not j_isobj(d) { bx_type(h, at, "The provided value is not of type 'IDBGetAllOptions'.") }
+            // the members of a dictionary are read in the order of their names
+            let c = bd_get(h, w, d, js_atomof(h, "count"))
+            j_hold(h, c)
+            if c != UNDEF { let y = jr_f64(h, w, c)  if y != y or y < 0.0 or y > 4294967295.9 { bx_type(h, at, "Value is outside the 'unsigned long' value range.") }  count = j_numi(y as i64) }
+            let dv = bd_get(h, w, d, js_atomof(h, "direction"))
+            j_hold(h, dv)
+            if dv != UNDEF { let s = jr_str(h, w, dv)  j_hold(h, s)  dir = ib_dirno(h, s)  if dir < 0 { bx_type(h, at, "The provided value is not a valid enum value of type IDBCursorDirection.") } }
+            let q = bd_get(h, w, d, js_atomof(h, "query"))
+            j_hold(h, q)
+            query = if q == UNDEF { NULL } else { q }
+        }
+    }
+    let r = ib_asked(h, w, at, query, true)
+    let mut limit = -1
+    if count != UNDEF { let c = j_f64(count) as i64  if c > 0 { limit = c } }
+    let bits = (if dir >= 2 { 1 } else { 0 }) | (if dir == 1 or dir == 3 { 2 } else { 0 }) | (if k == 1 { 0 } else { 4 })
+    return ib_askraw(h, w, x[3], h[at - 5], if k == 0 { IBQ_GETALL } elif k == 1 { IBQ_KEYS } else { IBQ_RECORDS }, ib_querywords(x[0], x[1], r[0], r[1], bits, limit, 0))
+}
+//web IDBObjectStore.openCursor
+//web IDBObjectStore.openKeyCursor #1
+//web IDBIndex.openCursor
+//web IDBIndex.openKeyCursor #1
+fn b_ib_open_cursor(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let keyonly = bx_k(h, at) == 1
+    let r = ib_asked(h, w, at, h[at], true)
+    let x = ib_from(h, at)
+    let dir = if n > 1 { ib_dirno(h, h[at + 1]) } else { 0 }
+    let c = bx_new(h, if keyonly { IF_IDBCursor } else { IF_IDBCursorWithValue }, IBC_WORDS)
+    j_hold(h, c * 8 + 1)
+    h[c + IBC_SOURCE] = h[at - 5]
+    h[c + IBC_DIR] = max(0, dir) * 8
+    h[c + IBC_DIRNAME] = js_text(h, if dir == 1 { "nextunique" } elif dir == 2 { "prev" } elif dir == 3 { "prevunique" } else { "next" })
+    h[c + IBC_KEY] = UNDEF
+    h[c + IBC_PKEY] = UNDEF
+    h[c + IBC_VALUE] = UNDEF
+    h[c + IBC_GOT] = FALSE
+    h[c + IBC_KEYONLY] = j_bool(keyonly)
+    let a = ib_text(h, r[0])
+    j_hold(h, a)
+    h[c + IBC_FROM] = a
+    let b = ib_text(h, r[1])
+    j_hold(h, b)
+    h[c + IBC_TO] = b
+    let words = ib_cursorwords(h, c, r[0], r[1], 0)
+    let raw_ = ib_rawof(h, words)
+    j_hold(h, raw_)
+    let req = ib_ask(h, w, x[3], h[at - 5], ib_list(h, [IBQ_CURSOR * 8, c * 8 + 1, raw_]))
+    h[c + IBC_REQ] = req
+    return req
+}
+// The query of a cursor for records in [from, to) after skipping `skip`. It reads ahead.
+fn ib_cursorwords(h: [i64], c: i64, from: [i64], to: [i64], skip: i64) -> [i64] {
+    let dir = h[c + IBC_DIR] >> 3
+    let source = h[c + IBC_SOURCE] >> 3
+    let index = bx_iface(h, source) == IF_IDBIndex
+    let st = if index { h[source + IBX_STORE] >> 3 } else { source }
+    let store = ib_at(h, h[st + IBO_REC] >> 3, IBS_ID) >> 3
+    let idx = if index { ib_at(h, h[source + IBX_REC] >> 3, IBI_ID) >> 3 } else { 0 }
+    let bits = (if dir >= 2 { 1 } else { 0 }) | (if dir == 1 or dir == 3 { 2 } else { 0 }) | (if h[c + IBC_KEYONLY] == TRUE { 0 } else { 4 })
+    return ib_querywords(store, idx, from, to, bits, IBCOUNT, skip)
+}
+// One record of an answer: [whole key bytes, [index key length], value words]; at moves on.
+fn ib_record(u: [i64], at: [i64], values: bool, value: [i64]) -> [i64] {
+    let key = ib_unpack(u, at)
+    let iklen = u[at[0]]
+    at[0] = at[0] + 1
+    if values {
+        let n = u[at[0]]
+        let mut i = 0
+        while i < n { push(value, u[at[0] + 1 + i])  i = i + 1 }
+        at[0] = at[0] + 1 + n
+    }
+    let out: [i64] = [iklen]
+    for b in key { push(out, b) }
+    return out
+}
+// [primary key, index key] values of a record as ib_record gave it.
+fn ib_recpk(rec: [i64]) -> [i64] { return ib_part(rec, 1 + max(0, rec[0]), len(rec)) }
+fn ib_recik(rec: [i64]) -> [i64] { return if rec[0] < 0 { ib_part(rec, 1, len(rec)) } else { ib_part(rec, 1, 1 + rec[0]) } }
+// The cursor takes the next record of what it has read, or ends.
+fn ib_cursorstep(h: [i64], w: World, c: i64) -> i64 {
+    let left = h[c + IBC_LEFT] >> 3
+    if left <= 0 {
+        h[c + IBC_KEY] = UNDEF
+        h[c + IBC_PKEY] = UNDEF
+        h[c + IBC_VALUE] = UNDEF
+        h[c + IBC_CACHE] = 0
+        h[c + IBC_POS] = 0
+        return NULL
+    }
+    let a = h[c + IBC_CACHE] >> 3
+    let u: [i64] = []
+    // only the words of this record
+    let from = h[c + IBC_AT] >> 3
+    let values = h[c + IBC_KEYONLY] != TRUE
+    let kw = 1 + ((h[a + 2 + from] + 7) >> 3)
+    let size = kw + 1 + (if values { 1 + h[a + 2 + from + kw + 1] } else { 0 })
+    let mut i = 0
+    while i < size { push(u, h[a + 2 + from + i])  i = i + 1 }
+    h[c + IBC_AT] = (from + size) * 8
+    h[c + IBC_LEFT] = (left - 1) * 8
+    let value: [i64] = []
+    let rec = ib_record(u, [0], values, value)
+    let pos = ib_text(h, ib_part(rec, 1, len(rec)))
+    j_hold(h, pos)
+    h[c + IBC_POS] = pos
+    h[c + IBC_IKLEN] = rec[0] * 8
+    h[c + IBC_KEY] = ib_decode(h, w, ib_recik(rec))
+    h[c + IBC_PKEY] = ib_decode(h, w, ib_recpk(rec))
+    if values { let v = bk_safe(h, w, value)  h[c + IBC_VALUE] = v }
+    h[c + IBC_GOT] = TRUE
+    return c * 8 + 1
+}
+
+// --- cursors ------------------------------------------------------------------------------
+
+//web field IDBCursor source=6 direction=22 key=8 primaryKey=9 request=10
+//web field IDBCursorWithValue value=11
+fn ib_cursorthis(h: [i64], at: i64) -> [i64] {
+    let c = h[at - 5] >> 3
+    let source = h[c + IBC_SOURCE] >> 3
+    let index = bx_iface(h, source) == IF_IDBIndex
+    let st = if index { h[source + IBX_STORE] >> 3 } else { source }
+    let s = h[st + IBO_REC] >> 3
+    let gone = ib_at(h, s, IBS_GONE) == TRUE or index and ib_at(h, h[source + IBX_REC] >> 3, IBI_GONE) == TRUE
+    return [c, h[st + IBO_TXN] >> 3, if gone { 1 } else { 0 }, if index { 1 } else { 0 }, s, st]
+}
+fn ib_gotvalue(h: [i64], at: i64, c: i64) {
+    if h[c + IBC_GOT] != TRUE { ib_fail(h, at, "InvalidStateError", "The cursor is being iterated or has iterated past its end.") }
+}
+// Asks for the next record: [from, to) after skip.
+fn ib_iterate(h: [i64], w: World, c: i64, t: i64, from: [i64], to: [i64], skip: i64) {
+    h[c + IBC_GOT] = FALSE
+    h[c + IBC_CACHE] = 0
+    h[c + IBC_LEFT] = 0
+    let r = h[c + IBC_REQ] >> 3
+    h[r + IBR_DONE] = FALSE
+    let raw_ = ib_rawof(h, ib_cursorwords(h, c, from, to, skip))
+    j_hold(h, raw_)
+    ib_enqueue(h, w, t, r, ib_list(h, [IBQ_CURSOR * 8, c * 8 + 1, raw_]))
+}
+// The range that is left behind the record the cursor stands on.
+fn ib_after(h: [i64], c: i64) -> [[i64]] {
+    let mut from = ib_bytes(h, h[c + IBC_FROM])
+    let mut to = ib_bytes(h, h[c + IBC_TO])
+    let pos = ib_bytes(h, h[c + IBC_POS])
+    let dir = h[c + IBC_DIR] >> 3
+    let iklen = h[c + IBC_IKLEN] >> 3
+    let ik = if iklen < 0 { pos } else { ib_part(pos, 0, iklen) }
+    if dir == 0 { from = ib_with(pos, 0) }
+    elif dir == 1 { from = ib_with(ik, 255) }
+    elif dir == 2 { to = pos }
+    else { to = ik }
+    return [from, to]
+}
+// Another step without a target: from what was read ahead when nothing has been written since.
+fn ib_advance(h: [i64], w: World, c: i64, t: i64, steps: i64) {
+    let left = h[c + IBC_LEFT] >> 3
+    if h[c + IBC_CACHE] != 0 and left >= steps and h[c + IBC_STAMP] == h[t + IBT_STAMP] {
+        h[c + IBC_GOT] = FALSE
+        let mut k = 1
+        while k < steps { let x = ib_cursorstep(h, w, c)  k = k + 1 }
+        h[c + IBC_GOT] = FALSE
+        let r = h[c + IBC_REQ] >> 3
+        h[r + IBR_DONE] = FALSE
+        ib_enqueue(h, w, t, r, ib_list(h, [IBQ_CACHED * 8, c * 8 + 1]))
+        return
+    }
+    let x = ib_after(h, c)
+    ib_iterate(h, w, c, t, x[0], x[1], steps - 1)
+}
+//web IDBCursor.advance
+fn b_ib_advance(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let y = jr_f64(h, w, h[at])
+    if y != y or y < 0.0 or y >= 4294967296.0 { return bx_type(h, at, "Value is outside the 'unsigned long' value range.") }
+    let count = y as i64
+    if count == 0 { return bx_type(h, at, "A count argument with value 0 (zero) was supplied, must be greater than 0.") }
+    let x = ib_cursorthis(h, at)
+    ib_usable(h, at, x[1], x[2] == 1)
+    ib_gotvalue(h, at, x[0])
+    ib_advance(h, w, x[0], x[1], count)
+    return UNDEF
+}
+//web IDBCursor.continue
+fn b_ib_continue(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let x = ib_cursorthis(h, at)
+    let c = x[0]
+    ib_usable(h, at, x[1], x[2] == 1)
+    ib_gotvalue(h, at, c)
+    if n == 0 or h[at] == UNDEF { ib_advance(h, w, c, x[1], 1)  return UNDEF }
+    let k = ib_needkey(h, w, at, h[at])
+    ib_usable(h, at, x[1], x[2] == 1)
+    ib_gotvalue(h, at, c)
+    let pos = ib_bytes(h, h[c + IBC_POS])
+    let iklen = h[c + IBC_IKLEN] >> 3
+    let ik = if iklen < 0 { pos } else { ib_part(pos, 0, iklen) }
+    let dir = h[c + IBC_DIR] >> 3
+    let cmp = ib_cmpb(k, ik)
+    if dir < 2 and cmp <= 0 { return ib_fail(h, at, "DataError", "The parameter is less than or equal to this cursor's position.") }
+    if dir >= 2 and cmp >= 0 { return ib_fail(h, at, "DataError", "The parameter is greater than or equal to this cursor's position.") }
+    let range = ib_after(h, c)
+    let mut from = range[0]
+    let mut to = range[1]
+    if dir < 2 { if ib_cmpb(k, from) > 0 { from = k } } else { let top = ib_with(k, 255)  if ib_cmpb(top, to) < 0 { to = top } }
+    ib_iterate(h, w, c, x[1], from, to, 0)
+    return UNDEF
+}
+//web IDBCursor.continuePrimaryKey
+fn b_ib_continue2(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let x = ib_cursorthis(h, at)
+    let c = x[0]
+    ib_usable(h, at, x[1], x[2] == 1)
+    if x[3] == 0 { return ib_fail(h, at, "InvalidAccessError", "The cursor's source is not an index.") }
+    let dir = h[c + IBC_DIR] >> 3
+    if dir == 1 or dir == 3 { return ib_fail(h, at, "InvalidAccessError", "The cursor's direction is not next or prev.") }
+    ib_gotvalue(h, at, c)
+    let k = ib_needkey(h, w, at, h[at])
+    let p = ib_needkey(h, w, at, h[at + 1])
+    ib_usable(h, at, x[1], x[2] == 1)
+    ib_gotvalue(h, at, c)
+    let pos = ib_bytes(h, h[c + IBC_POS])
+    let iklen = h[c + IBC_IKLEN] >> 3
+    let both: [i64] = []
+    for b in k { push(both, b) }
+    for b in p { push(both, b) }
+    let ik = ib_part(pos, 0, iklen)
+    let cmp = ib_cmpb(k, ik)
+    let cmpp = ib_cmpb(p, ib_part(pos, iklen, len(pos)))
+    if dir == 0 and (cmp < 0 or cmp == 0 and cmpp <= 0) { return ib_fail(h, at, "DataError", "The parameters are before this cursor's position.") }
+    if dir == 2 and (cmp > 0 or cmp == 0 and cmpp >= 0) { return ib_fail(h, at, "DataError", "The parameters are after this cursor's position.") }
+    let range = ib_after(h, c)
+    let mut from = range[0]
+    let mut to = range[1]
+    if dir == 0 { if ib_cmpb(both, from) > 0 { from = both } } else { let top = ib_with(both, 0)  if ib_cmpb(top, to) < 0 { to = top } }
+    ib_iterate(h, w, c, x[1], from, to, 0)
+    return UNDEF
+}
+fn ib_cursorwrite(h: [i64], at: i64, x: [i64]) {
+    if ib_state(h, x[1]) != 0 { ib_fail(h, at, "TransactionInactiveError", "The transaction is not active.") }
+    if ib_mode(h, x[1]) == 0 { ib_fail(h, at, "ReadOnlyError", "The record may not be changed: the transaction is read-only.") }
+    if x[2] == 1 { ib_fail(h, at, "InvalidStateError", "The cursor's source or effective object store has been deleted.") }
+    ib_gotvalue(h, at, x[0])
+    if h[x[0] + IBC_KEYONLY] == TRUE { ib_fail(h, at, "InvalidStateError", "The cursor is a key cursor.") }
+}
+//web IDBCursor.update
+fn b_ib_update(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let x = ib_cursorthis(h, at)
+    ib_cursorwrite(h, at, x)
+    let c = x[0]
+    let s = x[4]
+    let pos = ib_bytes(h, h[c + IBC_POS])
+    let pk = ib_part(pos, max(0, h[c + IBC_IKLEN] >> 3), len(pos))
+    if ib_at(h, s, IBS_PATH) == NULL {
+        let k = ib_decode(h, w, pk)
+        return ib_store(h, w, at, x[1], s, h[at - 5], h[at], k, false)
+    }
+    let t = x[1]
+    h[t + IBT_STATE] = 8
+    let mut words: [i64] = []
+    try { words = bk_write(h, w, h[at], 0) } catch e {
+        if ib_state(h, t) == 1 { h[t + IBT_STATE] = 0 }
+        throw e
+    }
+    if ib_state(h, t) == 1 { h[t + IBT_STATE] = 0 }
+    let v = bk_safe(h, w, words)
+    j_hold(h, v)
+    let y = ib_eval(h, w, v, ib_at(h, s, IBS_PATH))
+    let same = y != HOLE and ib_cmpb(ib_keyof(h, w, y), pk) == 0
+    if not same { return ib_fail(h, at, "DataError", "The effective object store of this cursor uses in-line keys and evaluating the key path of the value parameter results in a different value than the cursor's effective key.") }
+    return ib_store(h, w, at, t, s, h[at - 5], v, HOLE, false)
+}
+//web IDBCursor.delete
+fn b_ib_cursordelete(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let x = ib_cursorthis(h, at)
+    ib_cursorwrite(h, at, x)
+    let c = x[0]
+    let pos = ib_bytes(h, h[c + IBC_POS])
+    let pk = ib_part(pos, max(0, h[c + IBC_IKLEN] >> 3), len(pos))
+    h[x[1] + IBT_STAMP] = h[x[1] + IBT_STAMP] + 8
+    return ib_askraw(h, w, x[1], h[at - 5], IBQ_VOID, ib_deletewords(ib_at(h, x[4], IBS_ID) >> 3, pk, ib_with(pk, 255)))
+}
+
+// --- IDBObjectStore: its attributes, and indexes -------------------------------------------
+
+//web get IDBObjectStore.name
+fn b_ib_sname(h: [i64], w: World, at: i64, n: i64) -> i64 { return ib_at(h, h[(h[at - 5] >> 3) + IBO_REC] >> 3, IBS_NAME) }
+//web set IDBObjectStore.name
+fn b_ib_srename(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let name = jr_str(h, w, h[at])
+    j_hold(h, name)
+    let x = ib_this(h, at)
+    let t = x[2]
+    if ib_at(h, x[1], IBS_GONE) == TRUE { return ib_fail(h, at, "InvalidStateError", "The object store has been deleted.") }
+    if ib_mode(h, t) != 2 { return ib_fail(h, at, "InvalidStateError", "The database is not running a version change transaction.") }
+    if ib_state(h, t) != 0 { return ib_fail(h, at, "TransactionInactiveError", "The transaction is not active.") }
+    if js_same(h, ib_at(h, x[1], IBS_NAME), name) { return UNDEF }
+    let d = h[t + IBT_DB] >> 3
+    if ib_named(h, h[d + IBD_SCHEMA] >> 3, name) != 0 { return ib_fail(h, at, "ConstraintError", "An object store with the specified name already exists.") }
+    ib_change(h, t, x[1], IBS_NAME, name)
+    ib_sendmeta(h, w, t)
+    return UNDEF
+}
+fn ib_pathvalue(h: [i64], path: i64) -> i64 {
+    if path == NULL or j_isstr(path) { return path }
+    let l = path >> 3
+    let a = ja_new(h, jl_len(h, l))
+    let mut i = 0
+    while i < jl_len(h, l) { ja_push(h, a, h[l + 2 + i])  i = i + 1 }
+    return a * 8 + 1
+}
+//web get IDBObjectStore.keyPath
+fn b_ib_spath(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let o = h[at - 5] >> 3
+    if h[o + IBO_PATH] == 0 { h[o + IBO_PATH] = ib_pathvalue(h, ib_at(h, h[o + IBO_REC] >> 3, IBS_PATH)) }
+    return h[o + IBO_PATH]
+}
+//web get IDBObjectStore.indexNames
+fn b_ib_sindexes(h: [i64], w: World, at: i64, n: i64) -> i64 { return ib_names(h, ib_at(h, h[(h[at - 5] >> 3) + IBO_REC] >> 3, IBS_IDX) >> 3) }
+//web get IDBObjectStore.autoIncrement
+fn b_ib_sauto(h: [i64], w: World, at: i64, n: i64) -> i64 { return ib_at(h, h[(h[at - 5] >> 3) + IBO_REC] >> 3, IBS_AUTO) }
+//web field IDBObjectStore transaction=6
+fn ib_indexobj(h: [i64], st: i64, r: i64) -> i64 {
+    let n = ib_count(h, st, IBO_INDEXES)
+    let mut i = 0
+    while i < n { let o = ib_item(h, st, IBO_INDEXES, i)  if h[(o >> 3) + IBX_REC] == j_ref(r) { return o }  i = i + 1 }
+    let o = bx_new(h, IF_IDBIndex, 10)
+    h[o + IBX_STORE] = st * 8 + 1
+    h[o + IBX_REC] = j_ref(r)
+    j_hold(h, o * 8 + 1)
+    ib_push(h, st, IBO_INDEXES, o * 8 + 1)
+    return o * 8 + 1
+}
+//web IDBObjectStore.index
+fn b_ib_index(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let x = ib_this(h, at)
+    if ib_at(h, x[1], IBS_GONE) == TRUE { return ib_fail(h, at, "InvalidStateError", "The object store has been deleted.") }
+    if ib_state(h, x[2]) == 3 { return ib_fail(h, at, "InvalidStateError", "The transaction has finished.") }
+    let r = ib_named(h, ib_at(h, x[1], IBS_IDX) >> 3, h[at])
+    if r == 0 { return ib_fail(h, at, "NotFoundError", "The specified index was not found.") }
+    return ib_indexobj(h, x[0], r)
+}
+fn ib_idchar(h: [i64], c: i64, first: bool) -> bool {
+    if c == 36 or c == 95 or c >= 65 and c <= 90 or c >= 97 and c <= 122 { return true }
+    if c >= 48 and c <= 57 { return not first }
+    if c < 128 { return false }
+    if c == 8204 or c == 8205 { return not first }
+    return uni_binary(h, uni_lookup(uni_names_b(), if first { "ID_Start" } else { "ID_Continue" }), c)
+}
+fn ib_goodpath(h: [i64], v: i64) -> bool {
+    let n = js_len(h, v)
+    if n == 0 { return true }
+    let f = js_flat(h, v)
+    let mut i = 0
+    let mut first = true
+    while i < n {
+        let mut c = js_get(h, f, i)
+        if c >= 55296 and c < 56320 and i + 1 < n { let d = js_get(h, f, i + 1)  if d >= 56320 and d < 57344 { c = 65536 + (c - 55296) * 1024 + d - 56320  i = i + 1 } }
+        if c == 46 {
+            if first { return false }
+            first = true
+        } else {
+            if not ib_idchar(h, c, first) { return false }
+            first = false
+        }
+        i = i + 1
+    }
+    return not first
+}
+// A key path from what a script gave: NULL, a text or a list block of texts. SyntaxError when it is none.
+fn ib_path(h: [i64], w: World, at: i64, v: i64, maybe: bool) -> i64 {
+    if maybe and (v == NULL or v == UNDEF) { return NULL }
+    let mut p = 0
+    let mut many = false
+    if j_isobj(v) {
+        let m = jp_method(h, w, v, h[Y_iterator])
+        many = m != UNDEF
+    }
+    if many {
+        let mut l = jl_new(h, 4)
+        j_hold(h, j_ref(l))
+        let it = ji_start(h, w, v)
+        while ji_step(h, w, it) {
+            let s = jr_str(h, w, h[it + 3])
+            j_hold(h, s)
+            l = jl_push(h, l, s)
+            h[it + 3] = j_ref(l)
+            if jl_len(h, l) > 100 { break }
+        }
+        h[H_SP] = it
+        j_hold(h, j_ref(l))
+        let mut good = jl_len(h, l) > 0
+        let mut i = 0
+        while i < jl_len(h, l) { let s = h[l + 2 + i]  if js_len(h, s) == 0 and false { good = false } elif not ib_goodpath(h, s) { good = false }  i = i + 1 }
+        if not good { ib_fail(h, at, "SyntaxError", "The keyPath option is not a valid key path.") }
+        return j_ref(l)
+    }
+    let s = jr_str(h, w, v)
+    j_hold(h, s)
+    if not ib_goodpath(h, s) { ib_fail(h, at, "SyntaxError", "The keyPath option is not a valid key path.") }
+    return s
+}
+fn ib_sendmeta(h: [i64], w: World, t: i64) {
+    let meta = ib_meta(h, h[t + IBT_DB] >> 3)
+    let u: [i64] = [HDR_META, len(meta)]
+    for x in meta { push(u, x) }
+    ib_quiet(h, w, t, u)
+}
+fn ib_nextid(h: [i64], d: i64) -> i64 { h[d + IBD_NEXT] = h[d + IBD_NEXT] + 8  return h[d + IBD_NEXT] >> 3 }
+//web IDBObjectStore.createIndex
+fn b_ib_createindex(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let x = ib_this(h, at)
+    let s = x[1]
+    let t = x[2]
+    if ib_mode(h, t) != 2 { return ib_fail(h, at, "InvalidStateError", "The database is not running a version change transaction.") }
+    if ib_at(h, s, IBS_GONE) == TRUE { return ib_fail(h, at, "InvalidStateError", "The object store has been deleted.") }
+    if ib_state(h, t) != 0 { return ib_fail(h, at, "TransactionInactiveError", "The transaction is not active.") }
+    let name = h[at]
+    let l = ib_at(h, s, IBS_IDX) >> 3
+    if ib_named(h, l, name) != 0 { return ib_fail(h, at, "ConstraintError", "An index with the specified name already exists.") }
+    let d = h[at + 2]
+    let multi = bd_bool(h, w, d, js_atomof(h, "multiEntry"), false)
+    let unique = bd_bool(h, w, d, js_atomof(h, "unique"), false)
+    let path = ib_path(h, w, at, h[at + 1], false)
+    j_hold(h, if j_isstr(path) { path } else { path })
+    if multi and not j_isstr(path) { return ib_fail(h, at, "InvalidAccessError", "The keyPath argument was an array and the multiEntry option is true.") }
+    let id = ib_nextid(h, h[t + IBT_DB] >> 3)
+    let r = ib_list(h, [name, path, j_bool(unique), j_bool(multi), id * 8, FALSE])
+    j_hold(h, j_ref(r))
+    // undone, the index counts as deleted
+    ib_change(h, t, r, IBI_GONE, TRUE)
+    ib_set(h, r, IBI_GONE, FALSE)
+    let grown = jl_push(h, l, j_ref(r))
+    ib_set(h, s, IBS_IDX, j_ref(grown))
+    ib_sendmeta(h, w, t)
+    // the records that are there already go into it, before anything asked later
+    let none_: [i64] = []
+    let words = ib_querywords(ib_at(h, s, IBS_ID) >> 3, 0, none_, [255], 4, -1, 0)
+    let raw_ = ib_rawof(h, words)
+    j_hold(h, raw_)
+    let op = ib_list(h, [IBQ_FILL * 8, j_ref(s), j_ref(r), raw_])
+    j_hold(h, j_ref(op))
+    let req = ib_request(h, IF_IDBRequest, NULL, t * 8 + 1)
+    ib_enqueue(h, w, t, req, op)
+    return ib_indexobj(h, x[0], r)
+}
+//web IDBObjectStore.deleteIndex
+fn b_ib_deleteindex(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let x = ib_this(h, at)
+    let s = x[1]
+    let t = x[2]
+    if ib_mode(h, t) != 2 { return ib_fail(h, at, "InvalidStateError", "The database is not running a version change transaction.") }
+    if ib_at(h, s, IBS_GONE) == TRUE { return ib_fail(h, at, "InvalidStateError", "The object store has been deleted.") }
+    if ib_state(h, t) != 0 { return ib_fail(h, at, "TransactionInactiveError", "The transaction is not active.") }
+    let r = ib_named(h, ib_at(h, s, IBS_IDX) >> 3, h[at])
+    if r == 0 { return ib_fail(h, at, "NotFoundError", "The specified index was not found.") }
+    ib_change(h, t, r, IBI_GONE, TRUE)
+    ib_sendmeta(h, w, t)
+    ib_quiet(h, w, t, [HDR_DROPIDX, ib_at(h, s, IBS_ID) >> 3, ib_at(h, r, IBI_ID) >> 3])
+    return UNDEF
+}
+//web get IDBIndex.name
+fn b_ib_iname(h: [i64], w: World, at: i64, n: i64) -> i64 { return ib_at(h, h[(h[at - 5] >> 3) + IBX_REC] >> 3, IBI_NAME) }
+//web set IDBIndex.name
+fn b_ib_irename(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let name = jr_str(h, w, h[at])
+    j_hold(h, name)
+    let o = h[at - 5] >> 3
+    let st = h[o + IBX_STORE] >> 3
+    let t = h[st + IBO_TXN] >> 3
+    let s = h[st + IBO_REC] >> 3
+    let r = h[o + IBX_REC] >> 3
+    if ib_at(h, r, IBI_GONE) == TRUE or ib_at(h, s, IBS_GONE) == TRUE { return ib_fail(h, at, "InvalidStateError", "The index or its object store has been deleted.") }
+    if ib_mode(h, t) != 2 { return ib_fail(h, at, "InvalidStateError", "The database is not running a version change transaction.") }
+    if ib_state(h, t) != 0 { return ib_fail(h, at, "TransactionInactiveError", "The transaction is not active.") }
+    if js_same(h, ib_at(h, r, IBI_NAME), name) { return UNDEF }
+    if ib_named(h, ib_at(h, s, IBS_IDX) >> 3, name) != 0 { return ib_fail(h, at, "ConstraintError", "An index with the specified name already exists.") }
+    ib_change(h, t, r, IBI_NAME, name)
+    ib_sendmeta(h, w, t)
+    return UNDEF
+}
+//web field IDBIndex objectStore=6
+//web get IDBIndex.keyPath
+fn b_ib_ipath(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let o = h[at - 5] >> 3
+    if h[o + IBX_PATH] == 0 { h[o + IBX_PATH] = ib_pathvalue(h, ib_at(h, h[o + IBX_REC] >> 3, IBI_PATH)) }
+    return h[o + IBX_PATH]
+}
+//web get IDBIndex.multiEntry
+fn b_ib_imulti(h: [i64], w: World, at: i64, n: i64) -> i64 { return ib_at(h, h[(h[at - 5] >> 3) + IBX_REC] >> 3, IBI_MULTI) }
+//web get IDBIndex.unique
+fn b_ib_iunique(h: [i64], w: World, at: i64, n: i64) -> i64 { return ib_at(h, h[(h[at - 5] >> 3) + IBX_REC] >> 3, IBI_UNIQUE) }
+//web field IDBRecord key=6 primaryKey=7 value=8
+
+// --- IDBTransaction ----------------------------------------------------------------------
+
+//web field IDBTransaction db=6 durability=8 error=9
+//web get IDBTransaction.mode
+fn b_ib_tmode(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let m = ib_mode(h, h[at - 5] >> 3)
+    return js_text(h, if m == 0 { "readonly" } elif m == 1 { "readwrite" } else { "versionchange" })
+}
+//web get IDBTransaction.objectStoreNames
+fn b_ib_tnames(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let t = h[at - 5] >> 3
+    if ib_mode(h, t) == 2 and ib_state(h, t) != 3 { return ib_names(h, h[(h[t + IBT_DB] >> 3) + IBD_SCHEMA] >> 3) }
+    return ib_names(h, h[t + IBT_SCOPE] >> 3)
+}
+//web IDBTransaction.objectStore
+fn b_ib_objectstore(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let t = h[at - 5] >> 3
+    if ib_state(h, t) == 3 { return ib_fail(h, at, "InvalidStateError", "The transaction has finished.") }
+    let l = if ib_mode(h, t) == 2 { h[(h[t + IBT_DB] >> 3) + IBD_SCHEMA] >> 3 } else { h[t + IBT_SCOPE] >> 3 }
+    let s = ib_named(h, l, h[at])
+    if s == 0 { return ib_fail(h, at, "NotFoundError", "The specified object store was not found.") }
+    return ib_storeobj(h, t, s)
+}
+//web IDBTransaction.commit
+fn b_ib_commit(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let t = h[at - 5] >> 3
+    if ib_state(h, t) != 0 { return ib_fail(h, at, "InvalidStateError", "The transaction is not active.") }
+    h[t + IBT_STATE] = 16
+    ib_settle(h, w, t)
+    return UNDEF
+}
+//web IDBTransaction.abort
+fn b_ib_tabort(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let t = h[at - 5] >> 3
+    if ib_state(h, t) >= 2 { return ib_fail(h, at, "InvalidStateError", "The transaction is committing or has finished.") }
+    ib_abort(h, w, t, NULL, true)
+    return UNDEF
+}
+
+// --- IDBDatabase ------------------------------------------------------------------------------
+
+//web field IDBDatabase name=7
+//web get IDBDatabase.version
+fn b_ib_version(h: [i64], w: World, at: i64, n: i64) -> i64 { return h[(h[at - 5] >> 3) + IBD_VERSION] }
+//web get IDBDatabase.objectStoreNames
+fn b_ib_dnames(h: [i64], w: World, at: i64, n: i64) -> i64 { return ib_names(h, h[(h[at - 5] >> 3) + IBD_SCHEMA] >> 3) }
+//web IDBDatabase.close
+fn b_ib_close(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let d = h[at - 5] >> 3
+    h[d + IBD_CLOSING] = TRUE
+    ib_shut(h, w, d)
+    return UNDEF
+}
+// The upgrade transaction of a connection when the call may change the stores now.
+fn ib_upgrading(h: [i64], at: i64, d: i64) -> i64 {
+    let v = h[d + IBD_UPTXN]
+    if v == 0 { return ib_fail(h, at, "InvalidStateError", "The database is not running a version change transaction.") }
+    let t = v >> 3
+    if ib_state(h, t) != 0 { return ib_fail(h, at, "TransactionInactiveError", "The transaction is not active.") }
+    return t
+}
+//web IDBDatabase.createObjectStore
+fn b_ib_createstore(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let d = h[at - 5] >> 3
+    let t = ib_upgrading(h, at, d)
+    let name = h[at]
+    let o = h[at + 1]
+    let auto_ = bd_bool(h, w, o, js_atomof(h, "autoIncrement"), false)
+    let kp = bd_get(h, w, o, js_atomof(h, "keyPath"))
+    j_hold(h, kp)
+    let path = ib_path(h, w, at, kp, true)
+    if path != NULL { j_hold(h, path) }
+    let l = h[d + IBD_SCHEMA] >> 3
+    if ib_named(h, l, name) != 0 { return ib_fail(h, at, "ConstraintError", "An object store with the specified name already exists.") }
+    if auto_ and path != NULL and (not j_isstr(path) or js_len(h, path) == 0) { return ib_fail(h, at, "InvalidAccessError", "The autoIncrement option was set but the keyPath option was empty or an array.") }
+    let id = ib_nextid(h, d)
+    let idx = jl_new(h, 2)
+    let s = ib_list(h, [name, path, j_bool(auto_), id * 8, j_ref(idx), FALSE])
+    j_hold(h, j_ref(s))
+    ib_change(h, t, s, IBS_GONE, TRUE)
+    ib_set(h, s, IBS_GONE, FALSE)
+    let grown = jl_push(h, l, j_ref(s))
+    h[d + IBD_SCHEMA] = j_ref(grown)
+    ib_sendmeta(h, w, t)
+    return ib_storeobj(h, t, s)
+}
+//web IDBDatabase.deleteObjectStore
+fn b_ib_deletestore(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let d = h[at - 5] >> 3
+    let t = ib_upgrading(h, at, d)
+    let s = ib_named(h, h[d + IBD_SCHEMA] >> 3, h[at])
+    if s == 0 { return ib_fail(h, at, "NotFoundError", "The specified object store was not found.") }
+    ib_change(h, t, s, IBS_GONE, TRUE)
+    let x = ib_at(h, s, IBS_IDX) >> 3
+    let mut i = 0
+    while i < jl_len(h, x) { let r = h[x + 2 + i] >> 3  if ib_at(h, r, IBI_GONE) == FALSE { ib_change(h, t, r, IBI_GONE, TRUE) }  i = i + 1 }
+    ib_sendmeta(h, w, t)
+    ib_quiet(h, w, t, [HDR_DROPSTORE, ib_at(h, s, IBS_ID) >> 3])
+    return UNDEF
+}
+//web IDBDatabase.transaction
+fn b_ib_transaction(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let d = h[at - 5] >> 3
+    let v = h[at]
+    let names: [i64] = []
+    let mut many = false
+    if j_isobj(v) { let m = jp_method(h, w, v, h[Y_iterator])  many = m != UNDEF }
+    if many {
+        let mut l = jl_new(h, 4)
+        j_hold(h, j_ref(l))
+        let it = ji_start(h, w, v)
+        while ji_step(h, w, it) {
+            let s = jr_str(h, w, h[it + 3])
+            j_hold(h, s)
+            l = jl_push(h, l, s)
+            h[it + 3] = j_ref(l)
+            if jl_len(h, l) > 10000 { break }
+        }
+        h[H_SP] = it
+        j_hold(h, j_ref(l))
+        let mut i = 0
+        while i < jl_len(h, l) { push(names, h[l + 2 + i])  i = i + 1 }
+    } else { let s = jr_str(h, w, v)  j_hold(h, s)  push(names, s) }
+    if h[d + IBD_UPTXN] != 0 and ib_state(h, h[d + IBD_UPTXN] >> 3) != 3 { return ib_fail(h, at, "InvalidStateError", "A version change transaction is running.") }
+    if h[d + IBD_CLOSING] == TRUE { return ib_fail(h, at, "InvalidStateError", "The database connection is closing.") }
+    let scope: [i64] = []
+    for name in names {
+        let s = ib_named(h, h[d + IBD_SCHEMA] >> 3, name)
+        if s == 0 { return ib_fail(h, at, "NotFoundError", "One of the specified object stores was not found.") }
+        let mut twice = false
+        for y in scope { if y == j_ref(s) { twice = true  break } }
+        if not twice { push(scope, j_ref(s)) }
+    }
+    let mode = if n > 1 and h[at + 1] != UNDEF { js_str(h, h[at + 1]) } else { "readonly" }
+    let dura = if n > 2 { bd_get(h, w, h[at + 2], js_atomof(h, "durability")) } else { UNDEF }
+    j_hold(h, dura)
+    let mut ds = 0
+    if dura != UNDEF {
+        ds = jr_str(h, w, dura)
+        j_hold(h, ds)
+        let z = js_str(h, ds)
+        if z != "default" and z != "strict" and z != "relaxed" { return bx_type(h, at, "Failed to read the 'durability' property: The provided value is not a valid enum value of type IDBTransactionDurability.") }
+    }
+    if len(scope) == 0 { return ib_fail(h, at, "InvalidAccessError", "The storeNames parameter was empty.") }
+    if mode != "readonly" and mode != "readwrite" { return bx_type(h, at, "The mode provided ('" + mode + "') is not one of 'readonly' or 'readwrite'.") }
+    let l = ib_list(h, scope)
+    j_hold(h, j_ref(l))
+    let serial = ib_serial(h)
+    let m = if mode == "readwrite" { 1 } else { 0 }
+    let t = ib_newtxn(h, w, d, m, l, serial)
+    if ds != 0 { h[t + IBT_DURA] = ds }
+    let u: [i64] = [HD_START, h[d + IBD_CONN] >> 3, serial, m, len(scope)]
+    for y in scope { push(u, ib_at(h, y >> 3, IBS_ID) >> 3) }
+    ib_send(h, w, u)
+    ib_fresh(h, t)
+    return t * 8 + 1
+}
+
+// --- IDBFactory ------------------------------------------------------------------------------
+
+//web get Window.indexedDB
+fn b_ib_factory(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let key = IBK_FACTORY + 4 * (h[H_HERE] >> 3)
+    let have = ib_obj(h, key)
+    if have != 0 { return have }
+    let o = bx_new(h, IF_IDBFactory, 6) * 8 + 1
+    j_hold(h, o)
+    ib_know(h, key, o, h[H_HERE])
+    return o
+}
+fn ib_allowed(h: [i64], at: i64) {
+    if js_str(h, bw_origin(h)) == "null" { ib_fail(h, at, "SecurityError", "access to the Indexed Database API is denied in this context.") }
+}
+fn ib_nameout(h: [i64], u: [i64], name: i64) { ib_outtext(h, u, name) }
+//web IDBFactory.open
+fn b_ib_open(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let mut version = 0
+    if n > 1 and h[at + 1] != UNDEF {
+        let y = jr_f64(h, w, h[at + 1])
+        if y != y or y - y != 0.0 { return bx_type(h, at, "Value is not a finite number.") }
+        let z = if y < 0.0 { -floor(-y) } else { floor(y) }
+        if z < 1.0 or z > 9007199254740991.0 { return bx_type(h, at, "The version provided must not be 0 and must be at most 2^53 - 1.") }
+        version = z as i64
+    }
+    ib_allowed(h, at)
+    let name = h[at]
+    if js_len(h, name) > 4096 { return bx_type(h, at, "The name is too long.") }
+    let r = ib_request(h, IF_IDBOpenDBRequest, NULL, NULL)
+    let serial = ib_serial(h)
+    let txn = ib_serial(h)
+    h[r + IBR_SERIAL] = serial * 8
+    let op = ib_list(h, [name, txn * 8])
+    h[r + IBR_OP] = j_ref(op)
+    ib_know(h, serial * 4 + IBK_REQ, r * 8 + 1, h[H_HERE])
+    let u: [i64] = [HD_OPEN, serial, version, txn]
+    ib_nameout(h, u, name)
+    ib_send(h, w, u)
+    return r * 8 + 1
+}
+//web IDBFactory.deleteDatabase
+fn b_ib_deletedb(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    ib_allowed(h, at)
+    let name = h[at]
+    if js_len(h, name) > 4096 { return bx_type(h, at, "The name is too long.") }
+    let r = ib_request(h, IF_IDBOpenDBRequest, NULL, NULL)
+    let serial = ib_serial(h)
+    h[r + IBR_SERIAL] = serial * 8
+    let op = ib_list(h, [name, 0])
+    h[r + IBR_OP] = j_ref(op)
+    ib_know(h, serial * 4 + IBK_REQ, r * 8 + 1, h[H_HERE])
+    let u: [i64] = [HD_DELETE, serial]
+    ib_nameout(h, u, name)
+    ib_send(h, w, u)
+    return r * 8 + 1
+}
+//web IDBFactory.databases
+fn b_ib_databases(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    if js_str(h, bw_origin(h)) == "null" { ib_fail(h, at, "SecurityError", "access to the Indexed Database API is denied in this context.") }
+    let p = jq_new(h)
+    j_hold(h, p * 8 + 1)
+    let serial = ib_serial(h)
+    ib_know(h, serial * 4 + IBK_REQ, p * 8 + 1, h[H_HERE])
+    ib_send(h, w, [HD_LIST, serial])
+    return p * 8 + 1
+}
+
+// --- what comes from the browser process ------------------------------------------------------
+
+// An answer (words as hidb.kry wrote them): kept for a task of the window it is for.
+fn ib_came(h: [i64], w: World, u: [i64]) {
+    if len(u) < 2 { return }
+    let what = u[0]
+    let key = if what == HDA_GRANT or what == HDA_RESULT or what == HDA_DONE { u[1] * 4 + IBK_TXN } elif what == HDA_VCHANGE or what == HDA_CLOSE { u[1] * 4 + IBK_CONN } else { u[1] * 4 + IBK_REQ }
+    let i = ib_look(h, key)
+    if i < 0 {
+        // the connection is closed already: the others must not wait for it
+        if what == HDA_VCHANGE and len(u) > 4 { ib_send(h, w, [HD_VCDONE, u[1], u[4]]) }
+        return
+    }
+    let where_ = h[ib_reg(h) + 4 + i]
+    let raw_ = ib_rawof(h, u)
+    bl_taskin(h, where_, TK_INTERNAL, BT_IDB * 8, 0, raw_)
+}
+// The task. what: 0 an answer, 8 a record read ahead, 16 a request of an aborted transaction, 24 its end.
+fn ib_task(h: [i64], w: World, what: i64, b: i64) {
+    if what == 1 {
+        let r = b >> 3
+        let t = h[r + IBR_TXN] >> 3
+        if ib_state(h, t) == 3 or ib_count(h, t, IBT_QUEUE) == 0 or ib_item(h, t, IBT_QUEUE, 0) != b { return }
+        let c = ib_at(h, h[r + IBR_OP] >> 3, 1) >> 3
+        ib_pop(h, t)
+        let v = ib_cursorstep(h, w, c)
+        ib_pump(h, w, t)
+        ib_done(h, w, t, r, v, NULL)
+        return
+    }
+    if what == 2 {
+        let r = b >> 3
+        h[r + IBR_DONE] = TRUE
+        h[r + IBR_RESULT] = UNDEF
+        let x = ib_fire(h, w, r, h[K_error], true, true)
+        return
+    }
+    if what == 3 { ib_aborted(h, w, b >> 3)  return }
+    ib_answer(h, w, ib_rawlist(h, b))
+}
+fn ib_pop(h: [i64], t: i64) {
+    bl_cut(h, h[t + IBT_QUEUE] >> 3, 0, 1)
+    h[t + IBT_SENT] = h[t + IBT_SENT] - 8
+}
+fn ib_aborted(h: [i64], w: World, t: i64) {
+    let d = h[t + IBT_DB] >> 3
+    ib_over(h, w, t)
+    let r = if h[t + IBT_OPENREQ] == 0 { 0 } else { h[t + IBT_OPENREQ] >> 3 }
+    let x = ib_fire(h, w, t, h[K_abort], true, false)
+    if r != 0 {
+        h[r + IBR_TXN] = NULL
+        h[r + IBR_RESULT] = UNDEF
+        h[r + IBR_ERROR] = ib_exc(h, "AbortError", "Version change transaction was aborted in upgradeneeded event handler.")
+        h[r + IBR_DONE] = TRUE
+        ib_forget(h, (h[r + IBR_SERIAL] >> 3) * 4 + IBK_REQ)
+        let y = ib_fire(h, w, r, h[K_error], true, true)
+    }
+}
+fn ib_newdb(h: [i64], name: i64, conn: i64, version: i64, u: [i64], from: i64, n: i64) -> i64 {
+    let d = bx_new(h, IF_IDBDatabase, IBD_WORDS)
+    j_hold(h, d * 8 + 1)
+    h[d + IBD_CONN] = conn * 8
+    h[d + IBD_NAME] = name
+    h[d + IBD_VERSION] = j_numi(version)
+    h[d + IBD_CLOSING] = FALSE
+    ib_schema(h, d, u, from, n)
+    ib_know(h, conn * 4 + IBK_CONN, d * 8 + 1, h[H_HERE])
+    return d
+}
+fn ib_answer(h: [i64], w: World, u: [i64]) {
+    let what = u[0]
+    if what == HDA_RESULT { ib_resulted(h, w, u)  return }
+    if what == HDA_GRANT {
+        let v = ib_obj(h, u[1] * 4 + IBK_TXN)
+        if v == 0 { return }
+        let t = v >> 3
+        let mut i = 0
+        while i < u[2] {
+            let g = ib_genof(h, t, u[3 + i * 2])
+            ib_set(h, h[t + IBT_GENS] >> 3, g, j_numi(u[4 + i * 2]))
+            i = i + 1
+        }
+        h[t + IBT_FLAGS] = h[t + IBT_FLAGS] | 8
+        ib_pump(h, w, t)
+        ib_settle(h, w, t)
+        return
+    }
+    if what == HDA_DONE {
+        let v = ib_obj(h, u[1] * 4 + IBK_TXN)
+        if v == 0 { return }
+        let t = v >> 3
+        if ib_state(h, t) == 3 { return }
+        if u[2] == 0 { ib_completed(h, w, t)  return }
+        let e = if u[2] == HDE_QUOTA { ib_exc(h, "QuotaExceededError", "The quota has been exceeded.") } elif u[2] == HDE_ABORT { ib_exc(h, "AbortError", "The transaction was aborted.") } else { ib_exc(h, "UnknownError", "The transaction could not be written.") }
+        ib_abort(h, w, t, e, false)
+        return
+    }
+    if what == HDA_VCHANGE {
+        let v = ib_obj(h, u[1] * 4 + IBK_CONN)
+        if v != 0 {
+            let d = v >> 3
+            if h[d + IBD_CLOSING] != TRUE { let x = ib_fireversion(h, w, d, h[K_versionchange], u[2], u[3]) }
+        }
+        ib_send(h, w, [HD_VCDONE, u[1], u[4]])
+        return
+    }
+    if what == HDA_CLOSE {
+        let v = ib_obj(h, u[1] * 4 + IBK_CONN)
+        if v == 0 { return }
+        let d = v >> 3
+        h[d + IBD_CLOSING] = TRUE
+        ib_forget(h, u[1] * 4 + IBK_CONN)
+        while ib_count(h, d, IBD_TXNS) > 0 {
+            let t = ib_item(h, d, IBD_TXNS, 0) >> 3
+            ib_drop(h, d, IBD_TXNS, t * 8 + 1)
+            ib_abort(h, w, t, ib_exc(h, "AbortError", "The connection was closed."), false)
+        }
+        let x = ib_fire(h, w, d, h[K_close], false, false)
+        return
+    }
+    let v = ib_obj(h, u[1] * 4 + IBK_REQ)
+    if v == 0 { return }
+    if what == HDA_LIST {
+        ib_forget(h, u[1] * 4 + IBK_REQ)
+        let a = ja_new(h, u[2])
+        j_hold(h, a * 8 + 1)
+        let at: [i64] = [3]
+        let mut i = 0
+        while i < u[2] {
+            let version = u[at[0]]
+            at[0] = at[0] + 1
+            let name = ib_intext(h, u, at)
+            j_hold(h, name)
+            let o = jo_new(h, h[P_ObjectPrototype])
+            ja_push(h, a, o * 8 + 1)
+            jp_put(h, w, o * 8 + 1, h[K_name], name)
+            jp_put(h, w, o * 8 + 1, h[K_version], j_numi(version))
+            i = i + 1
+        }
+        jq_fulfill(h, v >> 3, a * 8 + 1)
+        return
+    }
+    let r = v >> 3
+    let op = h[r + IBR_OP] >> 3
+    if what == HDA_BLOCKED { let x = ib_fireversion(h, w, r, h[K_blocked], u[2], u[3])  return }
+    if what == HDA_DELETED {
+        ib_forget(h, u[1] * 4 + IBK_REQ)
+        h[r + IBR_DONE] = TRUE
+        h[r + IBR_RESULT] = UNDEF
+        let x = ib_fireversion(h, w, r, h[K_success], u[2], -1)
+        return
+    }
+    if what == HDA_FAIL {
+        ib_forget(h, u[1] * 4 + IBK_REQ)
+        h[r + IBR_DONE] = TRUE
+        let e = if u[2] == HDE_VERSION { ib_exc(h, "VersionError", "The requested version is less than the existing version.") } elif u[2] == HDE_SECURITY { ib_exc(h, "SecurityError", "The database may not be opened here.") } elif u[2] == HDE_QUOTA { ib_exc(h, "QuotaExceededError", "There is no room for another database.") } elif u[2] == HDE_ABORT { ib_exc(h, "AbortError", "The request was given up.") } else { ib_exc(h, "UnknownError", "The database could not be opened.") }
+        h[r + IBR_ERROR] = e
+        let x = ib_fire(h, w, r, h[K_error], true, true)
+        return
+    }
+    if what == HDA_SUCCESS {
+        ib_forget(h, u[1] * 4 + IBK_REQ)
+        let d = ib_newdb(h, ib_at(h, op, 0), u[2], u[3], u, 5, u[4])
+        h[r + IBR_DONE] = TRUE
+        h[r + IBR_RESULT] = d * 8 + 1
+        let x = ib_fire(h, w, r, h[K_success], false, false)
+        return
+    }
+    if what == HDA_UPGRADE {
+        let d = ib_newdb(h, ib_at(h, op, 0), u[2], u[4], u, 6, u[5])
+        h[d + IBD_OLD] = j_numi(u[3])
+        let t = ib_newtxn(h, w, d, 2, jl_new(h, 1), ib_at(h, op, 1) >> 3)
+        h[t + IBT_OPENREQ] = r * 8 + 1
+        h[d + IBD_UPTXN] = t * 8 + 1
+        h[r + IBR_DONE] = TRUE
+        h[r + IBR_RESULT] = d * 8 + 1
+        h[r + IBR_TXN] = t * 8 + 1
+        let threw = ib_fireversion(h, w, r, h[K_upgradeneeded], u[3], u[4])
+        if threw { ib_abort(h, w, t, ib_exc(h, "AbortError", "An upgradeneeded handler threw."), true) }
+        ib_deactivate(h, w, t)
+        return
+    }
+}
+fn ib_completed(h: [i64], w: World, t: i64) {
+    h[t + IBT_STATE] = 24
+    let d = h[t + IBT_DB] >> 3
+    let upgrade = ib_mode(h, t) == 2
+    if upgrade { h[d + IBD_UPTXN] = 0 }
+    ib_over(h, w, t)
+    let r = if h[t + IBT_OPENREQ] == 0 { 0 } else { h[t + IBT_OPENREQ] >> 3 }
+    let x = ib_fire(h, w, t, h[K_complete], false, false)
+    if r == 0 { return }
+    h[r + IBR_TXN] = NULL
+    ib_forget(h, (h[r + IBR_SERIAL] >> 3) * 4 + IBK_REQ)
+    if h[d + IBD_CLOSING] == TRUE {
+        h[r + IBR_RESULT] = UNDEF
+        h[r + IBR_ERROR] = ib_exc(h, "AbortError", "The connection was closed.")
+        let y = ib_fire(h, w, r, h[K_error], true, true)
+    } else { let y = ib_fire(h, w, r, h[K_success], false, false) }
+}
+// The answer to the request at the front of its transaction.
+fn ib_resulted(h: [i64], w: World, u: [i64]) {
+    let v = ib_obj(h, u[1] * 4 + IBK_TXN)
+    if v == 0 { return }
+    let t = v >> 3
+    if ib_state(h, t) == 3 or ib_count(h, t, IBT_QUEUE) == 0 { return }
+    let r = ib_item(h, t, IBT_QUEUE, 0) >> 3
+    if h[r + IBR_SERIAL] != u[2] * 8 { return }
+    j_hold(h, r * 8 + 1)
+    let op = h[r + IBR_OP] >> 3
+    j_hold(h, j_ref(op))
+    let what = ib_at(h, op, 0) >> 3
+    ib_pop(h, t)
+    let code = u[3]
+    let mut error = NULL
+    if code != 0 {
+        error = if code == HDE_CONSTRAINT { ib_exc(h, "ConstraintError", "Unable to add key to index or store: at least one key does not satisfy the uniqueness requirements.") }
+            elif code == HDE_QUOTA { ib_exc(h, "QuotaExceededError", "The quota has been exceeded.") }
+            elif code == HDE_DATA { ib_exc(h, "DataError", "The data could not be stored.") }
+            elif code == HDE_ABORT { ib_exc(h, "AbortError", "The transaction was aborted.") } else { ib_exc(h, "UnknownError", "The request could not be done.") }
+    }
+    if what == IBQ_RAW {
+        if code != 0 { ib_abort(h, w, t, error, true)  return }
+        ib_pump(h, w, t)
+        ib_settle(h, w, t)
+        return
+    }
+    if what == IBQ_FILL {
+        h[t + IBT_FLAGS] = h[t + IBT_FLAGS] & ~16
+        if code != 0 { ib_abort(h, w, t, error, true)  return }
+        ib_fill(h, w, t, ib_at(h, op, 1) >> 3, ib_at(h, op, 2) >> 3, u)
+        ib_pump(h, w, t)
+        ib_settle(h, w, t)
+        return
+    }
+    let mut result = UNDEF
+    if what == IBQ_PUT and ib_at(h, op, 2) == j_int(-1) { error = ib_exc(h, "ConstraintError", "The key generator has run out of numbers.") }
+    elif error == NULL {
+        if what == IBQ_PUT { result = ib_decode(h, w, ib_bytes(h, ib_at(h, op, 3))) }
+        elif what == IBQ_COUNT { result = j_numi(u[4]) }
+        elif what == IBQ_CURSOR {
+            let c = ib_at(h, op, 1) >> 3
+            let raw_ = ib_rawof(h, u)
+            h[c + IBC_CACHE] = raw_
+            h[c + IBC_AT] = 5 * 8
+            h[c + IBC_LEFT] = u[4] * 8
+            h[c + IBC_STAMP] = h[t + IBT_STAMP]
+            result = ib_cursorstep(h, w, c)
+        } elif what == IBQ_GET or what == IBQ_GETKEY {
+            if u[4] > 0 {
+                let value: [i64] = []
+                let rec = ib_record(u, [5], what == IBQ_GET, value)
+                result = if what == IBQ_GET { bk_safe(h, w, value) } else { ib_decode(h, w, ib_recpk(rec)) }
+            }
+        } elif what == IBQ_GETALL or what == IBQ_KEYS or what == IBQ_RECORDS {
+            let a = ja_new(h, u[4])
+            result = a * 8 + 1
+            j_hold(h, result)
+            let at: [i64] = [5]
+            let mut i = 0
+            let sp = h[H_SP]
+            while i < u[4] {
+                let value: [i64] = []
+                let rec = ib_record(u, at, what != IBQ_KEYS, value)
+                if what == IBQ_GETALL { let x = bk_safe(h, w, value)  ja_push(h, a, x) }
+                elif what == IBQ_KEYS { let x = ib_decode(h, w, ib_recpk(rec))  ja_push(h, a, x) }
+                else {
+                    let o = bx_new(h, IF_IDBRecord, 10)
+                    h[o + 6] = UNDEF
+                    h[o + 7] = UNDEF
+                    h[o + 8] = UNDEF
+                    ja_push(h, a, o * 8 + 1)
+                    let k = ib_decode(h, w, ib_recik(rec))
+                    h[o + 6] = k
+                    let p = ib_decode(h, w, ib_recpk(rec))
+                    h[o + 7] = p
+                    let x = bk_safe(h, w, value)
+                    h[o + 8] = x
+                }
+                h[H_SP] = sp
+                i = i + 1
+            }
+        }
+    }
+    j_hold(h, result)
+    ib_pump(h, w, t)
+    ib_done(h, w, t, r, result, error)
+}
+// The records of a store have come: their entries of the new index are written before anything else goes.
+fn ib_fill(h: [i64], w: World, t: i64, s: i64, rec: i64, u: [i64]) {
+    let at: [i64] = [5]
+    let n = u[4]
+    let ops: [i64] = []
+    let store = ib_at(h, s, IBS_ID) >> 3
+    let index = ib_at(h, rec, IBI_ID) >> 3
+    let unique = if ib_at(h, rec, IBI_UNIQUE) == TRUE { 1 } else { 0 }
+    let mut i = 0
+    let sp = h[H_SP]
+    while i < n {
+        let value: [i64] = []
+        let got = ib_record(u, at, true, value)
+        let pk = ib_recpk(got)
+        let v = bk_safe(h, w, value)
+        j_hold(h, v)
+        let entries = ib_entries(h, w, v, rec, pk)
+        h[H_SP] = sp
+        i = i + 1
+        if len(entries) == 0 { continue }
+        let m: [i64] = [HDR_ADDIDX, store, index, unique]
+        ib_pack(m, pk)
+        push(m, len(entries))
+        for e in entries { push(m, e[0])  ib_pack(m, ib_part(e, 1, len(e))) }
+        let op = ib_list(h, [IBQ_RAW * 8, ib_rawof(h, m)])
+        let r = ib_request(h, IF_IDBRequest, NULL, t * 8 + 1)
+        h[r + IBR_OP] = j_ref(op)
+        h[r + IBR_SERIAL] = ib_serial(h) * 8
+        push(ops, r * 8 + 1)
+        // held by the list block below
+        ib_push(h, t, IBT_QUEUE, r * 8 + 1)
+        h[H_SP] = sp
+    }
+    // they go to the front of what has not been sent yet
+    let q = if h[t + IBT_QUEUE] == 0 { 0 } else { h[t + IBT_QUEUE] >> 3 }
+    if q == 0 { return }
+    let sent = h[t + IBT_SENT] >> 3
+    let total = jl_len(h, q)
+    let k = len(ops)
+    let mut j = total - k - 1
+    while j >= sent { h[q + 2 + j + k] = h[q + 2 + j]  j = j - 1 }
+    j = 0
+    while j < k { h[q + 2 + sent + j] = ops[j]  j = j + 1 }
+}
