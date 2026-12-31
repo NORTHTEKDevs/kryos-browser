@@ -24,6 +24,8 @@ SEEN = ("eval (() => { let t = '', f = '', n = 0; const r = document.createRange
 SMALL = ("example", "google", "ddg-lite", "badssl", "practice-login", "practice-form", "todo-app", "todo-vue", "youtube")
 LOOK = ("(() => { const w = %s; let n = %d; const has = s => s.toLowerCase().includes(w); let there = has(document.title + ' ' + location.href); const go = p => { for (let c = p.firstChild; c; c = c.nextSibling) { if (c.nodeType == 3) { if (c.data.trim()) { n -= c.data.trim().split(/\\s+/).length; there = there || has(c.data); if (there && n <= 0) return true } } "
         "else if (c.nodeType == 1 && !/^(script|style|noscript|template)$/.test(c.localName)) { if (c.shadowRoot && go(c.shadowRoot)) return true; if (go(c)) return true } } return false }; return !!document.body && (there && n <= 0 || go(document.body)) })()")
+# A site that asks whether we are a robot has not shown itself: it says nothing about the browser. Never got around, and at most two may do so.
+ROBOT = re.compile(r"^(let.s confirm you are human|just a moment\.*|access to this page has been denied\.?|robot or human\?|are you a robot\?|human verification)$", re.I)
 def one(s):
     name, url, text, act = s; steps, _, want = act.partition("=>"); want = want.strip()
     has = lambda t: "(document.title + ' ' + t + ' ' + location.href).toLowerCase().includes(" + repr(t.lower()) + ")"
@@ -40,6 +42,7 @@ def one(s):
         import json
         try: title, front, words, there, nodes = json.loads(m[1])
         except ValueError: title, front, words, there, nodes = "?", 0, 0, False, 0
+        if not there and ROBOT.match(title.strip()): return name, ["robot check"], 0, False, 0
         if not there: why.append("its text is not there")
         if words < 40 and name not in SMALL: why.append(f"only {words} words")
         elif front < 3 and name not in ("ddg-lite", "badssl"): why.append(f"only {front} words can be seen without scrolling")
@@ -50,10 +53,13 @@ def one(s):
     if steps.strip() and "ACT true" not in o: why.append("the action did not work")
     errors = len(re.findall(r"Uncaught", o))
     return name, why, int(idle[1]) / 1000 if idle else 0, "still busy" in o, errors
-bad = 0
+bad = 0; asked = []
 with cf.ThreadPoolExecutor(int(os.environ.get("JOBS", 2))) as ex:
     for name, why, idle, busy, errors in ex.map(one, sites):
+        if why == ["robot check"]:
+            asked.append(name); print(f"none {name:16} asks whether we are a robot: not judged", flush=True); continue
         bad += bool(why); print(("FAIL " if why else "ok   ") + f"{name:16} {idle:5.1f} s{' busy' if busy else ''}{f', {errors} script errors' if errors else ''}" + ("  " + "; ".join(why) if why else ""), flush=True)
 if shots:
     for f in [f for f in out.glob("*.bmp") if f.stem in {s[0] for s in sites} or f.stem[:-2] in {s[0] for s in sites}]: subprocess.run([sys.executable, str(root / "tools/bmp2png.py"), str(f)], stdout=subprocess.DEVNULL)
-print("ALL GOOD" if not bad else f"{bad} of {len(sites)} FAILED"); shutil.rmtree(work, ignore_errors=True); sys.stdout.flush(); os._exit(bool(bad))
+if len(asked) > 2: bad += len(asked)
+print(("ALL GOOD" if not bad else f"{bad} of {len(sites)} FAILED") + (f", not judged: {' '.join(asked)}" if asked else "")); shutil.rmtree(work, ignore_errors=True); sys.stdout.flush(); os._exit(bool(bad))
