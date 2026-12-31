@@ -1,0 +1,235 @@
+// window.cookieStore: the cookies a page may see, asked for with promises, and news when they change.
+// It stands on document.cookie (bhtml.kry); the browser process has the last word on both.
+use js
+use jsk
+use jval
+use jprop
+use jrun
+use jgen
+use jnum
+use jworld
+use jbase
+use bevent
+use bhtml
+use bload
+use bpage
+use bsys
+use btab
+use bweb
+use bwin
+use dom
+use url
+
+//web show CookieStore CookieChangeEvent
+
+let PG_COOKIEST = 135     // the store of a window
+let PG_COOKIEOLD = 136    // the cookies its listeners know of, as a text
+
+//web get Window.cookieStore
+fn b_cookieStore(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    if not sy_secure(h, w, at) { return UNDEF }
+    if bl_pg(h, PG_COOKIEST) == 0 { let v = bl_pg(h, PG_COOKIE)  bl_put(h, PG_COOKIEOLD, if v == 0 { h[H_BASE] } else { v }) }
+    return bw_single(h, PG_COOKIEST, IF_CookieStore, 14)
+}
+// [name, value, name, value ...] of a text like document.cookie
+fn co_pairs(text: str) -> [str] {
+    let out: [str] = []
+    if text == "" { return out }
+    let l = split(text, "; ")
+    let mut i = 0
+    while i < len(l) {
+        let c = str_find(l[i], "=")
+        push(out, if c < 0 { "" } else { substr(l[i], 0, c) })
+        push(out, if c < 0 { l[i] } else { substr(l[i], c + 1, len(l[i])) })
+        i = i + 1
+    }
+    return out
+}
+fn co_item(h: [i64], w: World, name: str, value: str, whole: bool) -> i64 {
+    let o = sy_obj(h) * 8 + 1
+    j_hold(h, o)
+    let a = js_text(h, name)
+    jp_put(h, w, o, h[K_name], a)
+    let b = if whole { js_text(h, value) } else { UNDEF }
+    jp_put(h, w, o, h[K_value], b)
+    return o
+}
+fn co_field(h: [i64], w: World, d: i64, key: i64) -> i64 {
+    let v = jp_get(h, w, d, key, d)
+    if v == UNDEF { return 0 }
+    let s = jr_str(h, w, v)
+    j_hold(h, s)
+    return s
+}
+fn co_allowed(h: [i64], what: str) {
+    if js_str(h, bw_origin(h)) == "null" { bx_fail(h, "SecurityError", "Failed to execute '" + what + "' on 'CookieStore': Access to the CookieStore API is denied in this context.") }
+}
+fn co_plain(url: str) -> str { let c = str_find(url, "#")  return if c < 0 { url } else { substr(url, 0, c) } }
+fn co_here(h: [i64]) -> str { return co_plain(js_str(h, h[(h[H_DOC] >> 3) + DN_URL])) }
+fn co_bad(s: str) -> bool {
+    let c = js_bytesof(s)
+    let mut i = 0
+    while i < len(c) { if c[i] == 59 or c[i] == 127 or c[i] < 32 and c[i] != 9 { return true }  i = i + 1 }
+    return false
+}
+//web CookieStore.get
+//web CookieStore.getAll #1
+fn b_co_get(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    let all = bx_k(h, at) == 1
+    let what = if all { "getAll" } else { "get" }
+    co_allowed(h, what)
+    let mut name = 0
+    if j_isobj(h[at]) {
+        name = co_field(h, w, h[at], h[K_name])
+        let url = co_field(h, w, h[at], h[K_url])
+        if name == 0 and url == 0 and not all { return jr_type(h, "Failed to execute 'get' on 'CookieStore': CookieStoreGetOptions must not be empty") }
+        if url != 0 {
+            let to = co_plain(url_join(js_str(h, bh_base(h, h[H_DOC] >> 3)), js_str(h, url)))
+            if to != co_here(h) { return jr_type(h, "Failed to execute '{what}' on 'CookieStore': URL must match the document URL") }
+        }
+    } elif h[at] == UNDEF or h[at] == NULL { if not all { return jr_type(h, "Failed to execute 'get' on 'CookieStore': CookieStoreGetOptions must not be empty") } }
+    else { name = jr_str(h, w, h[at])  j_hold(h, name) }
+    let v = bl_pg(h, PG_COOKIE)
+    let l = co_pairs(if v == 0 { "" } else { js_str(h, v) })
+    let want = if name == 0 { "" } else { trim(js_str(h, name)) }
+    let p = sy_promise(h)
+    let a = ja_new(h, 4)
+    j_hold(h, a * 8 + 1)
+    let mut one = NULL
+    let mut i = 0
+    while i < len(l) {
+        if name == 0 or l[i] == want {
+            let o = co_item(h, w, l[i], l[i + 1], true)
+            if one == NULL { one = o }
+            ja_push(h, a, o)
+            if not all { break }
+        }
+        i = i + 2
+    }
+    jq_fulfill(h, p, if all { a * 8 + 1 } else { one })
+    return p * 8 + 1
+}
+fn co_write(h: [i64], w: World, line: str) -> i64 {
+    let secure = starts_with(co_here(h), "https:")
+    let s = js_text(h, line + (if secure { "; Secure" } else { "" }))
+    j_hold(h, s)
+    cookie_put(h, w, s)
+    let p = sy_promise(h)
+    jq_fulfill(h, p, UNDEF)
+    return p * 8 + 1
+}
+// The part of the line that says for whom: ; Path= ; Domain= ; Partitioned
+fn co_scope(h: [i64], w: World, d: i64, what: str) -> str {
+    let mut out = ""
+    let dom = jp_get(h, w, d, h[K_domain], d)
+    if dom != UNDEF and dom != NULL {
+        let t = jr_str(h, w, dom)
+        let s = js_str(h, t)
+        if starts_with(s, ".") { jr_type(h, "Failed to execute '{what}' on 'CookieStore': Cookie domain cannot start with \".\"") }
+        if co_bad(s) { jr_type(h, "Failed to execute '{what}' on 'CookieStore': Cookie domain cannot contain ';' or control characters") }
+        if s != "" {
+            let host = url_parse(co_here(h), "").host
+            if s != host and not ends_with(host, "." + s) { jr_type(h, "Failed to execute '{what}' on 'CookieStore': Cookie domain must domain-match current host") }
+            out = out + "; Domain=" + s
+        }
+    }
+    let path = co_field(h, w, d, h[K_path])
+    let mut way = if path == 0 { "/" } else { js_str(h, path) }
+    if co_bad(way) or way != "" and not starts_with(way, "/") { jr_type(h, "Failed to execute '{what}' on 'CookieStore': Cookie path must start with \"/\"") }
+    if way == "" { way = "/" }
+    out = out + "; Path=" + way
+    if bd_bool(h, w, d, h[K_partitioned], false) { out = out + "; Partitioned" }
+    return out
+}
+//web CookieStore.set
+fn b_co_set(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    co_allowed(h, "set")
+    let d = h[at]
+    let mut name = 0
+    let mut value = 0
+    if j_isobj(d) and h[at + 1] == UNDEF {
+        name = co_field(h, w, d, h[K_name])
+        value = co_field(h, w, d, h[K_value])
+        if name == 0 { return jr_type(h, "Failed to execute 'set' on 'CookieStore': Failed to read the 'name' property from 'CookieInit': Required member is undefined.") }
+        if value == 0 { return jr_type(h, "Failed to execute 'set' on 'CookieStore': Failed to read the 'value' property from 'CookieInit': Required member is undefined.") }
+    } else {
+        if h[at + 1] == UNDEF and not j_isobj(d) { return jr_type(h, "Failed to execute 'set' on 'CookieStore': The provided value is not of type 'CookieInit'.") }
+        name = jr_str(h, w, d)
+        j_hold(h, name)
+        value = jr_str(h, w, h[at + 1])
+        j_hold(h, value)
+    }
+    let a = trim(js_str(h, name))
+    let b = trim(js_str(h, value))
+    if contains(a, "=") { return jr_type(h, "Failed to execute 'set' on 'CookieStore': Cookie name cannot contain '='") }
+    if co_bad(a) or co_bad(b) { return jr_type(h, "Failed to execute 'set' on 'CookieStore': Cookie was malformed and could not be stored, due to problem(s) while parsing.") }
+    if a == "" and b == "" { return jr_type(h, "Failed to execute 'set' on 'CookieStore': Cookie name and value both cannot be empty") }
+    if a == "" and contains(b, "=") { return jr_type(h, "Failed to execute 'set' on 'CookieStore': Cookie value cannot contain '=' if the name is empty") }
+    if len(a) + len(b) > 4096 { return jr_type(h, "Failed to execute 'set' on 'CookieStore': Cookie name and value cannot be larger than 4096 bytes") }
+    let mut line = a + "=" + b
+    if j_isobj(d) and h[at + 1] == UNDEF {
+        line = line + co_scope(h, w, d, "set")
+        let till = jp_get(h, w, d, h[K_expires], d)
+        if till != UNDEF and till != NULL {
+            let x = j_f64(jr_num(h, w, till))
+            if x != x or x - x != 0.0 { return jr_type(h, "Failed to execute 'set' on 'CookieStore': Failed to read the 'expires' property from 'CookieInit': The provided double value is non-finite.") }
+            // counted from now, so that no way of writing dates comes in between
+            let left = (x - (time_now_millis() as f64)) / 1000.0
+            line = line + "; Max-Age=" + to_string(if left <= 0.0 { 0 } else { (min(left, 40000000.0) as i64) + 1 })
+        }
+        let how = co_field(h, w, d, h[K_sameSite])
+        let s = if how == 0 { "strict" } else { js_str(h, how) }
+        if s != "strict" and s != "lax" and s != "none" { return jr_type(h, "Failed to execute 'set' on 'CookieStore': Failed to read the 'sameSite' property from 'CookieInit': The provided value '{s}' is not a valid enum value of type CookieSameSite.") }
+        line = line + "; SameSite=" + s
+    } else { line = line + "; Path=/; SameSite=strict" }
+    return co_write(h, w, line)
+}
+//web CookieStore.delete
+fn b_co_delete(h: [i64], w: World, at: i64, n: i64) -> i64 {
+    co_allowed(h, "delete")
+    let d = h[at]
+    let mut name = 0
+    let mut scope = "; Path=/"
+    if j_isobj(d) {
+        name = co_field(h, w, d, h[K_name])
+        if name == 0 { return jr_type(h, "Failed to execute 'delete' on 'CookieStore': Failed to read the 'name' property from 'CookieStoreDeleteOptions': Required member is undefined.") }
+        scope = co_scope(h, w, d, "delete")
+    } else { name = jr_str(h, w, d)  j_hold(h, name) }
+    let a = trim(js_str(h, name))
+    if co_bad(a) or contains(a, "=") { return jr_type(h, "Failed to execute 'delete' on 'CookieStore': Cookie name cannot contain '=', ';' or control characters") }
+    return co_write(h, w, a + "=" + scope + "; Max-Age=0")
+}
+// The browser process sent the cookies again: listeners hear what is different.
+fn co_news(h: [i64], w: World) {
+    let store = bl_pg(h, PG_COOKIEST)
+    if store == 0 { return }
+    let v = bl_pg(h, PG_COOKIE)
+    let new_ = if v == 0 { "" } else { js_str(h, v) }
+    let was = js_str(h, bl_pg(h, PG_COOKIEOLD))
+    if new_ == was { return }
+    bl_put(h, PG_COOKIEOLD, js_text(h, new_))
+    let sp = h[H_SP]
+    let a = co_pairs(was)
+    let b = co_pairs(new_)
+    let changed = co_other(h, w, b, a, true)
+    j_hold(h, changed)
+    let gone = co_other(h, w, a, b, false)
+    j_hold(h, gone)
+    let e = be_new(h, w, IF_CookieChangeEvent, h[K_change], false, false)
+    h[e + EF_CookieChangeEvent_changed] = be_frozen(h, changed >> 3)
+    h[e + EF_CookieChangeEvent_deleted] = be_frozen(h, gone >> 3)
+    bl_task(h, TK_INTERNAL, BT_SEND * 8, e * 8 + 1, store)
+    h[H_SP] = sp
+}
+// List block of the cookies of l that other does not have (or not with this value).
+fn co_other(h: [i64], w: World, l: [str], other: [str], values: bool) -> i64 {
+    let mut r = jl_new(h, 4)
+    let mut i = 0
+    while i < len(l) {
+        let mut k = 0
+        while k < len(other) { if other[k] == l[i] and (not values or other[k + 1] == l[i + 1]) { break }  k = k + 2 }
+        if k >= len(other) { let o = co_item(h, w, l[i], l[i + 1], values)  r = jl_push(h, r, o) }
+        i = i + 2
+    }
+    return j_ref(r)
+}
