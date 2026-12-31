@@ -1,4 +1,4 @@
-"""random.py [--exe FILE]: pages nobody wrote. 1. Small pages of random boxes: every element where Edge has it, at least 95 of 100
+"""wild.py [--exe FILE]: pages nobody wrote. 1. Small pages of random boxes: every element where Edge has it, at least 95 of 100
 pages. 2. Large ones that change 40 times: after every change the layout that kept old boxes must be the one made from nothing.
 A number that fails always gives the same page: tools/shuffle.py shows it."""
 import concurrent.futures as cf, os, pathlib, re, subprocess, sys, tempfile
