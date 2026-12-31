@@ -7,7 +7,7 @@ onmessage = async e => {
   if (what == "sum") { let sum = 0; for (const x of new Uint8Array(v)) sum += x; postMessage({ sum, back: v }, { transfer: [v] }); }
   if (what == "port") { v.onmessage = m => { if (m.data == "bye") v.close(); else v.postMessage("got " + m.data); }; v.postMessage("hello " + (e.ports[0] === v)); }
   if (what == "talk") { v.onmessage = m => { if (m.data < 10) v.postMessage(m.data + 1); if (m.data >= 9) postMessage(m.data); }; if (e.data.first) v.postMessage(0); }
-  if (what == "throw") { throw new TypeError("on purpose"); }
+  if (what == "throw") { setTimeout(() => { throw new TypeError("on purpose"); }); }
   if (what == "net") {
     const a = await (await fetch("/echo?json=1", { method: "POST", body: "from a worker" })).json();
     const x = new XMLHttpRequest(); x.open("GET", "/echo?json=1&s", false); x.send();
