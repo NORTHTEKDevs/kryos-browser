@@ -1,0 +1,267 @@
+// Looking ahead. While the reader waits for a script, the rest of the page that is already here is searched
+// for what it will want: scripts, style sheets, pictures. They are asked for at once, so that they come side
+// by side and not one after the other. When the reader gets to such an element, bl_ask takes over what is on
+// its way or already here. Nothing here changes the page: what is found too much was fetched for nothing.
+//
+//   ah_begin(h)                the reader of the page starts
+//   ah_fed(h, n)               n more letters were given to it
+//   ah_look(h, w)              the reader stands still: search what was not searched yet
+//   ah_take(kind, bits, url)   the place in AHEAD of a load somebody wants now, -1 none
+//   ah_came(...)               an answer: true when it belongs to a load nobody wants yet
+
+use js
+use jsk
+use jworld
+use jval
+use dom
+use hread
+use url
+use bweb
+use bnode
+use bload
+use bcsp
+use csp
+use bstyle
+use bperf
+use bframe
+use jprop
+use bmod
+use bfar
+use bhtml
+use bpage
+
+struct Early { no: i64, kind: i64, bits: i64, url: str, state: i64, status: i64, type_: str, charset: str, there: str, bytes: [i64] }
+let AHEAD: [Early] = []
+// 0 number of the reader in the world, 1 letters it was given, 2 letters searched
+let AHS: [i64] = [0, 0, 0]
+// where the search is: 0 inside an element whose content is only text (place in AH_RAW, from 1), 1 inside a picture element
+let AHW: [i64] = [0, 0]
+let AH_RAW: [str] = ["script", "style", "textarea", "title", "noscript", "iframe", "template", "xmp", "svg"]
+let AH_MOST = 120
+
+fn ah_begin(h: [i64]) {
+    if AHS[0] != 0 and AHS[0] != h[374] { return }
+    AHS[0] = h[374]
+    AHS[1] = 0
+    AHS[2] = 0
+    AHW[0] = 0
+    AHW[1] = 0
+}
+fn ah_fed(h: [i64], n: i64) { if AHS[0] == h[374] { AHS[1] = AHS[1] + n } }
+
+// --- the search --------------------------------------------------------------
+
+fn ah_blank(c: i64) -> bool { return c == 32 or c == 10 or c == 9 or c == 12 or c == 13 }
+fn ah_str(r: [i64], from: i64, to: i64, low: bool) -> str {
+    let b = buf_new(max(16, to - from + 8))
+    let mut i = from
+    while i < to {
+        let mut c = r[i]
+        i = i + 1
+        if c >= 55296 and c < 56320 and i < to { if r[i] >= 56320 and r[i] < 57344 { c = 65536 + (c - 55296) * 1024 + r[i] - 56320  i = i + 1 } }
+        if low and c >= 65 and c <= 90 { c = c + 32 }
+        if c < 128 { buf_write_byte(b, c) }
+        elif c < 2048 { buf_write_byte(b, 192 | c >> 6)  buf_write_byte(b, 128 | c & 63) }
+        elif c < 65536 { buf_write_byte(b, 224 | c >> 12)  buf_write_byte(b, 128 | c >> 6 & 63)  buf_write_byte(b, 128 | c & 63) }
+        else { buf_write_byte(b, 240 | c >> 18)  buf_write_byte(b, 128 | c >> 12 & 63)  buf_write_byte(b, 128 | c >> 6 & 63)  buf_write_byte(b, 128 | c & 63) }
+    }
+    let s = buf_str(b)
+    buf_free(b)
+    return s
+}
+// Does the word (small letters) stand at i, with its end after it?
+fn ah_word(r: [i64], i: i64, word: str) -> bool {
+    let n = len(word)
+    if i + n >= len(r) { return false }
+    let mut j = 0
+    while j < n { if (r[i + j] | 32) != byte_at(word, j) { return false }  j = j + 1 }
+    let c = r[i + n]
+    return ah_blank(c) or c == 62 or c == 47
+}
+// From behind the name of a tag to behind its ">", -1 when that is not here yet. Names and values go to out.
+fn ah_attrs(r: [i64], from: i64, want: bool, out: [str]) -> i64 {
+    let n = len(r)
+    let mut i = from
+    while i < n {
+        let c = r[i]
+        if c == 62 { return i + 1 }
+        if ah_blank(c) or c == 47 { i = i + 1  continue }
+        let a = i
+        i = i + 1
+        while i < n { let d = r[i]  if d == 61 or d == 62 or d == 47 or ah_blank(d) { break }  i = i + 1 }
+        let z = i
+        while i < n { if not ah_blank(r[i]) { break }  i = i + 1 }
+        if i >= n { return -1 }
+        let mut va = 0
+        let mut vz = 0
+        if r[i] == 61 {
+            i = i + 1
+            while i < n { if not ah_blank(r[i]) { break }  i = i + 1 }
+            if i >= n { return -1 }
+            let q = r[i]
+            if q == 34 or q == 39 {
+                i = i + 1
+                va = i
+                while i < n { if r[i] == q { break }  i = i + 1 }
+                if i >= n { return -1 }
+                vz = i
+                i = i + 1
+            } else {
+                va = i
+                while i < n { if r[i] == 62 or ah_blank(r[i]) { break }  i = i + 1 }
+                vz = i
+            }
+        }
+        if want and z - a < 40 { push(out, ah_str(r, a, z, true))  push(out, if vz - va > 4000 { "" } else { ah_str(r, va, vz, false) }) }
+    }
+    return -1
+}
+fn ah_has(t: [str], name: str) -> bool { let mut i = 1  while i < len(t) { if t[i] == name { return true }  i = i + 2 }  return false }
+fn ah_get(t: [str], name: str) -> str { let mut i = 1  while i < len(t) { if t[i] == name { return t[i + 1] }  i = i + 2 }  return "" }
+// Searches r from there on; tags worth a look go to out. Returns where to go on when more is here.
+fn ah_scan(r: [i64], from: i64, st: [i64], out: [[str]]) -> i64 {
+    let n = len(r)
+    let mut i = from
+    while i < n {
+        if r[i] != 60 { i = i + 1  continue }
+        if i + 1 >= n { return i }
+        let c = r[i + 1]
+        if st[0] != 0 {
+            // only its own end tag ends it
+            if n - i < 12 and c == 47 { return i }
+            if c == 47 { if ah_word(r, i + 2, AH_RAW[st[0] - 1]) { st[0] = 0 } }
+            i = i + 1
+            continue
+        }
+        if c == 33 {
+            if i + 3 >= n { return i }
+            if r[i + 2] == 45 and r[i + 3] == 45 {
+                let mut j = i + 4
+                while j + 2 < n { if r[j] == 45 and r[j + 1] == 45 and r[j + 2] == 62 { break }  j = j + 1 }
+                if j + 2 >= n { return i }
+                i = j + 3
+                continue
+            }
+            i = i + 2
+            continue
+        }
+        if c == 47 { if ah_word(r, i + 2, "picture") { st[1] = 0 }  i = i + 2  continue }
+        if (c | 32) < 97 or (c | 32) > 122 { i = i + 1  continue }
+        let mut z = i + 1
+        while z < n { let d = r[z]  if d == 62 or d == 47 or ah_blank(d) { break }  z = z + 1 }
+        if z >= n { return i }
+        let name = if z - i > 9 { "" } else { ah_str(r, i + 1, z, true) }
+        let want = name == "script" or name == "link" or name == "img" or name == "meta" or name == "base"
+        let t: [str] = [name]
+        let end = ah_attrs(r, z, want, t)
+        if end < 0 { return i }
+        if want {
+            // what changes the rules for all that follows waits for the reader
+            if name == "base" { return i }
+            if name == "meta" { if to_lower(ah_get(t, "http-equiv")) == "content-security-policy" or to_lower(ah_get(t, "name")) == "referrer" { return i } }
+            elif name != "img" or st[1] == 0 { push(out, t) }
+        }
+        if name == "picture" { st[1] = 1 }
+        let mut k = 0
+        while k < len(AH_RAW) { if AH_RAW[k] == name { st[0] = k + 1 }  k = k + 1 }
+        i = end
+    }
+    return n
+}
+
+// --- asking ------------------------------------------------------------------
+
+fn ah_look(h: [i64], w: World) {
+    if AHS[0] != h[374] or AHS[1] == AHS[2] { return }
+    let at = h[374] >> 3
+    let n = len(w[at])
+    let old = n - (AHS[1] - AHS[2])
+    let from = max(w[at][HR_POS], old)
+    // the reader was faster
+    if from > old { AHW[0] = 0  AHW[1] = 0 }
+    let out: [[str]] = []
+    let to = ah_scan(w[at], from, AHW, out)
+    AHS[2] = AHS[1] - (n - to)
+    let mut i = 0
+    while i < len(out) { ah_ask(h, w, out[i])  i = i + 1 }
+}
+fn ah_ask(h: [i64], w: World, t: [str]) {
+    if len(AHEAD) >= AH_MOST or ah_has(t, "referrerpolicy") { return }
+    let name = t[0]
+    let far = ah_has(t, "crossorigin")
+    let mut kind = 0
+    let mut bits = 1
+    let mut a = ""
+    if name == "script" {
+        a = ah_get(t, "src")
+        if ah_has(t, "nomodule") or not fa_lets(h, SB_SCRIPTS) { return }
+        let y = trim(to_lower(ah_get(t, "type")))
+        if y == "module" { kind = LD_MODULE  bits = 4 }
+        elif y == "" or bl_isjs(y) { kind = LD_SCRIPT  if far and to_lower(ah_get(t, "crossorigin")) != "use-credentials" { bits = 4 } }
+        else { return }
+    } elif name == "link" {
+        a = ah_get(t, "href")
+        let rel = " " + to_lower(ah_get(t, "rel")) + " "
+        let y = to_lower(ah_get(t, "type"))
+        if not contains(rel, " stylesheet ") or contains(rel, " alternate ") or ah_has(t, "disabled") or y != "" and not starts_with(y, "text/css") { return }
+        if ah_get(t, "media") != "" { if not bs_mediafits(h, w, ah_get(t, "media")) { return } }
+        kind = LD_SHEET
+        if far { bits = 4 }
+    } elif name == "img" {
+        a = ah_get(t, "src")
+        if ah_has(t, "srcset") or to_lower(ah_get(t, "loading")) == "lazy" or far { return }
+        kind = LD_IMAGE
+    } else { return }
+    a = replace(trim(a), "&amp;", "&")
+    if a == "" or contains(a, "&#") { return }
+    let u = bh_full(h, a, h[H_DOC] >> 3)
+    if not u.ok or u.scheme != "http" and u.scheme != "https" { return }
+    let s = cy_upgrade(h, url_href(u))
+    let p = cy_on(h)
+    if p != 0 {
+        if name == "script" { if pol_script(VRULES[p], cy_me(h), s, ah_get(t, "nonce"), cy_sums(ah_get(t, "integrity")), true, false) != "" { return } }
+        elif pol_url(VRULES[p], cy_kind(kind), cy_me(h), s, false) != "" { return }
+    }
+    let mut i = 0
+    while i < len(AHEAD) { if AHEAD[i].kind == kind and AHEAD[i].url == s { return }  i = i + 1 }
+    // a picture the page has already
+    if kind == LD_IMAGE and bl_pg(h, PG_PICS) != 0 { if sh_find(h, h[(bl_pg(h, PG_PICS) >> 3) + 2] >> 3, js_atom(h, js_text(h, s))) >= 0 { return } }
+    let no = (bl_pg(h, PG_LOADNO) >> 3) + 1
+    bl_put(h, PG_LOADNO, no * 8)
+    let none_: [i64] = []
+    push(AHEAD, Early { no: no, kind: kind, bits: bits, url: s, state: 0, status: 0, type_: "", charset: "", there: "", bytes: none_ })
+    pf_began(h, w, no, kind, 0, s)
+    if kind == LD_IMAGE { pf_named(h, no, h[K_img]) }
+    bq_say(h, w, QM_LOAD, [no, kind, bits], js_text(h, s))
+}
+fn ah_take(kind: i64, bits: i64, url: str) -> i64 {
+    let mut i = 0
+    while i < len(AHEAD) { if AHEAD[i].kind == kind and AHEAD[i].bits == bits and AHEAD[i].state < 2 and AHEAD[i].url == url { return i }  i = i + 1 }
+    return -1
+}
+fn ah_at(no: i64) -> i64 { let mut i = 0  while i < len(AHEAD) { if AHEAD[i].no == no { return i }  i = i + 1 }  return -1 }
+fn ah_cut(i: i64) { let e = pop(AHEAD)  if i < len(AHEAD) { AHEAD[i] = e } }
+fn ah_came(h: [i64], w: World, no: i64, status: i64, type_: str, charset: str, there: str, bytes: [i64]) -> bool {
+    if len(AHEAD) == 0 { return false }
+    let i = ah_at(no)
+    if i < 0 { return false }
+    if AHEAD[i].state != 0 { return false }
+    pf_ended(h, w, no, status, len(bytes))
+    AHEAD[i].state = 1
+    AHEAD[i].status = status
+    AHEAD[i].type_ = type_
+    AHEAD[i].charset = charset
+    AHEAD[i].there = there
+    AHEAD[i].bytes = bytes
+    return true
+}
+// Somebody wanted a load that was here already: its answer, as a task of its own.
+fn ah_give(h: [i64], w: World, no: i64) {
+    let i = ah_at(no)
+    if i < 0 { return }
+    bl_answer(h, w, no, AHEAD[i].status, AHEAD[i].type_, AHEAD[i].charset, AHEAD[i].there, AHEAD[i].bytes)
+    let k = ah_at(no)
+    if k >= 0 { ah_cut(k) }
+}
+// The page is loaded: what nobody took is thrown away.
+fn ah_over() { let mut i = 0  while i < len(AHEAD) { if AHEAD[i].state == 1 { ah_cut(i) } else { i = i + 1 } } }
