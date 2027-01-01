@@ -97,6 +97,34 @@ see different ones (that, and 3, was the "fault of the painter" on apple.com).
    picture and a frame below the window. Check: `cases/filmframe` (fails on 1.0.2). `look.py` did not see page
    processes that ended; it reports them now, in every mode, as a fault.
 
+6. **The memory of group pictures is kept** (2027-01-01). Everything with opacity, a transform, a filter or a
+   mask is painted into a picture of its own. Its canvas state and its pixels were fetched new and cleared for
+   every group at every paint; now one pair is kept for every depth of groups inside groups (`pt_room`,
+   `pa_again`), and a turned group is no longer copied once more before it is put down.
+7. **A box shadow is worked out once per kind of box** (2027-01-01). Its mask and its blur were worked out for
+   every box with a shadow at every paint. Now they are kept (`pa_shadekept`), and one kept shadow serves boxes of
+   every size: along a straight edge, further from the corners than the blur reaches, every column of a shadow is
+   the same, so those columns and rows are taken out of what is kept. The pictures differ from before by at most
+   2 of 255 (a wide blur is worked out on cells, which now begin at the shadow and not at the part painted).
+   Check: `cases/shadows` (every kind of shadow, scrolled, each step compared with a whole painting).
+8. **What stays put and is turned is painted again where it shows** (2027-01-01). A fixed thing with a transform
+   was painted again at the place of its own box, and a rim of what had scrolled past stayed around it
+   (theverge.com, found by the proof once the page no longer ended). Check: `cases/fixedturn` (more than 20 000
+   wrong pixels on 1.0.2).
+9. **A film's reader is no longer copied with every piece fed to it** (`mv_feedtrack`, 4 to 5 % of the page
+   process while a film plays).
+
+What 6 to 9 give, measured in turns against the build before them, with nothing else running:
+
+| | before | after |
+|---|---|---|
+| `pages/groups.html` (cards with shadows, each see-through, turned, filtered or masked) | 36 and 42 pictures a second, 2.8 s of painting in 3 s | 58 and 58, 1.3 s |
+| `pages/shadows.html` | 58 and 57, 1.1 s of painting | 62 and 62, 0.1 s |
+| theverge.com | 14 and 13 | 26 and 22 |
+| apple.com | 11 and 12 | 20 and 15 |
+| microsoft.com | 12 | 13 (one paint of a second in it: a picture read while painting) |
+| ESPN | 2 to 4 | 4 (scripts) |
+
 ## Where the time goes on the slow sites
 
 Measured 2027-01-01 with `tools/profpage.py` (it now says who called the runtime's memory and list functions, and
@@ -122,15 +150,15 @@ On every slow site it is painting. What differs is why:
 
 ## What is next, in the order of what it costs the person in front of it
 
-1. The painter, by what the profile says (above):
-   a. keep the memory of group pictures from one paint to the next instead of fetching and clearing new memory
-      (apple.com, and every page with opacity, transforms, filters or masks);
-   b. a box shadow worked out once per kind of box and kept: nine pieces (four corners, four edges, the middle)
-      are enough for any size, because the blur of a rounded box does not change along its straight edges;
+1. The painter, by what the profile says (above). Done: a (group memory kept), b (shadows kept), d (film reader).
+   Open:
    c. pictures read from their files before the paint that shows them, on another thread, so that no step of
-      scrolling waits for a picture (the stalls of up to a second on microsoft.com);
-   d. the film reader's state no longer copied with every piece;
-   e. four bytes a pixel instead of eight (large: every function of the painter).
+      scrolling waits for a picture. This is now the largest single stall: up to a second on microsoft.com when
+      a large picture comes into the window;
+   e. four bytes a pixel instead of eight (large: every function of the painter);
+   f. apple.com still paints the whole window with every step of scrolling (the page changes large groups
+      with every step): the groups' finished pictures could be kept and only put down again when nothing
+      inside them changed.
 2. `styles WRONG` on youtube.com under `--proof`, once in 47 sites: the check of src/csmem.kry found, when styles
    were freed, a word in something that stays that is the place of something that went. That word may be a plain
    number that happens to be such a place (the check cannot always tell); not looked into yet. Related and not seen

@@ -63,6 +63,49 @@ fn pa_new(w: i64, h: i64, argb: bool) -> [Gfx] {
     return [Gfx { w: a, h: b, argb: argb, op: 0, alpha: 255, x0: 0, y0: 0, x1: a, y1: b, mask: 0, cell: cell, lo: lo, hi: hi, cov: cov, src: src, pts: [], subs: [], box: [0, 0, 0, 0] }]
 }
 
+// The same canvas state for another size, instead of a new one: its lists are kept when they are long enough.
+// (Between two fills every cell is 0 and no row has a span: pa_sum and pa_rows leave them so, whatever the width.)
+@capabilities(compute)
+fn pa_again(g: [Gfx], w: i64, h: i64) {
+    let mut a = max(0, min(65535, w))
+    let mut b = max(0, min(65535, h))
+    if a * b > 16777216 { a = 0  b = 0 }
+    if len(g[0].cell) < (a + 2) * b {
+        let cell: [f64] = []
+        let mut i = 0
+        while i < (a + 2) * b { push(cell, 0.0)  i = i + 1 }
+        g[0].cell = cell
+    }
+    if len(g[0].lo) < b {
+        let lo: [i64] = []
+        let hi: [i64] = []
+        let mut i = 0
+        while i < b { push(lo, a + 2)  push(hi, 0)  i = i + 1 }
+        g[0].lo = lo
+        g[0].hi = hi
+    } else { pa_norows(g[0].lo, g[0].hi, a + 2, b) }
+    if len(g[0].cov) < a + 2 {
+        let cov = pc_zeros(a + 2)
+        let src = pc_zeros(a + 2)
+        g[0].cov = cov
+        g[0].src = src
+    }
+    g[0].w = a
+    g[0].h = b
+    g[0].argb = true
+    g[0].op = 0
+    g[0].alpha = 255
+    g[0].x0 = 0
+    g[0].y0 = 0
+    g[0].x1 = a
+    g[0].y1 = b
+    g[0].mask = 0
+}
+fn pa_norows(lo: [i64], hi: [i64], none_: i64, rows: i64) {
+    let mut i = 0
+    while i < rows { lo[i] = none_  hi[i] = 0  i = i + 1 }
+}
+
 // Empty see-through pixels of the same size, for a group drawn apart.
 @capabilities(compute)
 fn pa_layer(g: [Gfx]) -> [i64] { return pc_zeros(g[0].w * g[0].h) }
@@ -2118,11 +2161,12 @@ let PA_OPACITY = 7
 // CSS filter functions on multiplied pixels, in place. amount: 1.0 is 100%,
 // for hue-rotate it is radians.
 @capabilities(compute)
-fn pa_filter(px: [i64], kind: i64, amount: f64) {
+fn pa_filter(px: [i64], kind: i64, amount: f64) { pa_filtern(px, len(px), kind, amount) }
+// The same on the first n pixels of a list that may be longer (the kept pixels of a group).
+fn pa_filtern(px: [i64], n: i64, kind: i64, amount: f64) {
     if not pa_ok(amount) { return }
     let mut v = amount
     if kind != PA_HUE_ROTATE { if v < 0.0 { v = 0.0 }  if v > 1000.0 { v = 1000.0 } }
-    let n = len(px)
     let mut i = 0
     if kind == PA_OPACITY {
         let k = (if v > 1.0 { 255.0 } else { v * 255.0 + 0.5 }) as i64
@@ -2304,6 +2348,48 @@ fn pa_shadow(g: [Gfx], px: [i64], x: f64, y: f64, w: f64, h: f64, radii: [f64], 
     x1 = min(x1, g[0].x1)
     y1 = min(y1, g[0].y1)
     if x1 <= x0 or y1 <= y0 { return }
+    // The shadow of a box of this kind, worked out once and kept (pa_shadekept): its mask and blur do not depend
+    // on where the box stands or on which part of the window is painted now. (They were worked out anew for
+    // every box with a shadow at every paint: a third of the painting on a page of cards.)
+    // Nor do they depend on how long the box is. Along a straight edge, further from the corners than the blur
+    // reaches, every column of the shadow is the same, and every row along the sides: the kept mask is that of a
+    // box with those columns and rows taken out but one (dc, dr of them), and one kept shadow serves boxes of
+    // every size. fx0 .. fy1: all the shadow can change; for one inside the box as much around it as the blur
+    // reaches, where the light is.
+    let far = if inset { reach } else { 0 }
+    let fx0 = (if inset { pa_floor(pa_safe(x)) } else { pa_floor(sx) - reach }) - far
+    let fy0 = (if inset { pa_floor(pa_safe(y)) } else { pa_floor(sy) - reach }) - far
+    let fx1 = (if inset { pa_ceil(pa_safe(x + w)) } else { pa_ceil(pa_safe(sx + sw)) + reach }) + far
+    let fy1 = (if inset { pa_ceil(pa_safe(y + h)) } else { pa_ceil(pa_safe(sy + sh)) + reach }) + far
+    let sxr = sx - (fx0 as f64)
+    let syr = sy - (fy0 as f64)
+    let xr = x - (fx0 as f64)
+    let yr = y - (fy0 as f64)
+    // (a wide blur is worked out on cells of up to 8 pixels: 16 more, and whole cells taken out, keep it the same)
+    let wide = (reach + 16) as f64
+    let cl = pa_ceil(pa_maxf(sxr + pa_maxf(q[0], q[6]) + wide, xr + pa_maxf(r[0], r[6]))) + 1
+    let cr = pa_floor(pa_minf(sxr + sw - pa_maxf(q[2], q[4]) - wide, xr + w - pa_maxf(r[2], r[4]))) - 1
+    let rt = pa_ceil(pa_maxf(syr + pa_maxf(q[1], q[3]) + wide, yr + pa_maxf(r[1], r[3]))) + 1
+    let rb = pa_floor(pa_minf(syr + sh - pa_maxf(q[5], q[7]) - wide, yr + h - pa_maxf(r[5], r[7]))) - 1
+    let dc = if cr > cl { (cr - cl) / 8 * 8 } else { 0 }
+    let dr = if rb > rt { (rb - rt) / 8 * 8 } else { 0 }
+    let fw = fx1 - fx0 - dc
+    let fh = fy1 - fy0 - dr
+    if fw > 0 and fh > 0 and fw * fh <= 400000 {
+        let key: [f64] = [sw - (dc as f64), sh - (dr as f64), r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7], grow, sigma, if inset { 1.0 } else { 0.0 }, sxr, syr, xr, yr]
+        let mut e = pa_shadekept(key)
+        if e < 0 {
+            let tool = pa_new(fw, fh, true)
+            let shade = pa_mask_of(tool, sx, sy, sw - (dc as f64), sh - (dr as f64), q, fx0, fy0)
+            if inset { i = 0  while i < len(shade) { shade[i] = 255 - shade[i]  i = i + 1 } }
+            pa_blur_mask(shade, fw, fh, sigma)
+            let own = pa_mask_of(tool, x, y, w - (dc as f64), h - (dr as f64), r, fx0, fy0)
+            e = pa_shadekeep(key, shade, own, fw * fh)
+        }
+        pa_shadowkept(px, cw, PSH_SHADE[e], PSH_OWN[e], [fx0, fy0, fw, cl, dc, rt, dr, x0, y0, x1, y1], pa_premul(color), inset, g[0].cov, g[0].src, g[0].op, g[0].alpha, g[0].mask, g[0].argb)
+        return
+    }
+    // (a very large one is worked out for the part being painted, as before)
     // the mask reaches further, so the blur sees what lies beyond the edge
     let edge = min(reach, 200 + min(1400, max(x1 - x0, y1 - y0)))
     let mx = x0 - edge
@@ -2317,6 +2403,75 @@ fn pa_shadow(g: [Gfx], px: [i64], x: f64, y: f64, w: f64, h: f64, radii: [f64], 
     pa_blur_mask(shade, mw, mh, sigma)
     let own = pa_mask_of(tool, x, y, w, h, r, mx, my)
     pa_shadowrows(px, cw, shade, own, mx, my, mw, x0, y0, x1, y1, pa_premul(color), inset, g[0].cov, g[0].src, g[0].op, g[0].alpha, g[0].mask, g[0].argb)
+}
+// The shadows that are kept: what tells one from another (sizes, corners, spread, blur, and where the box and its
+// shadow lie in the mask, to the part of a pixel), and for each the blurred mask of the shadow and the mask of the
+// box itself, both fw x fh. At most 48 of them and two million cells; then all go and it starts again.
+let PSH_KEY: [[f64]] = []
+let PSH_SHADE: [[i64]] = []
+let PSH_OWN: [[i64]] = []
+let PSH_CELLS: [i64] = [0]
+fn pa_shadekept(key: [f64]) -> i64 {
+    let n = len(PSH_KEY)
+    let m = len(key)
+    let mut e = 0
+    while e < n {
+        if pa_samekey(PSH_KEY[e], key, m) { return e }
+        e = e + 1
+    }
+    return -1
+}
+fn pa_samekey(a: [f64], b: [f64], m: i64) -> bool {
+    if len(a) != m { return false }
+    let mut k = 0
+    while k < m { if a[k] != b[k] { return false }  k = k + 1 }
+    return true
+}
+fn pa_shadekeep(key: [f64], shade: [i64], own: [i64], cells: i64) -> i64 {
+    if len(PSH_KEY) >= 48 or PSH_CELLS[0] + cells > 2000000 {
+        while len(PSH_KEY) > 0 { let a = pop(PSH_KEY)  let b = pop(PSH_SHADE)  let c = pop(PSH_OWN) }
+        PSH_CELLS[0] = 0
+    }
+    push(PSH_KEY, key)
+    push(PSH_SHADE, shade)
+    push(PSH_OWN, own)
+    PSH_CELLS[0] = PSH_CELLS[0] + cells
+    return len(PSH_KEY) - 1
+}
+fn pa_maxf(a: f64, b: f64) -> f64 { return if a > b { a } else { b } }
+fn pa_minf(a: f64, b: f64) -> f64 { return if a < b { a } else { b } }
+// Lays a kept shadow down in x0 .. y1 of the canvas. at: where its mask begins on the canvas (2), how wide the mask
+// is, then the column that stands for the dc columns taken out after it, and the same for rows (rt, dr), then
+// x0 y0 x1 y1.
+fn pa_shadowkept(px: [i64], cw: i64, shade: [i64], own: [i64], at: [i64], c: i64, inset: bool, cov: [i64], src: [i64], op: i64, alpha: i64, mask: i64, argb: bool) {
+    let mx = at[0]
+    let my = at[1]
+    let mw = at[2]
+    let cl = at[3]
+    let dc = at[4]
+    let rt = at[5]
+    let dr = at[6]
+    let x0 = at[7]
+    let y0 = at[8]
+    let x1 = at[9]
+    let y1 = at[10]
+    let mut i = x0
+    while i < x1 { src[i] = c  i = i + 1 }
+    let mut j = y0
+    while j < y1 {
+        let mj = j - my
+        let line = (if mj <= rt { mj } elif mj <= rt + dr { rt } else { mj - dr }) * mw
+        i = x0
+        while i < x1 {
+            let mi = i - mx
+            let k = line + (if mi <= cl { mi } elif mi <= cl + dc { cl } else { mi - dc })
+            let a = own[k]
+            cov[i] = (shade[k] * (if inset { a } else { 255 - a }) + 127) / 255
+            i = i + 1
+        }
+        pa_put(px, j * cw + x0, src, cov, x0, x1 - x0, op, alpha, mask, pa_maskat(mask, x0, j), argb)
+        j = j + 1
+    }
 }
 fn pa_shadowrows(px: [i64], cw: i64, shade: [i64], own: [i64], mx: i64, my: i64, mw: i64, x0: i64, y0: i64, x1: i64, y1: i64, c: i64, inset: bool, cov: [i64], src: [i64], op: i64, alpha: i64, mask: i64, argb: bool) {
     let mut i = x0

@@ -32,7 +32,7 @@ SCROLL = "eval { let n = 0, t = performance.now(); (function f() { scrollBy(0, 6
 
 def ours(s):
     name, url = s
-    L = ["window 1280 800", "go " + url, "idle 25000", "time idle", "wait 1500", ASK, "wait 200", f"shot {out.as_posix()}/{name}.bmp", SCROLL, "wait 2600"]
+    L = ["window 1280 800", "go " + url, "idle 25000", "time idle", "wait 1500", ASK, "wait 200", f"shot {out.as_posix()}/{name}.bmp", SCROLL, "wait 4500"]     # (2 s of scrolling; a stall of a second at its end must not cost the number)
     f = work / (name + ".txt"); f.write_text("\n".join(L), encoding="utf-8")
     try: r = subprocess.run([str(prog), "--home", str(root / "out/browser"), "--folder", "none", "--test", str(f), "--log", "1000000" if proof else "100"], capture_output=True, timeout=240 if proof else 120, creationflags=0x08000000); o = r.stdout.decode("utf-8", "replace"); err = r.stderr.decode("utf-8", "replace"); end = r.returncode
     except subprocess.TimeoutExpired as e: o = (e.stdout or b"").decode("utf-8", "replace"); err = (e.stderr or b"").decode("utf-8", "replace"); end = "never"
