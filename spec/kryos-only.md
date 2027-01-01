@@ -127,3 +127,21 @@ Checks: as K2, with no clang and no link.exe on the computer; the speed check of
   - a proof that the check can fail: two files that differ in one sign.
   Next stage: names and modules (what `use` brings into a program: `resolve.rs`, 2 168 lines of Rust), checked the
   same way on the tree after everything is brought in. Then types (26 000 lines of Rust), which is the largest.
+- 2027-01-01, 07:45: **K2, second stage (names and modules): two of its five pieces are done** (commit eb7c694 in
+  the compiler clone). One memory for all files of a program; a file is read exactly as the Rust compiler reads it
+  (a mark at the start left out, UTF-16 and files full of zero bytes refused with the same words); and where every
+  `use` leads: beside the file, the project's `src` folder, a package, the standard library, with paths put together
+  the way Rust does it and Windows asked directly for what is on the disk. The Rust compiler prints what it finds
+  (`kryos emit-read paths`). Passed: for the 4 476 files, every `use` leads to the same file under the same name of
+  the disk, or to the same error, in both compilers (2.3 MB, the same bytes); the same for 18 000 damaged files, and
+  the tokens and trees are still the same. What is left of the stage is in `compiler/kc/README.md`, piece by piece:
+  bringing the declarations in (`resolve_imports`), the checks of `module::name(..)` calls, and a program function
+  with the name of a built-in.
+- Found on 2027-01-01 and to be dealt with before the stages that follow: **the Rust compiler does not give the same
+  bytes twice.** Two builds of the browser from the same sources differ in 22 513 bytes of machine code, and parts
+  of its import stage walk tables in an order that changes from run to run (which error comes first, which name a
+  "did you mean" proposes). "The same bytes as the Rust compiler" needs a Rust compiler that is the same as itself:
+  each such place gets a fixed order there first. For the intermediate code and the LLVM text (stages four and six)
+  that is to be measured before they are started: build twice, compare `--emit-mir` and the kept LLVM text.
+- Also 2027-01-01: the runtime written in Kryos hands up to 32 values to a new thread, as the Rust one does
+  (commit 801440c; all its checks passed again). The browser 1.0.2 is built with the runtime object before that.
