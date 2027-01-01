@@ -1,0 +1,97 @@
+# Everything in Kryos
+
+Asked for on 2026-12-31: "if it needs to be in kryos vs rust then get the whole thing in kryos".
+
+## Where we stand
+
+The browser's own 190 000 lines are Kryos. Two things under it are not.
+
+1. **The runtime.** About 170 small functions (lists, text, maps, memory, files, sockets, threads, time) are Rust
+   (`kryos-rt`, `kryos-stdlib-native`) and are linked into the program file. Through them the program also carries
+   Rust's standard library and needs Microsoft's C runtime (`VCRUNTIME140.dll`, `api-ms-win-crt-*`).
+2. **The compiler.** The browser is built with the Rust-written compiler and LLVM. The Kryos-written compiler
+   (`compiler/self-host`, 21 652 lines, own x86-64 code) compiles itself, but its own notes list what it lacks for a
+   program like this one: maps, decimals, errors that are thrown, outside functions, and it never gives memory back.
+
+## Goal
+
+The program file is made from Kryos source by tools written in Kryos, and holds no code that was not Kryos source.
+
+## Stages
+
+Each stage is done when its check passes, not before. The release run of the version in work must pass at every stage.
+
+### K1: the runtime in Kryos
+
+The Rust runtime goes; its functions are written again in Kryos (`rt/*.kry` in the Kryos repository). The compiler
+gets the few things a runtime needs and cannot say in Kryos today:
+
+- reading and writing memory at an address, in line (today these are calls into Rust);
+- calling a function whose address is a number;
+- calling Windows directly (today only names starting with `kryos_` may be outside functions);
+- a fixed piece of memory for the runtime's own state, and the per-thread place Windows gives every thread;
+- building without the C runtime: own start of the program, own `memcpy`, own mathematics.
+
+Checks:
+
+- `test/rt`: every function, with the same inputs, gives the same answer as the Rust one it replaces (both are
+  linked into one test program; many thousand random inputs each; text in every script; lists, maps and text under
+  several threads).
+- The program file's list of what it needs from outside names only parts of Windows (`kernel32`, `ntdll`, `ws2_32`,
+  `bcrypt`, `advapi32`, `user32`...): no `VCRUNTIME140`, no `api-ms-win-crt`.
+- The linker's map of the program file holds no Rust name.
+- The release run passes, speed included.
+
+### K2: the Kryos-written compiler builds the browser
+
+The compiler in `compiler/self-host` learns what the browser uses (the list above, modules, rights, giving memory
+back) and stops using memory by the square of the program's size. First it writes what LLVM reads (as Rust's, Swift's
+and Zig's compilers do), so that the result is as fast as today.
+
+Checks:
+
+- The Kryos repository's own tests give the same output with both compilers.
+- The browser built by the Kryos-written compiler passes the release run.
+- The Kryos-written compiler, built by itself, builds itself again to the same bytes.
+
+### K3: no LLVM
+
+The Kryos-written compiler's own machine code becomes good enough (values in registers, inlining, the usual
+simplifications) and it writes the program file itself instead of calling Microsoft's linker.
+
+Checks: as K2, with no clang and no link.exe on the computer; the speed check of the release run passes.
+
+## Rules
+
+- `~/kryos-lang` is not touched; the work happens in the clone `~/kryos-tools/kryos` on its own branch, ready to be
+  taken over.
+- Nothing is said to be in Kryos before its check has passed. Until K3 the honest sentence is: "the browser and its
+  runtime are Kryos; the compiler is written in Kryos and ... (state of K2/K3)".
+- Footnotes that stay: the processor instructions no language can write itself (a stack probe of about ten lines), and
+  Windows itself.
+
+## State
+
+- 2026-12-31: written. Found on the way: the 1.0 program file needs `VCRUNTIME140.dll`, which Windows does not bring
+  along; mended for 1.0.1 by building the C runtime in (K1 removes it altogether).
+- 2026-12-31, night: **K1 is written for everything the browser uses** (167 functions). It lives in the compiler
+  clone `~/kryos-tools/kryos`, branch `runtime-in-kryos`, folder `compiler/rt` (its README has the rules and the
+  commands). What has passed:
+  - `test/check.py`: every function against the Rust original, both loaded into one process; about 155 000
+    comparisons a seed, seeds 1 to 3: the same answers. Two places where the Rust runtime is wrong were found and are
+    not copied: "stop at the ends" multiplication of two large 64-bit numbers without a sign answers 0 in Rust (its
+    own 128-bit number runs over), and the check leaves exactly that case out.
+  - `test/check_math.py`: pow, exp, log, sin, cos, tan within half a unit in the last place of a high-precision
+    reference on every sampled input (a million inputs each against the C runtime: never more than one step apart);
+    floor, ceil, round, trunc, fmod bit for bit.
+  - `test/progs.py`: four whole programs (text, lists, maps, decimals, thrown errors; threads and channels; the
+    words a program is started with; thirteen ways of stopping) print, say and end the same against both runtimes.
+    Built against the Kryos runtime they are about 125 KB instead of 400 KB to 3.7 MB and ask Windows for
+    `kernel32` and `bcrypt` only.
+  - Thirteen of the browser's own checks with their test programs built against the Kryos runtime (`KRYOS_RT_OBJ`):
+    crypto, tls, csp, html, path, pict, font, jsparts, net, css, paint, svg, test262 (99.60 %).
+  Not yet: the whole release run on the Kryos runtime (running); the speed numbers; the about 500 runtime functions
+  the browser does not use (other Kryos programs keep the Rust runtime until those are written).
+  What the compiler provides and is not Kryos source: `crates/kryos-codegen-llvm/src/rt_prims.ll`, 410 lines of
+  LLVM text: reading and writing memory at an address, calls through an address, whole-number operations without a
+  sign, the program's entry, and the stack probe (20 lines of processor instructions).
