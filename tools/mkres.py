@@ -1,7 +1,7 @@
 """mkres.py OUT.res [version]: what Windows reads from the program file: icon, version, what it expects from
 Windows (manifest), and the data files the browser needs while it runs (RCDATA under their names)."""
 import pathlib, struct, sys
-root = pathlib.Path(__file__).resolve().parents[1]; out = bytearray(); num = "1.0.0.0"
+root = pathlib.Path(__file__).resolve().parents[1]; out = bytearray(); num = "1.0.1.0"
 if len(sys.argv) > 2: num = ".".join((sys.argv[2].split(".") + ["0"] * 4)[:4])
 FILES = ["brotli.bin", "encodings.bin", "suffix.txt", "licences.txt"]
 

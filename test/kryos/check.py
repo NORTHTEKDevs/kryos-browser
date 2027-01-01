@@ -16,6 +16,7 @@ here = os.path.dirname(os.path.abspath(__file__))
 root = os.path.dirname(os.path.dirname(here))
 outdir = os.path.join(root, "out", "kp")
 exe = os.path.join(outdir, "kp.exe")
+os.environ["KRYOS_CRT"] = "static"
 kryos = os.path.expanduser("~/kryos-tools/kr/bin/kryos.exe")
 os.makedirs(outdir, exist_ok=True)
 
