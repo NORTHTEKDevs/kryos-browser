@@ -16,10 +16,10 @@ while o is not None:
 names = sorted(set(names)); bad = [n for n in names if n.startswith(("vcruntime", "msvcp", "msvcr", "ucrtbase", "api-ms-win-crt-", "concrt", "vcomp"))]
 print("needs:", " ".join(names))
 if bad: print("FAILED: the C runtime is not inside the program, it asks for:", " ".join(bad)); sys.exit(1)
-# Built against the runtime written in Kryos (KRYOS_RT_OBJ): then nothing of Rust may be inside, and nothing is
-# asked of Windows that only Rust's or C's runtime used.
+# The program is built against the runtime written in Kryos (unless KRYOS_RT=rust says otherwise): nothing of
+# Rust may be inside, and nothing is asked of Windows that only Rust's or C's runtime used.
 import os
-if os.environ.get("KRYOS_RT_OBJ"):
+if os.environ.get("KRYOS_RT") != "rust":
     marks = [m.decode() for m in (b"/rustc/", b"rust_panic", b"rust_begin_unwind", b"library\\std\\src", b"library/std/src", b"library\\core\\src", b"library/core/src") if m in d]
     other = [n for n in names if n.startswith("api-ms-win-core-synch") or n == "bcryptprimitives.dll"]
     print("runtime: Kryos" + (", but Rust is inside: " + " ".join(marks) if marks else ", no Rust inside") + (", and it asks for " + " ".join(other) if other else ""))

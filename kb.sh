@@ -4,7 +4,11 @@
 # kb.sh <folder> <out.exe> build another program
 T="$HOME/kryos-tools/work/turn.sh"   # one heavy job at a time, at low priority
 [ -z "$KB_TURN" ] && [ -f "$T" ] && exec sh "$T" sh "$0" "$@"
-export KRYOS_CRT=static   # the program carries its C runtime: it starts without the Visual C++ package
+# The runtime written in Kryos: the program then holds no Rust and no C. KRYOS_RT=rust: the Rust runtime as before
+# (then the program carries its C runtime, so that it starts without the Visual C++ package).
+RT="$HOME/kryos-tools/kr/lib/kryos_rt_kry.obj"
+if [ "$KRYOS_RT" = rust ]; then unset KRYOS_RT_OBJ; elif [ -z "$KRYOS_RT_OBJ" ] && [ -f "$RT" ]; then export KRYOS_RT_OBJ="$(cygpath -m "$RT")"; fi
+export KRYOS_CRT=static
 export LLVM_PATH="$(cygpath -m "$HOME/kryos-tools/llvm-dl/clang+llvm-19.1.7-x86_64-pc-windows-msvc/bin")"
 K="$HOME/kryos-tools/kr/bin/kryos.exe"
 [ -x "$K" ] || K="$HOME/knet/kryos/bin/kryos.exe"
