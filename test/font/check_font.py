@@ -7,6 +7,7 @@ from fontlib import *
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 from fontTools.ttLib import TTFont
+import fontTools.varLib.models   # in this thread, before the workers ask for it: two of them loading it at once end in Python's import deadlock
 from fontTools.pens.basePen import BasePen
 from fontTools.fontBuilder import FontBuilder
 from fontTools.pens.ttGlyphPen import TTGlyphPen
