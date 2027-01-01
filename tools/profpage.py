@@ -50,11 +50,14 @@ def behind_call(img, o): return o > 8 and (img[o - 5] == 0xE8 or (img[o - 2] == 
 stack = (C.c_uint64 * 2048)(); got = C.c_size_t(0); last = {}
 # what each process was started as (the words behind the program's name), to tell page, network and film processes apart
 kind = {}
-try:
+def kinds():
+  try:
     o = subprocess.run(["powershell", "-NoProfile", "-Command", "Get-CimInstance Win32_Process | Where-Object { $_.Name -eq '" + exe.name + "' } | ForEach-Object { \"$($_.ProcessId)|$($_.CommandLine)\" }"], capture_output=True, timeout=30, creationflags=0x08000000).stdout.decode("utf-8", "replace")
     for l in o.splitlines():
-        a, _, c = l.partition("|"); kind[int(a)] = re.sub(r'^"[^"]*"\s*|^\S+\s*', "", c.strip())[:90] if a.strip().isdigit() else ""
-except Exception: pass
+        a, _, c = l.partition("|")
+        if a.strip().isdigit(): kind[int(a)] = re.sub(r'^"[^"]*"\s*|^\S+\s*', "", c.strip())[:90]
+  except Exception: pass
+asked = threading.Thread(target=kinds, daemon=True); asked.start()     # (it takes seconds: the watching does not wait for it)
 k.GetExitCodeProcess.argtypes = [W.HANDLE, C.POINTER(W.DWORD)]; k.OpenProcess.restype = W.HANDLE; k.ReadProcessMemory.argtypes = [W.HANDLE, C.c_void_p, C.c_void_p, C.c_size_t, C.POINTER(C.c_size_t)]
 raw = (C.c_ubyte * 1248)(); off = -C.addressof(raw) % 16; end = time.time() + limit; n = 0
 while p.poll() is None and not seen["end"] and time.time() < end:
@@ -79,6 +82,7 @@ while p.poll() is None and not seen["end"] and time.time() < end:
             near = [g for g in up if not LOW.match(g)][:2]
             who[" <- ".join(near) if near else "(nobody found)"] += 1
     n += 1; time.sleep(0.001)
+asked.join(20)
 # a process that ended while it was watched (a panic ends it): where it was last seen, nearest function first
 code = W.DWORD(0)
 for pid, v in procs.items():
