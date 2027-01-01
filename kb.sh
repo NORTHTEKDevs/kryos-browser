@@ -4,6 +4,7 @@
 # kb.sh <folder> <out.exe> build another program
 T="$HOME/kryos-tools/work/turn.sh"   # one heavy job at a time, at low priority
 [ -z "$KB_TURN" ] && [ -f "$T" ] && exec sh "$T" sh "$0" "$@"
+export KRYOS_CRT=static   # the program carries its C runtime: it starts without the Visual C++ package
 export LLVM_PATH="$(cygpath -m "$HOME/kryos-tools/llvm-dl/clang+llvm-19.1.7-x86_64-pc-windows-msvc/bin")"
 K="$HOME/kryos-tools/kr/bin/kryos.exe"
 [ -x "$K" ] || K="$HOME/knet/kryos/bin/kryos.exe"
