@@ -54,11 +54,11 @@ Please do not report security problems in public issues. `SECURITY.md` says how 
 
 ## Licence
 
-No licence has been chosen for the browser yet.
+Kryos Browser is licensed under the Apache License, Version 2.0. See [LICENSE](LICENSE) and [NOTICE](NOTICE). Parts from others keep their own licences.
 
 ## Whose work is in it
 
 The program is original. A few tables are not (the public suffix list, the Brotli dictionary, Unicode and language data); they and their licences are in
 `res/licences.txt`, which the browser shows under Settings. The test suites below `test/` keep their own licences.
 The two fonts in `fonts/` are used by tests only. They are Inter, by the Inter Project Authors, under the SIL Open Font License 1.1,
-with the names changed to "FrostOS Text" and "FrostOS Title".
+with the names changed to "FrostOS Text" and "FrostOS Title" ([fonts/OFL.txt](fonts/OFL.txt)).
