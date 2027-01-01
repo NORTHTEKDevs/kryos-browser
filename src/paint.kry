@@ -2,7 +2,8 @@
 //
 //   let p = pt_new()                                   one per window
 //   pt_build(h, w, y, b, x, p, doc)                    after every layout, and after
-//     scrolling a page that has sticky boxes
+//     scrolling a page whose sticky boxes are not where the list has them
+//   pt_still(y, b, x, p) -> bool                       after scrolling the page: is the list still right?
 //     (fs below: the fonts with their faces, VF[0] of bview.kry)
 //   pt_draw(h, w, y, b, x, fs, p, px, pw, ph, scale, sx, sy, rx, ry, rw, rh)
 //     paints the device rectangle rx ry rw rh of the window into px (pw * ph
@@ -73,14 +74,16 @@ let PF_FIXED = 1     // does not move with the page
 let PF_APART = 2     // of a group: turned or filtered, what is in it shows somewhere else
 let PF_BACK = 4      // of a group: filters what lies under it; the bits from 256 on: a number for its looks
 let PF_ALONE = 8     // of a group: something in it blends, and only with what is in it too
+let PF_HELD = 16     // of a box: a background of it stays put in the window while the box moves with the page
 
 struct Pt {
     it: [i64], old: [i64], gfx: [Gfx], pics: [Pict], keys: map<i64, i64>,
     sel: [i64], marks: [i64], caret: [i64], v: [i64], gc: [Fonts],
-    fm: [i64], moves: map<i64, i64>      // moving pictures and who shows them, see ptfilm.kry
+    fm: [i64], moves: map<i64, i64>,     // moving pictures and who shows them, see ptfilm.kry
+    st: [i64]                            // the sticky boxes of the list: box, flags it came with, flags it got, x, y of its place
 }
-// v: 0 canvas colour, 1 pixels held, 3 root box, 4 box
-// whose background went to the canvas, 5 dark scheme
+// v: 0 canvas colour, 1 pixels held, 2: 1 when the canvas's background stays put while the page scrolls, 3 root box,
+// 4 box whose background went to the canvas, 5 dark scheme
 
 fn pt_new() -> [Pt] {
     let it: [i64] = []
@@ -94,7 +97,8 @@ fn pt_new() -> [Pt] {
     let no_fonts: [Font] = []
     let fm: [i64] = []
     let moves: map<i64, i64> = {}
-    return [Pt { fm: fm, moves: moves, gc: [fonts_new(no_fonts)], it: it, old: old, gfx: pa_new(1, 1, false), pics: pics, keys: keys, sel: sel, marks: marks, caret: caret, v: v }]
+    let st: [i64] = []
+    return [Pt { st: st, fm: fm, moves: moves, gc: [fonts_new(no_fonts)], it: it, old: old, gfx: pa_new(1, 1, false), pics: pics, keys: keys, sel: sel, marks: marks, caret: caret, v: v }]
 }
 
 fn pt_selection(p: [Pt], a: i64, a_at: i64, z: i64, z_at: i64) {
@@ -170,6 +174,20 @@ fn pt_replaced(h: [i64], y: [i64], b: [i64], box: i64) -> bool {
 // How many pictures of style sheets have arrived so far.
 let PT_CAME: [i64] = [0]
 fn pt_came() { PT_CAME[0] = PT_CAME[0] + 1 }
+// Does a background of this style stay put in the window (background-attachment: fixed)? A box that moves with
+// the page then shows another part of it after every step of scrolling.
+fn pt_heldback(y: [i64], s: i64) -> bool {
+    let list = y[s + SP_background]
+    if list == 0 { return false }
+    let n = min(16, y[list])
+    let mut i = 0
+    while i < n {
+        let at = list + 1 + i * 12
+        if y[at] != 0 and y[at + 8] == V_fixed { return true }
+        i = i + 1
+    }
+    return false
+}
 // What the style's number does not say about the looks of a box: whether its pictures are there, whose
 // borders a cell of a collapsed table shows.
 fn pt_look(y: [i64], b: [i64], box: i64, s: i64) -> i64 {
@@ -227,8 +245,9 @@ fn pt_self(h: [i64], y: [i64], b: [i64], x: [La], p: [Pt], box: i64, o: [i64], f
     let r = pt_reach(y, b, box, s)
     if box != p[0].v[4] and pt_decorated(y, b, box) {
         let look = s * 31 + w * 7 + hh + pt_look(y, b, box, s) + fq_mark(p, s)
-        if contains(x[0].fragat, box) { pt_parts(x[0].fpool, x[0].fragat[box], p, box, o, flags, r, look) }
-        else { pt_item(p[0].it, PI_BOX, box, o[0], o[1], o[0] - r, o[1] - r, o[0] + w + r, o[1] + hh + r, flags, look) }
+        let held = if pt_heldback(y, s) { PF_HELD } else { 0 }
+        if contains(x[0].fragat, box) { pt_parts(x[0].fpool, x[0].fragat[box], p, box, o, flags | held, r, look) }
+        else { pt_item(p[0].it, PI_BOX, box, o[0], o[1], o[0] - r, o[1] - r, o[0] + w + r, o[1] + hh + r, flags | held, look) }
     }
     if contains(x[0].rules, box) {
         let at = x[0].rules[box]
@@ -376,8 +395,58 @@ fn pt_grouped(y: [i64], s: i64) -> bool {
     return y[s + SP_opacity] < 1000 or y[s + SP_transform] != 0 or y[s + SP_translate] != 0 or y[s + SP_rotate] != 0 or y[s + SP_scale] != 0 or y[s + SP_filter] != 0 or y[s + SP_mix_blend_mode] != V_normal and y[s + SP_mix_blend_mode] != 0 or y[s + SP_clip_path] != 0 or sp_maskof(y, s) != 0 or y[s + SP_backdrop_filter] != 0 or y[s + SP_isolation] == V_isolate
 }
 
-fn pt_fixedness(y: [i64], b: [i64], box: i64, flags: i64) -> i64 {
-    return if (b[box + BX_FLAGS] & BF_FIXED) != 0 { flags | PF_FIXED } else { flags }
+// A fixed box does not move with the page. Neither does a sticky box while the window holds it in place: it is
+// painted like a fixed one then, so that the list stays the same while the page is scrolled under it.
+fn pt_fixedness(y: [i64], b: [i64], x: [La], p: [Pt], box: i64, flags: i64) -> i64 {
+    if (b[box + BX_FLAGS] & BF_FIXED) != 0 { return flags | PF_FIXED }
+    if y[b[box + BX_STYLE] + SP_position] != V_sticky { return flags }
+    let f = pt_stuck(y, b, x, box, flags)
+    let n = len(p[0].st)
+    let mut i = 0
+    while i < n {
+        if p[0].st[i] == box and p[0].st[i + 1] == flags { return f }
+        i = i + 5
+    }
+    let o: [i64] = [0, 0]
+    pt_place(y, b, x, box, o, f)
+    push(p[0].st, box)
+    push(p[0].st, flags)
+    push(p[0].st, f)
+    push(p[0].st, o[0])
+    push(p[0].st, o[1])
+    return f
+}
+// The flags of a sticky box: it stays put when scrolling the page a pixel up or down leaves it where it is in the
+// window. (Where it begins or ends to stick, and when something inside the page scrolls it, it moves with the page.)
+fn pt_stuck(y: [i64], b: [i64], x: [La], box: i64, flags: i64) -> i64 {
+    if (flags & PF_FIXED) != 0 { return flags }
+    let sy = x[0].v[LV_PSY]
+    let here = la_sticky(y, b, x, box, 1)
+    x[0].v[LV_PSY] = sy + 64
+    let more = la_sticky(y, b, x, box, 1)
+    x[0].v[LV_PSY] = sy - 64
+    let less = la_sticky(y, b, x, box, 1)
+    x[0].v[LV_PSY] = sy
+    if more - here == 64 and here - less == 64 { return flags | PF_FIXED }
+    return flags
+}
+// After the page was scrolled and nothing else has changed: is the list still right? It is when every sticky box
+// is painted the way it was and stands where the list has it (a page without sticky boxes: always).
+fn pt_still(y: [i64], b: [i64], x: [La], p: [Pt]) -> bool {
+    if len(b) <= LB_SIZE { return false }
+    if p[0].v[3] == 0 or p[0].v[3] != b[LA_ROOT] { return false }
+    let n = len(p[0].st)
+    let mut i = 0
+    while i < n {
+        let box = p[0].st[i]
+        let f = pt_stuck(y, b, x, box, p[0].st[i + 1])
+        if f != p[0].st[i + 2] { return false }
+        let o: [i64] = [0, 0]
+        pt_place(y, b, x, box, o, f)
+        if o[0] != p[0].st[i + 3] or o[1] != p[0].st[i + 4] { return false }
+        i = i + 5
+    }
+    return true
 }
 
 // A box painted as one unit: the root, a float, an atomic inline, a flex item,
@@ -386,7 +455,7 @@ fn pt_unit(h: [i64], y: [i64], b: [i64], x: [La], p: [Pt], box: i64, flags0: i64
     if depth > 250 { return }
     let s = b[box + BX_STYLE]
     if y[s + SP_opacity] == 0 and y[s + SP_animation] == 0 { return }
-    let flags = pt_fixedness(y, b, box, flags0)
+    let flags = pt_fixedness(y, b, x, p, box, flags0)
     let o: [i64] = [0, 0]
     pt_place(y, b, x, box, o, flags)
     if b[box + BX_KIND] == BK_INLINE {
@@ -516,7 +585,7 @@ fn pt_layer(h: [i64], y: [i64], b: [i64], x: [La], p: [Pt], box: i64, context: i
     let mut guard = 0
     while a != 0 and a != context and guard < 1000 {
         if pt_clips(y, b, a) or y[b[a + BX_STYLE] + SP_clip] != 0 { push(chain, a) }
-        flags = pt_fixedness(y, b, a, flags)
+        flags = pt_fixedness(y, b, x, p, a, flags)
         a = b[a + BX_REL]
         guard = guard + 1
     }
@@ -552,7 +621,7 @@ fn pt_blocks(h: [i64], y: [i64], b: [i64], x: [La], p: [Pt], box: i64, flags: i6
         let k = b[c + BX_KIND]
         if k != BK_TEXT and k != BK_INLINE and (b[c + BX_FLAGS] & (BF_FLOAT | BF_OOF)) == 0 and not pt_above(y, b, box, c) and not pt_atomic(y, b, box, c) {
             let o: [i64] = [0, 0]
-            let f = pt_fixedness(y, b, c, flags)
+            let f = pt_fixedness(y, b, x, p, c, flags)
             pt_place(y, b, x, c, o, f)
             pt_self(h, y, b, x, p, c, o, f)
             let clip = if pt_clips(y, b, c) { pt_open(y, b, p, c, o, f, PI_CLIP) } else { -1 }
@@ -736,6 +805,7 @@ fn pt_canvas(h: [i64], y: [i64], b: [i64], p: [Pt]) {
         }
     }
     p[0].v[4] = from
+    p[0].v[2] = if pt_heldback(y, b[from + BX_STYLE]) { 1 } else { 0 }
     let dark = ce_isdark(y, y[s + SP_color_scheme]) != 0
     p[0].v[5] = if dark { 1 } else { 0 }
     let base = if PBACK[0] != 0 { PBACK[0] } elif dark { 4279374354 } else { 4294967295 }
@@ -754,6 +824,8 @@ fn pt_build(h: [i64], w: [[i64]], y: [i64], b: [i64], x: [La], p: [Pt], doc: i64
     p[0].old = before
     let fresh: [i64] = []
     p[0].it = fresh
+    let no_sticky: [i64] = []
+    p[0].st = no_sticky
     p[0].v[3] = 0
     if len(b) <= LB_SIZE or b[LA_ROOT] == 0 { return }
     let root = b[LA_ROOT]
@@ -900,6 +972,17 @@ fn pt_backs(p: [Pt], out: [i64]) {
             let k = it[i + 9] - PT_ITEM
             push(out, it[k + 4])  push(out, it[k + 5])  push(out, it[k + 6])  push(out, it[k + 7])  push(out, it[i + 8] & PF_FIXED)
         }
+        i = i + PT_ITEM
+    }
+}
+// The boxes that move with the page and have a background that stays put in the window: what they show is another
+// part of it after every step of scrolling. Rectangles as pt_dirty tells them.
+fn pt_held(p: [Pt], out: [i64]) {
+    let it = p[0].it
+    let at: [i64] = [0, 0]
+    let mut i = 0
+    while i < len(it) {
+        if (it[i] == PI_BOX or it[i] == PI_PART) and (it[i + 8] & PF_HELD) != 0 and (it[i + 8] & PF_FIXED) == 0 { pt_hurt(it, i, at, out) } else { pt_step(it, i, at) }
         i = i + PT_ITEM
     }
 }
