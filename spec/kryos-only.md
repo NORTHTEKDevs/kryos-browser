@@ -137,11 +137,14 @@ Checks: as K2, with no clang and no link.exe on the computer; the speed check of
   the tokens and trees are still the same. What is left of the stage is in `compiler/kc/README.md`, piece by piece:
   bringing the declarations in (`resolve_imports`), the checks of `module::name(..)` calls, and a program function
   with the name of a built-in.
-- Found on 2027-01-01 and to be dealt with before the stages that follow: **the Rust compiler does not give the same
-  bytes twice.** Two builds of the browser from the same sources differ in 22 513 bytes of machine code, and parts
-  of its import stage walk tables in an order that changes from run to run (which error comes first, which name a
-  "did you mean" proposes). "The same bytes as the Rust compiler" needs a Rust compiler that is the same as itself:
-  each such place gets a fixed order there first. For the intermediate code and the LLVM text (stages four and six)
-  that is to be measured before they are started: build twice, compare `--emit-mir` and the kept LLVM text.
+- Found and mended on 2027-01-01: **the Rust compiler did not give the same bytes twice.** Two builds of the
+  browser from the same sources differed in 22 513 bytes of machine code. The intermediate code was the same both
+  times (`--emit-mir`, 33.5 MB); the difference came in at the end of the text handed to LLVM, where four kinds of
+  helper functions were written in the order of a hash table, which changes from run to run. They are written in
+  the order of their names now (commit 43b9886 in the compiler clone), and so are the errors of the import stage,
+  which came in five different orders in six runs. Measured after it: the LLVM text of the browser (225.8 MB),
+  written twice, is the same bytes, and so is the program file, built twice. "The same bytes as the Rust compiler"
+  therefore means something at every stage. The compiler that builds the releases (`kr/bin`) is still the one
+  before this: a release built with the new one has to pass its release run first.
 - Also 2027-01-01: the runtime written in Kryos hands up to 32 values to a new thread, as the Rust one does
   (commit 801440c; all its checks passed again). The browser 1.0.2 is built with the runtime object before that.
