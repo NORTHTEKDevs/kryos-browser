@@ -2,6 +2,8 @@
 #   python test/page/check.py [folder or file ...]     default: dom; own/... are ours (test/page/own)
 # env: N processes at once (3), MS time per page (8000), STRESS=words cleans and checks the memory that often (lists only BROKEN pages), SHOW=1 every failure, SAVE=1 keep the result as known
 # A page counts by its tests. test/page/known.txt has the tests that fail and are known to; new ones make this fail.
+# test/page/counts.json has how many tests each page reported when it last ran to its end (SAVE=1 or COUNTS=1 writes it):
+# a page that breaks off before reporting counts with that many failures, not with one.
 import concurrent.futures as cf, ctypes, json, os, pathlib, re, subprocess, sys, time
 def together():  # pages end when this script ends, however it ends
     k = ctypes.windll.kernel32; k.CreateJobObjectW.restype = ctypes.c_void_p; k.GetCurrentProcess.restype = ctypes.c_void_p
@@ -69,10 +71,14 @@ def main():
         if not some: print(f"FAILED: {a}: no pages there, nothing was tried"); return 1      # (nothing tried is not good)
     full = os.environ.get("SHOW"); known = here / "known.txt"
     old = set(known.read_text(encoding="utf8").split("\n")) if known.exists() else set()
+    cfile = here / "counts.json"; counts = json.loads(cfile.read_text(encoding="utf8")) if cfile.exists() else {}; seen = {}; short = 0
     good = total = 0; bad = []; lost = []; slow = []; t0 = time.time()
     with cf.ThreadPoolExecutor(N) as ex:
         for p, tests, state, other, sec in ex.map(run, todo):
-            g = sum(t[0] == 0 for t in tests); good += g; total += len(tests) or 1; slow.append((sec, p))
+            g = sum(t[0] == 0 for t in tests); good += g; slow.append((sec, p))
+            if state and len(tests) < counts.get(p, 0): short += counts[p] - len(tests); total += counts[p]   # the tests it did not get to are failures
+            else: total += len(tests) or 1
+            if not state and tests: seen[p] = len(tests)
             if state: bad.append((p, "", state)); lost.append((p, state, other[:3]))
             bad += [(p, n, m) for s, n, m in tests if s != 0]
             if full and (state or g < len(tests)):
@@ -86,7 +92,9 @@ def main():
     keys = {f"{p} :: {n}".replace("\n", " ")[:300] for p, n, _ in bad}
     if not full:
         for p, st, o in lost[:60]: print(f"{p}: {st}" + (f"  | {o[0][:200]}" if o else ""))
-    print(f"{len(todo)} pages, {good}/{total} tests right = {100 * good / max(total, 1):.2f} %, {len(lost)} pages broken, {time.time() - t0:.0f} s; slowest " + ", ".join(f"{p} {s:.1f}" for s, p in sorted(slow)[-3:]))
+    print(f"{len(todo)} pages, {good}/{total} tests right = {100 * good / max(total, 1):.2f} %, {len(lost)} pages broken{f" ({short} tests they did not get to count as failed)" if short else ""}, {time.time() - t0:.0f} s; slowest " + ", ".join(f"{p} {s:.1f}" for s, p in sorted(slow)[-3:]))
+    if os.environ.get("SAVE") or os.environ.get("COUNTS"):
+        counts.update(seen); cfile.write_text(json.dumps(counts, indent=0, sort_keys=True), encoding="utf8", newline="\n")
     if os.environ.get("SAVE"): known.write_text("\n".join(sorted(keys)), encoding="utf8", newline="\n"); return 0
     new = sorted(k for k in keys if k not in old)
     if new: print(f"{len(new)} NEW FAILURES"); [print("  ", k[:200]) for k in new[:20]]
