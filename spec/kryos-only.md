@@ -44,13 +44,26 @@ Checks:
 
 ### K2: the Kryos-written compiler builds the browser
 
-The compiler in `compiler/self-host` learns what the browser uses (the list above, modules, rights, giving memory
-back) and stops using memory by the square of the program's size. First it writes what LLVM reads (as Rust's, Swift's
-and Zig's compilers do), so that the result is as fast as today.
+What has to be matched is the compiler the browser is built with today: about 110 000 lines of Rust on the way
+from source text to what LLVM reads (reading 6 000, names and modules 2 000, types 26 000, ownership 2 000, rights
+10 000, intermediate code 42 000, LLVM text 15 000). The compiler in `compiler/self-host` (21 652 lines of Kryos)
+reads and parses like the Rust one, but its types, its intermediate code and its own machine code cover a small
+part of the language, it keeps everything in values that are copied, and it never gives memory back. So K2 is
+mostly new writing: the Rust stages, one after the other, in Kryos, in the style the browser is written in
+(numbers in long lists, nothing copied).
+
+Every stage has an exact check, because the Rust compiler can print what it has after each: the program as read
+(a print to be added), the intermediate code (`--emit-mir`: 33 MB of text for the browser, 11 231 functions), the
+LLVM text (`KRYOS_KEEP_LL`). The Kryos-written stage is right when it prints the same text, byte for byte, for the
+browser, for every test program of the browser, and for the Kryos repository's own tests; and when programs that
+must be refused (the `pure` check, the repository's tests of refusals) are refused with the same message.
+
+Order: reading and parsing; names and modules; types; intermediate code with ownership; rights; LLVM text. What
+the browser does not use (generics, traits, actors, tasks) comes after the browser builds.
 
 Checks:
 
-- The Kryos repository's own tests give the same output with both compilers.
+- For the browser and every test program: the same intermediate code and the same LLVM text as the Rust compiler.
 - The browser built by the Kryos-written compiler passes the release run.
 - The Kryos-written compiler, built by itself, builds itself again to the same bytes.
 
@@ -95,3 +108,9 @@ Checks: as K2, with no clang and no link.exe on the computer; the speed check of
   What the compiler provides and is not Kryos source: `crates/kryos-codegen-llvm/src/rt_prims.ll`, 410 lines of
   LLVM text: reading and writing memory at an address, calls through an address, whole-number operations without a
   sign, the program's entry, and the stack probe (20 lines of processor instructions).
+- 2027-01-01: **K1 passes for the browser.** `sh test/release.sh` with everything built on the Kryos runtime
+  ended RELEASE OK (29 checks; `docs/release-kryos-runtime.txt` on branch h-typed): the program file holds no Rust
+  and no C, is 16.2 MB instead of 19.9, asks Windows for `kernel32` and `bcrypt` only, and is a little faster
+  (start 0.12 s, long article 0.52 s, layout 93 ms). A 14-minute run of one busy browser on each runtime shows the
+  same memory, round for round. The Kryos runtime is the default of every build from 1.0.2 on (`KRYOS_RT=rust`
+  brings the old one back). Open in K1: the runtime functions the browser does not use.
