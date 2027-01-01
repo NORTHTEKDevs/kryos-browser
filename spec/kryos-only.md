@@ -114,3 +114,16 @@ Checks: as K2, with no clang and no link.exe on the computer; the speed check of
   (start 0.12 s, long article 0.52 s, layout 93 ms). A 14-minute run of one busy browser on each runtime shows the
   same memory, round for round. The Kryos runtime is the default of every build from 1.0.2 on (`KRYOS_RT=rust`
   brings the old one back). Open in K1: the runtime functions the browser does not use.
+- 2027-01-01, morning: **K2, first stage of six: reading and parsing is done.** The compiler written again in Kryos
+  is `compiler/kc` in the compiler clone (branch `runtime-in-kryos`, commit d124ebc; its README has the form of
+  the prints and the commands). 4 800 lines of Kryos take a file from its bytes to its tokens and its tree and give
+  every error and warning the Rust reader gives. Built against the runtime written in Kryos, `kc.exe` is 300 KB,
+  holds no Rust and no C, and reads as fast as the Rust reader. The Rust compiler got the print this stage is
+  checked against (`kryos emit-read tokens|tree`: every field of every node). What has passed:
+  - the 4 473 Kryos files we have (the compiler repository's own tests, and the browser: its 244 source files and
+    its test programs): 96 MB of tokens and 322 MB of trees, byte for byte the same from both readers;
+  - 18 000 damaged files made from real ones by a fixed seed: the same 241 664 errors and 182 warnings, the same
+    trees after them;
+  - a proof that the check can fail: two files that differ in one sign.
+  Next stage: names and modules (what `use` brings into a program: `resolve.rs`, 2 168 lines of Rust), checked the
+  same way on the tree after everything is brought in. Then types (26 000 lines of Rust), which is the largest.
