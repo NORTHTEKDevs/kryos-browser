@@ -78,7 +78,7 @@ Checks: as K2, with no clang and no link.exe on the computer; the speed check of
   clone `~/kryos-tools/kryos`, branch `runtime-in-kryos`, folder `compiler/rt` (its README has the rules and the
   commands). What has passed:
   - `test/check.py`: every function against the Rust original, both loaded into one process; about 155 000
-    comparisons a seed, seeds 1 to 3: the same answers. Two places where the Rust runtime is wrong were found and are
+    comparisons a seed, seeds 1 to 3: the same answers. One place where the Rust runtime is wrong was found and is
     not copied: "stop at the ends" multiplication of two large 64-bit numbers without a sign answers 0 in Rust (its
     own 128-bit number runs over), and the check leaves exactly that case out.
   - `test/check_math.py`: pow, exp, log, sin, cos, tan within half a unit in the last place of a high-precision
