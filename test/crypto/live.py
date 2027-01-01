@@ -13,7 +13,8 @@ www.kernel.org letsencrypt.org www.nrk.no""".split()
 # badssl.com: (host, port, must work)
 BAD = [("expired", 443, False), ("wrong.host", 443, False), ("self-signed", 443, False), ("untrusted-root", 443, False),
        ("sha1-intermediate", 443, False), ("rc4", 443, False), ("3des", 443, False), ("null", 443, False), ("dh480", 443, False),
-       ("tls-v1-0", 1010, False), ("tls-v1-1", 1011, False), ("tls-v1-2", 1012, True), ("sha256", 443, True), ("ecc256", 443, True), ("ecc384", 443, True), ("rsa4096", 443, True)]
+       ("tls-v1-0", 1010, False), ("tls-v1-1", 1011, False), ("tls-v1-2", 1012, True), ("sha256", 443, True), ("ecc256", 443, True), ("ecc384", 443, True), ("rsa4096", 443, True),
+       ("incomplete-chain", 443, True)]   # the server leaves a certificate out: we fetch it ourselves
 
 def main(root):
     here = pathlib.Path(__file__).resolve().parent
@@ -24,7 +25,7 @@ def main(root):
     cases = [(h, 443, True) for h in WORK] + [(h + ".badssl.com", p, w) for h, p, w in BAD]
     def once(host, port):
         try:
-            r = subprocess.run([str(tmp/"t.exe"), host, str(port)], capture_output=True, text=True, encoding="utf8", errors="replace", timeout=90)
+            r = subprocess.run([str(tmp/"t.exe"), host, str(port), str(root/"res/roots.bin")], capture_output=True, text=True, encoding="utf8", errors="replace", timeout=90)
             out = r.stdout.strip().splitlines() or [f"crashed {r.returncode}: {r.stderr[:200]}"]
         except subprocess.TimeoutExpired: out = ["timed out"]
         return out

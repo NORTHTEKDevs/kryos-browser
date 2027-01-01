@@ -3,7 +3,7 @@ Windows (manifest), and the data files the browser needs while it runs (RCDATA u
 import pathlib, struct, sys
 root = pathlib.Path(__file__).resolve().parents[1]; out = bytearray(); num = "1.0.1.0"
 if len(sys.argv) > 2: num = ".".join((sys.argv[2].split(".") + ["0"] * 4)[:4])
-FILES = ["brotli.bin", "encodings.bin", "suffix.txt", "licences.txt"]
+FILES = ["brotli.bin", "encodings.bin", "suffix.txt", "licences.txt", "roots.bin"]
 
 
 def key(k): return struct.pack("<HH", 0xFFFF, k) if isinstance(k, int) else (k + "\0").encode("utf-16-le")

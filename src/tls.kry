@@ -34,10 +34,12 @@ struct Line {
     inb: i64, have: i64, at: i64, rec: i64, pa: i64, pz: i64, outb: i64,
     hold: [i64], got: [Session],
     calls: [i64], shake: i64, stop: i64, stop_id: i64, subject: str, issuer: str,
-    grew: bool,     // Windows trusts somebody we had not heard of: read its list again
+    found: [[i64]], // certificates the server left out and we fetched: the caller keeps them for the next time
     h2ask: bool, proto: str     // h2 is offered too; what was agreed ("h2" or "http/1.1")
 }
-struct Trust { roots: [Cert], banned: [Cert] }
+// roots: the authorities we trust. banned: certificates nobody may use. known: certificates other servers left
+// out and we fetched, tried again before anything is fetched (they vouch for nothing by themselves).
+struct Trust { roots: [Cert], banned: [Cert], known: [Cert] }
 
 // The server's first answer.
 struct Hi { ok: bool, version: i64, suite: i64, random: [i64], retry: bool, group: i64, share: [i64], cookie: [i64], psk: bool, ems: bool, reneg: bool, h2: bool }
@@ -73,7 +75,7 @@ fn t_label(bits: i64, key: [i64], label: str, data: [i64], size: i64) -> [i64] {
 
 @capabilities(all)
 fn t_new(host: str, port: i64) -> [Line] {
-    return [Line { fd: -1, open: false, why: "", ended: false, over: false, slow: false, ready: false, version: 0, suite: 0, group: 0, resumed: false, retried: false, limit: 20000, rx: aead_none(), tx: aead_none(), riv: [], wiv: [], rn: 0, wn: 0, sealed: false, hidden: false, rs: [], ws: [], res: [], host: host, port: port, until: 0, inb: 0, have: 0, at: 0, rec: 0, pa: 0, pz: 0, outb: 0, hold: [], got: [], calls: [], shake: 30000, stop: 0, stop_id: 1, subject: "", issuer: "", grew: false, h2ask: false, proto: "http/1.1" }]
+    return [Line { fd: -1, open: false, why: "", ended: false, over: false, slow: false, ready: false, version: 0, suite: 0, group: 0, resumed: false, retried: false, limit: 20000, rx: aead_none(), tx: aead_none(), riv: [], wiv: [], rn: 0, wn: 0, sealed: false, hidden: false, rs: [], ws: [], res: [], host: host, port: port, until: 0, inb: 0, have: 0, at: 0, rec: 0, pa: 0, pz: 0, outb: 0, hold: [], got: [], calls: [], shake: 30000, stop: 0, stop_id: 1, subject: "", issuer: "", found: [], h2ask: false, proto: "http/1.1" }]
 }
 
 @capabilities(all)
@@ -674,26 +676,47 @@ fn t_keys13(l: [Line], read: bool, secret: [i64]) {
 
 // --- the handshake -----------------------------------------------------------
 
-// "" when the server is who it says. When nobody we know vouches for it, Windows is asked once: see raw_chain.
-// The answer only adds certificates, and an authority counts only when it is in the list of Windows then.
+// Set by the tests alone: certificates a server left out may then be fetched from this computer too.
+let T_NEAR: [i64] = []
+// "" when the server is who it says. A server may leave out the certificates between its own and the
+// authority's. Each certificate says where the one above it can be fetched, and that is done here: at most
+// three fetches a connection, over plain http as the certificates say, within the time the handshake has.
+// What comes back is only one more certificate to try: an authority counts only when it is in our list.
 @capabilities(all)
-fn t_judge(l: [Line], chain: [Cert], trust: Trust) -> str {
+fn t_judge(l: [Line], chain: [Cert], trust: Trust, until: i64) -> str {
     let host = l[0].host
     let said = cert_judge(host, chain, trust.roots, trust.banned, net_time())
-    if said != CERT_NOBODY { return said }
-    let sent: [[i64]] = []
-    for c in chain { push(sent, c.all) }
-    let more = raw_chain(sent)
-    if len(more) == 0 { return said }
+    if said != CERT_NOBODY or len(chain) == 0 { return said }
     let given: [Cert] = []
     for c in chain { push(given, c) }
-    for b in more { let c = cert_read(b)  if c.good { push(given, c) } }
-    let roots: [Cert] = []
-    let known = raw_certs("ROOT")
-    for b in more { for r in known { if b_same(r, b) { let c = cert_read(b)  if c.good { push(roots, c) } } } }
-    for c in trust.roots { push(roots, c) }
-    let now_ = cert_judge(host, given, roots, trust.banned, net_time())
-    if now_ == "" { l[0].grew = true }
+    let mut now_ = said
+    if len(trust.known) > 0 {
+        for c in trust.known { push(given, c) }
+        now_ = cert_judge(host, given, trust.roots, trust.banned, net_time())
+    }
+    let asked: [str] = []
+    let fetched: [[i64]] = []
+    let mut at = 0
+    while len(asked) < 3 and now_ == CERT_NOBODY and at < len(given) and at < 12 {
+        let from = given[at].up
+        at = at + 1
+        let mut again = from == ""
+        for u in asked { if u == from { again = true } }
+        if again { continue }
+        let left = until - raw_ms()
+        if left < 200 or t_stopped(l) { break }
+        push(asked, from)
+        let more = cert_bundle(raw_fetch(from, if left < 5000 { left } else { 5000 }, 65536, len(T_NEAR) > 0))
+        let mut added = false
+        for b in more {
+            let c = cert_read(b)
+            let mut have = not c.good
+            for g in given { if b_same(g.all, c.all) { have = true } }
+            if not have and len(given) < 16 { push(given, c)  push(fetched, b)  added = true }
+        }
+        if added { now_ = cert_judge(host, given, trust.roots, trust.banned, net_time()) }
+    }
+    if now_ == "" { for b in fetched { l[0].found = push(l[0].found, b) } }
     return now_
 }
 @capabilities(all)
@@ -837,7 +860,7 @@ fn t_shake(l: [Line], trust: Trust, offer: [Session]) -> str {
         let m3 = t_message(l, until)
         if m3[0] == -1 { return l[0].why }
         if m3[0] != 15 or len(m3) < 8 { return "The site did not prove who it is." }
-        let judged = t_judge(l, chain, trust)
+        let judged = t_judge(l, chain, trust, until)
         if len(judged) > 0 { return judged }
         // the server signs everything said so far with the key from its certificate
         let mut pad: [i64] = []
@@ -914,7 +937,7 @@ fn t_old(l: [Line], trust: Trust, hi: Hi, answer: [i64], hello: [i64], random: [
     let how = (m2[8 + pl] << 8) | m2[9 + pl]
     let sl = (m2[10 + pl] << 8) | m2[11 + pl]
     if 12 + pl + sl != len(m2) { return broke }
-    let judged = t_judge(l, chain, trust)
+    let judged = t_judge(l, chain, trust, until)
     if len(judged) > 0 { return judged }
     let k = chain[0]
     l[0].subject = cert_dn(k.subject)

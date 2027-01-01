@@ -24,11 +24,12 @@ now = D.datetime.now(D.timezone.utc); day = D.timedelta(days=1)
 nm = lambda s: x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, s)])
 P = lambda: ec.generate_private_key(ec.SECP256R1())
 LOCAL = [x509.DNSName("localhost"), x509.IPAddress(ipaddress.ip_address("127.0.0.1"))]
-def make(cn, key, by=None, bykey=None, ca=False, names=LOCAL, a=-day, z=30*day, eku=None):
+def make(cn, key, by=None, bykey=None, ca=False, names=LOCAL, a=-day, z=30*day, eku=None, up=None):
     b = x509.CertificateBuilder().subject_name(nm(cn)).issuer_name(by.subject if by else nm(cn)).public_key(key.public_key()).serial_number(x509.random_serial_number()).not_valid_before(now+a).not_valid_after(now+z)
     b = b.add_extension(x509.BasicConstraints(ca, None), True)
     if names and not ca: b = b.add_extension(x509.SubjectAlternativeName(names), False)
     if eku: b = b.add_extension(x509.ExtendedKeyUsage(eku), False)
+    if up: b = b.add_extension(x509.AuthorityInformationAccess([x509.AccessDescription(x509.oid.AuthorityInformationAccessOID.CA_ISSUERS, x509.UniformResourceIdentifier(up))]), False)
     return b.sign(bykey or key, hashes.SHA256())
 rk = P(); R = make("Root", rk, ca=True); ik = P(); I = make("Middle", ik, R, rk, ca=True)
 ek = P(); E = make("s", ek, I, ik)
@@ -49,8 +50,8 @@ def total(b):
     return s
 SUM = total(BODY)
 
-def client(port, times=1, host="127.0.0.1"):
-    r = subprocess.run([str(tmp/"t.exe"), str(port), str(tmp/"root.der"), str(times), host], capture_output=True, text=True, timeout=60)
+def client(port, times=1, host="127.0.0.1", near=False, roots="root.der"):
+    r = subprocess.run([str(tmp/"t.exe"), str(port), str(tmp/roots), str(times), host] + (["near"] if near else []), capture_output=True, text=True, timeout=60)
     out = r.stdout.strip().splitlines()
     if r.returncode or len(out) != times: out.append(f"crashed {r.returncode}: {r.stderr[:300]}")
     return out
@@ -120,7 +121,7 @@ def test(name):
     return add
 def simple(name, check, x, **kw):
     def f():
-        g = client(serve(x(), kw.get("twist")), host=kw.get("host", "127.0.0.1"))[0]
+        g = client(serve(x(), kw.get("twist")), host=kw.get("host", "127.0.0.1"), near=kw.get("near", False), roots=kw.get("roots", "root.der"))[0]
         return check(g), g
     tests.append((name, f))
 
@@ -147,6 +148,72 @@ for n in range(5):
 for v, nmv in ((V12, "1.2"), (V13, "1.3")):
     simple(f"{nmv} page data changed", lambda g: g.startswith("YES 0 0 ") and "cut The data was changed" in g, lambda v=v: context("ec", v, v), twist=("flipdata", 0))
     simple(f"{nmv} line cut without goodbye", lambda g: g.startswith(full) and "cut The connection was cut" in g, lambda v=v: context("ec", v, v), twist=("cut", 0))
+
+# a server that leaves out the certificate between its own and the authority's: the certificate says where the
+# one above it can be fetched, and the browser fetches it itself (from this computer only in a test: "near")
+import http.server
+from cryptography.hazmat.primitives.serialization import pkcs7
+UP = {}   # path -> (status, bytes, in pieces?)
+ASKED = []   # every path the browser asked this server for
+class Up(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    def log_message(self, *a): pass
+    def do_GET(self):
+        ASKED.append(self.path)
+        status, body, pieces = UP.get(self.path, (404, b"no", False)); self.send_response(status)
+        if pieces:
+            self.send_header("Transfer-Encoding", "chunked"); self.end_headers()
+            for i in range(0, len(body), 97): c = body[i:i + 97]; self.wfile.write(b"%x\r\n" % len(c) + c + b"\r\n")
+            self.wfile.write(b"0\r\n\r\n")
+        else: self.send_header("Content-Length", str(len(body))); self.end_headers(); self.wfile.write(body)
+        self.close_connection = True
+ups = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Up); threading.Thread(target=ups.serve_forever, daemon=True).start()
+there = f"http://127.0.0.1:{ups.server_address[1]}"
+der = lambda c: c.public_bytes(ser.Encoding.DER)
+i2k = P(); I2 = make("Lower", i2k, I, ik, ca=True, up=there + "/middle.der"); other = make("Other", P(), ca=True)
+UP.update({"/middle.der": (200, der(I), False), "/middle.p7c": (200, pkcs7.serialize_certificates([I], ser.Encoding.DER), False), "/pieces.der": (200, der(I), True),
+           "/lower.der": (200, der(I2), False), "/other.der": (200, der(other), False), "/garbage.der": (200, os.urandom(900), False), "/empty.der": (200, b"", False),
+           "/gone.der": (404, der(I), False), "/quiet.der": (200, der(I), False), "/big.der": (200, der(I) + bytes(80000), False)})
+lk = P()
+for name, by, bykey, up in (("lone", I, ik, there + "/middle.der"), ("lonep7", I, ik, there + "/middle.p7c"), ("lonepieces", I, ik, there + "/pieces.der"), ("lonetwo", I2, i2k, there + "/lower.der"),
+                            ("loneother", I, ik, there + "/other.der"), ("lonegarbage", I, ik, there + "/garbage.der"), ("loneempty", I, ik, there + "/empty.der"), ("lonegone", I, ik, there + "/gone.der"),
+                            ("lonebig", I, ik, there + "/big.der"), ("lonenobody", I, ik, "http://127.0.0.1:9/middle.der"), ("lonequiet", I, ik, there + "/quiet.der"), ("lonehttps", I, ik, "https://127.0.0.1/middle.der"), ("lonesilent", I, ik, None)):
+    files(name, lk, [make("s", lk, by, bykey, up=up)])
+for v, nmv in ((V12, "1.2"), (V13, "1.3")):
+    simple(f"{nmv} a left-out certificate is fetched", lambda g: good(g), lambda v=v: context("lone", v, v), near=True)
+simple("a left-out certificate comes as a package", lambda g: good(g), lambda: context("lonep7", V13), near=True)
+simple("a left-out certificate comes in pieces", lambda g: good(g), lambda: context("lonepieces", V13), near=True)
+simple("two left-out certificates are fetched one after the other", lambda g: good(g), lambda: context("lonetwo", V13), near=True)
+@test("a left-out certificate is not fetched from this computer outside a test")
+def _():
+    g = client(serve(context("lonequiet", V13)))[0]; asked = ASKED.count("/quiet.der")
+    return g.startswith("NO Nobody we trust") and asked == 0, g + f" (asked {asked} times)"
+# which addresses count as this computer or the network around it: those are never asked outside a test
+NEAR = {"near": ["127.0.0.1", "10.1.2.3", "172.16.0.1", "172.31.255.255", "192.168.1.1", "169.254.1.1", "100.64.0.1", "0.0.0.0", "192.0.0.8", "198.18.0.1", "198.19.255.255", "224.0.0.1", "255.255.255.255",
+                 "::", "::1", "::7f00:1", "::ffff:0:7f00:1", "fe80::1", "febf::1", "fec0::1", "fc00::1", "fdff::1", "ff02::1", "64:ff9b::7f00:1", "64:ff9b::a00:1", "64:ff9b:1::1", "2002:7f00:1::1", "2002:c0a8:101::1", "2001::1", "2001:0:1234::1"],
+        "far": ["1.1.1.1", "8.8.8.8", "172.15.255.255", "172.32.0.1", "192.167.1.1", "192.169.1.1", "100.63.255.255", "100.128.0.1", "198.17.255.255", "198.20.0.1", "192.0.1.1", "223.255.255.255", "169.253.1.1",
+                "2606:4700:4700::1111", "2a00:1450:4001::1", "64:ff9b::808:808", "2002:808:808::1", "2001:db9::1", "2001:4860:4860::8888", "fbff::1", "2400::1"]}
+@test("addresses of this computer and the network around it are told from the others")
+def _():
+    def hex16(ip): return (socket.inet_pton(socket.AF_INET6, ip) if ":" in ip else bytes(10) + b"\xff\xff" + socket.inet_aton(ip)).hex()
+    ips = [(ip, want) for want, l in NEAR.items() for ip in l]
+    got = subprocess.run([str(tmp/"t.exe"), "near"] + [hex16(ip) for ip, _ in ips], capture_output=True, text=True, timeout=60).stdout.split()
+    wrong = [f"{ip}: {g}" for (ip, want), g in zip(ips, got) if g != want]
+    return len(got) == len(ips) and not wrong, f"{len(ips)} addresses" + (", wrong: " + ", ".join(wrong) if wrong or len(got) != len(ips) else "")
+# an authority of our list may be trusted only for what it issued up to a day, or only for names with an ending
+def krt(name, last=0, endings=()):
+    (tmp/name).write_bytes(b"KRT2" + (1).to_bytes(4, "big") + int(last).to_bytes(8, "big") + bytes([len(endings)]) + b"".join(bytes([len(e)]) + e.encode() for e in endings) + len(der(R)).to_bytes(4, "big") + der(R))
+stamp = lambda d: int((now + d).timestamp())
+krt("plain.krt"); krt("later.krt", last=stamp(day)); krt("earlier.krt", last=stamp(-3 * day)); krt("local.krt", endings=["localhost"]); krt("tr.krt", endings=[".tr"]); (tmp/"cut.krt").write_bytes((tmp/"plain.krt").read_bytes()[:-9])
+simple("a list with the authority in it", lambda g: good(g), lambda: context("ec", V13), roots="plain.krt", host="localhost")
+simple("an authority trusted for what it issued up to tomorrow", lambda g: good(g), lambda: context("ec", V13), roots="later.krt", host="localhost")
+simple("an authority trusted only for what it issued up to three days ago: refused", refused("Nobody we trust"), lambda: context("ec", V13), roots="earlier.krt", host="localhost")
+simple("an authority that may vouch for this name", lambda g: good(g), lambda: context("ec", V13), roots="local.krt", host="localhost")
+simple("an authority that may only vouch for names ending in .tr: refused", refused("Nobody we trust"), lambda: context("ec", V13), roots="tr.krt", host="localhost")
+simple("a list that is cut short holds nobody: refused", refused("Nobody we trust"), lambda: context("ec", V13), roots="cut.krt", host="localhost")
+for key, what in (("loneother", "another authority's certificate"), ("lonegarbage", "bytes that are no certificate"), ("loneempty", "nothing"), ("lonegone", "a certificate under 'not found'"),
+                  ("lonebig", "more than a certificate can be"), ("lonenobody", "no answer at all"), ("lonehttps", "an address that is not plain http"), ("lonesilent", "no address")):
+    simple(f"left out, and the fetch brings {what}: refused", refused("Nobody we trust"), lambda key=key: context(key, V13), near=True)
 
 # the certificate has to be checked in 1.2 as well
 ek2 = P(); files("old", ek2, [make("s", ek2, I, ik, a=-9*day, z=-day), I]); files("who", ek2, [make("s", ek2, I, ik, names=[x509.DNSName("example.com")]), I]); files("self", ek2, [make("s", ek2)])
