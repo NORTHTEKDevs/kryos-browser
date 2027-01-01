@@ -5,7 +5,7 @@ Read this before writing any code here. Everything below was measured or hit in 
 ## Build
 - `sh kb.sh` in the project folder builds `browser.exe` with optimisation (LLVM). `sh kb.sh debug` is the quick unoptimised build (10 times slower code).
 - One other program: `sh kb.sh <dir with kryos.toml and src/main.kry> <out.exe>`.
-- The compiler is our own copy at `~/kryos-tools/kr/bin/kryos.exe`. Never change `~/kryos-lang`, `~/knet`, `~/frostos`.
+- The compiler is our own copy at `~/kryos-tools/kr/bin/kryos.exe`. Never change the other projects beside it.
 
 ## Language traps
 - No semicolons, `elif`, no `null`, `let` / `let mut`. A line must not START with `(`, `[` or `-`: it continues the line before.
