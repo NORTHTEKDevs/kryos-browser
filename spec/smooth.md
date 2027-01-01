@@ -39,10 +39,11 @@ between the lines PROF-START and PROF-END of a test run.
 1. **The list of what to paint is kept while the page scrolls** (2027-01-01). Every step of scrolling made the list
    for the whole page again: on Wikipedia 24 of the 37 ms a picture took. Now it is made again only when something
    changed, or when a sticky box is no longer where the list has it; a sticky box that the window holds in place is
-   painted like a fixed one, so the list stays right under it. Wikipedia 16 -> 45 pictures a second, Allrecipes
-   7 -> 61, example.com 24 -> 64, AP News none -> 62, python.org's docs 46 -> 62, Gutenberg 38 -> 54; 27 sites at 55
-   or more instead of 24, 13 under 30 instead of 17.
-
+   painted like a fixed one, so the list stays right under it. Measured several times since, with nothing else
+   running: Wikipedia 16 -> 42 to 47 pictures a second, example.com 24 -> 60 to 64, python.org's docs 46 -> 62 to
+   64, Gutenberg 38 -> 47 to 54. That is the gain: long pages of text. The first run after this change also showed
+   Allrecipes at 61 instead of 7 and AP News at 62 instead of nothing; both were one lucky load (see "How far the
+   numbers can be trusted"), and the count of sites at 55 or more is 24 as it was.
 2. **What is made smaller fits together after scrolling** (2027-01-01). A box with a transform is painted into a
    picture of its own and put down through the matrix; when it comes out much smaller (1.5 times and more: scaled
    icons, a strip of pictures of which a part shows) a smaller copy is made first. That copy was fitted to the part
@@ -62,10 +63,25 @@ between the lines PROF-START and PROF-END of a test run.
 
 After 2 to 4 the proof is clean on all 47 sites (before: apple.com, wordpress.org, bing.com), the painter's
 pictures are as near to Edge's as before (`test/paint/check.py`, 21 pages), and scrolling is as fast as with 1
-alone: measured in turns with that build on four sites that serve the same page every time, example.com 62 and 64
-against 64 and 64 pictures a second, Wikipedia 44 and 45 against 42 and 46, python.org's docs 62 and 64 against 64
-and 62, Gutenberg 47 and 50 against 50 and 52. (A run over all 47 sites was made while other work ran on this
-computer; it showed lower numbers on many sites, does not count, and is to be repeated alone.)
+alone (measured in turns, below).
+
+### How far the numbers can be trusted
+
+- **Nothing else may run.** A run over all 47 sites made while a little other work ran on this computer (reading
+  files, a search through a repository) showed Wikipedia at 29 instead of 45 and 21 sites at 55 or more instead
+  of 24. It does not count.
+- **Sites with advertisements are another page at every load.** Allrecipes gave 7, 61, 7, 7, 7, 6 and 8 pictures a
+  second over the day, BBC between 3 and 48, AP News once 62 and otherwise too busy to count. One run says
+  nothing about such a site. Two builds are compared in turns, twice: build A, build B, A, B.
+- In turns, the build with 1 alone against the build with 1 to 4: example.com 62 and 64 against 64 and 64,
+  Wikipedia 44 and 45 against 42 and 46, python.org's docs 62 and 64 against 64 and 62, Gutenberg 47 and 50
+  against 50 and 52; BBC 24 and 48 against 36 and 30, Allrecipes 7 and 7 against 7 and 6, AP News and The Verge
+  too busy to count with both. No difference.
+- The run over all 47 sites alone, with 1 to 4: 24 sites at 55 pictures a second or more, 16 under 30 or too busy
+  to count (1.0.2: 24 and 17). Still slow, as in 1.0.2: NPR 4, eBay 4, ESPN 3, Allrecipes 8, Anchorage 10,
+  archive.org 11, Apple 12, Vercel 13, Microsoft 14, ADN 19; no number on AP News, The Verge, NASA, IMDb. So the
+  mends made long pages of text smooth and made pages right that were wrong; the heavy sites feel as they did.
+  That is what "What is next" is for.
 
 Seen on the way and not mended: the case `daily3` (a performance observer has 30 ms to be told of a mark) fails
 when it starts together with `daily` and `daily2`, with 1.0.2 as well, and passes alone.
