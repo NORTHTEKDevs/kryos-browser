@@ -90,13 +90,47 @@ The proof now says what the list has where the picture is wrong (`there:` lines)
 It leaves out where a film plays, because a film's pictures are written by another process and the two paintings can
 see different ones (that, and 3, was the "fault of the painter" on apple.com).
 
+5. **A page with a moving picture and a frame further down no longer ends** (2027-01-01). When the next picture of
+   a GIF was due, every window inside the page was asked for its painter, and a frame that was laid out but had
+   never been painted has none: "index out of bounds", and the page process was gone. theverge.com went blank
+   that way while it was scrolled (which is why it never gave a number), and so does any page with an animated
+   picture and a frame below the window. Check: `cases/filmframe` (fails on 1.0.2). `look.py` did not see page
+   processes that ended; it reports them now, in every mode, as a fault.
+
+## Where the time goes on the slow sites
+
+Measured 2027-01-01 with `tools/profpage.py` (it now says who called the runtime's memory and list functions, and
+where a process was last seen when it ends while watched) and `~/kryos-tools/work/look/agg.py` (which steps take
+the time while a site is scrolled for three seconds).
+
+On every slow site it is painting. What differs is why:
+
+- **apple.com**: every step of scrolling paints the whole window (47 of 47 steps: the page changes large things
+  with every step), 58 ms each. 46 % of the page process is memory and lists of the runtime: a new canvas state
+  and new pixels for every group at every paint (`pa_new` 14 %, `pa_layer` 11 %, both called by `pt_group`),
+  the picture copied to the window (5 %), the film reader's whole state copied with every piece fed to it
+  (`mv_feedtrack`, 3.7 %), the pixels of a turned group copied once more (2 %).
+- **microsoft.com**: the pieces painted are small (a strip of 60 rows, a box of 284 x 257), yet one paint takes up
+  to 970 ms. Pictures are read from their files inside the paint that first shows them: reading WebP 14 %,
+  colours 4 %, keeping the picture (one more copy) 4.5 %, fitting it 3 %. And box shadows are worked out anew for
+  every paint: a mask and a blur for every box that has one, about 15 to 20 %.
+- **ESPN, The Verge**: the same two, shadows and pictures read while painting.
+- **NPR, eBay, Allrecipes, BBC**: scripts. Timers and tasks of the page take a third to a half of the three
+  seconds (one script of 1.9 s on eBay), and NPR works out styles 43 times in them.
+- Everywhere: a pixel is a whole number of 8 bytes in a list, so every picture and every group is twice the
+  memory it needs, cleared and copied at that size.
+
 ## What is next, in the order of what it costs the person in front of it
 
-1. Painting groups (anything with opacity, a transform that is not a plain shift, a filter, a mask): each gets a
-   picture of its own that is made new, as large as the part of the window being painted, every time. On apple.com
-   that is where nearly all the time goes (a painted piece takes 100 ms and more; memory being fetched and cleared
-   is 45 % of the page process). Keep and reuse those pictures; making the numbers faster to make was tried and gives
-   nothing, the cost is the fresh memory.
+1. The painter, by what the profile says (above):
+   a. keep the memory of group pictures from one paint to the next instead of fetching and clearing new memory
+      (apple.com, and every page with opacity, transforms, filters or masks);
+   b. a box shadow worked out once per kind of box and kept: nine pieces (four corners, four edges, the middle)
+      are enough for any size, because the blur of a rounded box does not change along its straight edges;
+   c. pictures read from their files before the paint that shows them, on another thread, so that no step of
+      scrolling waits for a picture (the stalls of up to a second on microsoft.com);
+   d. the film reader's state no longer copied with every piece;
+   e. four bytes a pixel instead of eight (large: every function of the painter).
 2. `styles WRONG` on youtube.com under `--proof`, once in 47 sites: the check of src/csmem.kry found, when styles
    were freed, a word in something that stays that is the place of something that went. That word may be a plain
    number that happens to be such a place (the check cannot always tell); not looked into yet. Related and not seen
