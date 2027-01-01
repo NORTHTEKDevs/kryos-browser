@@ -1,7 +1,13 @@
 # Kryos Browser
 
-A web browser written from nothing in one language, Kryos, without a single outside library: the network
-and its encryption, HTML, CSS, the script engine, pictures, fonts, layout, painting, the window and the bar. It runs on 64-bit Windows 10 and 11.
+> **Preview.** Kryos Browser is not yet a replacement for your main browser. It runs only on 64-bit Windows 10 and 11.
+> It has no automatic updates yet, so a new version has to be installed by hand. Video and sound play, but that part is new.
+> There is no WebGL, no video calling, no extensions, no sync and no printing. On heavy sites it takes two to three times
+> as long as Edge until everything is loaded, because scripts are interpreted. Nobody outside has reviewed its encryption
+> yet, and its installer is not signed, so Windows will warn the first time.
+
+A web browser written from nothing in one language, [Kryos](https://github.com/NORTHTEKDevs/kryos-lang), without a single outside library: the network
+and its encryption, HTML, CSS, the script engine, pictures, fonts, layout, painting, the window and the bar.
 
 It is free. It has no accounts, sends nothing about you to anybody, and its settings page says in plain words what it keeps and where.
 
@@ -12,7 +18,7 @@ It is free. It has no accounts, sends nothing about you to anybody, and its sett
   the right to compute.
 - **No memory errors.** Kryos checks every access to a list. The kind of fault behind most attacks on browsers stops the page instead of giving it away.
 - **Trackers are off** from the first start: known trackers are not loaded, sites cannot set cookies through other sites, pages open encrypted where they can.
-- **Small.** One file of about 20 MB is the browser, its installer and its portable version.
+- **Small.** One file of about 16 MB is the browser, its installer and its portable version.
 
 ## What it cannot do yet
 
@@ -23,14 +29,36 @@ encryption yet, and its installer is not signed, so Windows will warn the first 
 
 ## Building
 
-You need the Kryos compiler (see `docs/KRYOS-NOTES.md` for the changes it needs) and Windows.
+The browser is built with a changed copy of the Kryos compiler and a runtime written in Kryos, and neither is published yet
+(`docs/KRYOS-NOTES.md` lists the changes). The public Kryos 1.5.0 from [NORTHTEKDevs/kryos-lang](https://github.com/NORTHTEKDevs/kryos-lang)
+does not build it yet:
+
+- it has no module `std::bits` (`f64_to_bits`, `f64_from_bits`), which 22 files of the browser use;
+- its runtime has no `kryos_ffi_calln`, which the browser uses to call Windows;
+- it stops with an internal compiler error in its ownership check (`leak-on-return` in `kp_call_closure`);
+- the runtime written in Kryos (`kryos_rt_kry.obj`), which 1.0.2 uses by default, is not in the public release.
+
+Until those are published, the sources can be read, but not built with the public toolchain. With the toolchain the browser was built with:
 
     sh tools/browser.sh          # out/browser/Kryos Browser.exe
     sh test/release.sh           # every check there is, one after the other; the last line is RELEASE OK or NOT READY
 
+The build runs on Windows, from Git Bash or another `sh`, with Python 3, LLVM `clang` and the Microsoft linker.
+Some checks compare with Edge or use test suites that are not in this repository (test262, web-platform-tests).
+
 `DESIGN.md` explains how the parts fit together, `docs/PAGE.md` the page side, `docs/ENGINE.md` the script engine.
+
+## Security
+
+Please do not report security problems in public issues. `SECURITY.md` says how to report them privately.
+
+## Licence
+
+No licence has been chosen for the browser yet.
 
 ## Whose work is in it
 
 The program is original. A few tables are not (the public suffix list, the Brotli dictionary, Unicode and language data); they and their licences are in
 `res/licences.txt`, which the browser shows under Settings. The test suites below `test/` keep their own licences.
+The two fonts in `fonts/` are used by tests only. They are Inter, by the Inter Project Authors, under the SIL Open Font License 1.1,
+with the names changed to "FrostOS Text" and "FrostOS Title".
