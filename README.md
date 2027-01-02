@@ -29,21 +29,23 @@ encryption yet, and its installer is not signed, so Windows will warn the first 
 
 ## Building
 
-The browser is built with a changed copy of the Kryos compiler and a runtime written in Kryos, and neither is published yet
-(`docs/KRYOS-NOTES.md` lists the changes). The public Kryos 1.5.0 from [NORTHTEKDevs/kryos-lang](https://github.com/NORTHTEKDevs/kryos-lang)
-does not build it yet:
+The browser builds with the public Kryos 1.5.1 or later from [NORTHTEKDevs/kryos-lang](https://github.com/NORTHTEKDevs/kryos-lang/releases)
+and its Rust runtime. On 64-bit Windows you need:
 
-- it has no module `std::bits` (`f64_to_bits`, `f64_from_bits`), which 22 files of the browser use;
-- its runtime has no `kryos_ffi_calln`, which the browser uses to call Windows;
-- it stops with an internal compiler error in its ownership check (`leak-on-return` in `kp_call_closure`);
-- the runtime written in Kryos (`kryos_rt_kry.obj`), which 1.0.2 uses by default, is not in the public release.
+- Kryos 1.5.1: the release zip (or its `install.ps1`), with `kryos` on `PATH`, or `KRYOS` set to the path of `kryos.exe`;
+- LLVM `clang`: on `PATH`, in `C:\Program Files\LLVM\bin`, or in the folder `LLVM_PATH` names;
+- the Microsoft linker (Visual Studio Build Tools), Git Bash or another `sh`, and Python 3.
 
-Until those are published, the sources can be read, but not built with the public toolchain. With the toolchain the browser was built with:
+Then:
 
     sh tools/browser.sh          # out/browser/Kryos Browser.exe
     sh test/release.sh           # every check there is, one after the other; the last line is RELEASE OK or NOT READY
 
-The build runs on Windows, from Git Bash or another `sh`, with Python 3, LLVM `clang` and the Microsoft linker.
+`kb.sh` and `test/kb.py` stop with a message naming what is missing when the compiler or LLVM cannot be found. The program
+carries its C runtime inside (`KRYOS_CRT=static`), so it starts without the Visual C++ package; `tools/needs.py` checks that.
+Built this way it is about 24 MB. Kryos Browser 1.0.2 was built with a changed copy of the compiler and a runtime written in
+Kryos (16 MB), which are not published yet (`docs/KRYOS-NOTES.md`); `KRYOS_RT_OBJ=<kryos_rt_kry.obj>` uses that runtime where
+you have it. `KRYOS_TURN=<script>` makes every build wait for its turn through that script, so that one heavy job runs at a time.
 Some checks compare with Edge or use test suites that are not in this repository (test262, web-platform-tests).
 
 `DESIGN.md` explains how the parts fit together, `docs/PAGE.md` the page side, `docs/ENGINE.md` the script engine.

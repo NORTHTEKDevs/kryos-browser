@@ -5,7 +5,8 @@ Read this before writing any code here. Everything below was measured or hit in 
 ## Build
 - `sh kb.sh` in the project folder builds `browser.exe` with optimisation (LLVM). `sh kb.sh debug` is the quick unoptimised build (10 times slower code).
 - One other program: `sh kb.sh <dir with kryos.toml and src/main.kry> <out.exe>`.
-- The compiler is our own copy at `~/kryos-tools/kr/bin/kryos.exe`. Never change the other projects beside it.
+- The compiler is public Kryos 1.5.1 or later: `kryos` on `PATH`, or the file `KRYOS` names. LLVM is `clang` on `PATH`, in
+  `C:\Program Files\LLVM\bin`, or in the folder `LLVM_PATH` names. `kb.sh` and `test/kb.py` say which one is missing.
 
 ## Language traps
 - No semicolons, `elif`, no `null`, `let` / `let mut`. A line must not START with `(`, `[` or `-`: it continues the line before.
@@ -59,10 +60,12 @@ Read this before writing any code here. Everything below was measured or hit in 
 - Never build long text by `out = out + x` in a loop over thousands: collect parts and `join`.
 
 ## Our compiler and runtime
-`~/kryos-tools/kr` is built from a clone with changes that are not in Kryos itself yet: no exception check after calls that cannot throw,
-errors with file and line in imported modules, `KRYOS_CHECK=1` (stop after the analysis: 25 s instead of minutes), a fast analysis of large programs, fixed
-memory for top-level values, linear `byte_at`, the better map. `KRYOS_KEEP_LL=1` keeps the LLVM text of a build (`tools/lists.py` reads it).
-`sh ~/kryos-tools/work/rtlibs.sh` builds the runtime, runs its tests and puts it in place only when everything is there.
+The browser builds with public Kryos 1.5.1 and its Rust runtime (`std::bits`, the natives it declares itself, `KRYOS_CRT=static`,
+and `KRYOS_CHECK=1`: stop after the analysis, 25 s instead of minutes). Release 1.0.2 was built with a compiler from a clone with changes
+that are not in Kryos itself yet: no exception check after calls that cannot throw, errors with file and line in imported modules,
+a fast analysis of large programs, fixed memory for top-level values, linear `byte_at`, the better map, and the runtime written in
+Kryos (`KRYOS_RT_OBJ`). The notes above on linear text loops and map keys hold for that runtime. `KRYOS_KEEP_LL=1` keeps the LLVM
+text of a build with that compiler (`tools/lists.py` reads it).
 
 ## Rights
 `@capabilities(compute)` for everything that touches data from the web. The page process may use `ffi, crypto, compute` in the few files that talk

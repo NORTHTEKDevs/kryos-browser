@@ -1,13 +1,21 @@
 # The compiler all tests use. Imported by the check scripts.
-import os, pathlib, subprocess
-home = pathlib.Path.home()
-# The runtime written in Kryos (no Rust, no C in the program); KRYOS_RT=rust asks for the Rust runtime as before.
-_rt = home / "kryos-tools/kr/lib/kryos_rt_kry.obj"
+# The same choices as kb.sh: KRYOS or kryos on PATH, LLVM_PATH or clang on PATH or C:\Program Files\LLVM\bin,
+# the Rust runtime with the C runtime inside unless KRYOS_RT_OBJ names the runtime written in Kryos.
+import os, pathlib, shutil, subprocess, sys
 if os.environ.get("KRYOS_RT") == "rust": os.environ.pop("KRYOS_RT_OBJ", None)
-elif not os.environ.get("KRYOS_RT_OBJ") and _rt.exists(): os.environ["KRYOS_RT_OBJ"] = str(_rt).replace("\\", "/")
+elif os.environ.get("KRYOS_RT_OBJ"): os.environ["KRYOS_RT_OBJ"] = os.environ["KRYOS_RT_OBJ"].replace("\\", "/")
 os.environ["KRYOS_CRT"] = "static"
-os.environ["LLVM_PATH"] = str(home / "kryos-tools/llvm-dl/clang+llvm-19.1.7-x86_64-pc-windows-msvc/bin")
-kryos = home / "kryos-tools/kr/bin/kryos.exe"
+_k = os.environ.get("KRYOS") or shutil.which("kryos")
+if not _k or not os.path.isfile(_k):
+    sys.exit("kb.py: no Kryos compiler. Install Kryos 1.5.1 or later (https://github.com/NORTHTEKDevs/kryos-lang/releases) and put kryos on PATH, or set KRYOS to the path of kryos.exe.")
+kryos = pathlib.Path(_k)
+_llvm = os.environ.get("LLVM_PATH")
+if not _llvm:
+    _c = shutil.which("clang")
+    _llvm = os.path.dirname(_c) if _c else r"C:\Program Files\LLVM\bin"
+if not any(os.path.isfile(os.path.join(_llvm, n)) for n in ("clang.exe", "clang")):
+    sys.exit("kb.py: no LLVM clang in %s. Install LLVM and put clang on PATH, or set LLVM_PATH to its bin folder." % _llvm)
+os.environ["LLVM_PATH"] = _llvm.replace("\\", "/")
 def build(cwd, out="t.exe", release=True):
     r = subprocess.run([str(kryos), "build", "."] + (["--release"] if release else []) + ["-o", out], cwd=cwd, capture_output=True, text=True, encoding="utf8", errors="replace")
     return r
