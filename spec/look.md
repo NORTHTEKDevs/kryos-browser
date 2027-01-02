@@ -37,10 +37,32 @@ Pictures of the real window: `docs/look/start-dark.png`, `start-light.png`, `set
   browser itself (`~/kryos-tools/work/look/ui/ui.py <page>`); to see the real window: a test list with
   `go kryos:newtab` and `shot`, and a folder whose `settings.txt` says `look<TAB>dark`.
 
+## What opens and the browser's own pages (2027-01-01, second step)
+
+- **What opens over the page** (menus, panels, the list under the address, the find box) is a sheet of ice: the
+  aurora runs along its top edge as it runs under the bar, the sheet is lit from above, and the line the pointer
+  is over is lit from the left, with a bar and an icon in the accent. No grey pills: a line reaches from edge to
+  edge, and the lines between groups fade out at both ends.
+- **The browser's own pages** (settings, history, bookmarks, downloads): the sky is only hinted at (one soft glow
+  at the top right), the title stands on a line that begins as the aurora and ends as the horizon, the sheets
+  are lit from above and their rows from the left like the menus. What is switched on carries the aurora: a
+  switch is a block of ice in a cut channel (two corners cleaved, as on the tab, the search box and the main
+  button), a chosen part of a row of choices stands on a line in the accent, progress is the aurora itself.
+- All of it is style rules alone (`res/ui/bar.css`, `res/ui/pages.css`): no page was changed, so the checks of
+  the interface see the same things in the same places.
+
+Pictures: `docs/look/menus-dark.png`, `menus-light.png` (a menu, a panel and the list under the address, painted by
+the browser's own engine from the rules), `settings-2.png` (the page itself), `icon.png` (the icon at its sizes).
+
+## The icon (2027-01-01)
+
+A tile of polar night with one corner cleaved and lit. On it the K: its stem is ice, its two arms are the aurora.
+The K is half of the six-armed crystal that is the sign of the main menu: the crystal, cleaved down the middle.
+`tools/mkicon.py` draws `res/icon.ico` (nine sizes; the small ones are drawn for themselves, with thicker strokes
+and without the glow, so that 16 pixels still say K); `res/icon.svg` is the same drawing.
+
 ## Not done yet
 
-- The built-in pages (settings, history, bookmarks, downloads) have the colours and corners, not yet a design of
-  their own.
-- Menus, the find box and the downloads list have the colours and corners only.
 - No type of its own: the letters are Windows' Segoe UI Variable.
-- The icon of the program (a K in a blue circle) is older than this and does not yet speak the same language.
+- A soft light of little strength shows as rings (the page glow by day was taken out for that): the painter
+  does not scatter the steps of a gradient.
