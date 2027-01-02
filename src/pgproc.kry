@@ -2,7 +2,7 @@
 // into shared memory. One process, one page. Prefix pg_. Messages: PM_ to the page, HM_ from it.
 use bmedia
 use pdfview
-use std::ffi::{read_i64}
+use std::ffi::{read_i64, write_i64}
 use raw
 use prc
 use js
@@ -35,6 +35,7 @@ use font
 use paint
 use ptrun
 use ptimg
+use pkshare
 use la
 use laquery
 use lagen
@@ -448,6 +449,8 @@ fn pg_do(h: [i64], w: World, m: i64) {
         }
         70 => { mv_started(h, w, ms_at(m, 0), ms_at(m, 1), ms_at(m, 2), PW[0].wake) }
         71 => { mv_gone(h, w, false) }
+        73 => { pg_pkstarted(ms_at(m, 0), ms_at(m, 1), ms_at(m, 2)) }
+        74 => { PGK[0] = 3  PGK[2] = 0 }
         6 => { PS[PS_HAND] = raw_ms()  mv_mouse(h, w, ms_at(m, 0), ms_at(m, 1) * w[WN][WN_SCALE] / 64000, ms_at(m, 2) * w[WN][WN_SCALE] / 64000, ms_at(m, 3), (w[WN][WN_SCALE] as f64) / 1000.0)  mo_mouse(h, w, ms_at(m, 0), ms_at(m, 1), ms_at(m, 2), ms_at(m, 3), ms_at(m, 4), ms_at(m, 5), ms_at(m, 6))  if ms_at(m, 0) == 1 { pg_blink() } }
         7 => { PS[PS_HAND] = raw_ms()  PG_READS[1] = PS[PS_HAND]  PS[PS_WANTY] = -1  mo_wheel(h, w, ms_at(m, 0), ms_at(m, 1), ms_at(m, 2), ms_at(m, 3), ms_at(m, 4), ms_at(m, 5) == 1) }
         8 => {
@@ -692,7 +695,7 @@ fn pg_loop(h: [i64], w: World) {
         } elif hidden and active and not early { active = false  bv_flush(h, w)  pg_say(w)  wait = 0 }
         if PS[PS_CH] != 0 { wait = pg_least(wait, PS[PS_BLINK] - now) }
         // nothing is due: a picture that a painting asked for is read now
-        if wait != 0 and len(PLATER) == 0 and not hidden {
+        if len(PLATER) == 0 and not hidden and (wait != 0 or PGK[0] == 2) {
             let soon = pg_reads(h, w, now)
             if soon == 0 { active = true  wait = 0 } elif soon > 0 { wait = pg_least(wait, soon) }
         }
@@ -712,6 +715,9 @@ fn pg_reads(h: [i64], w: World, now: i64) -> i64 {
     if not pi_islater(VP[i]) { return -1 }
     let mut n = pi_asked(VP[i])
     if n == 0 and PG_READS[5] == 0 { pg_ahead(h, w, i)  n = pi_asked(VP[i]) }
+    // a process beside the page reads them, when the browser gives one
+    if n > 0 and PGK[0] == 0 { PGK[0] = 1  bq_say(h, w, QM_PKSTART, [], 0)  pg_say(w) }
+    if PGK[0] == 2 { if pg_pkturn(w, i) and PG_READS[5] == 0 { PG_READS[5] = now }  n = pi_asked(VP[i]) }
     // (not finished before what came is on the screen: the painting may wait for its turn)
     let open = n > 0 or PG_READS[5] != 0 or PG_READS[6] != 0
     if open != (PG_READS[0] == 1) {
@@ -729,10 +735,95 @@ fn pg_reads(h: [i64], w: World, now: i64) -> i64 {
         return 0
     }
     if n == 0 { return -1 }
+    // (the process works beside the page and wakes it; what came is shown within 40 ms)
+    if PGK[0] == 1 or PGK[0] == 2 { return if PG_READS[5] != 0 { max(1, 40 - (now - PG_READS[5])) } else { -1 } }
     if turning { return 200 - (now - PG_READS[1]) }
     if pi_work(w, VP[i]) and PG_READS[5] == 0 { PG_READS[5] = now }
     if jw_logs() { jw_slow("a picture read", now) }
     return 0
+}
+// --- the picture process -----------------------------------------------------
+// PGK: 0: 0 not asked for, 1 asked for, 2 there, 3 there is none; 1 its memory; 2 3 4 5 what it is reading now:
+// the list (0: nothing), its bytes, the pixels wanted.
+let PGK: [i64] = [0, 0, 0, 0, 0, 0]
+let PGKW: [Wire] = []
+@capabilities(ffi, crypto, compute)
+fn pg_pkstarted(map: i64, pool: i64, ev: i64) {
+    if map == 0 or pool == 0 or PGK[0] == 2 { if PGK[0] != 2 { PGK[0] = 3 }  return }
+    let wire = wr_new(pr_view(map), ev, PW[0].wake, true)
+    while len(PGKW) > 0 { let gone = pop(PGKW) }
+    push(PGKW, wire[0])
+    PGK[1] = pr_view(pool)
+    PGK[2] = 0
+    PGK[0] = if PGK[1] == 0 { 3 } else { 2 }
+}
+// The bytes of a file into the memory, eight to a word.
+@capabilities(ffi, crypto, compute)
+fn pg_pkfile(b: [i64]) {
+    let to = PGK[1]
+    let n = len(b)
+    let mut i = 0
+    while i + 8 <= n {
+        write_i64(to + i, b[i] & 255 | (b[i + 1] & 255) << 8 | (b[i + 2] & 255) << 16 | (b[i + 3] & 255) << 24 | (b[i + 4] & 255) << 32 | (b[i + 5] & 255) << 40 | (b[i + 6] & 255) << 48 | (b[i + 7] & 255) << 56)
+        i = i + 8
+    }
+    let mut last = 0
+    let mut k = 0
+    while i + k < n { last = last | (b[i + k] & 255) << (k * 8)  k = k + 1 }
+    write_i64(to + i, last)
+}
+// n pixels out of the memory.
+@capabilities(ffi, crypto, compute)
+fn pg_pkpixels(n: i64) -> [i64] {
+    let out: [i64] = []
+    let from = PGK[1] + PK_IN
+    let mut i = 0
+    while i + 1 < n {
+        let v = read_i64(from + i * 4)
+        push(out, v & 4294967295)
+        push(out, (v >> 32) & 4294967295)
+        i = i + 2
+    }
+    if i < n { push(out, read_i64(from + i * 4) & 4294967295) }
+    return out
+}
+// Takes what the process has answered and gives it the next picture. True: something came.
+@capabilities(ffi, crypto, compute)
+fn pg_pkturn(w: World, i: i64) -> bool {
+    let mut came = false
+    let mut m = wr_next(PGKW)
+    while m != 0 {
+        if ms_kind(m) == MK_DONE and PGK[2] != 0 and ms_at(m, 0) == PGK[2] and ms_at(m, 1) == PGK[3] {
+            let pw = ms_at(m, 2)
+            let ph = ms_at(m, 3)
+            let mut dw = ms_at(m, 5)
+            let mut dh = ms_at(m, 6)
+            // (nothing it says is believed unseen: the pixels must be those asked for and lie inside the memory)
+            if dw != PGK[4] or dh != PGK[5] or dw <= 0 or dh <= 0 or dw > 65535 or dh > 65535 or dw * dh * 4 + 8 > PK_OUT or pw <= 0 or ph <= 0 or pw > 65535 or ph > 65535 { dw = 0  dh = 0 }
+            let none_: [i64] = []
+            pi_answer(w, VP[i], PGK[2], PGK[3], if pw > 65535 or ph > 65535 { 0 } else { pw }, if pw > 65535 or ph > 65535 { 0 } else { ph }, ms_at(m, 4) == 1, PGK[4], PGK[5], dw, dh, if dw > 0 { pg_pkpixels(dw * dh) } else { none_ })
+            PGK[2] = 0
+            came = true
+        }
+        ms_free(m)
+        m = wr_next(PGKW)
+    }
+    if PGKW[0].bad { PGK[0] = 3  PGK[2] = 0  return came }
+    if PGK[2] != 0 { return came }
+    let job = pi_next(w, VP[i])
+    if len(job) < 4 { return came }
+    if job[1] > PK_IN - 16 {
+        // a file too large for the memory is read here
+        pi_answer(w, VP[i], job[0], job[1], -1, -1, false, job[2], job[3], 0, 0, [])
+        return true
+    }
+    pg_pkfile(w[job[0]])
+    PGK[2] = job[0]
+    PGK[3] = job[1]
+    PGK[4] = job[2]
+    PGK[5] = job[3]
+    wr_say(PGKW, KM_READ, job)
+    return came
 }
 // What lies within a window and a half above and below is asked for, once for every place the page is scrolled
 // to: while half of the room for pictures is still free.

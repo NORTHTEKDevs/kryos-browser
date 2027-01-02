@@ -169,10 +169,31 @@ What 6 to 9 give, measured in turns against the build before them, with nothing 
     | reading a JPEG of 4 million pixels (in turns, least of six) | 223 ms | 179 ms |
     | a progressive one | 300 ms | 242 ms |
 
-    The pictures of the page are the same pixel for pixel once it is at rest (three places). What this half does
-    not do: the reading still happens in the page's own process, between two paintings, so a page that is
-    scrolled by a script without pause is not faster, only no longer frozen inside a painting. The second half
-    is a process of its own that reads pictures beside the page.
+    The pictures of the page are the same pixel for pixel once it is at rest (three places).
+
+    **Second half (2027-01-01): a picture process beside the page** (`pkproc.kry`, started by the browser like
+    the media process: `hpics.kry`; locked like a page before a byte of a picture reaches it). The page puts the
+    bytes of a file into memory the two share, the process reads it and fits it, and the page takes only the
+    pixels at the size it draws (`pg_pkturn`, `pi_next`, `pi_answer`). The picture at its own size stays with
+    the process: the page knows its width and height and asks for pixels at a size when a painting wants them
+    (a picture drawn as large as it is comes over whole). If the browser gives no process, or it ends, the page
+    reads by itself as in the first half.
+
+    | `pages/pictures.html` scrolled for 3 s, in turns | pictures a second | in paintings |
+    |---|---|---|
+    | 1.0.3 as installed (reads inside the painting) | 19 to 28 | 1.9 to 2.4 s |
+    | first half (reads in the page, between paintings) | 25 | 0.3 s |
+    | with the picture process | 52 and 59 | 0.2 s |
+
+    Checks: `cases/pictures` (stretched, cut to fit, and a background that covers: each there and fine when the
+    page rests), all browser cases, paint, pict and pure checks. Seen on the way: `idle` of the test driver
+    does not wait for a picture that is still being fetched after the page has loaded (a background is fetched
+    when it is first painted); and 1.0.3 itself could be caught by `idle` in the middle of a painting that
+    took longer than a quarter of a second, which is how two comparisons of pictures first looked wrong.
+
+    Not done: frames inside a page, the bar and films still read in their own process; a picture of the
+    process's memory is 48 MB of address room for every page that shows large pictures; the pixels a page
+    keeps are still 8 bytes each.
 
 ## Where the time goes on the slow sites
 

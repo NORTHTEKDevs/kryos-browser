@@ -1,0 +1,90 @@
+// The picture process: one for each page process that shows large pictures. It is locked like a page (pr_lock)
+// before a byte of a picture reaches it, gets the bytes of a file in shared memory, reads them (pict_read), fits
+// the picture (pict_size) and puts pixels back into that memory. It sees no address, cookie or file. Prefix pq_.
+use std::ffi::{read_i64, write_i64}
+use prc
+use pict
+use pkshare
+
+let PQW: [Wire] = []
+let PQM: [i64] = [0, 0]       // 0 where the shared memory is, 1 pixels kept
+let PQC: [Pict] = []          // the pictures read last ...
+let PQN: [i64] = []           // ... and whose they are: list and bytes, two numbers each
+
+// Keeps a picture just read (its pixels are taken, not copied); its place.
+@capabilities(ffi, crypto, compute)
+fn pq_keep(n: i64, size: i64, pic: Pict) -> i64 {
+    if PQM[1] + len(pic.px) > PK_HOLD {
+        while len(PQC) > 0 { pop(PQC) }
+        while len(PQN) > 0 { let gone = pop(PQN) }
+        PQM[1] = 0
+    }
+    let none_: [i64] = []
+    push(PQC, Pict { w: pic.w, h: pic.h, px: none_, clear: pic.clear })
+    let at = len(PQC) - 1
+    pr_swap(PQC[at].px, pic.px)
+    PQM[1] = PQM[1] + len(PQC[at].px)
+    push(PQN, n)
+    push(PQN, size)
+    return at
+}
+// n pixels into the memory, two to a word.
+@capabilities(ffi, crypto, compute)
+fn pq_put(px: [i64], n: i64) {
+    let to = PQM[0] + PK_IN
+    let mut i = 0
+    while i + 1 < n { write_i64(to + i * 4, px[i] & 4294967295 | (px[i + 1] & 4294967295) << 32)  i = i + 2 }
+    if i < n { write_i64(to + i * 4, px[i] & 4294967295) }
+}
+@capabilities(ffi, crypto, compute)
+fn pq_job(m: i64) {
+    let n = ms_at(m, 0)
+    let size = ms_at(m, 1)
+    let wide = ms_at(m, 2)
+    let high = ms_at(m, 3)
+    if size <= 0 or size > PK_IN - 8 or wide < 0 or high < 0 or wide > 65535 or high > 65535 { wr_say(PQW, MK_DONE, [n, size, 0, 0, 0, 0, 0])  return }
+    let mut at = -1
+    let mut k = 0
+    while k * 2 + 1 < len(PQN) { if PQN[k * 2] == n and PQN[k * 2 + 1] == size { at = k }  k = k + 1 }
+    if at < 0 { at = pq_keep(n, size, pict_read(wn_bytes(PQM[0], size))) }
+    let w = PQC[at].w
+    let hh = PQC[at].h
+    let clear = if PQC[at].clear { 1 } else { 0 }
+    if w <= 0 or hh <= 0 or len(PQC[at].px) < w * hh { wr_say(PQW, MK_DONE, [n, size, 0, 0, 0, 0, 0])  return }
+    if wide == 0 or high == 0 { wr_say(PQW, MK_DONE, [n, size, w, hh, clear, 0, 0])  return }
+    if wide * high * 4 + 8 > PK_OUT { wr_say(PQW, MK_DONE, [n, size, -1, -1, 0, 0, 0])  return }
+    if wide == w and high == hh { pq_put(PQC[at].px, w * hh) }
+    else {
+        let small = pict_size(PQC[at], wide, high)
+        if small.w != wide or small.h != high or len(small.px) < wide * high { wr_say(PQW, MK_DONE, [n, size, w, hh, clear, 0, 0])  return }
+        pq_put(small.px, wide * high)
+    }
+    wr_say(PQW, MK_DONE, [n, size, w, hh, clear, wide, high])
+}
+@capabilities(ffi, crypto, compute)
+fn pq_loop() {
+    while not PQW[0].bad {
+        let mut m = wr_next(PQW)
+        while m != 0 {
+            if ms_kind(m) == KM_READ { pq_job(m) }
+            ms_free(m)
+            m = wr_next(PQW)
+        }
+        wr_wait(PQW, -1)
+    }
+}
+// --pics <wire memory> <our event> <event of the page> <picture memory> [open]
+@capabilities(ffi, crypto, compute)
+fn pq_main(a: [str]) {
+    if len(a) < 6 { return }
+    let base = pr_view(parse_int(a[2]))
+    let pool = pr_view(parse_int(a[5]))
+    if base == 0 or pool == 0 { exit(2) }
+    PQM[0] = pool
+    push(PQW, wr_new(base, parse_int(a[4]), parse_int(a[3]), false)[0])
+    let open_ = len(a) > 6 and a[6] == "open"
+    let ok = if open_ { true } else { pr_lock() }
+    if not ok { exit(3) }
+    wr_say(PQW, MK_HELLO, [])
+    try { pq_loop() } catch e { exit(4) }
+}
