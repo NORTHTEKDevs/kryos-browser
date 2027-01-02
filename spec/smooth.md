@@ -224,6 +224,32 @@ What 6 to 9 give, measured in turns against the build before them, with nothing 
     against 21 and 23, microsoft.com 42 and 43 against 42 and 38, The Verge 35 and 34 against 34 and 34,
     Wikipedia 33 against 38 and 38. What holds eBay, ESPN and NPR is not painting (below).
 
+13. **Scripts: the check after every call, and styles set by scripts** (2027-01-02).
+    - In the runtime (not in the browser; `compiler/rt/src/rtthr.kry` of the toolchain, commit 909fde9d on
+      `laptop-wip`): every call that can throw is followed by a check whether something was thrown, and that
+      check looked up the thread's own place each time: 10 % of eBay's page process plus 5 % in the check itself.
+      Now the runtime counts the threads that have an error thrown and not taken; while that is 0 the check is
+      one read. The runtime's own checks against the Rust runtime pass with three seeds.
+    - `element.style.x = value` tried every value out on a style built anew from 269 numbers pushed one by one.
+      Now that style is kept and made fresh in place, and what was asked before is remembered.
+
+    `pages/scripts.html` measures what scripts of large sites do, each for a fixed amount of work (least of
+    three runs, `~/kryos-tools/work/look/bench.py`), in ms:
+
+    | | before | after |
+    |---|---|---|
+    | 1.5 million calls | 58 | 57 |
+    | a million property reads and writes | 63 | 75 (varies) |
+    | arrays | 92 | 86 |
+    | objects made and copied, 200 000 | 251 | 207 to 245 |
+    | a style set on 30 000 elements | 428 | 267 |
+    | a style that moves (another value every time), 30 000 | 1269 | 1011 |
+    | a height set and a place asked, 900 times on 3000 rows | 1785 | 1767 |
+
+    That table is the honest state of the engine. A call costs about 37 ns, a style set from a script 9 to 33
+    µs, a layout that a script forces on 3000 rows 2 ms. Chromium is ten to a hundred times faster at each.
+    These three, not painting, are what keeps eBay, ESPN and NPR at 2 to 6 pictures a second while they scroll.
+
 ## Where the time goes on the slow sites
 
 Measured 2027-01-01 with `tools/profpage.py` (it now says who called the runtime's memory and list functions, and
