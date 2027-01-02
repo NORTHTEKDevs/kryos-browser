@@ -146,6 +146,34 @@ What 6 to 9 give, measured in turns against the build before them, with nothing 
     Edge paints such a page with the graphics card at 60. 28 ms for seven layers is 4 ms a layer of 900 000
     pixels; what is left is the colours themselves (8 bytes a pixel, a bounds check per read).
 
+11. **No painting waits for a picture any more** (2027-01-01, first half). A photograph takes 50 to 300 ms to read
+    from its file and up to 50 to fit to its box, and the painting that first showed it did both: the page stood
+    still for that long whenever a picture came into the window. Now the painter of a page asks for a large
+    picture (12 KB of file and more) and goes on without it (`pi_get`, `pi_ask`); the page reads one at a time
+    when nothing else is due (`pg_reads`, `pi_work`), not while the wheel turns, and what shows the picture is
+    painted then. A picture that is there but not fitted yet is drawn the quick way first. What lies within a
+    window and a half above and below the window is asked for ahead (`pt_ahead`), so a page scrolled at reading
+    speed has its pictures before they are seen. The browser is told while a page still reads (message 72), so
+    the checks wait for it. Frames inside a page, the bar and films read as before.
+
+    On the way, copies of whole pictures went: the language copies a list that is handed on through a state or
+    stored into another list, and a photograph is 30 MB as a list. The colours were changed through a function
+    that copied the picture, the JPEG reader took its pixels out of its state (a copy), the picture was copied
+    into the painter's list (now its memory is taken over, `pr_swap`), and the pattern painter copied the whole
+    picture for every drawing that is not fitted (`pa_pattern`, also behind canvas `drawImage`).
+
+    | | before | after |
+    |---|---|---|
+    | `pages/pictures.html` (twelve photographs of 1 to 4 million pixels), scrolled 3 s: time in paintings | 1.9 to 2.4 s | 0.3 to 0.4 s |
+    | the same: pictures a second | 19 to 25 | 28 |
+    | reading a JPEG of 4 million pixels (in turns, least of six) | 223 ms | 179 ms |
+    | a progressive one | 300 ms | 242 ms |
+
+    The pictures of the page are the same pixel for pixel once it is at rest (three places). What this half does
+    not do: the reading still happens in the page's own process, between two paintings, so a page that is
+    scrolled by a script without pause is not faster, only no longer frozen inside a painting. The second half
+    is a process of its own that reads pictures beside the page.
+
 ## Where the time goes on the slow sites
 
 Measured 2027-01-01 with `tools/profpage.py` (it now says who called the runtime's memory and list functions, and

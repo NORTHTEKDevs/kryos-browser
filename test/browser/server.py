@@ -17,6 +17,14 @@ def longfilm(times=40):
     a = mux.Track("audio", "aac", [(x, True) for x in aac] * times, 48000, 1024, rate=48000, chans=2, conf=bytes([0x11, 0x90]))
     return mux.mp4([v, a])[0]
 made = {}
+def photo(w, h, kind, seed):
+    import io, numpy as np
+    from PIL import Image, ImageFilter
+    y, x = np.mgrid[0:h, 0:w]; r = np.random.default_rng(seed); k = 5 + seed % 7
+    a = np.stack([128 + 100 * np.sin(x / (k + 4) + y / 17), 128 + 90 * np.cos(y / k + seed), (x * 3 + y * 2 + seed * 40) % 256], -1) + r.normal(0, 6, (h, w, 3))
+    im = Image.fromarray(a.clip(0, 255).astype("uint8")).filter(ImageFilter.GaussianBlur(0.8)); o = io.BytesIO()
+    im.save(o, {"jpg": "JPEG", "png": "PNG", "webp": "WEBP"}[kind], **({"quality": 85} if kind != "png" else {}))
+    return o.getvalue()
 
 def ws_frame(op, data=b"", fin=True, rsv=0, mask=False, length=None):
     n = len(data) if length is None else length
@@ -201,6 +209,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if p == "/deny": return self.give("<!doctype html><title>Denied</title>secret", more=[("X-Frame-Options", "DENY")])
         if p == "/csp": return self.give("<!doctype html><title>Csp</title><p id=p>quiet</p><script>p.textContent='inline ran'</script><script src=/title.js></script>", more=[("Content-Security-Policy", q["p"])])
         if p == "/with": return self.give((here / q["f"]).read_bytes().replace(b"$P", str(self.server.server_address[1]).encode()), type_=q.get("ct") or types.get(pathlib.Path(q["f"]).suffix), more=[tuple(x.split(": ", 1)) for x in q["h"].split("|")])   # a file with more header lines
+        if p == "/photo":      # a photograph made here, so that no files of megabytes lie in the repository: ?w=&h=&f=jpg|png|webp&s=seed
+            if self.path not in made: made[self.path] = photo(int(q.get("w", 1200)), int(q.get("h", 800)), q.get("f", "jpg"), int(q.get("s", 1)))
+            return self.give(made[self.path], type_={"jpg": "image/jpeg", "png": "image/png", "webp": "image/webp"}[q.get("f", "jpg")], more=cors + [("Cache-Control", "max-age=600")])
         if p == "/page": return self.give("<!doctype html><title>" + q.get("t", "Page") + "</title>" + q.get("b", ""))
         if p.startswith("/mem/"): b, t, more = self.server.mem[up.unquote(p[5:])]; return self.give(b, type_=t, more=more)
         if p == "/endless":    # an answer that never ends

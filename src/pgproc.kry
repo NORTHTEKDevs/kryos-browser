@@ -34,6 +34,7 @@ use bwait
 use font
 use paint
 use ptrun
+use ptimg
 use la
 use laquery
 use lagen
@@ -448,7 +449,7 @@ fn pg_do(h: [i64], w: World, m: i64) {
         70 => { mv_started(h, w, ms_at(m, 0), ms_at(m, 1), ms_at(m, 2), PW[0].wake) }
         71 => { mv_gone(h, w, false) }
         6 => { PS[PS_HAND] = raw_ms()  mv_mouse(h, w, ms_at(m, 0), ms_at(m, 1) * w[WN][WN_SCALE] / 64000, ms_at(m, 2) * w[WN][WN_SCALE] / 64000, ms_at(m, 3), (w[WN][WN_SCALE] as f64) / 1000.0)  mo_mouse(h, w, ms_at(m, 0), ms_at(m, 1), ms_at(m, 2), ms_at(m, 3), ms_at(m, 4), ms_at(m, 5), ms_at(m, 6))  if ms_at(m, 0) == 1 { pg_blink() } }
-        7 => { PS[PS_HAND] = raw_ms()  PS[PS_WANTY] = -1  mo_wheel(h, w, ms_at(m, 0), ms_at(m, 1), ms_at(m, 2), ms_at(m, 3), ms_at(m, 4), ms_at(m, 5) == 1) }
+        7 => { PS[PS_HAND] = raw_ms()  PG_READS[1] = PS[PS_HAND]  PS[PS_WANTY] = -1  mo_wheel(h, w, ms_at(m, 0), ms_at(m, 1), ms_at(m, 2), ms_at(m, 3), ms_at(m, 4), ms_at(m, 5) == 1) }
         8 => {
             PS[PS_HAND] = raw_ms()
             pg_blink()
@@ -690,8 +691,62 @@ fn pg_loop(h: [i64], w: World) {
             }
         } elif hidden and active and not early { active = false  bv_flush(h, w)  pg_say(w)  wait = 0 }
         if PS[PS_CH] != 0 { wait = pg_least(wait, PS[PS_BLINK] - now) }
+        // nothing is due: a picture that a painting asked for is read now
+        if wait != 0 and len(PLATER) == 0 and not hidden {
+            let soon = pg_reads(h, w, now)
+            if soon == 0 { active = true  wait = 0 } elif soon > 0 { wait = pg_least(wait, soon) }
+        }
         if wait != 0 and len(PLATER) == 0 { wr_wait(PW, wait)  if wait > 0 { active = true } }
     }
+}
+// Pictures that a painting asked for (pi_get) are read here, one at a time, when nothing else is due, and not
+// while the wheel turns: a picture that comes a moment later is better than a page that jerks. Gives back how
+// long to wait at most: 0 one was read, look again; -1 nothing is asked for. The browser is told while any are
+// still to be read (72: how many), so that a check does not take the page for finished.
+let PG_READS: [i64] = [0, 0, -1, -1, -1, 0, 0]     // (6: 1 from when what came is to be painted until it was) 0: 1 the browser was told, 1 when the wheel turned last, 2 3 4 what was looked ahead for: the scroll place, the length of the list, the pictures that had come, 5 since when pictures are there that were not painted yet (0: none)
+@capabilities(ffi, crypto, compute)
+fn pg_reads(h: [i64], w: World, now: i64) -> i64 {
+    let i = bv_no(h, w)
+    if i >= len(VP) { return -1 }
+    if len(VP[i]) == 0 { return -1 }
+    if not pi_islater(VP[i]) { return -1 }
+    let mut n = pi_asked(VP[i])
+    if n == 0 and PG_READS[5] == 0 { pg_ahead(h, w, i)  n = pi_asked(VP[i]) }
+    // (not finished before what came is on the screen: the painting may wait for its turn)
+    let open = n > 0 or PG_READS[5] != 0 or PG_READS[6] != 0
+    if open != (PG_READS[0] == 1) {
+        PG_READS[0] = if open { 1 } else { 0 }
+        bq_say(h, w, 72, [if open { max(1, n) } else { 0 }], 0)
+        pg_say(w)
+    }
+    let turning = now - PG_READS[1] < 200
+    // what has come is painted when no more is asked for, or 40 ms after the first: small ones come many at a time
+    if PG_READS[5] != 0 and (n == 0 or turning or now - PG_READS[5] >= 40) {
+        PG_READS[5] = 0
+        PG_READS[6] = 1
+        pt_readcame()
+        bl_put(h, PG_SHOWN, 8)
+        return 0
+    }
+    if n == 0 { return -1 }
+    if turning { return 200 - (now - PG_READS[1]) }
+    if pi_work(w, VP[i]) and PG_READS[5] == 0 { PG_READS[5] = now }
+    if jw_logs() { jw_slow("a picture read", now) }
+    return 0
+}
+// What lies within a window and a half above and below is asked for, once for every place the page is scrolled
+// to: while half of the room for pictures is still free.
+fn pg_ahead(h: [i64], w: World, i: i64) {
+    let sy = w[WN][WN_SCROLLY]
+    let n = pi_listed(VP[i])
+    if PG_READS[2] == sy and PG_READS[3] == n and PG_READS[4] == PT_CAME[0] { return }
+    PG_READS[2] = sy
+    PG_READS[3] = n
+    PG_READS[4] = PT_CAME[0]
+    if pi_held(VP[i]) > PT_HOLD / 2 or not bv_laid(h, w) { return }
+    let k = w[WN][WN_SCALE] as f64 / 1000.0
+    let v: [f64] = [k, pa_floor((w[WN][WN_SCROLLX] as f64) * k / 64.0 + 0.5) as f64, pa_floor((sy as f64) * k / 64.0 + 0.5) as f64, 0.0, 0.0, PS[PS_W] as f64, PS[PS_H] as f64]
+    pt_aheadrun(h, w, w[h[373] >> 3], w[bv_b(h)], VP[i], v, (PS[PS_H] as f64) * 1.5)
 }
 fn pg_least(a: i64, b: i64) -> i64 { return if a < 0 { max(0, b) } else { max(0, min(a, b)) } }
 // Does something move by itself?
@@ -711,6 +766,7 @@ fn pg_frame(h: [i64], w: World) {
     }
     if PS[PS_MODE] == 2 { iu_rects(h, w) }
     if PS[PS_MAP] != 0 and bv_laid(h, w) { pg_paint(h, w, must) }
+    PG_READS[6] = 0
     if fa_any(h) or len(FTOLD) > 0 { fa_tell(h, w) }
     if VFDUE[0] != 0 { VFDUE[0] = 0  let mut i = 0  while i < len(VP) { if len(VP[i]) > 0 { fq_due(VP[i][0].fm) }  i = i + 1 } }
 }
@@ -722,6 +778,8 @@ fn pg_paint(h: [i64], w: World, must: bool) {
     let from = raw_ms()
     let i = bv_no(h, w)
     bv_pt(i)
+    // (the bar's own pictures are small, and it must never show a hole)
+    if PS[PS_MODE] != 2 { pi_later(VP[i]) }
     let y = h[373] >> 3
     let b = bv_b(h)
     let pw = PS[PS_W]

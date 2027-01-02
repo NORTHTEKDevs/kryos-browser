@@ -12,6 +12,7 @@ use dom
 use js
 use jsk
 use ptfilm
+use prc
 
 let PT_HOLD = 33554432      // most pixels kept in decoded pictures
 
@@ -36,11 +37,23 @@ fn pi_keep(p: [Pt], key: i64, pic: Pict) -> i64 {
         let fresh: map<i64, i64> = {}
         p[0].keys = fresh
         p[0].v[1] = 0
+        // (what was asked for by its place among the pictures is asked for again by the next painting)
+        let none_: [i64] = []
+        p[0].ask = none_
     }
     p[0].v[1] = p[0].v[1] + n
     let at = len(p[0].pics)
     push(p[0].pics, pic)
     p[0].keys[key] = at
+    return at
+}
+// The same for a picture that a reader has just made and nobody else holds: its pixels are taken, not copied
+// (30 MB for a photograph). Never for a picture that may be part of something that stays.
+fn pi_take(p: [Pt], key: i64, pic: Pict) -> i64 {
+    let none_: [i64] = []
+    let at = pi_keep(p, key, Pict { w: pic.w, h: pic.h, px: none_, clear: pic.clear })
+    pr_swap(p[0].pics[at].px, pic.px)
+    p[0].v[1] = p[0].v[1] + len(p[0].pics[at].px)
     return at
 }
 
@@ -75,10 +88,86 @@ fn pi_get(w: [[i64]], p: [Pt], n: i64, wide: i64, high: i64) -> i64 {
     if contains(p[0].keys, key) { return p[0].keys[key] }
     if vector { return pi_keep(p, key, sv_pict(w[n], max(1, wide), max(1, high))) }
     if f < 0 { f = fq_open(p[0].fm, n, w[n]) }
-    if f < 0 { return pi_keep(p, key, pict_read(w[n])) }
+    if f < 0 {
+        // a large file is read when there is time, and painted then: no painting waits for it
+        if p[0].v[6] != 0 and len(w[n]) >= PL_SMALL { pi_ask(p, n, len(w[n]), wide, high, 0)  return -1 }
+        return pi_take(p, key, pict_read(w[n]))
+    }
     let at = pi_keep(p, key, fq_picture(p[0].fm, f))
     p[0].fm[f + FQ_PLACE] = at
     return at
+}
+
+// --- pictures read later -----------------------------------------------------
+// Reading a photograph from its file takes 50 to 300 ms, fitting it to its box up to 50. A painting that waited for
+// that stood still while the page was scrolled. So a painter that may (v[6]) asks for large pictures and goes on
+// without them; pi_work reads one at a time when the page has nothing else to do, and what shows it is painted then.
+// p[0].ask, five numbers each: the world list (or, below 0, minus the place + 1 of a picture that is to be fitted),
+// the size of the file (or width * 65536 + height of that picture), the pixels it is wanted at (0 0: as it is),
+// and 0 when a painting waits for it, 1 when it was asked for ahead.
+let PL_SMALL = 12288        // a file of fewer bytes is read at once
+let PL_LARGE = 262144       // a picture of fewer pixels is fitted at once
+
+fn pi_ask(p: [Pt], n: i64, size: i64, wide: i64, high: i64, ahead: i64) {
+    let mut i = 0
+    while i + 4 < len(p[0].ask) {
+        if p[0].ask[i] == n and p[0].ask[i + 1] == size and (n > 0 or (p[0].ask[i + 2] == wide and p[0].ask[i + 3] == high)) {
+            if ahead == 0 { p[0].ask[i + 4] = 0 }
+            return
+        }
+        i = i + 5
+    }
+    push(p[0].ask, n)
+    push(p[0].ask, size)
+    push(p[0].ask, wide)
+    push(p[0].ask, high)
+    push(p[0].ask, ahead)
+}
+fn pi_later(p: [Pt]) { p[0].v[6] = 1 }
+fn pi_islater(p: [Pt]) -> bool { return p[0].v[6] != 0 }
+fn pi_listed(p: [Pt]) -> i64 { return len(p[0].it) }
+fn pi_held(p: [Pt]) -> i64 { return p[0].v[1] }
+// How many are asked for and not there yet.
+fn pi_asked(p: [Pt]) -> i64 { return len(p[0].ask) / 5 }
+// The picture in world list n will be wanted soon (it lies near the window), at wide x high pixels.
+fn pi_want(w: [[i64]], p: [Pt], n: i64, wide: i64, high: i64) {
+    if p[0].v[6] == 0 or n <= 0 or n >= len(w) { return }
+    if len(w[n]) < PL_SMALL or pi_svg(w, n) or fq_moves(w[n]) { return }
+    if contains(p[0].keys, (n * 16777216 + len(w[n])) * 1024) { return }
+    pi_ask(p, n, len(w[n]), wide, high, 1)
+}
+// Reads or fits one picture that was asked for: first what a painting waits for. True: one more is there.
+fn pi_work(w: [[i64]], p: [Pt]) -> bool {
+    let total = len(p[0].ask)
+    if total < 5 { return false }
+    let mut at = 0
+    let mut i = 0
+    while i + 4 < total { if p[0].ask[i + 4] == 0 { at = i  break }  i = i + 5 }
+    let n = p[0].ask[at]
+    let size = p[0].ask[at + 1]
+    let wide = p[0].ask[at + 2]
+    let high = p[0].ask[at + 3]
+    let rest: [i64] = []
+    i = 0
+    while i < total { if i < at or i >= at + 5 { push(rest, p[0].ask[i]) }  i = i + 1 }
+    p[0].ask = rest
+    if n < 0 {
+        let k = 0 - n - 1
+        if k >= len(p[0].pics) { return false }
+        if p[0].pics[k].w * 65536 + p[0].pics[k].h != size or wide <= 0 or high <= 0 { return false }
+        let made = pi_sized(p, k, wide, high)
+        return true
+    }
+    if n >= len(w) { return false }
+    if len(w[n]) != size { return false }
+    let key = (n * 16777216 + size) * 1024
+    if contains(p[0].keys, key) { return true }
+    let place = pi_take(p, key, pict_read(w[n]))
+    // at the size it is shown with, too, when that is known
+    if wide > 0 and high > 0 and wide * high <= 4194304 and p[0].pics[place].w > 0 and p[0].pics[place].w * p[0].pics[place].h >= PL_LARGE {
+        let made = pi_sized(p, place, wide, high)
+    }
+    return true
 }
 
 // A copy of picture i scaled to dw x dh.
@@ -114,6 +203,12 @@ fn pi_draw(p: [Pt], g: [Gfx], px: [i64], i: i64, x: i64, y0: i64, dw: i64, dh: i
         return
     }
     if dw * dh <= 4194304 and smooth {
+        // fitting a large picture takes as long as reading a small one: the quick way now, the fine one when it is made
+        if p[0].v[6] != 0 and p[0].pics[i].w * p[0].pics[i].h >= PL_LARGE and fq_at(p[0].fm, i) < 0 and not contains(p[0].keys, 0 - (((i + 1) * 65536 + dw) * 65536 + dh)) {
+            pi_ask(p, 0 - (i + 1), p[0].pics[i].w * 65536 + p[0].pics[i].h, dw, dh, 0)
+            pa_image(g, px, p[0].pics[i], 0.0, 0.0, p[0].pics[i].w as f64, p[0].pics[i].h as f64, x as f64, y0 as f64, dw as f64, dh as f64, pa_identity(), false)
+            return
+        }
         let k = pi_sized(p, i, dw, dh)
         if p[0].pics[k].w == dw and p[0].pics[k].h == dh {
             pa_composite(g, px, p[0].pics[k].px, dw, dh, x, y0)
