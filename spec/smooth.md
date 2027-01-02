@@ -195,6 +195,35 @@ What 6 to 9 give, measured in turns against the build before them, with nothing 
     process's memory is 48 MB of address room for every page that shows large pictures; the pixels a page
     keeps are still 8 bytes each.
 
+12. **Rounded boxes, turned groups, message texts** (2027-01-02).
+    - A box with round corners (a card, a picture cut to round corners, a button) had its edges worked out and
+      summed over its whole area, as a filling and as a clip shape. Now only the two bands with the corners are
+      worked out; the lines between them are a plain rectangle (`pa_between`, `pa_fill_round`, `pa_clip_round`).
+    - A picture drawn through a matrix (every group that is turned or made smaller, every picture not on
+      whole pixels) was copied whole twice for each drawing: as a picture with a name of its own, and again
+      inside the paint. Now its pixels are handed on beside the paint (`pa_imagefill`, `pa_fillpic`).
+    - The texts of messages from the browser (addresses, headers, cookies with every answer) were built one
+      letter at a time, a text of its own for each; now in one piece of memory (`ms_text`): 4 to 6 % of the page
+      process on ESPN and NPR.
+    - Seen once in some forty visits of a long Wikipedia article, with the build installed on 2027-01-01: the
+      page process ended by itself (code 98). Not reproduced in 36 further visits, and its message was not
+      kept. One way it can happen was found by reading and closed: between two paintings the page looks ahead
+      for pictures through the list of what to paint, which names boxes by their place in the layout it was
+      made from, and a script can have the page laid out again before the next painting. The list is now only
+      looked through while nothing has changed what is shown (`pg_ahead`). Whether that was the fault is not
+      known; `look.py` now keeps the message of a page that dies. `cases/aheadlist` does what was described and
+      passes, also with the build before, so it proves nothing about the fault.
+
+    | in turns | before | after |
+    |---|---|---|
+    | `pages/rounded.html` (60 cards with round corners, clipped pictures, buttons): in paintings of 3 s | 991 and 1065 ms | 807 and 904 ms |
+    | `pages/groups.html` (cards that are see-through, turned, filtered, masked) | 53 and 53 pictures a second, 1.5 s in paintings | 63 and 61, 0.8 s |
+
+    The pictures are the same pixel for pixel. **The large sites did not move**: in turns, eBay 15 and 3 against 6
+    and 2 pictures a second, ESPN 9 and 2 against 2 and 2, NPR 4 and 5 against 4 and 4, apple.com 22 and 26
+    against 21 and 23, microsoft.com 42 and 43 against 42 and 38, The Verge 35 and 34 against 34 and 34,
+    Wikipedia 33 against 38 and 38. What holds eBay, ESPN and NPR is not painting (below).
+
 ## Where the time goes on the slow sites
 
 Measured 2027-01-01 with `tools/profpage.py` (it now says who called the runtime's memory and list functions, and
@@ -213,6 +242,10 @@ On every slow site it is painting. What differs is why:
   colours 4 %, keeping the picture (one more copy) 4.5 %, fitting it 3 %. And box shadows are worked out anew for
   every paint: a mask and a blur for every box that has one, about 15 to 20 %.
 - **ESPN, The Verge**: the same two, shadows and pictures read while painting.
+- **Measured again 2027-01-02** (`~/kryos-tools/work/look/profsite.py`, page process while scrolled): eBay: the
+  script engine's loop 13 to 28 %, memory of the runtime 29 %, finding a property 6 %, the runtime's look for
+  the thread's own memory at every allocation 4 to 9 % (`rt_tls`, in the runtime, not in the browser). NPR: the
+  loop 11 %, lists of nodes 5 %, finding by id 2.5 %. ESPN: clip shapes 14 % (mended, 12), memory 31 %.
 - **NPR, eBay, Allrecipes, BBC**: scripts. Timers and tasks of the page take a third to a half of the three
   seconds (one script of 1.9 s on eBay), and NPR works out styles 43 times in them.
 - Everywhere: a pixel is a whole number of 8 bytes in a list, so every picture and every group is twice the

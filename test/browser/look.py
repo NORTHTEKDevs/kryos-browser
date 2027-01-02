@@ -46,7 +46,7 @@ def ours(s):
     errors = [l.split("Uncaught", 1)[1].strip()[:90] for l in o.splitlines() if "Uncaught" in l]
     wrong = [l.strip()[:200] for l in o.splitlines() if "WRONG" in l]
     # a page process that ended by itself (a panic ends it with 98): the page is gone from the window
-    died = [l.strip()[:120] for l in o.splitlines() if re.search(r"page ended: code (?!0\b|9\b)\d+", l)] + [l.strip()[:160] for l in err.splitlines() if "panic" in l]
+    died = [l.strip()[:120] for l in o.splitlines() if re.search(r"page ended: code (?!0\b|9\b)\d+", l)] + [l.strip()[:200] for l in (err + "\n" + o).splitlines() if re.search(r"panic|out of bounds|integer overflow|kryos: ", l)]
     return name, end, d, int(idle[1]) / 1000 if idle else None, float(pics[1]) if pics else None, slow, errors, "still busy" in o, wrong, died
 
 
