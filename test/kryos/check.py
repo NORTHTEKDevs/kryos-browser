@@ -16,11 +16,8 @@ here = os.path.dirname(os.path.abspath(__file__))
 root = os.path.dirname(os.path.dirname(here))
 outdir = os.path.join(root, "out", "kp")
 exe = os.path.join(outdir, "kp.exe")
-_rt = os.path.expanduser("~/kryos-tools/kr/lib/kryos_rt_kry.obj")
-if os.environ.get("KRYOS_RT") == "rust": os.environ.pop("KRYOS_RT_OBJ", None)
-elif not os.environ.get("KRYOS_RT_OBJ") and os.path.exists(_rt): os.environ["KRYOS_RT_OBJ"] = _rt.replace("\\", "/")
-os.environ["KRYOS_CRT"] = "static"
-kryos = os.path.expanduser("~/kryos-tools/kr/bin/kryos.exe")
+sys.path.insert(0, os.path.dirname(here)); import kb   # the compiler, LLVM and runtime all tests use
+kryos = str(kb.kryos)
 os.makedirs(outdir, exist_ok=True)
 
 

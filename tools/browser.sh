@@ -4,7 +4,9 @@ if [ -z "$KB_TURN" ]; then
     # the sources of this moment, whatever changes while the job waits for its turn
     d="$r/out/browser/snap/$$"; mkdir -p "$d/src" "$d/res" && cp "$r"/src/*.kry "$d/src/" && cp "$r/res/webidl.json" "$d/res/" && cp "$r/kryos.toml" "$d/" || exit 1
     rm -f "$d/src/box.kry"; python -X utf8 "$r/tools/names.py" "$d" || exit 1
-    SNAP="$d" sh "$HOME/kryos-tools/work/turn.sh" env KB_TURN=1 sh "$0"; code=$?
+    # KRYOS_TURN=<script>: wait for the turn through it (one heavy job at a time); unset, build at once
+    if [ -n "$KRYOS_TURN" ]; then SNAP="$d" sh "$KRYOS_TURN" env KB_TURN=1 sh "$0"; code=$?
+    else SNAP="$d" KB_TURN=1 sh "$0"; code=$?; fi
     rm -rf "${d:?}"; exit $code
 fi
 o="$r/out/browser"; mkdir -p "$o/res"

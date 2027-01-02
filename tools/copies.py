@@ -2,7 +2,8 @@
 # of the whole list. For the script memory that costs milliseconds and f sees old values.
 #   python tools/copies.py <folder of a program>       wrong if any list of numbers is copied
 import pathlib, re, subprocess, sys
-k = pathlib.Path.home()/"kryos-tools/kr/bin/kryos.exe"
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "test")); import kb   # the compiler the tests use
+k = kb.kryos
 t = subprocess.run([str(k), "build", sys.argv[1], "--emit-mir", "-o", "unused"], capture_output=True).stdout.decode("utf8", "replace")
 if "\nfn main(" not in t: sys.exit("no intermediate code: " + t[-500:])
 bad = 0

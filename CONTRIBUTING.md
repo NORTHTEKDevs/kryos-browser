@@ -1,7 +1,7 @@
 # Contributing
 
-Kryos Browser is a preview, and it cannot be built with the public Kryos toolchain yet (see "Building" in `README.md`).
-Until that changes, bug reports and small fixes to the text are the most useful help.
+Kryos Browser is a preview. It builds with the public Kryos 1.5.1 or later (see "Building" in `README.md`).
+Bug reports and small fixes are the most useful help.
 
 - Say what you did, what you expected and what happened, with the address of the page if there is one.
 - Security problems do not go into issues. See `SECURITY.md`.
