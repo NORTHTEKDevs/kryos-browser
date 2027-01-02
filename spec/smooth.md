@@ -125,6 +125,27 @@ What 6 to 9 give, measured in turns against the build before them, with nothing 
 | microsoft.com | 12 | 13 (one paint of a second in it: a picture read while painting) |
 | ESPN | 2 to 4 | 4 (scripts) |
 
+10. **Gradients are painted the short way** (2027-01-01). A gradient background went through the same steps as
+    any shape: its edges worked out and summed for every pixel, a function called for every pixel to find the
+    colour, another to mix it in. Now a rectangle on whole pixels has no edges to work out (`pa_box_paint`); a
+    line along which a linear gradient does not change is one colour and painted as one (everything that goes
+    up or down), lines that are all alike are worked out once (everything that goes across), a radial
+    gradient stops working anything out beyond its outer circle, and the colour and the mixing are written
+    into the loops. Between two edges of any shape the coverage is no longer worked out for cells that hold
+    nothing (`pa_sum`: rounded boxes, clip shapes). And the canvas, which has no corners, no longer gets a clip
+    shape the size of the window for every layer of the root's background (negative "cuts" made radii out of
+    nothing wherever the window reached past the root's box). The pictures are the same pixel for pixel
+    (`pages/gradients.html` at two places, the start page and the settings page in both looks), and the
+    painter is as near to Edge as before (`test/paint/check.py`).
+
+    | in turns, nothing else running | before | after |
+    |---|---|---|
+    | `pages/gradients.html` (seven gradients over the whole window that stay put, 1280 x 713) | 9.7 and 10.7 pictures a second, 108 ms a paint | 41.7 and 44.3, 28 ms |
+    | the start page, first paint (1000 x 613) | 102 ms light, 74 ms dark | 69 ms, 50 ms |
+
+    Edge paints such a page with the graphics card at 60. 28 ms for seven layers is 4 ms a layer of 900 000
+    pixels; what is left is the colours themselves (8 bytes a pixel, a bounds check per read).
+
 ## Where the time goes on the slow sites
 
 Measured 2027-01-01 with `tools/profpage.py` (it now says who called the runtime's memory and list functions, and

@@ -45,6 +45,7 @@ for pid, v in list(procs.items()):
     hp = k.OpenProcess(0x0410, False, pid); img = (C.c_ubyte * m.bsize)(); got = C.c_size_t(0)
     k.ReadProcessMemory(hp, C.c_void_p(m.base), img, m.bsize, C.byref(got)); v.append(hp); v.append(bytes(img))
 LOW = re.compile(r"^(memcpy|memset|memmove|memcmp|kryos_array_|kryos_string_|kryos_map_|kryos_alloc|kryos_free|kryos_arc_|kryos_rc_|rt_|__chkstk)")
+ASKED = set(filter(None, __import__("os").environ.get("PROF_WHO", "").split(",")))     # PROF_WHO=fn,fn: who calls these, too
 def name(a): return syms[bisect.bisect(keys, a) - 1][1]
 def behind_call(img, o): return o > 8 and (img[o - 5] == 0xE8 or (img[o - 2] == 0xFF and img[o - 1] & 0x38 == 0x10) or (img[o - 3] == 0xFF and img[o - 2] & 0x38 == 0x10) or (img[o - 6] == 0xFF and img[o - 5] & 0x38 == 0x10) or (img[o - 7] == 0xFF and img[o - 6] & 0x38 == 0x10))
 stack = (C.c_uint64 * 2048)(); got = C.c_size_t(0); last = {}
@@ -81,6 +82,7 @@ while p.poll() is None and not seen["end"] and time.time() < end:
         if low:
             near = [g for g in up if not LOW.match(g)][:2]
             who[" <- ".join(near) if near else "(nobody found)"] += 1
+        elif f in ASKED: who[f + " <- " + " <- ".join([g for g in up if g != f][:3])] += 1
     n += 1; time.sleep(0.001)
 asked.join(20)
 # a process that ended while it was watched (a panic ends it): where it was last seen, nearest function first
